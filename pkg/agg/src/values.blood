@@ -8,6 +8,10 @@ priv struct Doc {
     elem: str,
     obj: seeker_core.JsonVal,
     up: Vec<Doc>,
+    /// Position among the parent's elements at `path`, for a `columnar` element.
+    elem_idx: u32,
+    /// A nested element read from the shard's columns: `elem` and `obj` are unset.
+    columnar: bool,
 }
 
 /// What one `accumulate_shard` call reads from its shard at most once.
@@ -131,7 +135,9 @@ priv fn collect_leaves(v: seeker_core.JsonVal, path: str, mut out: Vec<seeker_co
 priv fn values<R: seeker_core.ShardReader>(r: R, d: Doc, f: Field) -> Vec<seeker_core.DocValue> fails { seeker_core.SeekerError } {
     let out: Vec<seeker_core.DocValue> = []
     let prefix = "${d.path}."
-    if !d.path.is_empty() && f.name.starts_with(prefix) {
+    if d.columnar && f.name.starts_with(prefix) {
+        column_values(r, d, f, mut out)?
+    } else if !d.path.is_empty() && f.name.starts_with(prefix) {
         let rel = f.name[prefix.len()..f.name.len()].clone()
         let leaves: Vec<seeker_core.JsonVal> = []
         collect_leaves(d.obj, rel, mut leaves)
@@ -158,6 +164,33 @@ priv fn values<R: seeker_core.ShardReader>(r: R, d: Doc, f: Field) -> Vec<seeker
         out.push(m.clone())
     }
     out
+}
+
+/// One columnar element's values, coerced as the `_source` path coerces its leaves.
+priv fn column_values<R: seeker_core.ShardReader>(r: R, d: Doc, f: Field, mut out: Vec<seeker_core.DocValue>) fails { seeker_core.SeekerError } {
+    let found = r.nested_elem_values(d.path, d.id, d.elem_idx, f.name)
+    if found.is_empty() {
+        // A multi-field such as `name.keyword` reads its parent's column.
+        let rel = f.name[d.path.len() + 1..f.name.len()].clone()
+        let at_at: Option<u64> = try rel.find(".")
+        if at_at is .Some(at) {
+            found = r.nested_elem_values(d.path, d.id, d.elem_idx, f.name[0..d.path.len() + 1 + at].clone())
+        }
+    }
+    let typed = f.ftype is .Some(t) && !(t == .Keyword || t == .Text)
+    for x in found {
+        match x {
+            .Missing => {},
+            .Str { val } => {
+                if !typed {
+                    out.push(x.clone())
+                } else if convert(f.ftype, seeker_core.json_str(val))? is .Some(c) {
+                    out.push(c.clone())
+                }
+            },
+            _ => out.push(x.clone()),
+        }
+    }
 }
 
 priv fn as_number(f: Field, v: seeker_core.DocValue) -> Option<f64> {

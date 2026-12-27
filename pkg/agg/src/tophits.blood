@@ -47,7 +47,14 @@ priv fn hit_json<R: seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSp
     if !fetch(r, mut cache, d.id) {
         return .None
     }
-    let source = if d.path.is_empty() { cache.sources.lookup(d.id) ?? seeker_core.json_null() } else { d.obj.clone() }
+    let source = if d.path.is_empty() {
+        cache.sources.lookup(d.id) ?? seeker_core.json_null()
+    } else if d.columnar {
+        let .Some(backed) = materialize(r, mut cache, d) else { return .None }
+        backed.obj.clone()
+    } else {
+        d.obj.clone()
+    }
     let hit: Vec<(str, seeker_core.JsonVal)> = [("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(cache.ids.lookup(d.id) ?? "")), ("_score", jf(d.score))]
     if filter_source(source, spec.params) is .Some(kept) {
         hit.push(("_source", kept.clone()))

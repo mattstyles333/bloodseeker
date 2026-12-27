@@ -1,11 +1,14 @@
 namespace seeker_agg
 
 priv fn root_doc(id: u32, score: f64) -> Doc {
-    Doc { id, score, path: "", elem: "", obj: seeker_core.json_null(), up: [] }
+    Doc { id, score, path: "", elem: "", obj: seeker_core.json_null(), up: [], elem_idx: 0, columnar: false }
 }
 
 /// Unique per parent document and nested element.
 priv fn ident(d: Doc) -> str {
+    if d.columnar {
+        return "${d.id}#c${d.elem_idx}"
+    }
     "${d.id}#${d.elem}"
 }
 
@@ -20,13 +23,47 @@ priv fn fetch<R: seeker_core.ShardReader>(r: R, mut cache: Cache, id: u32) -> bo
     true
 }
 
+/// The `_source`-backed form of a columnar element: the `elem_idx`th object at its path.
+priv fn materialize<R: seeker_core.ShardReader>(r: R, mut cache: Cache, d: Doc) -> Option<Doc> {
+    if !fetch(r, mut cache, d.id) {
+        return .None
+    }
+    let .Some(source) = cache.sources.get_view(d.id) else { return .None }
+    let found: Vec<seeker_core.JsonVal> = []
+    collect_leaves(source, d.path, mut found)
+    let at: u64 = 0
+    let ordinal: u32 = 0
+    for element in found {
+        if element is .Object { .. } {
+            if ordinal == d.elem_idx {
+                return .Some(Doc { id: d.id, score: d.score, path: d.path.clone(), elem: "/${d.path}:$at", obj: element.clone(), up: [], elem_idx: 0, columnar: false })
+            }
+            ordinal += 1
+        }
+        at += 1
+    }
+    .None
+}
+
 /// Appends the elements at nested `path` under one context, each keeping its own parent and ancestors.
 priv fn children<R: seeker_core.ShardReader>(r: R, mut cache: Cache, d: Doc, path: str, mut out: Vec<Doc>) {
     if d.path == path {
         out.push(d.clone())
         return
     }
+    if d.path.is_empty() && r.has_nested_columns(path) {
+        for idx in 0..r.nested_elem_count(path, d.id) {
+            out.push(Doc { id: d.id, score: d.score, path: path.clone(), elem: "", obj: seeker_core.json_null(), up: [], elem_idx: idx, columnar: true })
+        }
+        return
+    }
     let deeper = !d.path.is_empty() && path.starts_with("${d.path}.")
+    if deeper && d.columnar {
+        if materialize(r, mut cache, d) is .Some(backed) {
+            children(r, mut cache, backed, path, mut out)
+        }
+        return
+    }
     let found: Vec<seeker_core.JsonVal> = []
     if deeper {
         collect_leaves(d.obj, path[d.path.len() + 1..path.len()].clone(), mut found)
@@ -42,7 +79,7 @@ priv fn children<R: seeker_core.ShardReader>(r: R, mut cache: Cache, d: Doc, pat
         for a in d.up {
             chain.push(a.clone())
         }
-        chain.push(Doc { id: d.id, score: d.score, path: d.path.clone(), elem: d.elem.clone(), obj: d.obj.clone(), up: [] })
+        chain.push(Doc { id: d.id, score: d.score, path: d.path.clone(), elem: d.elem.clone(), obj: d.obj.clone(), up: [], elem_idx: 0, columnar: false })
     }
     let parent = if deeper { d.elem.clone() } else { "" }
     let at: u64 = 0
@@ -52,7 +89,7 @@ priv fn children<R: seeker_core.ShardReader>(r: R, mut cache: Cache, d: Doc, pat
             for a in chain {
                 up.push(a.clone())
             }
-            out.push(Doc { id: d.id, score: d.score, path: path.clone(), elem: "$parent/$path:$at", obj: element.clone(), up })
+            out.push(Doc { id: d.id, score: d.score, path: path.clone(), elem: "$parent/$path:$at", obj: element.clone(), up, elem_idx: 0, columnar: false })
         }
         at += 1
     }
