@@ -32,6 +32,121 @@ priv fn clauses(body: seeker_core.JsonVal, key: str) -> Vec<seeker_core.JsonVal>
     v.as_array() ?? [v.clone()]
 }
 
+/// `value_flags` of root documents, from one column read.
+priv fn root_flags<R: ?Discard + seeker_core.ShardReader>(r: R, f: Field, docs: [Doc], pred: (seeker_core.DocValue) -> bool) -> Vec<u8> fails { seeker_core.SeekerError } {
+    let ids = root_ids(docs)
+    let col = r.doc_values_batch(f.name, ids.view_of())
+    let items = index_items(docs.len())
+    value_flags(col, items.view_of(), f, false, pred)?
+}
+
+/// Whether a filter's matches depend only on the shard's contents, so they can be cached.
+priv fn cacheable(query: seeker_core.JsonVal) -> bool {
+    let entries = p_obj(query)
+    if entries.len() != 1 {
+        return false
+    }
+    let body = entries[0].1.clone()
+    match entries[0].0 {
+        "term" | "terms" | "exists" => true,
+        // Date math from `now` moves between requests.
+        "range" => !body.to_json().contains("\"now"),
+        "constant_score" => cacheable(get_or_null(body, "filter")),
+        "nested" => cacheable(get_or_null(body, "query")),
+        "bool" => {
+            for key in ["must", "filter", "must_not", "should"] {
+                for c in clauses(body, key) {
+                    if !cacheable(c) {
+                        return false
+                    }
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Whether every leaf of a filter is answered from one column.
+priv fn columnar_filter(query: seeker_core.JsonVal) -> bool {
+    let entries = p_obj(query)
+    if entries.len() != 1 {
+        return false
+    }
+    let body = entries[0].1.clone()
+    match entries[0].0 {
+        "term" | "terms" | "exists" | "range" => true,
+        "constant_score" => columnar_filter(get_or_null(body, "filter")),
+        "bool" => {
+            for key in ["must", "filter", "must_not", "should"] {
+                for c in clauses(body, key) {
+                    if !columnar_filter(c) {
+                        return false
+                    }
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// The JSON with object members in key order, so equal filters share one cache entry.
+priv fn canonical(v: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    if v.as_array() is .Some(items) {
+        let out: Vec<seeker_core.JsonVal> = []
+        for item in items {
+            out.push(canonical(item))
+        }
+        return seeker_core.json_arr(move out)
+    }
+    if v.as_object() is .Some(fields) {
+        let out: Vec<(str, seeker_core.JsonVal)> = []
+        for e in fields {
+            out.push((e.0.clone(), canonical(e.1)))
+        }
+        out.sort_by({ (a: (str, seeker_core.JsonVal), b: (str, seeker_core.JsonVal)) -> Ordering => std.text.cmp(a.0, b.0) })
+        return seeker_core.json_obj(move out)
+    }
+    v.clone()
+}
+
+priv fn keep_bits(docs: [Doc], bits: [u64]) -> Vec<Doc> {
+    let out: Vec<Doc> = []
+    for d in docs {
+        let w = d.id.to_u64() >> 6
+        if w < bits.len() && ((bits[w] >> (d.id.to_u64() & 63)) & 1) != 0 {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+/// `filter_docs` for a `filter` / `filters` aggregation, through the shard's bitset cache.
+/// A cached bitset always covers every live document, never only this query's.
+priv fn cached_filter<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, query: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
+    if docs.is_empty() || !are_roots(docs) || !cacheable(query) {
+        return filter_docs(r, mut cache, query, docs, now_ms)?
+    }
+    let key = "agg_f:${canonical(query).to_json()}"
+    if r.filter_cache_get(key) is .Some(bits) {
+        return keep_bits(docs, bits.view_of())
+    }
+    // A shard-wide pass is only worth it when this query already covers a fair share of the shard.
+    let total = r.doc_count()
+    if !(docs.len() * 4 >= total || (columnar_filter(query) && docs.len() >= 32 && docs.len() * 32 >= total)) {
+        return filter_docs(r, mut cache, query, docs, now_ms)?
+    }
+    let every = live_docs(r)
+    let bits: Vec<u64> = Vec.filled((r.max_doc_id().to_u64() >> 6) + 1, 0)
+    for d in filter_docs(r, mut cache, query, every, now_ms)? {
+        let w = d.id.to_u64() >> 6
+        bits[w] = bits[w] | (1 << (d.id.to_u64() & 63))
+    }
+    r.filter_cache_put(key, bits)
+    keep_bits(docs, bits.view_of())
+}
+
 /// The contexts matching a filter query: term(s), range, exists, ids, match, bool, nested, match_all/none.
 priv fn filter_docs<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, query: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
     let entries = p_obj(query)
@@ -94,6 +209,15 @@ priv fn filter_exists<R: ?Discard + seeker_core.ShardReader>(r: R, cache: Cache,
         let _ = ids.insert(id)
     }
     let out: Vec<Doc> = []
+    if are_roots(docs) {
+        let flags = root_flags(r, f, docs, { _ => true })?
+        for i in 0..docs.len() {
+            if flags[i] > 0 || ids.contains(docs[i].id) {
+                out.push(docs[i].clone())
+            }
+        }
+        return out
+    }
     for d in docs {
         if (d.path.is_empty() && ids.contains(d.id)) || !values(r, d, f)?.is_empty() {
             out.push(d.clone())
@@ -182,6 +306,15 @@ priv fn filter_terms<R: ?Discard + seeker_core.ShardReader>(r: R, f: Field, want
         }
     }
     let out: Vec<Doc> = []
+    if are_roots(docs) {
+        let flags = root_flags(r, f, docs, { v => targets.contains(key_of(f, v).to_json()) })?
+        for i in 0..docs.len() {
+            if flags[i] == 2 || (flags[i] == 0 && posted.contains(docs[i].id)) {
+                out.push(docs[i].clone())
+            }
+        }
+        return out
+    }
     for d in docs {
         let ks = keys(r, d, f)?
         let found = false
@@ -297,6 +430,18 @@ priv fn filter_range<R: ?Discard + seeker_core.ShardReader>(r: R, f: Field, arg:
     let lo = bound_of(f, arg, "gt", "gte", false, now_ms)?
     let hi = bound_of(f, arg, "lt", "lte", true, now_ms)?
     let out: Vec<Doc> = []
+    if are_roots(docs) {
+        let flags = root_flags(r, f, docs, { v =>
+            let k = key_of(f, v)
+            within(k, lo, .Greater) && within(k, hi, .Less)
+        })?
+        for i in 0..docs.len() {
+            if flags[i] == 2 {
+                out.push(docs[i].clone())
+            }
+        }
+        return out
+    }
     for d in docs {
         for k in keys(r, d, f)? {
             if within(k, lo, .Greater) && within(k, hi, .Less) {

@@ -5,6 +5,9 @@ namespace seeker_agg
 
 /// Marks a key that `include` / `exclude` rejected.
 priv const REJECTED: u64 = 18446744073709551615
+/// An ordinal no item has shown yet, and one whose value coercion drops.
+priv const UNSEEN: u64 = 18446744073709551614
+priv const DROPPED: u64 = 18446744073709551613
 
 /// Bucket keys by type, so finding one never renders it as JSON.
 priv struct Tally {
@@ -120,8 +123,107 @@ priv fn cell(col: seeker_core.TypedCol, i: u64, f: Field, coerce: bool, mut out:
     }
 }
 
+/// Counts `item`, the `n`th, once into bucket `at`.
+priv fn count_item(mut t: Tally, at: u64, n: u64, item: u32, grouped: bool, mut members: Vec<Vec<u32>>) {
+    if at == REJECTED || t.last[at] == n + 1 {
+        return
+    }
+    t.last[at] = n + 1
+    t.counts[at] += 1
+    if grouped {
+        if members.len() <= at {
+            members.reserve(at + 1 - members.len())
+            for _ in members.len()..at + 1 {
+                members.push([])
+            }
+        }
+        members[at].push(item)
+    }
+}
+
+/// `tally_col` over a dictionary: each ordinal finds its bucket once, then counting is by index.
+priv fn tally_ords(mut t: Tally, params: seeker_core.JsonVal, f: Field, off: [u32], ords: [u32], dict: [str], coerce: bool, items: [u32], grouped: bool, mut members: Vec<Vec<u32>>) fails { seeker_core.SeekerError } {
+    let filter: Option<seeker_core.JsonVal> = .Some(params.clone())
+    let bucket_of: Vec<u64> = Vec.filled(dict.len(), UNSEEN)
+    let buf: Vec<seeker_core.DocValue> = []
+    for n in 0..items.len() {
+        let i = items[n].to_u64()
+        let found = false
+        for j in off[i].to_u64()..off[i + 1].to_u64() {
+            let o = ords[j].to_u64()
+            if bucket_of[o] == UNSEEN {
+                buf.clear()
+                push_str_value(f, coerce, dict[o], mut buf)?
+                bucket_of[o] = if buf.is_empty() { DROPPED } else { slot_of(mut t, filter, key_of(f, buf[0]))? }
+            }
+            if bucket_of[o] != DROPPED {
+                found = true
+                count_item(mut t, bucket_of[o], n, items[n], grouped, mut members)
+            }
+        }
+        if !found && f.missing is .Some(m) {
+            let at = slot_of(mut t, filter, key_of(f, m))?
+            count_item(mut t, at, n, items[n], grouped, mut members)
+        }
+    }
+}
+
+/// Per item: 0 without values, 2 when one passes `pred`, else 1. A dictionary entry is tested once.
+priv fn value_flags(col: seeker_core.TypedCol, items: [u32], f: Field, coerce: bool, pred: (seeker_core.DocValue) -> bool) -> Vec<u8> fails { seeker_core.SeekerError } {
+    let out: Vec<u8> = Vec.with_capacity(items.len())
+    let buf: Vec<seeker_core.DocValue> = []
+    if col is .Ords { off, ords, dict } && f.missing is .None {
+        // 0 untested, 1 miss, 2 hit, 3 dropped by coercion.
+        let verdict: Vec<u8> = Vec.filled(dict.len(), 0)
+        for e in items {
+            let flag: u8 = 0
+            for j in off[e.to_u64()].to_u64()..off[e.to_u64() + 1].to_u64() {
+                let o = ords[j].to_u64()
+                if verdict[o] == 0 {
+                    buf.clear()
+                    push_str_value(f, coerce, dict[o], mut buf)?
+                    verdict[o] = if buf.is_empty() { 3 } else if pred(buf[0]) { 2 } else { 1 }
+                }
+                if verdict[o] != 3 {
+                    flag = std.num.max(flag, verdict[o])
+                }
+            }
+            out.push(flag)
+        }
+        return out
+    }
+    for e in items {
+        cell(col, e.to_u64(), f, coerce, mut buf)?
+        let flag: u8 = 0
+        for v in buf {
+            flag = 1
+            if pred(v) {
+                flag = 2
+                break
+            }
+        }
+        out.push(flag)
+    }
+    out
+}
+
+/// The items whose flag is at least `least`, or exactly none when `least` is 0.
+priv fn flagged(items: [u32], flags: [u8], least: u8) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..items.len() {
+        if (least == 0 && flags[i] == 0) || (least > 0 && flags[i] >= least) {
+            out.push(items[i])
+        }
+    }
+    out
+}
+
 /// Counts every item's distinct keys; `members` collects each bucket's items when `grouped`.
 priv fn tally_col(mut t: Tally, params: seeker_core.JsonVal, f: Field, col: seeker_core.TypedCol, coerce: bool, items: [u32], grouped: bool, mut members: Vec<Vec<u32>>) fails { seeker_core.SeekerError } {
+    if col is .Ords { off, ords, dict } {
+        tally_ords(mut t, params, f, off.view_of(), ords.view_of(), dict.view_of(), coerce, items, grouped, mut members)?
+        return
+    }
     let filter: Option<seeker_core.JsonVal> = .Some(params.clone())
     let buf: Vec<seeker_core.DocValue> = []
     let plain_strings = !is_date(f)
@@ -134,20 +236,7 @@ priv fn tally_col(mut t: Tally, params: seeker_core.JsonVal, f: Field, col: seek
                 },
                 _ => slot_of(mut t, filter, key_of(f, v))?,
             }
-            if at == REJECTED || t.last[at] == n + 1 {
-                continue
-            }
-            t.last[at] = n + 1
-            t.counts[at] += 1
-            if grouped {
-                if members.len() <= at {
-                    members.reserve(at + 1 - members.len())
-                    for _ in members.len()..at + 1 {
-                        members.push([])
-                    }
-                }
-                members[at].push(items[n])
-            }
+            count_item(mut t, at, n, items[n], grouped, mut members)
         }
     }
 }
@@ -343,15 +432,13 @@ priv fn elem_level<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache
         }
         let state = match spec.kind {
             "reverse_nested" => {
-                let seen: Vec<bool> = Vec.with_capacity(docs.len())
-                for _ in 0..docs.len() {
-                    seen.push(false)
-                }
+                // Items stay in element order, so one parent's elements are adjacent.
                 let parents: Vec<Doc> = []
+                let last = std.u64.MAX
                 for e in items {
                     let at = nest.elem_to_root[e.to_u64()].to_u64()
-                    if !seen[at] {
-                        seen[at] = true
+                    if at != last {
+                        last = at
                         parents.push(root_doc(docs[at].id, docs[at].score))
                     }
                 }
@@ -364,14 +451,8 @@ priv fn elem_level<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache
             "missing" => {
                 let f = field_of(cache, spec.params)?
                 let c = column_of(nest, f)?
-                let buf: Vec<seeker_core.DocValue> = []
-                let kept: Vec<u32> = []
-                for e in items {
-                    cell(nest.batch.cols[c], e.to_u64(), f, coerces(f), mut buf)?
-                    if buf.is_empty() {
-                        kept.push(e)
-                    }
-                }
+                let flags = value_flags(nest.batch.cols[c], items, f, coerces(f), { _ => true })?
+                let kept = flagged(items, flags.view_of(), 0)
                 elem_bucket(r, mut cache, nest, spec, seeker_core.json_null(), docs, kept.view_of(), now_ms)?
             },
             "terms" | "rare_terms" => elem_terms(r, mut cache, nest, spec, docs, items, now_ms)?,
@@ -439,15 +520,8 @@ priv fn elem_filter(cache: Cache, nest: Nest, query: seeker_core.JsonVal, items:
         "exists" => {
             let f = field_of(cache, body)?
             let c = column_of(nest, f)?
-            let buf: Vec<seeker_core.DocValue> = []
-            let out: Vec<u32> = []
-            for e in items {
-                cell(nest.batch.cols[c], e.to_u64(), f, coerces(f), mut buf)?
-                if !buf.is_empty() {
-                    out.push(e)
-                }
-            }
-            out
+            let flags = value_flags(nest.batch.cols[c], items, f, coerces(f), { _ => true })?
+            flagged(items, flags.view_of(), 1)
         },
         _ => elem_match(cache, nest, kind, body, items, now_ms)?,
     }
@@ -481,24 +555,11 @@ priv fn elem_match(cache: Cache, nest: Nest, kind: str, body: seeker_core.JsonVa
             }
         }
     }
-    let buf: Vec<seeker_core.DocValue> = []
-    let out: Vec<u32> = []
-    for e in items {
-        cell(nest.batch.cols[c], e.to_u64(), f, coerces(f), mut buf)?
-        for v in buf {
-            let hit = if range {
-                let k = key_of(f, v)
-                within(k, lo, .Greater) && within(k, hi, .Less)
-            } else {
-                find_key(targets, key_of(f, v)) is .Some(_)
-            }
-            if hit {
-                out.push(e)
-                break
-            }
-        }
-    }
-    out
+    let flags = value_flags(nest.batch.cols[c], items, f, coerces(f), { v =>
+        let k = key_of(f, v)
+        if range { within(k, lo, .Greater) && within(k, hi, .Less) } else { find_key(targets, k) is .Some(_) }
+    })?
+    flagged(items, flags.view_of(), 2)
 }
 
 priv fn elem_bool(cache: Cache, nest: Nest, body: seeker_core.JsonVal, items: [u32], now_ms: i64) -> Vec<u32> fails { seeker_core.SeekerError } {
