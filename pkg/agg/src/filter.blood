@@ -46,6 +46,7 @@ priv fn filter_docs<R: seeker_core.ShardReader>(r: R, query: seeker_core.JsonVal
         "bool" => filter_bool(r, body, docs, now_ms)?,
         "ids" => filter_ids(r, body, docs),
         "nested" => filter_nested(r, body, docs, now_ms)?,
+        "constant_score" => filter_docs(r, get_or_null(body, "filter"), docs, now_ms)?,
         "exists" => filter_exists(r, body, docs)?,
         "term" | "terms" | "range" | "match" => filter_field(r, kind, body, docs, now_ms)?,
         _ => fail parse_fail("unsupported filter query [$kind] in aggregation"),
@@ -193,6 +194,21 @@ priv fn filter_terms<R: seeker_core.ShardReader>(r: R, f: Field, wanted: [seeker
     out
 }
 
+/// `minimum_should_match` as a count or a percentage of the query terms; at least one.
+priv fn should_match(arg: seeker_core.JsonVal, total: u64) -> u64 {
+    let text = p_str(arg, "minimum_should_match", "")
+    let wanted = if text.ends_with("%") {
+        let number: str = text.replace("%", "")
+        let parsed: Option<f64> = try std.num.parse_f64(number)
+        let share = std.f64.clamp(parsed ?? 0.0, -100.0, 100.0)
+        let part = std.f64.floor(std.f64.abs(share) * total.to_f64() / 100.0).to_u64()
+        if share < 0.0 { total - std.num.min(part, total) } else { part }
+    } else {
+        p_u64(arg, "minimum_should_match", 1)
+    }
+    std.num.max(wanted, 1)
+}
+
 priv fn filter_match<R: seeker_core.ShardReader>(r: R, f: Field, arg: seeker_core.JsonVal, docs: [Doc]) -> Vec<Doc> {
     let text = arg.as_str() ?? p_str(arg, "query", "")
     let all = p_str(arg, "operator", "or") == "and"
@@ -206,7 +222,7 @@ priv fn filter_match<R: seeker_core.ShardReader>(r: R, f: Field, arg: seeker_cor
             counts.insert(hit.doc_id, (counts.lookup(hit.doc_id) ?? 0) + 1)
         }
     }
-    let needed: u64 = if all { terms.len() } else { 1 }
+    let needed: u64 = if all { terms.len() } else { should_match(arg, terms.len()) }
     let out: Vec<Doc> = []
     for d in docs {
         if !d.path.is_empty() {

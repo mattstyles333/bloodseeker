@@ -56,6 +56,11 @@ priv fn convert(ftype: Option<seeker_core.FieldType>, v: seeker_core.JsonVal) ->
             return .Some(.Ip { hi, lo })
         }
     }
+    if ftype is .Some(t) && v.as_str() is .Some(s) {
+        if typed_string(t, s) is .Some(x) {
+            return .Some(x.clone())
+        }
+    }
     let out: Option<seeker_core.DocValue> = match v {
         .Bool { val } => .Some(.Bool { val }),
         .Int { val } => .Some(.Int { val }),
@@ -64,6 +69,27 @@ priv fn convert(ftype: Option<seeker_core.FieldType>, v: seeker_core.JsonVal) ->
         _ => .None,
     }
     out
+}
+
+/// A string holding a number or boolean, read as the mapped type the way Elasticsearch coerces it.
+priv fn typed_string(t: seeker_core.FieldType, s: str) -> Option<seeker_core.DocValue> {
+    if t == .Boolean {
+        return match s {
+            "true" => .Some(.Bool { val: true }),
+            "false" => .Some(.Bool { val: false }),
+            _ => .None,
+        }
+    }
+    if !(t == .Long || t == .Integer || t == .Short || t == .Byte || t == .Double || t == .Float) {
+        return .None
+    }
+    let whole: Option<i64> = try std.num.parse_i64(s)
+    if whole is .Some(val) {
+        return .Some(.Int { val })
+    }
+    let real: Option<f64> = try std.num.parse_f64(s)
+    let .Some(val) = real else { return .None }
+    .Some(.Float { val })
 }
 
 priv fn collect_leaves(v: seeker_core.JsonVal, path: str, mut out: Vec<seeker_core.JsonVal>) {
