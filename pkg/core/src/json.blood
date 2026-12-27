@@ -30,45 +30,62 @@ pub fn JsonVal.parse(src: str) -> JsonVal fails { SeekerError } {
 /// Like `JsonVal.parse`, over raw UTF-8 bytes. Nesting is limited to `std.json.MAX_DEPTH`.
 pub fn JsonVal.parse_bytes(src: [u8]) -> JsonVal fails { SeekerError } {
     try {
-        let probe = std.json.Cursor.new(src)
-        probe.skip_value()?
-        if !probe.at_end() {
-            fail SeekerError.parse_error("invalid JSON: trailing content at byte ${probe.offset()}")
+        let cur = std.json.Pull.new(src)
+        let val = read_value(mut cur)?
+        if !cur.at_end() {
+            fail SeekerError.parse_error("invalid JSON: trailing content at byte ${cur.offset()}")
         }
-        let cur = std.json.Cursor.new(src)
-        read_value(mut cur)?
+        val
     } catch {
         std.json.Bad { at, expected, .. } => fail SeekerError.parse_error("invalid JSON at byte $at: expected $expected"),
         _ => ?,
     }
 }
 
-priv fn read_value(mut cur: std.json.Cursor) -> JsonVal fails { std.json.Bad, SeekerError } {
-    match cur.kind()? {
-        .Null => .Null,
-        .Bool => .Bool { val: cur.as_bool()? },
-        .Str => .Str { val: cur.as_str()? },
-        .Number => read_number(cur.raw()?)?,
+/// Objects up to this many keys are deduplicated by scanning, without a hash table.
+priv const LINEAR_KEYS: u64 = 16
+
+/// Reads the value at `cur` in one pass.
+priv fn read_value(mut cur: std.json.Pull) -> JsonVal fails { std.json.Bad, SeekerError } {
+    match cur.peek_kind()? {
+        .Null => {
+            cur.read_null()?
+            .Null
+        },
+        .Bool => .Bool { val: cur.read_bool()? },
+        .Str => .Str { val: cur.read_str()? },
+        .Number => read_number(cur.read_raw()?)?,
         .Array => {
+            cur.enter_array()?
             let items: Vec<JsonVal> = []
-            while cur.next_elem()? is .Some(elem) {
-                let child = elem
-                items.push(read_value(mut child)?)
+            while cur.next_elem_kind()? is .Some(_) {
+                items.push(read_value(mut cur)?)
             }
             .Array { items }
         },
         .Object => {
+            cur.enter_object()?
             let fields: Vec<(str, JsonVal)> = []
             let seen: Map<str, u64> = Map.new()
-            while cur.next_field()? is .Some(field) {
-                let key = std.json.key_str(field.key_raw)?
-                let child = field.value
-                let val = read_value(mut child)?
-                if seen.lookup(key) is .Some(at) {
-                    fields[at].1 = val
+            while cur.next_field_key()? is .Some(raw) {
+                let key = std.json.key_str(raw)?
+                let val = read_value(mut cur)?
+                let at = if fields.len() <= LINEAR_KEYS {
+                    field_index(fields, key)
                 } else {
-                    seen.insert(key.clone(), fields.len())
-                    fields.push((key, val))
+                    seen.lookup(key) ?? fields.len()
+                }
+                if at < fields.len() {
+                    fields[at].1 = val
+                    continue
+                }
+                fields.push((key, val))
+                if fields.len() == LINEAR_KEYS + 1 {
+                    for i in 0..fields.len() {
+                        seen.insert(fields[i].0.clone(), i)
+                    }
+                } else if fields.len() > LINEAR_KEYS {
+                    seen.insert(fields[at].0.clone(), at)
                 }
             }
             .Object { fields }
@@ -78,13 +95,10 @@ priv fn read_value(mut cur: std.json.Cursor) -> JsonVal fails { std.json.Bad, Se
 
 /// Integers that fit `i64` stay `Int`; fractions, exponents and larger values become `Float`.
 priv fn read_number(raw: [u8]) -> JsonVal fails { SeekerError } {
-    let text = std.text.from_utf8_lossy(raw)
-    if !(text.contains(".") || text.contains("e") || text.contains("E")) {
-        let whole: Option<i64> = try std.num.parse_i64(text)
-        if whole is .Some(n) {
-            return .Int { val: n }
-        }
+    if small_int(raw) is .Some(n) {
+        return .Int { val: n }
     }
+    let text = std.text.from_utf8_lossy(raw)
     let parsed: Option<f64> = try std.num.parse_f64(text)
     let .Some(x) = parsed else { fail SeekerError.parse_error("number out of range [$text]") }
     if !std.f64.is_finite(x) {
@@ -93,11 +107,40 @@ priv fn read_number(raw: [u8]) -> JsonVal fails { SeekerError } {
     .Float { val: x }
 }
 
+/// A validated JSON number that is an integer fitting `i64`; no allocation.
+priv fn small_int(raw: [u8]) -> Option<i64> {
+    let negative = raw.len() > 0 && raw[0] == '-'
+    let start: u64 = if negative { 1 } else { 0 }
+    if start >= raw.len() {
+        return .None
+    }
+    // Accumulates below zero so that `i64` MIN fits.
+    let n: i64 = 0
+    for i in start..raw.len() {
+        let c = raw[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let digit = (c - '0').to_i64()
+        if n < -922337203685477580 || (n == -922337203685477580 && digit > 8) {
+            return .None
+        }
+        n = n * 10 - digit
+    }
+    if negative {
+        return .Some(n)
+    }
+    if n == std.i64.MIN {
+        return .None
+    }
+    .Some(0 - n)
+}
+
 /// Compact JSON. NaN and infinities serialize as `null`.
 pub fn JsonVal.to_json(v: JsonVal) -> str {
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(256)
     JsonVal.write_json(v, mut out)
-    std.text.from_utf8_lossy(out.view_of())
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 pub fn JsonVal.to_pretty_json(v: JsonVal) -> str {
@@ -218,7 +261,7 @@ pub fn JsonVal.get(v: JsonVal, key: str) -> Option<JsonVal> {
 /// A literal dotted key (`{"a.b": 1}`) wins over the nested path.
 pub fn JsonVal.get_path(v: JsonVal, dotted: str) -> Option<JsonVal> {
     if v.get(dotted) is .Some(direct) {
-        return .Some(direct.clone())
+        return .Some(move direct)
     }
     let (head, rest) = split_path(dotted)
     let next: Option<JsonVal> = match v {
@@ -233,7 +276,7 @@ pub fn JsonVal.get_path(v: JsonVal, dotted: str) -> Option<JsonVal> {
     }
     let .Some(child) = next else { return .None }
     if rest.is_empty() {
-        .Some(child.clone())
+        .Some(move child)
     } else {
         child.get_path(rest)
     }
