@@ -9,24 +9,38 @@ struct StoredDoc {
     pub seq_no: u64,
     pub primary_term: u64,
     pub source: Vec<u8>,
-    /// `source` already decoded; never written to disk.
-    pub parsed_source: Option<seeker_core.JsonVal>,
 }
 
 struct FieldIndex {
     pub name: str,
+    /// Sorted once the segment is sealed.
     pub terms: Vec<str>,
-    /// Aligned with `terms`; each list ascends by `doc_id`.
-    pub postings: Vec<Vec<seeker_core.PostingHit>>,
-    pub term_at: Map<str, u64>,
-    pub lengths: Map<u32, u32>,
-    pub values: Map<u32, Vec<seeker_core.DocValue>>,
+    /// Aligned with `terms`: live and deleted postings, and where they start in `posts`.
+    pub term_df: Vec<u32>,
+    pub term_start: Vec<u32>,
+    /// Packed posting lists, each ascending by `doc_id`; see `postings.blood`.
+    pub posts: Vec<u8>,
+    pub len_doc_id: Vec<u32>,
+    pub len_val: Vec<u32>,
+    pub dv_doc_id: Vec<u32>,
+    pub dv_start: Vec<u32>,
+    pub dv_len: Vec<u32>,
+    pub dv_items: Vec<seeker_core.DocValue>,
     /// Sorted (value, doc) block arrays for range queries.
     pub ints: Vec<(i64, u32)>,
     pub floats: Vec<(f64, u32)>,
     pub exists: Vec<u32>,
     pub vector_docs: Vec<u32>,
     pub vectors: Vec<Vec<f32>>,
+}
+
+/// The postings of one field while its segment is being built, in first-seen term order.
+struct FieldBuild {
+    pub terms: Vec<str>,
+    pub term_at: Map<str, u64>,
+    pub data: Vec<Vec<u8>>,
+    pub df: Vec<u32>,
+    pub last: Vec<u32>,
 }
 
 /// An immutable set of documents; only `live` changes after it is built.
@@ -41,10 +55,14 @@ struct Segment {
     pub live: bitmap.Dense,
     pub fields: Vec<FieldIndex>,
     pub field_at: Map<str, u64>,
+    pub nested_tables: Vec<NestedTable>,
+    pub nested_at: Map<str, u64>,
+    /// Aligned with `fields` until `seal`, then empty.
+    pub building: Vec<FieldBuild>,
 }
 
 fn FieldIndex.new(name: str) -> FieldIndex {
-    FieldIndex { name: name.clone(), terms: [], postings: [], term_at: Map.new(), lengths: Map.new(), values: Map.new(), ints: [], floats: [], exists: [], vector_docs: [], vectors: [] }
+    FieldIndex { name: name.clone(), terms: [], term_df: [], term_start: [], posts: [], len_doc_id: [], len_val: [], dv_doc_id: [], dv_start: [], dv_len: [], dv_items: [], ints: [], floats: [], exists: [], vector_docs: [], vectors: [] }
 }
 
 fn Segment.empty(seg_id: u64, expected: u64) -> Segment fails { seeker_core.SeekerError } {
@@ -53,7 +71,7 @@ fn Segment.empty(seg_id: u64, expected: u64) -> Segment fails { seeker_core.Seek
     } catch {
         _ => fail seeker_core.SeekerError.internal("cannot size the _id bloom filter"),
     }
-    Segment { seg_id, committed: false, size_bytes: 0, docs: [], doc_at: Map.new(), id_at: Map.new(), bloom, live: bitmap.Dense.new(), fields: [], field_at: Map.new() }
+    Segment { seg_id, committed: false, size_bytes: 0, docs: [], doc_at: Map.new(), id_at: Map.new(), bloom, live: bitmap.Dense.new(), fields: [], field_at: Map.new(), nested_tables: [], nested_at: Map.new(), building: [] }
 }
 
 fn Segment.field_slot(mut s: Segment, name: str) -> u64 {
@@ -62,6 +80,7 @@ fn Segment.field_slot(mut s: Segment, name: str) -> u64 {
     }
     let i = s.fields.len()
     s.fields.push(FieldIndex.new(name))
+    s.building.push(FieldBuild { terms: [], term_at: Map.new(), data: [], df: [], last: [] })
     s.field_at.insert(name.clone(), i)
     i
 }
@@ -76,31 +95,35 @@ fn Segment.add_doc(mut s: Segment, move d: StoredDoc) {
     s.docs.push(d)
 }
 
-fn Segment.add_term(mut s: Segment, field: u64, term: str, move hit: seeker_core.PostingHit) {
-    let at: u64 = s.fields[field].terms.len()
-    if s.fields[field].term_at.lookup(term) is .Some(i) {
+/// Documents must be added in ascending `doc_id` order.
+fn Segment.add_posting(mut s: Segment, field: u64, term: str, doc_id: u32, payload: [u8]) {
+    let at: u64 = s.building[field].terms.len()
+    if s.building[field].term_at.lookup(term) is .Some(i) {
         at = i
     } else {
-        s.fields[field].terms.push(term.clone())
-        s.fields[field].postings.push([])
-        s.fields[field].term_at.insert(term.clone(), at)
+        s.building[field].terms.push(term.clone())
+        s.building[field].data.push([])
+        s.building[field].df.push(0)
+        s.building[field].last.push(0)
+        s.building[field].term_at.insert(term.clone(), at)
     }
-    s.fields[field].postings[at].push(hit)
+    let delta = doc_id - s.building[field].last[at]
+    push_n(mut s.building[field].data[at], delta.to_u64())
+    s.building[field].data[at].push_bytes(payload)
+    s.building[field].df[at] += 1
+    s.building[field].last[at] = doc_id
 }
 
 fn Segment.add_parsed(mut s: Segment, doc_id: u32, p: ParsedDoc) {
     for f in p.fields {
         let at = s.field_slot(f.name)
         s.fields[at].exists.push(doc_id)
-        for t in f.terms {
-            s.add_term(at, t.term, seeker_core.PostingHit { doc_id, tf: t.tf, positions: t.positions.clone(), offsets: t.offsets.clone() })
+        for t in 0..f.keys.len() {
+            let end = if t + 1 < f.key_start.len() { f.key_start[t + 1].to_u64() } else { f.packed.len() }
+            s.add_posting(at, f.keys[t], doc_id, f.packed[f.key_start[t].to_u64()..end])
         }
-        if f.length > 0 {
-            s.fields[at].lengths.insert(doc_id, f.length)
-        }
-        if !f.values.is_empty() {
-            s.fields[at].values.insert(doc_id, f.values.clone())
-        }
+        s.fields[at].add_length(doc_id, f.length)
+        s.fields[at].add_values(doc_id, f.values)
         for v in f.ints {
             s.fields[at].ints.push((v, doc_id))
         }
@@ -112,21 +135,39 @@ fn Segment.add_parsed(mut s: Segment, doc_id: u32, p: ParsedDoc) {
             s.fields[at].vectors.push(f.vector.clone())
         }
     }
+    for n in p.nested {
+        let at = s.nested_slot(n.path)
+        let first = s.nested_tables[at].add_doc(doc_id, n.elems.len().to_u32())
+        for e in 0..n.elems.len() {
+            for c in n.elems[e].fields {
+                s.nested_tables[at].set(first + e.to_u32(), c.0, c.1)
+            }
+        }
+    }
+}
+
+/// Appends one term's packed postings; terms must arrive sorted.
+fn FieldIndex.add_term_bytes(mut f: FieldIndex, term: str, df: u32, data: [u8]) {
+    f.terms.push(term.clone())
+    f.term_df.push(df)
+    f.term_start.push(f.posts.len().to_u32())
+    f.posts.push_bytes(data)
 }
 
 /// Sorts the dictionary and the range arrays once all documents are in.
 fn Segment.seal(mut s: Segment) {
-    for i in 0..s.fields.len() {
-        let order = s.fields[i].terms.clone()
-        order.sort()
-        let postings: Vec<Vec<seeker_core.PostingHit>> = []
-        let term_at: Map<str, u64> = Map.new()
-        for term in order {
-            if s.fields[i].term_at.lookup(term) is .Some(old) {
-                term_at.insert(term.clone(), postings.len())
-                postings.push(std.mem.take(mut s.fields[i].postings[old]))
-            }
+    let building = std.mem.take(mut s.building)
+    for i in 0..building.len() {
+        let order: Vec<(str, u64)> = []
+        for t in 0..building[i].terms.len() {
+            order.push((building[i].terms[t].clone(), t))
         }
+        order.sort()
+        for term in order {
+            s.fields[i].add_term_bytes(term.0, building[i].df[term.1], building[i].data[term.1].view_of())
+        }
+    }
+    for i in 0..s.fields.len() {
         s.fields[i].exists.sort()
         // A merge appends vectors source by source; keep them ascending by document.
         let by_doc: Vec<(u32, u64)> = []
@@ -142,9 +183,6 @@ fn Segment.seal(mut s: Segment) {
         }
         s.fields[i].vector_docs = vector_docs
         s.fields[i].vectors = vectors
-        s.fields[i].terms = order
-        s.fields[i].postings = postings
-        s.fields[i].term_at = term_at
         s.fields[i].ints.sort()
         s.fields[i].floats.sort_by { a, b =>
             if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { .Less } else if a.0 == b.0 && a.1 == b.1 { .Equal } else { .Greater }
@@ -168,74 +206,3 @@ fn Segment.find_live(s: Segment, id: str) -> Option<u64> {
     .Some(at)
 }
 
-/// Merges the live documents of `sources` without re-analysis; global doc ids are kept.
-fn merge_segments(sources: Vec<Segment>, seg_id: u64) -> Segment fails { seeker_core.SeekerError } {
-    let order: Vec<(u32, u64, u64)> = []
-    for i in 0..sources.len() {
-        for j in 0..sources[i].docs.len() {
-            let id = sources[i].docs[j].doc_id
-            if sources[i].live.contains(id.to_u64()) {
-                order.push((id, i, j))
-            }
-        }
-    }
-    order.sort()
-    let out = Segment.empty(seg_id, order.len())?
-    for o in order {
-        out.add_doc(sources[o.1].docs[o.2].clone())
-    }
-    for source in sources {
-        for f in source.fields {
-            // A field with no live document left is dropped.
-            let at: Option<u64> = .None
-            for doc_id in f.exists {
-                if !source.live.contains(doc_id.to_u64()) {
-                    continue
-                }
-                let slot = out.field_slot(f.name)
-                at = .Some(slot)
-                out.fields[slot].exists.push(doc_id)
-                if f.lengths.lookup(doc_id) is .Some(n) {
-                    out.fields[slot].lengths.insert(doc_id, n)
-                }
-                if f.values.lookup(doc_id) is .Some(v) {
-                    out.fields[slot].values.insert(doc_id, v)
-                }
-            }
-            let .Some(at) = at else { continue }
-            for t in 0..f.terms.len() {
-                for hit in f.postings[t] {
-                    if source.live.contains(hit.doc_id.to_u64()) {
-                        out.add_term(at, f.terms[t], hit.clone())
-                    }
-                }
-            }
-            for v in f.ints {
-                if source.live.contains(v.1.to_u64()) {
-                    out.fields[at].ints.push(v)
-                }
-            }
-            for v in f.floats {
-                if source.live.contains(v.1.to_u64()) {
-                    out.fields[at].floats.push(v)
-                }
-            }
-            for i in 0..f.vector_docs.len() {
-                if source.live.contains(f.vector_docs[i].to_u64()) {
-                    out.fields[at].vector_docs.push(f.vector_docs[i])
-                    out.fields[at].vectors.push(f.vectors[i].clone())
-                }
-            }
-        }
-    }
-    // Sources may interleave doc ids, so restore posting order.
-    for i in 0..out.fields.len() {
-        for t in 0..out.fields[i].postings.len() {
-            out.fields[i].postings[t].sort_by { a, b =>
-                if a.doc_id < b.doc_id { .Less } else if a.doc_id == b.doc_id { .Equal } else { .Greater }
-            }
-        }
-    }
-    out.seal()
-    out
-}

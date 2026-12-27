@@ -40,7 +40,7 @@ fn get_stored(src: [u8], mut pos: u64) -> StoredDoc fails { seeker_core.SeekerEr
     let seq_no = get_n(src, mut pos)?
     let primary_term = get_n(src, mut pos)?
     let source = seeker_core.get_bytes(src, mut pos)?
-    StoredDoc { doc_id, id, routing, version, seq_no, primary_term, source, parsed_source: .None }
+    StoredDoc { doc_id, id, routing, version, seq_no, primary_term, source }
 }
 
 fn put_value(mut b: std.bytes.Bytes, v: seeker_core.DocValue) {
@@ -119,30 +119,20 @@ fn put_field(mut b: std.bytes.Bytes, f: FieldIndex) {
     put_n(mut b, f.terms.len())
     for t in 0..f.terms.len() {
         seeker_core.put_str(mut b, f.terms[t])
-        let ids: Vec<u32> = []
-        for hit in f.postings[t] {
-            ids.push(hit.doc_id)
-        }
-        put_ids(mut b, ids)
-        for hit in f.postings[t] {
-            put_n(mut b, hit.tf.to_u64())
-            seeker_core.put_uvarint(mut b, hit.positions.len())
-            seeker_core.encode_delta_u32(hit.positions.view_of(), mut b)
-            put_n(mut b, hit.offsets.len())
-            for o in hit.offsets {
-                put_n(mut b, o.0)
-                put_n(mut b, o.1)
-            }
-        }
+        put_n(mut b, f.term_df[t].to_u64())
+        put_n(mut b, f.term_end(t) - f.term_start[t].to_u64())
     }
-    for id in f.exists {
-        let length = f.lengths.lookup(id) ?? 0
-        put_n(mut b, length.to_u64())
-        let values = f.values.lookup(id) ?? []
-        put_n(mut b, values.len())
-        for v in values {
-            put_value(mut b, v)
-        }
+    seeker_core.put_bytes(mut b, f.posts.view_of())
+    put_ids(mut b, f.len_doc_id)
+    for n in f.len_val {
+        put_n(mut b, n.to_u64())
+    }
+    put_ids(mut b, f.dv_doc_id)
+    for n in f.dv_len {
+        put_n(mut b, n.to_u64())
+    }
+    for v in f.dv_items {
+        put_value(mut b, v)
     }
     // BKD leaf blocks: each carries its minimum and maximum ahead of the sorted points.
     put_n(mut b, f.ints.len())
@@ -178,40 +168,31 @@ fn get_field(src: [u8], mut pos: u64) -> FieldIndex fails { seeker_core.SeekerEr
     let f = FieldIndex.new(seeker_core.get_str(src, mut pos)?)
     f.exists = get_ids(src, mut pos)?
     let terms = get_n(src, mut pos)?
-    for t in 0..terms {
-        let term = seeker_core.get_str(src, mut pos)?
-        let ids = get_ids(src, mut pos)?
-        let hits: Vec<seeker_core.PostingHit> = []
-        for doc_id in ids {
-            let tf = get_doc_id(src, mut pos)?
-            let count = get_n(src, mut pos)?
-            let positions = seeker_core.decode_delta_u32(src, count, mut pos)?
-            let offsets: Vec<(u64, u64)> = []
-            let n = get_n(src, mut pos)?
-            for _ in 0..n {
-                let start = get_n(src, mut pos)?
-                let end = get_n(src, mut pos)?
-                offsets.push((start, end))
-            }
-            hits.push(seeker_core.PostingHit { doc_id, tf, positions, offsets })
-        }
-        f.term_at.insert(term.clone(), t)
-        f.terms.push(term)
-        f.postings.push(hits)
+    let start: u64 = 0
+    for _ in 0..terms {
+        f.terms.push(seeker_core.get_str(src, mut pos)?)
+        f.term_df.push(get_doc_id(src, mut pos)?)
+        f.term_start.push(start.to_u32())
+        start += get_n(src, mut pos)?
     }
-    for id in f.exists {
-        let length = get_doc_id(src, mut pos)?
-        if length > 0 {
-            f.lengths.insert(id, length)
-        }
-        let n = get_n(src, mut pos)?
-        let values: Vec<seeker_core.DocValue> = []
-        for _ in 0..n {
-            values.push(get_value(src, mut pos)?)
-        }
-        if n > 0 {
-            f.values.insert(id, values)
-        }
+    f.posts = seeker_core.get_bytes(src, mut pos)?
+    if start != f.posts.len() {
+        fail corrupt("posting lists")
+    }
+    f.len_doc_id = get_ids(src, mut pos)?
+    for _ in 0..f.len_doc_id.len() {
+        f.len_val.push(get_doc_id(src, mut pos)?)
+    }
+    f.dv_doc_id = get_ids(src, mut pos)?
+    let items: u64 = 0
+    for _ in 0..f.dv_doc_id.len() {
+        let n = get_doc_id(src, mut pos)?
+        f.dv_start.push(items.to_u32())
+        f.dv_len.push(n)
+        items += n.to_u64()
+    }
+    for _ in 0..items {
+        f.dv_items.push(get_value(src, mut pos)?)
     }
     let ints = get_n(src, mut pos)?
     for i in 0..ints {
@@ -243,6 +224,53 @@ fn get_field(src: [u8], mut pos: u64) -> FieldIndex fails { seeker_core.SeekerEr
     f
 }
 
+fn put_table(mut b: std.bytes.Bytes, t: NestedTable) {
+    seeker_core.put_str(mut b, t.path)
+    put_ids(mut b, t.doc_ids)
+    for n in t.elem_count {
+        put_n(mut b, n.to_u64())
+    }
+    put_n(mut b, t.cols.len())
+    for c in t.cols {
+        seeker_core.put_str(mut b, c.field)
+        put_n(mut b, c.val_len.len())
+        for n in c.val_len {
+            put_n(mut b, n.to_u64())
+        }
+        for v in c.values {
+            put_value(mut b, v)
+        }
+    }
+}
+
+fn get_table(src: [u8], mut pos: u64) -> NestedTable fails { seeker_core.SeekerError } {
+    let t = NestedTable.new(seeker_core.get_str(src, mut pos)?)
+    let ids = get_ids(src, mut pos)?
+    for id in ids {
+        let count = get_doc_id(src, mut pos)?
+        let _ = t.add_doc(id, count)
+    }
+    let cols = get_n(src, mut pos)?
+    for i in 0..cols {
+        let field = seeker_core.get_str(src, mut pos)?
+        t.col_at.insert(field.clone(), i)
+        let c = NestedCol { field, val_start: [], val_len: [], values: [] }
+        let elements = get_n(src, mut pos)?
+        let items: u64 = 0
+        for _ in 0..elements {
+            let n = get_doc_id(src, mut pos)?
+            c.val_start.push(items.to_u32())
+            c.val_len.push(n)
+            items += n.to_u64()
+        }
+        for _ in 0..items {
+            c.values.push(get_value(src, mut pos)?)
+        }
+        t.cols.push(c)
+    }
+    t
+}
+
 /// Appends the CRC32C of everything written so far.
 fn seal_bytes(move b: std.bytes.Bytes) -> Vec<u8> {
     let crc = seeker_core.crc32c(b.view_of())
@@ -269,10 +297,10 @@ fn checked_body(data: [u8], magic: str, what: str) -> u64 fails { seeker_core.Se
     end
 }
 
-/// The `BSK1` file image. Live docs are kept in the commit manifest, not here.
+/// The `BSK2` file image. Live docs are kept in the commit manifest, not here.
 fn encode_segment(s: Segment) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
-    b.push_str("BSK1")
+    b.push_str("BSK2")
     put_n(mut b, s.seg_id)
     put_n(mut b, s.docs.len())
     for d in s.docs {
@@ -283,20 +311,22 @@ fn encode_segment(s: Segment) -> Vec<u8> {
     for f in s.fields {
         put_field(mut b, f)
     }
+    put_n(mut b, s.nested_tables.len())
+    for t in s.nested_tables {
+        put_table(mut b, t)
+    }
     seal_bytes(move b)
 }
 
 fn decode_segment(data: [u8]) -> Segment fails { seeker_core.SeekerError } {
-    let end = checked_body(data, "BSK1", "segment")?
+    let end = checked_body(data, "BSK2", "segment")?
     let src = data[0..end]
     let pos: u64 = 4
     let seg_id = get_n(src, mut pos)?
     let count = get_n(src, mut pos)?
     let s = Segment.empty(seg_id, count)?
     for _ in 0..count {
-        let d = get_stored(src, mut pos)?
-        d.parsed_source = .Some(stored_json(d))
-        s.add_doc(d)
+        s.add_doc(get_stored(src, mut pos)?)
     }
     let bloom = seeker_core.get_bytes(src, mut pos)?
     s.bloom = try {
@@ -309,6 +339,12 @@ fn decode_segment(data: [u8]) -> Segment fails { seeker_core.SeekerError } {
         let f = get_field(src, mut pos)?
         s.field_at.insert(f.name.clone(), s.fields.len())
         s.fields.push(f)
+    }
+    let tables = get_n(src, mut pos)?
+    for i in 0..tables {
+        let t = get_table(src, mut pos)?
+        s.nested_at.insert(t.path.clone(), i)
+        s.nested_tables.push(t)
     }
     s.committed = true
     s.size_bytes = data.len()

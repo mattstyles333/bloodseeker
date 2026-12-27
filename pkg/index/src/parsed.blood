@@ -20,15 +20,33 @@ struct ParsedField {
     pub ints: Vec<i64>,
     pub floats: Vec<f64>,
     pub vector: Vec<f32>,
+    /// `terms` after `pack`: the dictionary and the packed payload of each.
+    pub keys: Vec<str>,
+    pub key_start: Vec<u32>,
+    pub packed: Vec<u8>,
 }
 
-struct ParsedDoc {
-    pub fields: Vec<ParsedField>,
-    pub at: Map<str, u64>,
+/// The values of one element of a `nested` path, by full field name.
+struct ParsedElem {
+    pub fields: Vec<(str, Vec<seeker_core.DocValue>)>,
+}
+
+struct ParsedNested {
+    pub path: str,
+    pub elems: Vec<ParsedElem>,
+}
+
+/// An analyzed document, ready to be indexed.
+pub struct ParsedDoc {
+    fields: Vec<ParsedField>,
+    at: Map<str, u64>,
+    nested: Vec<ParsedNested>,
+    /// The `(nested, element)` slots being walked, innermost last.
+    open: Vec<(u64, u64)>,
 }
 
 fn ParsedDoc.new() -> ParsedDoc {
-    ParsedDoc { fields: [], at: Map.new() }
+    ParsedDoc { fields: [], at: Map.new(), nested: [], open: [] }
 }
 
 /// The index of `name`'s entry, creating it (which marks the field as existing).
@@ -37,7 +55,7 @@ fn ParsedDoc.slot(mut p: ParsedDoc, name: str) -> u64 {
         return i
     }
     let i = p.fields.len()
-    p.fields.push(ParsedField { name: name.clone(), terms: [], term_at: Map.new(), length: 0, next_position: 0, next_offset: 0, values: [], ints: [], floats: [], vector: [] })
+    p.fields.push(ParsedField { name: name.clone(), terms: [], term_at: Map.new(), length: 0, next_position: 0, next_offset: 0, values: [], ints: [], floats: [], vector: [], keys: [], key_start: [], packed: [] })
     p.at.insert(name.clone(), i)
     i
 }
@@ -61,5 +79,65 @@ fn ParsedDoc.add_term(mut p: ParsedDoc, field: u64, term: str, position: u32, st
         p.fields[field].terms[at].positions[i - 1] = position
         p.fields[field].terms[at].offsets[i - 1] = (start, end)
         i -= 1
+    }
+}
+
+fn ParsedDoc.open_element(mut p: ParsedDoc, path: str) {
+    let at = p.nested.len()
+    for i in 0..p.nested.len() {
+        if p.nested[i].path == path {
+            at = i
+        }
+    }
+    if at == p.nested.len() {
+        p.nested.push(ParsedNested { path: path.clone(), elems: [] })
+    }
+    p.open.push((at, p.nested[at].elems.len()))
+    p.nested[at].elems.push(ParsedElem { fields: [] })
+}
+
+fn ParsedDoc.close_element(mut p: ParsedDoc) {
+    if !p.open.is_empty() {
+        p.open.truncate(p.open.len() - 1)
+    }
+}
+
+/// Records a value of `field` for the innermost open nested element, if any.
+fn ParsedDoc.capture(mut p: ParsedDoc, field: u64, value: seeker_core.DocValue) {
+    if p.open.is_empty() {
+        return
+    }
+    let (n, e) = p.open[p.open.len() - 1]
+    let at = p.nested[n].elems[e].fields.len()
+    for i in 0..p.nested[n].elems[e].fields.len() {
+        if p.nested[n].elems[e].fields[i].0 == p.fields[field].name {
+            at = i
+        }
+    }
+    if at == p.nested[n].elems[e].fields.len() {
+        p.nested[n].elems[e].fields.push((p.fields[field].name.clone(), []))
+    }
+    p.nested[n].elems[e].fields[at].1.push(value.clone())
+}
+
+/// Captures `value` for nested columns, and stores it as a doc value when `keep`.
+fn ParsedDoc.add_value(mut p: ParsedDoc, field: u64, keep: bool, move value: seeker_core.DocValue) {
+    p.capture(field, value)
+    if keep {
+        p.fields[field].values.push(value)
+    }
+}
+
+/// Packs the postings, dropping the per-term vectors a buffered document would hold.
+fn ParsedDoc.pack(mut p: ParsedDoc) {
+    for i in 0..p.fields.len() {
+        let terms = std.mem.take(mut p.fields[i].terms)
+        p.fields[i].term_at = Map.new()
+        for t in terms {
+            p.fields[i].keys.push(t.term.clone())
+            let start = p.fields[i].packed.len().to_u32()
+            p.fields[i].key_start.push(start)
+            encode_payload(mut p.fields[i].packed, t.term.len(), t.tf, t.positions, t.offsets)
+        }
     }
 }

@@ -1,0 +1,141 @@
+namespace seeker_index
+
+/// Merges the live documents of `sources` without re-analysis; global doc ids are kept.
+fn merge_segments(sources: Vec<Segment>, seg_id: u64) -> Segment fails { seeker_core.SeekerError } {
+    let order: Vec<(u32, u64, u64)> = []
+    for i in 0..sources.len() {
+        for j in 0..sources[i].docs.len() {
+            let id = sources[i].docs[j].doc_id
+            if sources[i].live.contains(id.to_u64()) {
+                order.push((id, i, j))
+            }
+        }
+    }
+    order.sort()
+    let out = Segment.empty(seg_id, order.len())?
+    for o in order {
+        out.add_doc(sources[o.1].docs[o.2].clone())
+    }
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for source in sources {
+        for f in source.fields {
+            if seen.insert(f.name.clone()) {
+                names.push(f.name.clone())
+            }
+        }
+    }
+    for name in names {
+        merge_field(mut out, sources, name)
+    }
+    merge_nested(mut out, sources)
+    out.seal()
+    out
+}
+
+/// A field with no live document left is dropped.
+fn merge_field(mut out: Segment, sources: Vec<Segment>, name: str) {
+    let parts: Vec<(u64, u64)> = []
+    let docs: Vec<(u32, u64, u64)> = []
+    for i in 0..sources.len() {
+        let .Some(f) = sources[i].field_at.lookup(name) else { continue }
+        parts.push((i, f))
+        for doc_id in sources[i].fields[f].exists {
+            if sources[i].live.contains(doc_id.to_u64()) {
+                docs.push((doc_id, i, f))
+            }
+        }
+    }
+    if docs.is_empty() {
+        return
+    }
+    docs.sort()
+    let at = out.field_slot(name)
+    for d in docs {
+        out.fields[at].exists.push(d.0)
+        out.fields[at].add_length(d.0, sources[d.1].fields[d.2].length_of(d.0))
+        if find_u32(sources[d.1].fields[d.2].dv_doc_id, d.0) is .Some(v) {
+            let start = sources[d.1].fields[d.2].dv_start[v].to_u64()
+            let len = sources[d.1].fields[d.2].dv_len[v]
+            out.fields[at].dv_doc_id.push(d.0)
+            let end = out.fields[at].dv_items.len().to_u32()
+            out.fields[at].dv_start.push(end)
+            out.fields[at].dv_len.push(len)
+            for k in start..start + len.to_u64() {
+                let value = sources[d.1].fields[d.2].dv_items[k].clone()
+                out.fields[at].dv_items.push(value)
+            }
+        }
+    }
+    for p in parts {
+        for v in sources[p.0].fields[p.1].ints {
+            if sources[p.0].live.contains(v.1.to_u64()) {
+                out.fields[at].ints.push(v)
+            }
+        }
+        for v in sources[p.0].fields[p.1].floats {
+            if sources[p.0].live.contains(v.1.to_u64()) {
+                out.fields[at].floats.push(v)
+            }
+        }
+        for i in 0..sources[p.0].fields[p.1].vector_docs.len() {
+            if sources[p.0].live.contains(sources[p.0].fields[p.1].vector_docs[i].to_u64()) {
+                out.fields[at].vector_docs.push(sources[p.0].fields[p.1].vector_docs[i])
+                out.fields[at].vectors.push(sources[p.0].fields[p.1].vectors[i].clone())
+            }
+        }
+    }
+    merge_terms(mut out.fields[at], sources, parts)
+}
+
+/// Walks the sorted dictionaries together and copies live postings without decoding them.
+fn merge_terms(mut out: FieldIndex, sources: Vec<Segment>, parts: Vec<(u64, u64)>) {
+    let next: Vec<u64> = []
+    for _ in parts {
+        next.push(0)
+    }
+    loop {
+        let least: Option<str> = .None
+        for k in 0..parts.len() {
+            let p = parts[k]
+            if next[k] >= sources[p.0].fields[p.1].terms.len() {
+                continue
+            }
+            let smaller = if least is .Some(l) { sources[p.0].fields[p.1].terms[next[k]] < l } else { true }
+            if smaller {
+                least = .Some(sources[p.0].fields[p.1].terms[next[k]].clone())
+            }
+        }
+        let .Some(term) = least else { break }
+        // (doc, part, payload start, payload end)
+        let hits: Vec<(u32, u64, u64, u64)> = []
+        for k in 0..parts.len() {
+            let p = parts[k]
+            if next[k] >= sources[p.0].fields[p.1].terms.len() || sources[p.0].fields[p.1].terms[next[k]] != term {
+                continue
+            }
+            for d in sources[p.0].fields[p.1].term_docs(next[k]) {
+                if sources[p.0].live.contains(d.0.to_u64()) {
+                    let end = d.1
+                    let _ = skip_payload(sources[p.0].fields[p.1].posts.view_of(), mut end)
+                    hits.push((d.0, k, d.1, end))
+                }
+            }
+            next[k] += 1
+        }
+        if hits.is_empty() {
+            continue
+        }
+        // Sources may interleave doc ids, so restore posting order.
+        hits.sort()
+        let data: Vec<u8> = []
+        let last: u32 = 0
+        for h in hits {
+            let p = parts[h.1]
+            push_n(mut data, (h.0 - last).to_u64())
+            data.push_bytes(sources[p.0].fields[p.1].posts[h.2..h.3])
+            last = h.0
+        }
+        out.add_term_bytes(term, hits.len().to_u32(), data.view_of())
+    }
+}

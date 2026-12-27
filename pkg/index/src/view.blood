@@ -64,10 +64,10 @@ fn Shard.live_postings(s: Shard, field: str, term: str) -> Vec<seeker_core.Posti
     let out: Vec<seeker_core.PostingHit> = []
     for i in 0..s.segments.len() {
         let .Some(f) = s.segments[i].field_at.lookup(field) else { continue }
-        let .Some(t) = s.segments[i].fields[f].term_at.lookup(term) else { continue }
-        for hit in s.segments[i].fields[f].postings[t] {
-            if s.segments[i].live.contains(hit.doc_id.to_u64()) {
-                out.push(hit.clone())
+        let .Some(t) = s.segments[i].fields[f].find_term(term) else { continue }
+        for d in s.segments[i].fields[f].term_docs(t) {
+            if s.segments[i].live.contains(d.0.to_u64()) {
+                out.push(s.segments[i].fields[f].hit(t, d.0, d.1))
             }
         }
     }
@@ -77,23 +77,42 @@ fn Shard.live_postings(s: Shard, field: str, term: str) -> Vec<seeker_core.Posti
     out
 }
 
+/// Document and total term frequency, without decoding positions.
+fn Shard.live_stats(s: Shard, field: str, term: str) -> seeker_core.TermStats {
+    let df: u64 = 0
+    let ttf: u64 = 0
+    for i in 0..s.segments.len() {
+        let .Some(f) = s.segments[i].field_at.lookup(field) else { continue }
+        let .Some(t) = s.segments[i].fields[f].find_term(term) else { continue }
+        for d in s.segments[i].fields[f].term_docs(t) {
+            if s.segments[i].live.contains(d.0.to_u64()) {
+                let at = d.1
+                df += 1
+                ttf += skip_payload(s.segments[i].fields[f].posts.view_of(), mut at).to_u64()
+            }
+        }
+    }
+    seeker_core.TermStats { df, ttf }
+}
+
 /// Terms with at least one live document.
 fn Shard.live_terms(s: Shard, field: str, prefix: str) -> Vec<str> {
     let seen: Set<str> = Set.new()
     let out: Vec<str> = []
     for i in 0..s.segments.len() {
         let .Some(f) = s.segments[i].field_at.lookup(field) else { continue }
+        let untouched = s.segments[i].live_count() == s.segments[i].docs.len()
         for t in 0..s.segments[i].fields[f].terms.len() {
             if !s.segments[i].fields[f].terms[t].starts_with(prefix) {
                 continue
             }
-            let alive = for hit in s.segments[i].fields[f].postings[t] {
-                if s.segments[i].live.contains(hit.doc_id.to_u64()) {
+            let alive = untouched || (for d in s.segments[i].fields[f].term_docs(t) {
+                if s.segments[i].live.contains(d.0.to_u64()) {
                     break true
                 }
             } else {
                 false
-            }
+            })
             if alive && seen.insert(s.segments[i].fields[f].terms[t].clone()) {
                 out.push(s.segments[i].fields[f].terms[t].clone())
             }
@@ -260,19 +279,12 @@ impl<A: seeker_core.TextAnalyzer> seeker_core.ShardReader for ShardView<A> {
 
     fn all_terms(r: ShardView<A>, field: str) -> Vec<str> { r.shard.live_terms(field, "") }
 
-    fn term_stats(r: ShardView<A>, field: str, term: str) -> seeker_core.TermStats {
-        let hits = r.shard.live_postings(field, term)
-        let ttf: u64 = 0
-        for hit in hits {
-            ttf += hit.tf.to_u64()
-        }
-        seeker_core.TermStats { df: hits.len(), ttf }
-    }
+    fn term_stats(r: ShardView<A>, field: str, term: str) -> seeker_core.TermStats { r.shard.live_stats(field, term) }
 
     fn field_length(r: ShardView<A>, field: str, doc_id: u32) -> u32 {
         let .Some(at) = r.shard.locate(doc_id) else { return 0 }
         let .Some(f) = r.shard.segments[at.0].field_at.lookup(field) else { return 0 }
-        r.shard.segments[at.0].fields[f].lengths.lookup(doc_id) ?? 0
+        r.shard.segments[at.0].fields[f].length_of(doc_id)
     }
 
     fn avg_field_length(r: ShardView<A>, field: str) -> f64 {
@@ -280,13 +292,9 @@ impl<A: seeker_core.TextAnalyzer> seeker_core.ShardReader for ShardView<A> {
         let docs: u64 = 0
         for i in 0..r.shard.segments.len() {
             let .Some(f) = r.shard.segments[i].field_at.lookup(field) else { continue }
-            for id in r.shard.segments[i].fields[f].exists {
-                if !r.shard.segments[i].live.contains(id.to_u64()) {
-                    continue
-                }
-                let length = r.shard.segments[i].fields[f].lengths.lookup(id) ?? 0
-                if length > 0 {
-                    total += length.to_u64()
+            for j in 0..r.shard.segments[i].fields[f].len_doc_id.len() {
+                if r.shard.segments[i].live.contains(r.shard.segments[i].fields[f].len_doc_id[j].to_u64()) {
+                    total += r.shard.segments[i].fields[f].len_val[j].to_u64()
                     docs += 1
                 }
             }
@@ -297,15 +305,24 @@ impl<A: seeker_core.TextAnalyzer> seeker_core.ShardReader for ShardView<A> {
     fn doc_values(r: ShardView<A>, field: str, doc_id: u32) -> Vec<seeker_core.DocValue> {
         let .Some(at) = r.shard.locate(doc_id) else { return [] }
         let .Some(f) = r.shard.segments[at.0].field_at.lookup(field) else { return [] }
-        r.shard.segments[at.0].fields[f].values.lookup(doc_id) ?? []
+        r.shard.segments[at.0].fields[f].values_of(doc_id)
     }
 
-    // Stubs until nested values are stored as columns.
-    fn has_nested_columns(r: ShardView<A>, path: str) -> bool { false }
+    fn has_nested_columns(r: ShardView<A>, path: str) -> bool {
+        r.shard.mapping.lookup_field(path) is .Some(f) && f.field_type == .Nested
+    }
 
-    fn nested_elem_count(r: ShardView<A>, path: str, doc_id: u32) -> u32 { 0 }
+    fn nested_elem_count(r: ShardView<A>, path: str, doc_id: u32) -> u32 {
+        let .Some(at) = r.shard.locate(doc_id) else { return 0 }
+        let .Some(t) = r.shard.segments[at.0].nested_at.lookup(path) else { return 0 }
+        r.shard.segments[at.0].nested_tables[t].count(doc_id)
+    }
 
-    fn nested_elem_values(r: ShardView<A>, path: str, doc_id: u32, elem_idx: u32, field: str) -> Vec<seeker_core.DocValue> { [] }
+    fn nested_elem_values(r: ShardView<A>, path: str, doc_id: u32, elem_idx: u32, field: str) -> Vec<seeker_core.DocValue> {
+        let .Some(at) = r.shard.locate(doc_id) else { return [] }
+        let .Some(t) = r.shard.segments[at.0].nested_at.lookup(path) else { return [] }
+        r.shard.segments[at.0].nested_tables[t].values(doc_id, elem_idx, field)
+    }
 
     fn range_i64(r: ShardView<A>, field: str, lo: Option<i64>, lo_inc: bool, hi: Option<i64>, hi_inc: bool) -> Vec<u32> {
         r.shard.ints_in(field, lo, lo_inc, hi, hi_inc)
