@@ -4,11 +4,21 @@ namespace seeker_analysis
 @derive(Copy)
 struct Ch { c: u32, at: u64, len: u64 }
 
+/// The scalar at `at`; ASCII bytes skip the UTF-8 decoder.
+@inline
+fn scalar_at(text: str, at: u64) -> std.text.Decoded {
+    let b = text.byte(at)
+    if b < 128 {
+        return std.text.Decoded { c: std.text.Char(b.to_u64().to_u32()), len: 1 }
+    }
+    std.text.decode_char(text, at)
+}
+
 fn decode(text: str) -> Vec<Ch> {
-    let out: Vec<Ch> = []
+    let out: Vec<Ch> = Vec.with_capacity(text.len())
     let at: u64 = 0
     while at < text.len() {
-        let d = std.text.decode_char(text, at)
+        let d = scalar_at(text, at)
         out.push(Ch { c: d.c, at, len: d.len })
         at += d.len
     }
@@ -74,7 +84,30 @@ fn is_symbol(c: u32) -> bool {
     !is_punct(c) && !is_space(c) && !is_digit(c) && !is_letter(c) && c >= 33
 }
 
+fn has_ascii_upper(s: str) -> bool {
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        if bytes[i] >= 'A' && bytes[i] <= 'Z' {
+            return true
+        }
+    }
+    false
+}
+
+fn has_ascii_lower(s: str) -> bool {
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        if bytes[i] >= 'a' && bytes[i] <= 'z' {
+            return true
+        }
+    }
+    false
+}
+
 fn lower_text(s: str) -> str {
+    if std.text.is_ascii(s) {
+        return std.text.ascii_lower_str(s)
+    }
     let out = ""
     for c in s.chars() {
         std.text.push_scalar(mut out, lower_scalar(c))
@@ -83,6 +116,9 @@ fn lower_text(s: str) -> str {
 }
 
 fn upper_text(s: str) -> str {
+    if std.text.is_ascii(s) {
+        return std.text.ascii_upper_str(s)
+    }
     let out = ""
     for c in s.chars() {
         std.text.push_scalar(mut out, upper_scalar(c))

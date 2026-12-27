@@ -32,6 +32,12 @@ fn Chain.run_traced(c: Chain, text: str, explain: bool, mut trace: Trace) -> Vec
     let maps: Vec<Mapped> = []
     let lengths: Vec<u64> = []
     for f in c.chars {
+        if f.is_identity(current) {
+            if explain {
+                trace.filtered.push(current.clone())
+            }
+            continue
+        }
         let mapped = f.apply(current)
         lengths.push(current.len())
         current = mapped.text.clone()
@@ -42,7 +48,8 @@ fn Chain.run_traced(c: Chain, text: str, explain: bool, mut trace: Trace) -> Vec
     }
     let tokens = c.tokenizer.tokenize(current)
     // Offsets are restored before the filters run, newest char filter first.
-    for i in 0..tokens.len() {
+    let mapped_count: u64 = if maps.is_empty() { 0 } else { tokens.len() }
+    for i in 0..mapped_count {
         let k = maps.len()
         while k > 0 {
             k -= 1
@@ -55,12 +62,12 @@ fn Chain.run_traced(c: Chain, text: str, explain: bool, mut trace: Trace) -> Vec
         trace.stages.push(tokens.clone())
     }
     for f in c.filters {
-        tokens = f.apply(tokens)
+        tokens = f.apply(move tokens)
         if explain {
-            trace.stages.push(unmarked(tokens))
+            trace.stages.push(unmarked(tokens.clone()))
         }
     }
-    unmarked(tokens)
+    unmarked(move tokens)
 }
 
 fn named(defs: Vec<(str, seeker_core.JsonVal)>, name: str) -> Option<seeker_core.JsonVal> {

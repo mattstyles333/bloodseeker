@@ -34,6 +34,10 @@ struct Pattern {
     exact: regex.Matcher,
     leading: Vec<Look>,
     trailing: Vec<Look>,
+    /// A byte every match needs at the start of the text.
+    head: Option<u8>,
+    /// A byte every match needs at the end of the text.
+    tail: Option<u8>,
 }
 
 /// One match to replace: its span and the expanded replacement.
@@ -140,12 +144,68 @@ fn compile_replace(pattern: str, flags: str) -> Pattern fails { seeker_core.Seek
         fail seeker_core.SeekerError.bad_request("invalid or unsupported regex [$pattern]")
     }
     let body = if plain { pattern.clone() } else { "$anchor${cut(pattern, lo, hi)}" }
+    // Only a flagless, branchless body has anchors whose literal can be read off.
+    let simple = flags.is_empty() && !found.alternates && found.balanced && !body.contains("(?")
+    let head: Option<u8> = if simple { head_literal(body) } else { .None }
+    let tail: Option<u8> = if simple && trailing.is_empty() { tail_literal(body) } else { .None }
     Pattern {
+        head,
+        tail,
         core: build("$prefix$body", pattern)?,
         exact: build("$prefix\\A(?:$body)\\z", pattern)?,
         leading,
         trailing,
     }
+}
+
+/// The letter or digit `^x` or `^x+` requires first.
+fn head_literal(body: str) -> Option<u8> {
+    if body.len() < 2 || body.byte(0) != '^' || !std.text.is_ascii_alnum(body.byte(1)) {
+        return .None
+    }
+    if body.len() > 2 {
+        let next = body.byte(2)
+        if next == '?' || next == '*' || next == '{' {
+            return .None
+        }
+    }
+    .Some(body.byte(1))
+}
+
+/// The letter or digit `x$` or `x+$` requires last, when `x` is not part of an escape.
+fn tail_literal(body: str) -> Option<u8> {
+    let n = body.len()
+    if n < 2 || body.byte(n - 1) != '$' {
+        return .None
+    }
+    let at = if body.byte(n - 2) == '+' && n >= 3 { n - 3 } else { n - 2 }
+    let c = body.byte(at)
+    if !std.text.is_ascii_alnum(c) {
+        return .None
+    }
+    if at > 0 {
+        let prev = body.byte(at - 1)
+        if prev == '\\' || std.text.is_ascii_alnum(prev) {
+            return .None
+        }
+    }
+    .Some(c)
+}
+
+/// `false` only when `hay` certainly holds no match.
+fn Pattern.may_match(p: Pattern, hay: str) -> bool {
+    if p.head is .Some(b) {
+        if hay.is_empty() || hay.byte(0) != b {
+            return false
+        }
+    }
+    if p.tail is .Some(b) {
+        // `$` may also sit before a final newline, so such text is never skipped.
+        if hay.is_empty() || (hay.byte(hay.len() - 1) != b && hay.byte(hay.len() - 1) != '\n') {
+            return false
+        }
+    }
+    true
 }
 
 fn holds(looks: Vec<Look>, hay: str, at: u64) -> bool {
