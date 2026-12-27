@@ -1,0 +1,482 @@
+namespace seeker_ingest
+
+priv const PROCESSOR_TYPES: str = " set remove rename copy append lowercase uppercase trim split join gsub convert date grok dissect kv json csv urldecode html_strip bytes dot_expander drop fail fingerprint script geoip ip_location user_agent pipeline foreach "
+
+/// The source value, or `.None` when it is missing and `ignore_missing` is set.
+priv fn source_of(doc: seeker_core.JsonVal, field: str, cfg: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let v = read(doc, field) ?? seeker_core.json_null()
+    if v.is_null() {
+        if flag(cfg, "ignore_missing", false) {
+            return .None
+        }
+        fail bad("field [$field] is null or not present in the document")
+    }
+    .Some(v)
+}
+
+priv fn string_of(v: seeker_core.JsonVal, field: str) -> str fails { seeker_core.SeekerError } {
+    let .Some(s) = v.as_str() else { fail bad("field [$field] is not a string") }
+    s.clone()
+}
+
+priv fn scalar_string(kind: str, s: str, cfg: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if kind == "lowercase" {
+        seeker_core.json_str(lower(s))
+    } else if kind == "uppercase" {
+        seeker_core.json_str(upper(s))
+    } else if kind == "trim" {
+        seeker_core.json_str(s.trim().clone())
+    } else if kind == "urldecode" {
+        seeker_core.json_str(url_decode(s)?)
+    } else if kind == "html_strip" {
+        seeker_core.json_str(html_strip(s))
+    } else if kind == "bytes" {
+        seeker_core.json_int(parse_bytes_size(s)?)
+    } else if kind == "gsub" {
+        seeker_core.json_str(replace_regex(s, need_str(cfg, "pattern")?, need_str(cfg, "replacement")?)?)
+    } else {
+        let parts = split_regex(s, need_str(cfg, "separator")?)?
+        let keep = parts.len()
+        if !flag(cfg, "preserve_trailing", false) {
+            while keep > 0 && parts[keep - 1].is_empty() {
+                keep -= 1
+            }
+        }
+        let out: Vec<seeker_core.JsonVal> = []
+        for i in 0..keep {
+            out.push(seeker_core.json_str(parts[i]))
+        }
+        seeker_core.json_arr(move out)
+    }
+}
+
+/// String processors apply to a string or to every element of an array.
+priv fn string_processor(kind: str, cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let field = render(need_str(cfg, "field")?, doc)
+    let target = render(str_or(cfg, "target_field", field), doc)
+    let .Some(v) = source_of(doc, field, cfg)? else { return }
+    let result = match v {
+        .Array { items } => {
+            let out: Vec<seeker_core.JsonVal> = []
+            for item in items {
+                out.push(scalar_string(kind, string_of(item, field)?, cfg)?)
+            }
+            seeker_core.json_arr(move out)
+        },
+        _ => scalar_string(kind, string_of(v, field)?, cfg)?,
+    }
+    write(mut doc, target, move result)?
+}
+
+priv fn convert_value(v: seeker_core.JsonVal, kind: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let s = text(v)
+    let failed = "unable to convert [$s] to $kind"
+    if kind == "string" {
+        return seeker_core.json_str(s)
+    }
+    if kind == "integer" || kind == "long" {
+        let t = s.trim().clone()
+        let parsed = if t.starts_with("0x") || t.starts_with("0X") { hex_int(t[2..t.len()]) } else { parse_int(t) }
+        let .Some(x) = parsed else { fail bad(failed) }
+        if kind == "integer" && (x < -2147483648 || x > 2147483647) {
+            fail bad(failed)
+        }
+        return seeker_core.json_int(x)
+    }
+    if kind == "float" || kind == "double" {
+        let .Some(x) = parse_float(s.trim()) else { fail bad(failed) }
+        return seeker_core.json_float(x)
+    }
+    if kind == "boolean" {
+        let t = lower(s)
+        if t != "true" && t != "false" {
+            fail bad(failed)
+        }
+        return seeker_core.json_bool(t == "true")
+    }
+    if kind == "auto" {
+        if !(v is .Str { .. }) {
+            return v.clone()
+        }
+        let t = lower(s)
+        if t == "true" || t == "false" {
+            return seeker_core.json_bool(t == "true")
+        }
+        if parse_int(s) is .Some(x) {
+            return seeker_core.json_int(x)
+        }
+        if parse_float(s) is .Some(f) {
+            return seeker_core.json_float(f)
+        }
+        return v.clone()
+    }
+    fail bad("type [$kind] not supported, cannot convert field")
+}
+
+priv fn hex_int(s: str) -> Option<i64> {
+    if s.is_empty() || s.len() > 15 {
+        return .None
+    }
+    let out: i64 = 0
+    for i in 0..s.len() {
+        let .Some(d) = hex_value(s.byte(i)) else { return .None }
+        out = out * 16 + d.to_i64()
+    }
+    .Some(out)
+}
+
+priv fn contains_value(items: Vec<seeker_core.JsonVal>, v: seeker_core.JsonVal) -> bool {
+    for item in items {
+        if seeker_core.JsonVal.equals(item, v) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn kv_processor(cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let field = render(need_str(cfg, "field")?, doc)
+    let .Some(v) = source_of(doc, field, cfg)? else { return }
+    let pairs = split_regex(string_of(v, field)?, need_str(cfg, "field_split")?)?
+    let value_split = need_str(cfg, "value_split")?
+    let target = render(str_or(cfg, "target_field", ""), doc)
+    let include = str_list(cfg, "include_keys")
+    let exclude = str_list(cfg, "exclude_keys")
+    let found: Vec<(str, Vec<seeker_core.JsonVal>)> = []
+    for pair in pairs {
+        if pair.is_empty() {
+            continue
+        }
+        let parts = split_regex(pair, value_split)?
+        if parts.len() < 2 {
+            fail bad("field [$field] does not contain value_split [$value_split]")
+        }
+        let key = trimmed(parts[0], str_or(cfg, "trim_key", ""))
+        let value = parts[1].clone()
+        for i in 2..parts.len() {
+            value = "$value$value_split${parts[i]}"
+        }
+        value = trimmed(value, str_or(cfg, "trim_value", ""))
+        if (!include.is_empty() && !include.contains(key)) || exclude.contains(key) {
+            continue
+        }
+        let name = "${str_or(cfg, "prefix", "")}$key"
+        let at = found.len()
+        for i in 0..found.len() {
+            if found[i].0 == name {
+                at = i
+            }
+        }
+        if at == found.len() {
+            found.push((name, [seeker_core.json_str(value)]))
+        } else {
+            found[at].1.push(seeker_core.json_str(value))
+        }
+    }
+    for f in found {
+        let value = if f.1.len() == 1 { f.1[0].clone() } else { seeker_core.json_arr(f.1.clone()) }
+        let path = if target.is_empty() { f.0.clone() } else { "$target.${f.0}" }
+        write(mut doc, path, move value)?
+    }
+}
+
+/// Strips any of `chars` from both ends.
+priv fn trimmed(s: str, chars: str) -> str {
+    if chars.is_empty() {
+        return s.clone()
+    }
+    let a: u64 = 0
+    let b = s.len()
+    let set = std.bytes.of_str(chars)
+    while a < b && set.contains(s.byte(a)) {
+        a += 1
+    }
+    while b > a && set.contains(s.byte(b - 1)) {
+        b -= 1
+    }
+    if !s.is_char_boundary(a) || !s.is_char_boundary(b) {
+        return s.clone()
+    }
+    s[a..b].clone()
+}
+
+priv fn single_byte(cfg: seeker_core.JsonVal, key: str, fallback: str) -> u8 fails { seeker_core.SeekerError } {
+    let s = str_or(cfg, key, fallback)
+    if s.len() != 1 {
+        fail bad("[$key] must be a single character")
+    }
+    s.byte(0)
+}
+
+priv fn fingerprint(cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let fields = need_list(cfg, "fields")?
+    fields.sort()
+    let joined = str_or(cfg, "salt", "")
+    let seen: u64 = 0
+    for f in fields {
+        if read(doc, f) is .Some(v) {
+            seen += 1
+            joined.push("|$f|${v.to_json()}")
+        } else if !flag(cfg, "ignore_missing", false) {
+            fail bad("field [$f] not present as part of path [$f]")
+        }
+    }
+    if seen == 0 {
+        return
+    }
+    let method = lower(str_or(cfg, "method", "sha256")).replace("-", "")
+    let data = std.bytes.of_str(joined)
+    let digest = if method == "sha256" {
+        seeker_core.sha256_hex(data)
+    } else if method == "fnv" || method == "fnv1a" {
+        hex64(seeker_core.fnv1a64(data))
+    } else if method == "xxh64" {
+        hex64(seeker_core.xxh64(data, 0))
+    } else {
+        fail bad("unsupported fingerprint method [$method]")
+    }
+    write(mut doc, str_or(cfg, "target_field", "fingerprint"), seeker_core.json_str(digest))?
+}
+
+priv fn hex64(x: u64) -> str {
+    let out = ""
+    std.text.push_hex_u64(mut out, x, 16)
+    out
+}
+
+/// Expands dotted keys of one object into nested objects.
+priv fn expand_dots(mut obj: seeker_core.JsonVal, key: str, override_existing: bool) fails { seeker_core.SeekerError } {
+    let fields = obj.as_object() ?? []
+    for f in fields {
+        if !f.0.contains(".") || (key != "*" && f.0 != key) {
+            continue
+        }
+        if f.0.starts_with(".") || f.0.ends_with(".") || f.0.contains("..") || f.0.split(".").len() > 32 {
+            fail bad("field [${f.0}] cannot be dot expanded")
+        }
+        let _ = obj.remove_field(f.0)
+        let merged = f.1.clone()
+        if obj.get_path(f.0) is .Some(old) {
+            if !override_existing {
+                if old is .Array { .. } {
+                    let items: Vec<seeker_core.JsonVal> = old.as_array() ?? []
+                    items.push(f.1.clone())
+                    merged = seeker_core.json_arr(move items)
+                } else if old is .Object { .. } && f.1 is .Object { .. } {
+                    merged = seeker_core.JsonVal.deep_merge(old, f.1)
+                } else {
+                    merged = seeker_core.json_arr([old.clone(), f.1.clone()])
+                }
+            }
+        }
+        obj.set_path(f.0, move merged)
+    }
+}
+
+/// Field processors; `drop`, `pipeline` and `foreach` are handled by the runner.
+priv fn apply(kind: str, cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal, now_ms: i64) fails { seeker_core.SeekerError } {
+    if kind == "set" {
+        let field = render(need_str(cfg, "field")?, doc)
+        let existing = read(doc, field) ?? seeker_core.json_null()
+        if !flag(cfg, "override", true) && !existing.is_null() {
+            return
+        }
+        let value = seeker_core.json_null()
+        if cfg.get("copy_from") is .Some(from) {
+            value = read(doc, text(from)) ?? seeker_core.json_null()
+        } else {
+            let .Some(raw) = cfg.get("value") else { fail bad("[value] required property is missing") }
+            value = render_value(raw, doc)
+        }
+        if flag(cfg, "ignore_empty_value", false) && text(value).is_empty() {
+            return
+        }
+        write(mut doc, field, move value)?
+    } else if kind == "remove" {
+        for raw in need_list(cfg, "field")? {
+            let field = render(raw, doc)
+            if !drop_path(mut doc, field) && !flag(cfg, "ignore_missing", false) {
+                fail bad("field [$field] not present as part of path [$field]")
+            }
+        }
+    } else if kind == "rename" || kind == "copy" {
+        let source = if kind == "copy" && cfg.get("field") is .None { "source_field" } else { "field" }
+        let field = render(need_str(cfg, source)?, doc)
+        let target = render(need_str(cfg, "target_field")?, doc)
+        let .Some(v) = read(doc, field) else {
+            if flag(cfg, "ignore_missing", false) {
+                return
+            }
+            fail bad("field [$field] doesn't exist")
+        }
+        let value = v.clone()
+        let overwrite = flag(cfg, "override", flag(cfg, "override_target", false))
+        if read(doc, target).is_some() && !overwrite {
+            fail bad("field [$target] already exists")
+        }
+        if kind == "rename" {
+            let _ = drop_path(mut doc, field)
+        }
+        write(mut doc, target, move value)?
+    } else if kind == "append" {
+        let field = render(need_str(cfg, "field")?, doc)
+        let .Some(raw) = cfg.get("value") else { fail bad("[value] required property is missing") }
+        let added = render_value(raw, doc)
+        let current = read(doc, field) ?? seeker_core.json_null()
+        let items: Vec<seeker_core.JsonVal> = current.as_array() ?? []
+        if !current.is_null() && !(current is .Array { .. }) {
+            items.push(current.clone())
+        }
+        let values: Vec<seeker_core.JsonVal> = added.as_array() ?? [added.clone()]
+        let allow = flag(cfg, "allow_duplicates", true)
+        for v in values {
+            if allow || !contains_value(items, v) {
+                items.push(v.clone())
+            }
+        }
+        if items.len() > 100000 {
+            fail bad("field [$field] has too many values")
+        }
+        write(mut doc, field, seeker_core.json_arr(move items))?
+    } else if kind == "lowercase" || kind == "uppercase" || kind == "trim" || kind == "split" || kind == "gsub" || kind == "urldecode" || kind == "html_strip" || kind == "bytes" {
+        string_processor(kind, cfg, mut doc)?
+    } else if kind == "join" {
+        let field = render(need_str(cfg, "field")?, doc)
+        let .Some(v) = source_of(doc, field, cfg)? else { return }
+        let .Some(items) = v.as_array() else { fail bad("field [$field] is not a list") }
+        let parts: Vec<str> = []
+        for item in items {
+            parts.push(text(item))
+        }
+        let joined = std.text.join(parts, need_str(cfg, "separator")?)
+        write(mut doc, render(str_or(cfg, "target_field", field), doc), seeker_core.json_str(joined))?
+    } else if kind == "convert" {
+        let field = render(need_str(cfg, "field")?, doc)
+        let to = need_str(cfg, "type")?
+        let .Some(v) = source_of(doc, field, cfg)? else { return }
+        let result = match v {
+            .Array { items } => {
+                let out: Vec<seeker_core.JsonVal> = []
+                for item in items {
+                    out.push(convert_value(item, to)?)
+                }
+                seeker_core.json_arr(move out)
+            },
+            _ => convert_value(v, to)?,
+        }
+        write(mut doc, render(str_or(cfg, "target_field", field), doc), move result)?
+    } else if kind == "date" {
+        let field = render(need_str(cfg, "field")?, doc)
+        let formats = need_list(cfg, "formats")?
+        let .Some(v) = source_of(doc, field, cfg)? else { return }
+        let tz = render(str_or(cfg, "timezone", "UTC"), doc)
+        let value = text(v)
+        let problem = ""
+        for format in formats {
+            let parsed: Result<i64, seeker_core.SeekerError> = try parse_date(value, format, tz, now_ms)
+            match parsed {
+                .Ok(ms) => {
+                    write(mut doc, render(str_or(cfg, "target_field", "@timestamp"), doc), seeker_core.json_str(seeker_core.format_iso_utc(ms)))?
+                    return
+                },
+                .Err(e) => { problem = e.reason.clone() },
+            }
+        }
+        fail bad("unable to parse date [$value]: $problem")
+    } else if kind == "grok" {
+        let field = render(need_str(cfg, "field")?, doc)
+        let patterns = need_list(cfg, "patterns")?
+        let .Some(v) = source_of(doc, field, cfg)? else { return }
+        let defs = cfg.get("pattern_definitions") ?? seeker_core.json_obj([])
+        let found = grok_match(string_of(v, field)?, patterns, defs)?
+        for pair in found.1 {
+            write(mut doc, pair.0, pair.1.clone())?
+        }
+        if flag(cfg, "trace_match", false) {
+            write(mut doc, "_ingest._grok_match_index", seeker_core.json_str("${found.0}"))?
+        }
+    } else if kind == "dissect" {
+        let field = render(need_str(cfg, "field")?, doc)
+        let pattern = need_str(cfg, "pattern")?
+        let .Some(v) = source_of(doc, field, cfg)? else { return }
+        for pair in dissect(string_of(v, field)?, pattern, str_or(cfg, "append_separator", ""))? {
+            write(mut doc, pair.0, seeker_core.json_str(pair.1))?
+        }
+    } else if kind == "kv" {
+        kv_processor(cfg, mut doc)?
+    } else if kind == "json" {
+        let field = render(need_str(cfg, "field")?, doc)
+        let .Some(v) = source_of(doc, field, cfg)? else { return }
+        let parsed = seeker_core.JsonVal.parse(text(v))?
+        if flag(cfg, "add_to_root", false) {
+            let .Some(members) = parsed.as_object() else { fail bad("cannot add non-object to root of document") }
+            let merge = str_or(cfg, "add_to_root_conflict_strategy", "replace") == "merge"
+            for m in members {
+                let value = m.1.clone()
+                if merge {
+                    if doc.get(m.0) is .Some(old) {
+                        value = seeker_core.JsonVal.deep_merge(old, m.1)
+                    }
+                }
+                doc.set_field(m.0, move value)
+            }
+        } else {
+            write(mut doc, render(str_or(cfg, "target_field", field), doc), move parsed)?
+        }
+    } else if kind == "csv" {
+        let field = render(need_str(cfg, "field")?, doc)
+        let targets = need_list(cfg, "target_fields")?
+        let .Some(v) = source_of(doc, field, cfg)? else { return }
+        let cells = csv_split(string_of(v, field)?, single_byte(cfg, "separator", ",")?, single_byte(cfg, "quote", "\"")?, flag(cfg, "trim", false))?
+        for i in 0..targets.len() {
+            if i < cells.len() && !cells[i].is_empty() {
+                write(mut doc, targets[i], seeker_core.json_str(cells[i]))?
+            } else if cfg.get("empty_value") is .Some(empty) {
+                write(mut doc, targets[i], empty.clone())?
+            }
+        }
+    } else if kind == "dot_expander" {
+        let field = need_str(cfg, "field")?
+        let path = str_or(cfg, "path", "")
+        let obj = if path.is_empty() { doc.clone() } else { read(doc, path) ?? seeker_core.json_null() }
+        if !(obj is .Object { .. }) {
+            return
+        }
+        expand_dots(mut obj, field, flag(cfg, "override", false))?
+        if path.is_empty() {
+            doc = obj
+        } else {
+            write(mut doc, path, move obj)?
+        }
+    } else if kind == "fail" {
+        fail bad(render(need_str(cfg, "message")?, doc))
+    } else if kind == "fingerprint" {
+        fingerprint(cfg, mut doc)?
+    } else if kind == "script" {
+        let source = str_or(cfg, "source", str_or(cfg, "inline", ""))
+        if source.is_empty() {
+            fail bad("[source] required property is missing (stored scripts are not supported)")
+        }
+        run_script(source, mut doc, cfg.get("params") ?? seeker_core.json_obj([]))?
+    } else if kind == "geoip" || kind == "ip_location" {
+        let field = render(need_str(cfg, "field")?, doc)
+        let .Some(v) = source_of(doc, field, cfg)? else { return }
+        if geo_lookup(string_of(v, field)?)? is .Some(record) {
+            let wanted = str_list(cfg, "properties")
+            let out: Vec<(str, seeker_core.JsonVal)> = [("ip", v.clone())]
+            for f in record {
+                if wanted.is_empty() || wanted.contains(f.0) {
+                    out.push((f.0.clone(), f.1.clone()))
+                }
+            }
+            write(mut doc, str_or(cfg, "target_field", "geoip"), seeker_core.json_obj(move out))?
+        }
+    } else if kind == "user_agent" {
+        let field = render(need_str(cfg, "field")?, doc)
+        let .Some(v) = source_of(doc, field, cfg)? else { return }
+        let parsed = user_agent(string_of(v, field)?)
+        write(mut doc, str_or(cfg, "target_field", "user_agent"), seeker_core.json_obj(move parsed))?
+    } else {
+        fail bad("No processor type exists with name [$kind]")
+    }
+}

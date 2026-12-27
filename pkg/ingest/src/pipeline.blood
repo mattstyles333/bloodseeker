@@ -1,0 +1,437 @@
+namespace seeker_ingest
+
+priv const MAX_PIPELINE_DEPTH: u64 = 16
+priv const MAX_PROCESSOR_STEPS: u64 = 100000
+
+/// The stored ingest pipelines.
+pub struct PipelineRegistry {
+    pub defs: Vec<seeker_core.PipelineDef>,
+}
+
+priv struct Run {
+    pub now_ms: i64,
+    pub stack: Vec<str>,
+    pub steps: u64,
+    pub failed_type: str,
+    pub failed_tag: str,
+    pub verbose: bool,
+    pub trace: Vec<seeker_core.JsonVal>,
+}
+
+pub fn PipelineRegistry.new() -> PipelineRegistry {
+    PipelineRegistry { defs: [] }
+}
+
+priv fn check_processors(list: Vec<seeker_core.JsonVal>, depth: u64) fails { seeker_core.SeekerError } {
+    if depth > MAX_PIPELINE_DEPTH {
+        fail bad("processors are nested too deeply")
+    }
+    for p in list {
+        let entry: Vec<(str, seeker_core.JsonVal)> = p.as_object() ?? []
+        if entry.len() != 1 {
+            fail seeker_core.SeekerError.parse_error("each processor must be an object with exactly one type")
+        }
+        let kind = entry[0].0.clone()
+        if !PROCESSOR_TYPES.contains(" $kind ") {
+            fail seeker_core.SeekerError.parse_error("No processor type exists with name [$kind]")
+        }
+        let cfg = entry[0].1.clone()
+        if !(cfg is .Object { .. }) {
+            fail seeker_core.SeekerError.parse_error("processor [$kind] must be an object")
+        }
+        if cfg.get("on_failure") is .Some(handlers) {
+            check_processors(handlers.as_array() ?? [], depth + 1)?
+        }
+        if kind == "foreach" {
+            let _ = need_str(cfg, "field")?
+            let .Some(inner) = cfg.get("processor") else { fail bad("[processor] required property is missing") }
+            check_processors([inner.clone()], depth + 1)?
+        } else if kind == "pipeline" {
+            let _ = need_str(cfg, "name")?
+        } else if kind == "grok" {
+            let defs = cfg.get("pattern_definitions") ?? seeker_core.json_obj([])
+            for pattern in need_list(cfg, "patterns")? {
+                let caps: Vec<Capture> = []
+                let budget: u64 = 256
+                let _ = compile(expand_grok(pattern, defs, 0, mut caps, mut budget)?)?
+            }
+        } else if kind == "gsub" {
+            let _ = compile(need_str(cfg, "pattern")?)?
+        }
+    }
+}
+
+priv fn pipeline_from(id: str, body: seeker_core.JsonVal) -> seeker_core.PipelineDef fails { seeker_core.SeekerError } {
+    let .Some(list) = body.get("processors") else { fail seeker_core.SeekerError.parse_error("[processors] required property is missing") }
+    let .Some(found) = list.as_array() else { fail seeker_core.SeekerError.parse_error("[processors] must be a list") }
+    let processors = found.clone()
+    let handlers: Vec<seeker_core.JsonVal> = []
+    if body.get("on_failure") is .Some(h) {
+        handlers = h.as_array() ?? []
+        if handlers.is_empty() {
+            fail seeker_core.SeekerError.parse_error("pipeline [$id] cannot have an empty on_failure option defined")
+        }
+    }
+    check_processors(processors, 0)?
+    check_processors(handlers, 0)?
+    seeker_core.PipelineDef { id: id.clone(), description: str_or(body, "description", ""), processors, on_failure: handlers }
+}
+
+/// Validates and stores a pipeline, replacing one with the same id.
+pub fn PipelineRegistry.put(mut r: PipelineRegistry, id: str, body: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let def = pipeline_from(id, body)?
+    for i in 0..r.defs.len() {
+        if r.defs[i].id == id {
+            r.defs[i] = def
+            return
+        }
+    }
+    r.defs.push(def)
+}
+
+pub fn PipelineRegistry.get(r: PipelineRegistry, id: str) -> Option<seeker_core.PipelineDef> {
+    for d in r.defs {
+        if d.id == id {
+            return .Some(d.clone())
+        }
+    }
+    .None
+}
+
+pub fn PipelineRegistry.delete(mut r: PipelineRegistry, id: str) -> bool {
+    let before = r.defs.len()
+    let kept: Vec<seeker_core.PipelineDef> = []
+    for d in r.defs {
+        if d.id != id {
+            kept.push(d.clone())
+        }
+    }
+    r.defs = kept
+    r.defs.len() < before
+}
+
+/// `{id: {description, processors, on_failure}}` for ids matching a comma list of wildcards.
+pub fn PipelineRegistry.list_json(r: PipelineRegistry, pattern: str) -> seeker_core.JsonVal {
+    let patterns = pattern.split(",")
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for d in r.defs {
+        let wanted = pattern.is_empty() || pattern == "_all"
+        for p in patterns {
+            if glob(p, d.id) {
+                wanted = true
+            }
+        }
+        if !wanted {
+            continue
+        }
+        let body: Vec<(str, seeker_core.JsonVal)> = [("description", seeker_core.json_str(d.description)), ("processors", seeker_core.json_arr(d.processors.clone()))]
+        if !d.on_failure.is_empty() {
+            body.push(("on_failure", seeker_core.json_arr(d.on_failure.clone())))
+        }
+        out.push((d.id.clone(), seeker_core.json_obj(move body)))
+    }
+    seeker_core.json_obj(move out)
+}
+
+pub fn PipelineRegistry.load_from_defs(defs: Vec<seeker_core.PipelineDef>) -> PipelineRegistry {
+    PipelineRegistry { defs: defs.clone() }
+}
+
+pub fn PipelineRegistry.all_defs(r: PipelineRegistry) -> Vec<seeker_core.PipelineDef> {
+    r.defs.clone()
+}
+
+/// Records one verbose `_simulate` step.
+priv fn note(mut run: Run, kind: str, tag: str, status: str, doc: seeker_core.JsonVal, error: str) {
+    if !run.verbose || run.trace.len() >= 1000 {
+        return
+    }
+    let step: Vec<(str, seeker_core.JsonVal)> = [("processor_type", seeker_core.json_str(kind)), ("status", seeker_core.json_str(status))]
+    if !tag.is_empty() {
+        step.push(("tag", seeker_core.json_str(tag)))
+    }
+    if !error.is_empty() {
+        let shaped = seeker_core.SeekerError.to_es_json(bad(error))
+        let key = if status == "error_ignored" { "ignored_error" } else { "error" }
+        step.push((key, shaped.get("error") ?? seeker_core.json_null()))
+    }
+    if status == "success" || status == "error_ignored" {
+        step.push(("doc", shaped_doc(doc, run.now_ms)))
+    }
+    run.trace.push(seeker_core.json_obj(move step))
+}
+
+/// Runs `on_failure` with `_ingest.on_failure_*` set; false when the document was dropped.
+priv fn recover(reg: PipelineRegistry, mut run: Run, handlers: Vec<seeker_core.JsonVal>, mut doc: seeker_core.JsonVal, message: str, pipeline: str) -> bool fails { seeker_core.SeekerError } {
+    let before = read(doc, "_ingest") ?? seeker_core.json_obj([])
+    write(mut doc, "_ingest.on_failure_message", seeker_core.json_str(message))?
+    write(mut doc, "_ingest.on_failure_processor_type", seeker_core.json_str(run.failed_type))?
+    write(mut doc, "_ingest.on_failure_processor_tag", seeker_core.json_str(run.failed_tag))?
+    write(mut doc, "_ingest.on_failure_pipeline", seeker_core.json_str(pipeline))?
+    run.failed_type = ""
+    run.failed_tag = ""
+    let kept = run_list(reg, mut run, handlers, mut doc)?
+    doc.set_field("_ingest", move before)
+    kept
+}
+
+/// False when the document was dropped.
+priv fn run_list(reg: PipelineRegistry, mut run: Run, list: Vec<seeker_core.JsonVal>, mut doc: seeker_core.JsonVal) -> bool fails { seeker_core.SeekerError } {
+    for p in list {
+        if !run_one(reg, mut run, p, mut doc)? {
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_one(reg: PipelineRegistry, mut run: Run, processor: seeker_core.JsonVal, mut doc: seeker_core.JsonVal) -> bool fails { seeker_core.SeekerError } {
+    let entry: Vec<(str, seeker_core.JsonVal)> = processor.as_object() ?? []
+    if entry.len() != 1 {
+        fail bad("each processor must be an object with exactly one type")
+    }
+    let kind = entry[0].0.clone()
+    let cfg = entry[0].1.clone()
+    let tag = str_or(cfg, "tag", "")
+    // Fails outside the handlers below, so `ignore_failure` cannot keep a fan-out running.
+    run.steps += 1
+    if run.steps > MAX_PROCESSOR_STEPS {
+        fail bad("pipeline exceeded $MAX_PROCESSOR_STEPS processor executions")
+    }
+    let outcome: Result<bool, seeker_core.SeekerError> = try dispatch(reg, mut run, kind, cfg, mut doc)
+    match outcome {
+        .Ok(kept) => kept,
+        .Err(e) => {
+            if run.failed_type.is_empty() {
+                run.failed_type = kind.clone()
+                run.failed_tag = tag.clone()
+            }
+            if flag(cfg, "ignore_failure", false) {
+                note(mut run, kind, tag, "error_ignored", doc, e.reason)
+                run.failed_type = ""
+                run.failed_tag = ""
+                return true
+            }
+            note(mut run, kind, tag, "error", doc, e.reason)
+            let handlers: Vec<seeker_core.JsonVal> = []
+            if cfg.get("on_failure") is .Some(h) {
+                handlers = h.as_array() ?? []
+            }
+            if handlers.is_empty() {
+                fail e.clone()
+            }
+            let name = if run.stack.is_empty() { "" } else { run.stack[run.stack.len() - 1].clone() }
+            recover(reg, mut run, handlers, mut doc, e.reason, name)?
+        },
+    }
+}
+
+priv fn dispatch(reg: PipelineRegistry, mut run: Run, kind: str, cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal) -> bool fails { seeker_core.SeekerError } {
+    let tag = str_or(cfg, "tag", "")
+    if cfg.get("if") is .Some(source) {
+        if !condition(text(source), doc)? {
+            note(mut run, kind, tag, "skipped", doc, "")
+            return true
+        }
+    }
+    if kind == "drop" {
+        note(mut run, kind, tag, "dropped", doc, "")
+        return false
+    }
+    if kind == "pipeline" {
+        let name = render(need_str(cfg, "name")?, doc)
+        let .Some(def) = reg.get(name) else {
+            if flag(cfg, "ignore_missing_pipeline", false) {
+                return true
+            }
+            fail bad("Pipeline processor configured for non-existent pipeline [$name]")
+        }
+        return run_def(reg, mut run, def, mut doc)?
+    }
+    if kind == "foreach" {
+        return foreach_processor(reg, mut run, cfg, mut doc)?
+    }
+    apply(kind, cfg, mut doc, run.now_ms)?
+    note(mut run, kind, tag, "success", doc, "")
+    true
+}
+
+/// Runs the inner processor once per element, exposed as `_ingest._value` (and `_ingest._key`).
+priv fn foreach_processor(reg: PipelineRegistry, mut run: Run, cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal) -> bool fails { seeker_core.SeekerError } {
+    let field = render(need_str(cfg, "field")?, doc)
+    let .Some(inner) = cfg.get("processor") else { fail bad("[processor] required property is missing") }
+    let .Some(v) = source_of(doc, field, cfg)? else { return true }
+    let outer_value = read(doc, "_ingest._value")
+    let outer_key = read(doc, "_ingest._key")
+    let keys: Vec<str> = []
+    let values: Vec<seeker_core.JsonVal> = []
+    let is_object = false
+    match v {
+        .Array { items } => {
+            for item in items {
+                values.push(item.clone())
+            }
+        },
+        .Object { fields } => {
+            is_object = true
+            for f in fields {
+                keys.push(f.0.clone())
+                values.push(f.1.clone())
+            }
+        },
+        _ => fail bad("field [$field] is not a list or object"),
+    }
+    for i in 0..values.len() {
+        write(mut doc, "_ingest._value", values[i].clone())?
+        if is_object {
+            write(mut doc, "_ingest._key", seeker_core.json_str(keys[i]))?
+        }
+        if !run_one(reg, mut run, inner, mut doc)? {
+            return false
+        }
+        values[i] = read(doc, "_ingest._value") ?? seeker_core.json_null()
+        if is_object {
+            keys[i] = text(read(doc, "_ingest._key") ?? seeker_core.json_str(keys[i]))
+        }
+    }
+    let _ = drop_path(mut doc, "_ingest._value")
+    let _ = drop_path(mut doc, "_ingest._key")
+    if outer_value is .Some(x) {
+        write(mut doc, "_ingest._value", x.clone())?
+    }
+    if outer_key is .Some(k) {
+        write(mut doc, "_ingest._key", k.clone())?
+    }
+    if is_object {
+        let out: Vec<(str, seeker_core.JsonVal)> = []
+        for i in 0..values.len() {
+            out.push((keys[i].clone(), values[i].clone()))
+        }
+        write(mut doc, field, seeker_core.json_obj(move out))?
+    } else {
+        write(mut doc, field, seeker_core.json_arr(move values))?
+    }
+    true
+}
+
+/// Runs one pipeline, refusing cycles and nesting beyond `MAX_PIPELINE_DEPTH`.
+priv fn run_def(reg: PipelineRegistry, mut run: Run, def: seeker_core.PipelineDef, mut doc: seeker_core.JsonVal) -> bool fails { seeker_core.SeekerError } {
+    if run.stack.contains(def.id) {
+        fail bad("Cycle detected for pipeline: ${def.id}")
+    }
+    if run.stack.len() >= MAX_PIPELINE_DEPTH {
+        fail bad("pipeline nesting is deeper than $MAX_PIPELINE_DEPTH")
+    }
+    run.stack.push(def.id.clone())
+    let outcome: Result<bool, seeker_core.SeekerError> = try run_list(reg, mut run, def.processors, mut doc)
+    if outcome is .Err(e) {
+        if !def.on_failure.is_empty() {
+            outcome = try recover(reg, mut run, def.on_failure, mut doc, e.reason, def.id)
+        }
+    }
+    let depth = run.stack.len() - 1
+    let stack: Vec<str> = []
+    for i in 0..depth {
+        stack.push(run.stack[i].clone())
+    }
+    run.stack = stack
+    match outcome {
+        .Ok(kept) => kept,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn new_run(now_ms: i64, verbose: bool) -> Run {
+    Run { now_ms, stack: [], steps: 0, failed_type: "", failed_tag: "", verbose, trace: [] }
+}
+
+priv fn with_ingest(doc: seeker_core.JsonVal, now_ms: i64) -> seeker_core.JsonVal {
+    let out = doc.clone()
+    out.set_field("_ingest", seeker_core.json_obj([("timestamp", seeker_core.json_str(seeker_core.format_iso_utc(now_ms)))]))
+    out
+}
+
+/// Runs pipeline `id` over a document; `.None` when a `drop` processor discarded it.
+pub fn execute_pipeline(reg: PipelineRegistry, id: str, doc: seeker_core.JsonVal, now_ms: i64) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    if !(doc is .Object { .. }) {
+        fail bad("document must be an object")
+    }
+    let .Some(def) = reg.get(id) else { fail bad("pipeline with id [$id] does not exist") }
+    let run = new_run(now_ms, false)
+    let ctx = with_ingest(doc, now_ms)
+    if !run_def(reg, mut run, def, mut ctx)? {
+        return .None
+    }
+    let _ = ctx.remove_field("_ingest")
+    .Some(ctx)
+}
+
+/// Splits a working context back into the `_simulate` document shape.
+priv fn shaped_doc(ctx: seeker_core.JsonVal, now_ms: i64) -> seeker_core.JsonVal {
+    let source = ctx.clone()
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    let meta: Vec<str> = ["_index", "_id", "_routing", "_version", "_version_type"]
+    for key in meta {
+        if source.get(key) is .Some(v) {
+            out.push((key.clone(), v.clone()))
+            let _ = source.remove_field(key)
+        }
+    }
+    let ingest = source.get("_ingest") ?? seeker_core.json_obj([("timestamp", seeker_core.json_str(seeker_core.format_iso_utc(now_ms)))])
+    let _ = source.remove_field("_ingest")
+    out.push(("_source", source))
+    out.push(("_ingest", ingest))
+    seeker_core.json_obj(move out)
+}
+
+/// The `_simulate` API: an inline `pipeline` or a stored `id`, run over `docs`.
+pub fn simulate_pipeline(reg: PipelineRegistry, id: Option<str>, body: seeker_core.JsonVal, now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let inline = body.get("pipeline")
+    let found: Option<seeker_core.PipelineDef> = .None
+    if inline is .Some(p) {
+        found = .Some(pipeline_from("_simulate_pipeline", p)?)
+    } else {
+        let .Some(name) = id else { fail bad("[pipeline] required property is missing") }
+        found = reg.get(name)
+    }
+    let .Some(def) = found else { fail seeker_core.SeekerError.not_found("pipeline does not exist") }
+    let listed = body.get("docs") ?? seeker_core.json_null()
+    let docs: Vec<seeker_core.JsonVal> = listed.as_array() ?? []
+    if docs.is_empty() {
+        fail bad("must specify at least one document in [docs]")
+    }
+    if docs.len() > 1000 {
+        fail bad("too many documents to simulate")
+    }
+    let verbose = flag(body, "verbose", false)
+    let results: Vec<seeker_core.JsonVal> = []
+    for item in docs {
+        let .Some(source) = item.get("_source") else { fail bad("[_source] required property is missing") }
+        if !(source is .Object { .. }) {
+            fail bad("[_source] must be an object")
+        }
+        let ctx = with_ingest(source, now_ms)
+        ctx.set_field("_index", item.get("_index") ?? seeker_core.json_str("_index"))
+        ctx.set_field("_id", item.get("_id") ?? seeker_core.json_str("_id"))
+        if item.get("_routing") is .Some(routing) {
+            ctx.set_field("_routing", routing.clone())
+        }
+        let run = new_run(now_ms, verbose)
+        let outcome: Result<bool, seeker_core.SeekerError> = try run_def(reg, mut run, def, mut ctx)
+        if verbose {
+            results.push(seeker_core.json_obj([("processor_results", seeker_core.json_arr(run.trace.clone()))]))
+            continue
+        }
+        match outcome {
+            .Ok(kept) => {
+                let shaped = if kept { seeker_core.json_obj([("doc", shaped_doc(ctx, now_ms))]) } else { seeker_core.json_null() }
+                results.push(shaped)
+            },
+            .Err(e) => {
+                let shaped = seeker_core.SeekerError.to_es_json(e.clone())
+                results.push(seeker_core.json_obj([("error", shaped.get("error") ?? seeker_core.json_null())]))
+            },
+        }
+    }
+    seeker_core.json_obj([("docs", seeker_core.json_arr(move results))])
+}

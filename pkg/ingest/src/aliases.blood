@@ -1,0 +1,303 @@
+namespace seeker_ingest
+
+// Alias actions and index name resolution.
+
+priv fn stream_at(state: seeker_core.ClusterState, name: str) -> Option<u64> {
+    for i in 0..state.data_streams.len() {
+        if state.data_streams[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn add_unique(mut out: Vec<str>, name: str) {
+    if !out.contains(name) {
+        out.push(name.clone())
+    }
+}
+
+/// Indices named by one expression: a wildcard, index, alias or data stream.
+priv fn expand_one(state: seeker_core.ClusterState, expr: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if expr == "_all" || expr.contains("*") {
+        let pattern = if expr == "_all" { "*" } else { expr.clone() }
+        // Dot-prefixed names match only a pattern that also starts with a dot.
+        let hidden = pattern.starts_with(".")
+        for index in state.indices {
+            if glob(pattern, index) && (hidden || !index.starts_with(".")) {
+                add_unique(mut out, index)
+            }
+        }
+        for a in state.aliases {
+            if glob(pattern, a.alias) && (hidden || !a.alias.starts_with(".")) {
+                add_unique(mut out, a.index)
+            }
+        }
+        for s in state.data_streams {
+            if glob(pattern, s.name) {
+                for index in s.indices {
+                    add_unique(mut out, index)
+                }
+            }
+        }
+        return out
+    }
+    if state.indices.contains(expr) {
+        out.push(expr.clone())
+        return out
+    }
+    for a in state.aliases {
+        if a.alias == expr {
+            add_unique(mut out, a.index)
+        }
+    }
+    if stream_at(state, expr) is .Some(i) {
+        for index in state.data_streams[i].indices {
+            add_unique(mut out, index)
+        }
+    }
+    out
+}
+
+/// Resolves a comma-separated expression, with `-name` exclusions, to existing index names.
+pub fn resolve_indices(state: seeker_core.ClusterState, pattern: str) -> Vec<str> {
+    if pattern.is_empty() {
+        return expand_one(state, "_all")
+    }
+    let out: Vec<str> = []
+    for raw in pattern.split(",") {
+        let part = raw.trim().clone()
+        if part.is_empty() {
+            continue
+        }
+        if part.starts_with("-") {
+            let excluded = part[1..part.len()].clone()
+            let removed = expand_one(state, excluded)
+            let kept: Vec<str> = []
+            for name in out {
+                if !removed.contains(name) {
+                    kept.push(name.clone())
+                }
+            }
+            out = kept
+        } else {
+            for name in expand_one(state, part) {
+                add_unique(mut out, name)
+            }
+        }
+    }
+    out
+}
+
+/// The concrete index a write to `name` goes to; unknown names are returned unchanged.
+pub fn resolve_write_target(state: seeker_core.ClusterState, name: str) -> str fails { seeker_core.SeekerError } {
+    if stream_at(state, name) is .Some(i) {
+        let count = state.data_streams[i].indices.len()
+        if count == 0 {
+            fail bad("data stream [$name] has no backing index")
+        }
+        return state.data_streams[i].indices[count - 1].clone()
+    }
+    let targets: Vec<str> = []
+    for a in state.aliases {
+        if a.alias == name {
+            if a.is_write_index {
+                return a.index.clone()
+            }
+            targets.push(a.index.clone())
+        }
+    }
+    if targets.is_empty() {
+        return name.clone()
+    }
+    if targets.len() == 1 {
+        return targets[0].clone()
+    }
+    fail bad("no write index is defined for alias [$name]. The write index may be explicitly disabled using is_write_index=false or the alias points to multiple indices without one being designated as a write index")
+}
+
+priv fn check_name(name: str, what: str) fails { seeker_core.SeekerError } {
+    let invalid = name.is_empty() || name.len() > 255 || name == "." || name == ".." || name.starts_with("_") || name.starts_with("-") || name.starts_with("+") || lower(name) != name
+    if invalid {
+        fail bad("invalid $what name [$name]")
+    }
+    let banned: Vec<str> = [" ", "\"", "*", "\\", "<", "|", ",", ">", "/", "?", "#", ":"]
+    for c in banned {
+        if name.contains(c) {
+            fail bad("invalid $what name [$name]")
+        }
+    }
+}
+
+priv fn both(cfg: seeker_core.JsonVal, one: str, many: str) -> Vec<str> fails { seeker_core.SeekerError } {
+    let out = str_list(cfg, one)
+    for x in str_list(cfg, many) {
+        out.push(x.clone())
+    }
+    if out.is_empty() {
+        fail bad("One of [$one] or [$many] is required")
+    }
+    out
+}
+
+/// Removes an index with its aliases, routes and data stream membership.
+priv fn forget_index(mut state: seeker_core.ClusterState, index: str) fails { seeker_core.SeekerError } {
+    for i in 0..state.data_streams.len() {
+        let backing = state.data_streams[i].indices.clone()
+        if !backing.contains(index) {
+            continue
+        }
+        if backing[backing.len() - 1] == index {
+            fail bad("index [$index] is the write index for data stream [${state.data_streams[i].name}] and cannot be removed")
+        }
+        let kept: Vec<str> = []
+        for name in backing {
+            if name != index {
+                kept.push(name.clone())
+            }
+        }
+        state.data_streams[i].indices = kept
+    }
+    let indices: Vec<str> = []
+    for name in state.indices {
+        if name != index {
+            indices.push(name.clone())
+        }
+    }
+    state.indices = indices
+    let routing: Vec<seeker_core.ShardRoute> = []
+    for r in state.routing {
+        if r.index != index {
+            routing.push(r.clone())
+        }
+    }
+    state.routing = routing
+    let aliases: Vec<seeker_core.AliasDef> = []
+    for a in state.aliases {
+        if a.index != index {
+            aliases.push(a.clone())
+        }
+    }
+    state.aliases = aliases
+}
+
+priv fn action_indices(state: seeker_core.ClusterState, cfg: seeker_core.JsonVal) -> Vec<str> fails { seeker_core.SeekerError } {
+    let out: Vec<str> = []
+    for expr in both(cfg, "index", "indices")? {
+        let found: Vec<str> = []
+        if expr.contains("*") || expr == "_all" {
+            found = expand_one(state, expr)
+        } else if state.indices.contains(expr) {
+            found.push(expr.clone())
+        }
+        if found.is_empty() {
+            fail seeker_core.SeekerError.index_not_found(expr)
+        }
+        for name in found {
+            add_unique(mut out, name)
+        }
+    }
+    out
+}
+
+priv fn apply_one(mut state: seeker_core.ClusterState, kind: str, cfg: seeker_core.JsonVal, mut touched: Vec<str>) fails { seeker_core.SeekerError } {
+    if kind != "add" && kind != "remove" && kind != "remove_index" {
+        fail bad("unknown alias action [$kind]")
+    }
+    let indices = action_indices(state, cfg)?
+    if kind == "remove_index" {
+        for index in indices {
+            forget_index(mut state, index)?
+        }
+        return
+    }
+    let names = both(cfg, "alias", "aliases")?
+    if kind == "add" {
+        for name in names {
+            check_name(name, "alias")?
+            if stream_at(state, name).is_some() {
+                fail bad("alias [$name] clashes with a data stream")
+            }
+            add_unique(mut touched, name)
+            for index in indices {
+                let routing = opt_str(cfg, "index_routing") ?? str_or(cfg, "routing", "")
+                let route: Option<str> = if routing.is_empty() { .None } else { .Some(routing.clone()) }
+                let def = seeker_core.AliasDef {
+                    alias: name.clone(),
+                    index: index.clone(),
+                    filter: cfg.get("filter"),
+                    routing: route,
+                    is_write_index: flag(cfg, "is_write_index", false),
+                }
+                let at = state.aliases.len()
+                for i in 0..state.aliases.len() {
+                    if state.aliases[i].alias == name && state.aliases[i].index == index {
+                        at = i
+                    }
+                }
+                if at == state.aliases.len() {
+                    state.aliases.push(def)
+                } else {
+                    state.aliases[at] = def
+                }
+            }
+        }
+    } else {
+        let kept: Vec<seeker_core.AliasDef> = []
+        let removed: u64 = 0
+        for a in state.aliases {
+            let named = false
+            for name in names {
+                if name == "_all" || glob(name, a.alias) {
+                    named = true
+                }
+            }
+            if named && indices.contains(a.index) {
+                removed += 1
+            } else {
+                kept.push(a.clone())
+            }
+        }
+        if removed == 0 && flag(cfg, "must_exist", true) {
+            fail seeker_core.SeekerError.new(404, "aliases_not_found_exception", "aliases [${std.text.join(names, ",")}] missing")
+        }
+        state.aliases = kept
+    }
+}
+
+/// Applies `{"actions": [...]}` atomically: on any error `state` is left unchanged.
+pub fn apply_alias_actions(mut state: seeker_core.ClusterState, body: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let listed = body.get("actions") ?? seeker_core.json_null()
+    let actions: Vec<seeker_core.JsonVal> = listed.as_array() ?? []
+    if actions.is_empty() {
+        fail bad("No action specified")
+    }
+    let next = state.clone()
+    let touched: Vec<str> = []
+    for action in actions {
+        let entry: Vec<(str, seeker_core.JsonVal)> = action.as_object() ?? []
+        if entry.len() != 1 {
+            fail bad("each alias action must have exactly one type")
+        }
+        apply_one(mut next, entry[0].0, entry[0].1, mut touched)?
+    }
+    for name in touched {
+        if next.indices.contains(name) {
+            fail bad("an index or data stream exists with the same name as the alias [$name]")
+        }
+    }
+    for a in next.aliases {
+        let writers: u64 = 0
+        for b in next.aliases {
+            if b.alias == a.alias && b.is_write_index {
+                writers += 1
+            }
+        }
+        if writers > 1 {
+            fail seeker_core.SeekerError.new(500, "illegal_state_exception", "alias [${a.alias}] has more than one write index")
+        }
+    }
+    next.version += 1
+    state = next
+}

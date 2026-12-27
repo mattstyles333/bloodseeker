@@ -1,0 +1,572 @@
+namespace seeker_ingest
+
+// A small Painless subset for `if` conditions and `script` processors.
+// The text is evaluated while it is parsed; `live == false` parses without effects.
+
+priv const MAX_EXPR_DEPTH: u64 = 48
+
+priv struct Tok {
+    pub kind: u8,
+    pub text: str,
+}
+
+priv struct Script {
+    pub toks: Vec<Tok>,
+    pub at: u64,
+    pub depth: u64,
+    pub ctx: seeker_core.JsonVal,
+    pub params: seeker_core.JsonVal,
+    pub locals: seeker_core.JsonVal,
+}
+
+priv fn tokenize(src: str) -> Vec<Tok> fails { seeker_core.SeekerError } {
+    let out: Vec<Tok> = []
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let c = src.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1
+        } else if is_alpha(c) || c == '_' {
+            let j = i
+            while j < n && is_word(src.byte(j)) {
+                j += 1
+            }
+            out.push(Tok { kind: 'i', text: src[i..j].clone() })
+            i = j
+        } else if is_digit(c) {
+            let j = i
+            while j < n && (is_digit(src.byte(j)) || (src.byte(j) == '.' && j + 1 < n && is_digit(src.byte(j + 1)))) {
+                j += 1
+            }
+            out.push(Tok { kind: 'n', text: src[i..j].clone() })
+            if j < n && (src.byte(j) == 'L' || src.byte(j) == 'd' || src.byte(j) == 'f') {
+                j += 1
+            }
+            i = j
+        } else if c == '\'' || c == '"' {
+            let body = std.bytes.Bytes.new()
+            let j = i + 1
+            while j < n && src.byte(j) != c {
+                if src.byte(j) == '\\' && j + 1 < n {
+                    j += 1
+                }
+                body.push_byte(src.byte(j))
+                j += 1
+            }
+            if j >= n {
+                fail bad("unterminated string in script")
+            }
+            out.push(Tok { kind: 's', text: std.text.from_utf8_lossy(body.view_of()) })
+            i = j + 1
+        } else {
+            let width: u64 = 1
+            if i + 1 < n {
+                let d = src.byte(i + 1)
+                let pair = (d == '=' && (c == '=' || c == '!' || c == '<' || c == '>' || c == '+' || c == '-')) || (c == '&' && d == '&') || (c == '|' && d == '|') || (c == '?' && d == '.') || (c == '?' && d == ':')
+                if pair {
+                    width = 2
+                }
+            }
+            if !src.is_char_boundary(i + width) {
+                fail bad("unexpected character in script")
+            }
+            out.push(Tok { kind: 'p', text: src[i..i + width].clone() })
+            i += width
+        }
+    }
+    out
+}
+
+priv fn Script.open(src: str, ctx: seeker_core.JsonVal, params: seeker_core.JsonVal) -> Script fails { seeker_core.SeekerError } {
+    if src.len() > 16384 {
+        fail bad("script is too long")
+    }
+    Script { toks: tokenize(src)?, at: 0, depth: 0, ctx: ctx.clone(), params: params.clone(), locals: seeker_core.json_obj([]) }
+}
+
+priv fn Script.peek(s: Script, t: str) -> bool {
+    s.at < s.toks.len() && s.toks[s.at].kind != 's' && s.toks[s.at].text == t
+}
+
+priv fn Script.eat(mut s: Script, t: str) -> bool {
+    if s.peek(t) {
+        s.at += 1
+        true
+    } else {
+        false
+    }
+}
+
+priv fn Script.expect(mut s: Script, t: str) fails { seeker_core.SeekerError } {
+    if !s.eat(t) {
+        fail bad("script syntax error: expected [$t]")
+    }
+}
+
+priv fn Script.next(mut s: Script) -> Tok fails { seeker_core.SeekerError } {
+    if s.at >= s.toks.len() {
+        fail bad("unexpected end of script")
+    }
+    let t = Tok { kind: s.toks[s.at].kind, text: s.toks[s.at].text.clone() }
+    s.at += 1
+    t
+}
+
+priv fn Script.enter(mut s: Script) fails { seeker_core.SeekerError } {
+    s.depth += 1
+    if s.depth > MAX_EXPR_DEPTH {
+        fail bad("script is nested too deeply")
+    }
+}
+
+priv fn truthy(v: seeker_core.JsonVal) -> bool {
+    match v {
+        .Bool { val } => val,
+        _ => false,
+    }
+}
+
+priv fn number(v: seeker_core.JsonVal) -> f64 fails { seeker_core.SeekerError } {
+    let .Some(x) = v.as_f64() else { fail bad("script expected a number, got [${v.to_json()}]") }
+    x
+}
+
+priv fn Script.expr(mut s: Script, live: bool) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    s.enter()?
+    let v = s.or_expr(live)?
+    let out = v
+    if s.eat("?:") {
+        let want = live && out.is_null()
+        let other = s.expr(want)?
+        if want {
+            out = other
+        }
+    } else if s.eat("?") {
+        let yes = live && truthy(out)
+        let a = s.expr(yes)?
+        s.expect(":")?
+        let b = s.expr(live && !yes)?
+        out = if yes { a } else { b }
+    }
+    s.depth -= 1
+    out
+}
+
+priv fn Script.or_expr(mut s: Script, live: bool) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let v = s.and_expr(live)?
+    while s.eat("||") {
+        let left = truthy(v)
+        let r = s.and_expr(live && !left)?
+        v = seeker_core.json_bool(left || truthy(r))
+    }
+    v
+}
+
+priv fn Script.and_expr(mut s: Script, live: bool) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let v = s.compare(live)?
+    while s.eat("&&") {
+        let left = truthy(v)
+        let r = s.compare(live && left)?
+        v = seeker_core.json_bool(left && truthy(r))
+    }
+    v
+}
+
+priv fn Script.compare(mut s: Script, live: bool) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let v = s.sum(live)?
+    loop {
+        if s.eat("==") {
+            let r = s.sum(live)?
+            v = seeker_core.json_bool(seeker_core.JsonVal.equals(v, r))
+        } else if s.eat("!=") {
+            let r = s.sum(live)?
+            v = seeker_core.json_bool(!seeker_core.JsonVal.equals(v, r))
+        } else if s.peek("<") || s.peek(">") || s.peek("<=") || s.peek(">=") {
+            let op = s.next()?.text
+            let r = s.sum(live)?
+            if live {
+                v = seeker_core.json_bool(ordered(v, r, op)?)
+            }
+        } else {
+            break
+        }
+    }
+    v
+}
+
+priv fn ordered(a: seeker_core.JsonVal, b: seeker_core.JsonVal, op: str) -> bool fails { seeker_core.SeekerError } {
+    let x = number(a)?
+    let y = number(b)?
+    if op == "<" { x < y } else if op == ">" { x > y } else if op == "<=" { x <= y } else { x >= y }
+}
+
+priv fn Script.sum(mut s: Script, live: bool) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let v = s.product(live)?
+    while s.peek("+") || s.peek("-") {
+        let op = s.next()?.text
+        let r = s.product(live)?
+        if live {
+            v = arith(v, r, op)?
+        }
+    }
+    v
+}
+
+priv fn Script.product(mut s: Script, live: bool) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let v = s.unary(live)?
+    while s.peek("*") || s.peek("/") || s.peek("%") {
+        let op = s.next()?.text
+        let r = s.unary(live)?
+        if live {
+            v = arith(v, r, op)?
+        }
+    }
+    v
+}
+
+priv fn arith(a: seeker_core.JsonVal, b: seeker_core.JsonVal, op: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if op == "+" && (a is .Str { .. } || b is .Str { .. }) {
+        let left = if a.is_null() { "null" } else { text(a) }
+        let right = if b.is_null() { "null" } else { text(b) }
+        if left.len() + right.len() > 1048576 {
+            fail bad("script string is too long")
+        }
+        return seeker_core.json_str("$left$right")
+    }
+    let x = number(a)?
+    let y = number(b)?
+    if (op == "/" || op == "%") && y == 0.0 {
+        fail bad("script division by zero")
+    }
+    let q = x / y
+    let r = if op == "+" { x + y } else if op == "-" { x - y } else if op == "*" { x * y } else if op == "/" { q } else { x - y * std.f64.trunc(q) }
+    let whole = a is .Int { .. } && b is .Int { .. }
+    if whole && std.f64.is_finite(r) && r > -9007199254740992.0 && r < 9007199254740992.0 {
+        return seeker_core.json_int(std.f64.trunc(r).to_i64())
+    }
+    seeker_core.json_float(r)
+}
+
+priv fn Script.unary(mut s: Script, live: bool) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if s.eat("!") {
+        s.enter()?
+        let v = s.unary(live)?
+        s.depth -= 1
+        return seeker_core.json_bool(!truthy(v))
+    }
+    if s.eat("-") {
+        s.enter()?
+        let v = s.unary(live)?
+        s.depth -= 1
+        if !live {
+            return v
+        }
+        return arith(seeker_core.json_int(0), v, "-")?
+    }
+    s.postfix(live)?
+}
+
+priv fn Script.args(mut s: Script, live: bool) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let out: Vec<seeker_core.JsonVal> = []
+    if s.eat(")") {
+        return out
+    }
+    loop {
+        out.push(s.expr(live)?)
+        if !s.eat(",") {
+            break
+        }
+    }
+    s.expect(")")?
+    out
+}
+
+priv fn Script.primary(mut s: Script, live: bool) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let t = s.next()?
+    if t.kind == 's' {
+        return seeker_core.json_str(t.text)
+    }
+    if t.kind == 'n' {
+        if parse_int(t.text) is .Some(i) {
+            return seeker_core.json_int(i)
+        }
+        let .Some(f) = parse_float(t.text) else { fail bad("bad number [${t.text}]") }
+        return seeker_core.json_float(f)
+    }
+    if t.text == "(" {
+        let v = s.expr(live)?
+        s.expect(")")?
+        return v
+    }
+    if t.text == "[" {
+        let items: Vec<seeker_core.JsonVal> = []
+        while !s.eat("]") {
+            items.push(s.expr(live)?)
+            if !s.eat(",") {
+                s.expect("]")?
+                break
+            }
+        }
+        return seeker_core.json_arr(move items)
+    }
+    if t.kind != 'i' {
+        fail bad("script syntax error near [${t.text}]")
+    }
+    if t.text == "true" || t.text == "false" {
+        return seeker_core.json_bool(t.text == "true")
+    }
+    if t.text == "null" {
+        return seeker_core.json_null()
+    }
+    if t.text == "ctx" {
+        return s.ctx.clone()
+    }
+    if t.text == "params" {
+        return s.params.clone()
+    }
+    if s.locals.get(t.text) is .Some(v) {
+        return v.clone()
+    }
+    fail bad("unknown variable [${t.text}]")
+}
+
+priv fn Script.postfix(mut s: Script, live: bool) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let v = s.primary(live)?
+    loop {
+        if s.peek(".") || s.peek("?.") {
+            let safe = s.next()?.text == "?."
+            let name = s.next()?
+            if s.eat("(") {
+                let args = s.args(live)?
+                if live && !(safe && v.is_null()) {
+                    v = call(v, name.text, args)?
+                }
+            } else if live {
+                if v.is_null() && !safe {
+                    fail bad("null pointer in script at [${name.text}]")
+                }
+                v = v.get(name.text) ?? seeker_core.json_null()
+            }
+        } else if s.eat("[") {
+            let key = s.expr(live)?
+            s.expect("]")?
+            if live {
+                v = index_of(v, key)?
+            }
+        } else {
+            break
+        }
+    }
+    v
+}
+
+priv fn index_of(v: seeker_core.JsonVal, key: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    match v {
+        .Array { items } => {
+            let i = key.as_i64() ?? -1
+            if i < 0 || i.to_u64() >= items.len() {
+                fail bad("script array index out of bounds")
+            }
+            items[i.to_u64()].clone()
+        },
+        .Object { .. } => v.get(text(key)) ?? seeker_core.json_null(),
+        _ => fail bad("script cannot index into [${v.to_json()}]"),
+    }
+}
+
+priv fn call(v: seeker_core.JsonVal, name: str, args: Vec<seeker_core.JsonVal>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let arg = args.get_cloned(0) ?? seeker_core.json_null()
+    let needle = text(arg)
+    match v {
+        .Str { val } => {
+            if name == "contains" { return seeker_core.json_bool(val.contains(needle)) }
+            if name == "startsWith" { return seeker_core.json_bool(val.starts_with(needle)) }
+            if name == "endsWith" { return seeker_core.json_bool(val.ends_with(needle)) }
+            if name == "equals" { return seeker_core.json_bool(val == needle) }
+            if name == "equalsIgnoreCase" { return seeker_core.json_bool(lower(val) == lower(needle)) }
+            if name == "isEmpty" { return seeker_core.json_bool(val.is_empty()) }
+            if name == "length" { return seeker_core.json_int(val.len().to_i64()) }
+            if name == "toLowerCase" { return seeker_core.json_str(lower(val)) }
+            if name == "toUpperCase" { return seeker_core.json_str(upper(val)) }
+            if name == "trim" { return seeker_core.json_str(val.trim().clone()) }
+        },
+        .Array { items } => {
+            if name == "contains" { return seeker_core.json_bool(contains_value(items, arg)) }
+            if name == "size" || name == "length" { return seeker_core.json_int(items.len().to_i64()) }
+            if name == "isEmpty" { return seeker_core.json_bool(items.is_empty()) }
+            if name == "get" { return index_of(v, arg)? }
+        },
+        .Object { fields } => {
+            if name == "containsKey" { return seeker_core.json_bool(v.get(needle).is_some()) }
+            if name == "get" { return v.get(needle) ?? seeker_core.json_null() }
+            if name == "size" { return seeker_core.json_int(fields.len().to_i64()) }
+            if name == "isEmpty" { return seeker_core.json_bool(fields.is_empty()) }
+        },
+        _ => {
+            if name == "equals" { return seeker_core.json_bool(seeker_core.JsonVal.equals(v, arg)) }
+            if name == "toString" { return seeker_core.json_str(text(v)) }
+        },
+    }
+    fail bad("unsupported script method [$name] on [${v.to_json()}]")
+}
+
+/// Evaluates an `if` condition against the document.
+priv fn condition(src: str, ctx: seeker_core.JsonVal) -> bool fails { seeker_core.SeekerError } {
+    let s = Script.open(src, ctx, seeker_core.json_obj([]))?
+    let _ = s.eat("return")
+    let v = s.expr(true)?
+    let _ = s.eat(";")
+    if s.at != s.toks.len() {
+        fail bad("unexpected trailing text in condition [$src]")
+    }
+    truthy(v)
+}
+
+priv fn Script.block(mut s: Script, live: bool) fails { seeker_core.SeekerError } {
+    s.enter()?
+    if s.eat("{") {
+        while !s.eat("}") {
+            s.statement(live)?
+        }
+    } else {
+        s.statement(live)?
+    }
+    s.depth -= 1
+}
+
+priv fn Script.statement(mut s: Script, live: bool) fails { seeker_core.SeekerError } {
+    if s.eat(";") {
+        return
+    }
+    if s.eat("if") {
+        s.expect("(")?
+        let c = s.expr(live)?
+        s.expect(")")?
+        let yes = live && truthy(c)
+        s.block(yes)?
+        if s.eat("else") {
+            s.block(live && !yes)?
+        }
+        return
+    }
+    if s.eat("def") || s.eat("String") || s.eat("int") || s.eat("long") || s.eat("double") || s.eat("boolean") {
+        let name = s.next()?
+        s.expect("=")?
+        let v = s.expr(live)?
+        if live {
+            s.locals.set_field(name.text, move v)
+        }
+        let _ = s.eat(";")
+        return
+    }
+    s.assignment(live)?
+    let _ = s.eat(";")
+}
+
+/// `ctx.a.b = e`, `ctx['a'] += e`, `ctx.a.add(e)`, `ctx.remove('a')` or a local variable.
+priv fn Script.assignment(mut s: Script, live: bool) fails { seeker_core.SeekerError } {
+    let root = s.next()?
+    let in_ctx = root.text == "ctx"
+    let path: Vec<str> = []
+    if !in_ctx {
+        path.push(root.text.clone())
+    }
+    loop {
+        if s.eat(".") || s.eat("?.") {
+            let name = s.next()?
+            if s.eat("(") {
+                let args = s.args(live)?
+                if live {
+                    let target = if in_ctx { s.ctx.clone() } else { s.locals.clone() }
+                    mutate(mut target, path, name.text, args)?
+                    if in_ctx {
+                        s.ctx = target
+                    } else {
+                        s.locals = target
+                    }
+                }
+                return
+            }
+            path.push(name.text.clone())
+        } else if s.eat("[") {
+            let key = s.expr(live)?
+            s.expect("]")?
+            path.push(text(key))
+        } else {
+            break
+        }
+    }
+    let op = s.next()?.text
+    if op != "=" && op != "+=" && op != "-=" {
+        fail bad("unsupported script statement near [$op]")
+    }
+    let v = s.expr(live)?
+    if !live {
+        return
+    }
+    if path.is_empty() || path.len() > 32 {
+        fail bad("invalid script assignment target")
+    }
+    let target = if in_ctx { s.ctx.clone() } else { s.locals.clone() }
+    if op != "=" {
+        let old = value_at(target, path) ?? seeker_core.json_null()
+        v = arith(old, v, if op == "+=" { "+" } else { "-" })?
+    }
+    put_at(mut target, path, 0, move v)
+    if in_ctx {
+        s.ctx = target
+    } else {
+        s.locals = target
+    }
+}
+
+priv fn value_at(root: seeker_core.JsonVal, path: Vec<str>) -> Option<seeker_core.JsonVal> {
+    let cur = root.clone()
+    for key in path {
+        let .Some(next) = cur.get(key) else { return .None }
+        cur = next.clone()
+    }
+    .Some(cur)
+}
+
+priv fn put_at(mut v: seeker_core.JsonVal, path: Vec<str>, i: u64, move val: seeker_core.JsonVal) {
+    if i + 1 == path.len() {
+        v.set_field(path[i], move val)
+    } else {
+        let child = v.get(path[i]) ?? seeker_core.json_obj([])
+        put_at(mut child, path, i + 1, move val)
+        v.set_field(path[i], move child)
+    }
+}
+
+priv fn mutate(mut root: seeker_core.JsonVal, path: Vec<str>, name: str, args: Vec<seeker_core.JsonVal>) fails { seeker_core.SeekerError } {
+    let target = value_at(root, path) ?? seeker_core.json_null()
+    let arg = args.get_cloned(0) ?? seeker_core.json_null()
+    if name == "remove" {
+        let _ = target.remove_field(text(arg))
+    } else if name == "put" {
+        target.set_field(text(arg), args.get_cloned(1) ?? seeker_core.json_null())
+    } else if name == "add" {
+        let .Some(found) = target.as_array() else { fail bad("script [add] needs a list") }
+        let items = found.clone()
+        items.push(arg.clone())
+        target = seeker_core.json_arr(move items)
+    } else {
+        fail bad("unsupported script method [$name]")
+    }
+    if path.is_empty() {
+        root = target
+    } else {
+        put_at(mut root, path, 0, move target)
+    }
+}
+
+/// Runs a `script` processor body, updating `ctx`.
+priv fn run_script(src: str, mut ctx: seeker_core.JsonVal, params: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let s = Script.open(src, ctx, params)?
+    while s.at < s.toks.len() {
+        s.statement(true)?
+    }
+    ctx = s.ctx.clone()
+}
