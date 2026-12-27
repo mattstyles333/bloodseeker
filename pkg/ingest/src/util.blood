@@ -1,0 +1,297 @@
+namespace seeker_ingest
+
+priv fn bad(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.bad_request(reason)
+}
+
+/// Text of a scalar as templates and string processors see it.
+priv fn text(v: seeker_core.JsonVal) -> str {
+    match v {
+        .Str { val } => val.clone(),
+        .Null => "",
+        _ => v.to_json(),
+    }
+}
+
+priv fn opt_str(cfg: seeker_core.JsonVal, key: str) -> Option<str> {
+    let .Some(v) = cfg.get(key) else { return .None }
+    v.as_str()
+}
+
+priv fn str_or(cfg: seeker_core.JsonVal, key: str, fallback: str) -> str {
+    opt_str(cfg, key) ?? fallback.clone()
+}
+
+priv fn need_str(cfg: seeker_core.JsonVal, key: str) -> str fails { seeker_core.SeekerError } {
+    let .Some(s) = opt_str(cfg, key) else { fail bad("[$key] required property is missing") }
+    s
+}
+
+priv fn flag(cfg: seeker_core.JsonVal, key: str, fallback: bool) -> bool {
+    let .Some(v) = cfg.get(key) else { return fallback }
+    match v {
+        .Bool { val } => val,
+        .Str { val } => val == "true",
+        _ => fallback,
+    }
+}
+
+/// A string or array of strings.
+priv fn str_list(cfg: seeker_core.JsonVal, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = cfg.get(key) else { return out }
+    match v {
+        .Str { val } => out.push(val.clone()),
+        .Array { items } => {
+            for item in items {
+                out.push(text(item))
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn need_list(cfg: seeker_core.JsonVal, key: str) -> Vec<str> fails { seeker_core.SeekerError } {
+    let out = str_list(cfg, key)
+    if out.is_empty() {
+        fail bad("[$key] required property is missing")
+    }
+    out
+}
+
+priv fn normal_path(path: str) -> str {
+    if path.starts_with("_source.") {
+        path[8..path.len()].clone()
+    } else if path.starts_with("ctx.") {
+        path[4..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+priv fn read(doc: seeker_core.JsonVal, path: str) -> Option<seeker_core.JsonVal> {
+    doc.get_path(normal_path(path))
+}
+
+priv const MAX_DOC_BYTES: u64 = 16777216
+priv const MAX_DOC_DEPTH: u64 = 64
+
+/// Approximate size of a value placed `depth` levels down; refuses oversized or too deep values.
+priv fn weigh(v: seeker_core.JsonVal, depth: u64) -> u64 fails { seeker_core.SeekerError } {
+    if depth > MAX_DOC_DEPTH {
+        fail bad("document is nested too deeply")
+    }
+    let total: u64 = 8
+    match v {
+        .Str { val } => { total += val.len() },
+        .Array { items } => {
+            for item in items {
+                total += weigh(item, depth + 1)?
+                check_size(total)?
+            }
+        },
+        .Object { fields } => {
+            for f in fields {
+                total += f.0.len() + weigh(f.1, depth + 1)?
+                check_size(total)?
+            }
+        },
+        _ => {},
+    }
+    check_size(total)?
+    total
+}
+
+priv fn check_size(bytes: u64) fails { seeker_core.SeekerError } {
+    if bytes > MAX_DOC_BYTES {
+        fail bad("document is larger than $MAX_DOC_BYTES bytes")
+    }
+}
+
+/// Sets a segmented path, creating missing objects. Arrays take an existing index; scalars are never overwritten by a parent.
+priv fn put_path(mut v: seeker_core.JsonVal, path: Vec<str>, i: u64, move val: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let key = path[i].clone()
+    let last = i + 1 == path.len()
+    if v is .Object { .. } {
+        if last {
+            v.set_field(key, move val)
+        } else {
+            let child = v.get(key) ?? seeker_core.json_null()
+            if child.is_null() {
+                child = seeker_core.json_obj([])
+            }
+            put_path(mut child, path, i + 1, move val)?
+            v.set_field(key, move child)
+        }
+        return
+    }
+    let .Some(found) = v.as_array() else { fail bad("cannot set [$key] on a value that is not an object or list") }
+    let items: Vec<seeker_core.JsonVal> = found.clone()
+    let at = parse_int(key) ?? -1
+    if at < 0 || at.to_u64() >= items.len() {
+        fail bad("[$key] is not an index of the list")
+    }
+    let n = at.to_u64()
+    if last {
+        items[n] = val
+    } else {
+        let child = items[n].clone()
+        put_path(mut child, path, i + 1, move val)?
+        items[n] = child
+    }
+    v = seeker_core.json_arr(move items)
+}
+
+/// Checks the size and depth bounds, then sets the path. `doc` is unchanged on failure.
+priv fn put_checked(mut doc: seeker_core.JsonVal, path: Vec<str>, move val: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    if path.is_empty() || path.len() > 32 {
+        fail bad("invalid field path")
+    }
+    check_size(weigh(doc, 0)? + weigh(val, path.len())?)?
+    put_path(mut doc, path, 0, move val)?
+}
+
+priv fn write(mut doc: seeker_core.JsonVal, path: str, move val: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let p = normal_path(path)
+    if p.is_empty() {
+        fail bad("invalid field path [$path]")
+    }
+    let segments: Vec<str> = []
+    for part in p.split(".") {
+        segments.push(part.clone())
+    }
+    put_checked(mut doc, segments, move val)?
+}
+
+priv fn drop_path(mut doc: seeker_core.JsonVal, path: str) -> bool {
+    doc.remove_path(normal_path(path))
+}
+
+/// Expands `{{field}}` and `{{{field}}}` against the document.
+priv fn render(template: str, doc: seeker_core.JsonVal) -> str {
+    if !template.contains("{{") {
+        return template.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let n = template.len()
+    let i: u64 = 0
+    while i < n && out.len() <= MAX_DOC_BYTES {
+        if i + 1 < n && template.byte(i) == '{' && template.byte(i + 1) == '{' {
+            let open: u64 = 2
+            if i + 2 < n && template.byte(i + 2) == '{' {
+                open = 3
+            }
+            let close = if open == 3 { "}}}" } else { "}}" }
+            let found: Option<u64> = try template.find_from(close, i + open)
+            if found is .Some(end) {
+                let key = template[i + open..end].trim().clone()
+                if read(doc, key) is .Some(v) {
+                    out.push_str(text(v))
+                }
+                i = end + open
+                continue
+            }
+        }
+        out.push_byte(template.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Renders every string inside a configured value.
+priv fn render_value(v: seeker_core.JsonVal, doc: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let used: u64 = 0
+    render_part(v, doc, mut used)?
+}
+
+priv fn render_part(v: seeker_core.JsonVal, doc: seeker_core.JsonVal, mut used: u64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    match v {
+        .Str { val } => {
+            let out = render(val, doc)
+            used += out.len()
+            check_size(used)?
+            seeker_core.json_str(out)
+        },
+        .Array { items } => {
+            let out: Vec<seeker_core.JsonVal> = []
+            for item in items {
+                out.push(render_part(item, doc, mut used)?)
+            }
+            seeker_core.json_arr(move out)
+        },
+        .Object { fields } => {
+            let out: Vec<(str, seeker_core.JsonVal)> = []
+            for f in fields {
+                out.push((render(f.0, doc), render_part(f.1, doc, mut used)?))
+            }
+            seeker_core.json_obj(move out)
+        },
+        _ => v.clone(),
+    }
+}
+
+/// `*` wildcard match.
+priv fn glob(pattern: str, name: str) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    let star: u64 = 0
+    let mark: u64 = 0
+    let starred = false
+    while n < name.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            starred = true
+            star = p
+            mark = n
+            p += 1
+        } else if p < pattern.len() && pattern.byte(p) == name.byte(n) {
+            p += 1
+            n += 1
+        } else if starred {
+            p = star + 1
+            mark += 1
+            n = mark
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' {
+        p += 1
+    }
+    p == pattern.len()
+}
+
+/// ASCII lowercasing; other bytes are unchanged.
+priv fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn upper(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn is_word(c: u8) -> bool { is_digit(c) || is_alpha(c) || c == '_' }
+
+priv fn parse_int(s: str) -> Option<i64> {
+    try std.num.parse_i64(s)
+}
+
+priv fn parse_float(s: str) -> Option<f64> {
+    let parsed: Option<f64> = try std.num.parse_f64(s)
+    let .Some(x) = parsed else { return .None }
+    if std.f64.is_finite(x) { .Some(x) } else { .None }
+}

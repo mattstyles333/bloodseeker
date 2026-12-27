@@ -1,0 +1,368 @@
+namespace seeker_ingest
+
+// Regex helpers, Grok, Dissect and gsub.
+
+priv fn compile(pattern: str) -> regex.Pike fails { seeker_core.SeekerError } {
+    if pattern.len() > 8192 {
+        fail bad("regular expression is too long")
+    }
+    try {
+        regex.pike(pattern, regex.ascii())?
+    } catch {
+        _ => fail bad("invalid or unsupported regular expression [$pattern]"),
+    }
+}
+
+priv fn split_regex(s: str, pattern: str) -> Vec<str> fails { seeker_core.SeekerError } {
+    let p = compile(pattern)?
+    let w = p.work()
+    let out: Vec<str> = []
+    let data = std.bytes.of_str(s)
+    let last: u64 = 0
+    let from: u64 = 0
+    while from <= s.len() {
+        let .Some(c) = regex.captures_bytes(p, mut w, data, from) else { break }
+        let .Some(m) = c.group(0) else { break }
+        if m.1 == m.0 {
+            // An empty match never splits at the very start or end.
+            if m.0 > last && m.0 < s.len() && s.is_char_boundary(m.0) {
+                out.push(s[last..m.0].clone())
+                last = m.0
+            }
+            from = m.0 + 1
+        } else {
+            out.push(s[last..m.0].clone())
+            last = m.1
+            from = m.1
+        }
+    }
+    out.push(s[last..s.len()].clone())
+    out
+}
+
+/// The text either side of the first non-empty match.
+priv fn split_first(s: str, pattern: str) -> Option<(str, str)> fails { seeker_core.SeekerError } {
+    let p = compile(pattern)?
+    let w = p.work()
+    let data = std.bytes.of_str(s)
+    let from: u64 = 0
+    while from <= s.len() {
+        let .Some(c) = regex.captures_bytes(p, mut w, data, from) else { break }
+        let .Some(m) = c.group(0) else { break }
+        if m.1 > m.0 {
+            if !s.is_char_boundary(m.0) || !s.is_char_boundary(m.1) {
+                fail bad("separator splits a character")
+            }
+            return .Some((s[0..m.0].clone(), s[m.1..s.len()].clone()))
+        }
+        from = m.0 + 1
+    }
+    .None
+}
+
+/// Replaces every match; `$1` inserts a group and `\x` is a literal `x`.
+priv fn replace_regex(s: str, pattern: str, replacement: str) -> str fails { seeker_core.SeekerError } {
+    let p = compile(pattern)?
+    let w = p.work()
+    let data = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let copied: u64 = 0
+    let from: u64 = 0
+    while from <= s.len() {
+        let .Some(c) = regex.captures_bytes(p, mut w, data, from) else { break }
+        let .Some(m) = c.group(0) else { break }
+        out.push_bytes(data.slice(copied, m.0))
+        let i: u64 = 0
+        while i < replacement.len() {
+            if out.len() > 4194304 {
+                fail bad("gsub result is too large")
+            }
+            let b = replacement.byte(i)
+            if b == '\\' && i + 1 < replacement.len() {
+                out.push_byte(replacement.byte(i + 1))
+                i += 2
+            } else if b == '$' && i + 1 < replacement.len() && is_digit(replacement.byte(i + 1)) {
+                let idx = (replacement.byte(i + 1) - '0').to_u64()
+                if c.group(idx) is .Some(g) {
+                    out.push_bytes(data.slice(g.0, g.1))
+                }
+                i += 2
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        }
+        if out.len() > 4194304 {
+            fail bad("gsub result is too large")
+        }
+        copied = m.1
+        if m.1 > m.0 {
+            from = m.1
+        } else {
+            // Step over one whole character after an empty match.
+            let next = m.1 + 1
+            while next < s.len() && !s.is_char_boundary(next) {
+                next += 1
+            }
+            if m.1 < s.len() {
+                out.push_bytes(data.slice(m.1, next))
+                copied = next
+            }
+            from = next
+        }
+    }
+    if copied < s.len() {
+        out.push_bytes(data.slice(copied, s.len()))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn grok_builtin(name: str) -> Option<str> {
+    let p: str = match name {
+        "IPV4" => r"(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])",
+        "IPV6" => r"(?:[0-9A-Fa-f]{0,4}:){2,7}(?:%{IPV4}|[0-9A-Fa-f]{0,4})",
+        "IP" => r"(?:%{IPV6}|%{IPV4})",
+        "HOSTNAME" => r"[0-9A-Za-z][0-9A-Za-z_-]{0,62}(?:\.[0-9A-Za-z][0-9A-Za-z_-]{0,62})*\.?",
+        "IPORHOST" => r"(?:%{IP}|%{HOSTNAME})",
+        "INT" => r"[+-]?[0-9]+",
+        "BASE10NUM" => r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)",
+        "NUMBER" => r"%{BASE10NUM}",
+        "POSINT" => r"[1-9][0-9]*",
+        "NONNEGINT" => r"[0-9]+",
+        "WORD" => r"[0-9A-Za-z_]+",
+        "NOTSPACE" => r"[^ \t\r\n]+",
+        "SPACE" => r"[ \t\r\n]*",
+        "DATA" => r".*?",
+        "GREEDYDATA" => r".*",
+        "QS" => "\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'",
+        "QUOTEDSTRING" => r"%{QS}",
+        "UUID" => r"[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}",
+        "USERNAME" => r"[a-zA-Z0-9._-]+",
+        "USER" => r"%{USERNAME}",
+        "EMAILADDRESS" => r"[a-zA-Z0-9_.+=:-]+@%{HOSTNAME}",
+        "MONTH" => r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)",
+        "MONTHNUM" => r"(?:1[0-2]|0?[1-9])",
+        "MONTHDAY" => r"(?:3[01]|[12][0-9]|0?[1-9])",
+        "DAY" => r"(?:Mon(?:day)?|Tue(?:sday)?|Wed(?:nesday)?|Thu(?:rsday)?|Fri(?:day)?|Sat(?:urday)?|Sun(?:day)?)",
+        "YEAR" => r"(?:[0-9][0-9]){1,2}",
+        "HOUR" => r"(?:2[0-3]|[01]?[0-9])",
+        "MINUTE" => r"[0-5][0-9]",
+        "SECOND" => r"(?:60|[0-5]?[0-9])(?:[:.,][0-9]+)?",
+        "TIME" => r"%{HOUR}:%{MINUTE}(?::%{SECOND})?",
+        "ISO8601_TIMEZONE" => r"(?:Z|[+-]%{HOUR}(?::?%{MINUTE})?)",
+        "TIMESTAMP_ISO8601" => r"%{YEAR}-%{MONTHNUM}-%{MONTHDAY}[T ]%{HOUR}:?%{MINUTE}(?::?%{SECOND})?%{ISO8601_TIMEZONE}?",
+        "HTTPDATE" => r"%{MONTHDAY}/%{MONTH}/%{YEAR}:%{TIME} %{INT}",
+        "SYSLOGTIMESTAMP" => r"%{MONTH} +%{MONTHDAY} %{TIME}",
+        "LOGLEVEL" => r"(?:[Aa]lert|ALERT|[Tt]race|TRACE|[Dd]ebug|DEBUG|[Nn]otice|NOTICE|[Ii]nfo(?:rmation)?|INFO(?:RMATION)?|[Ww]arn(?:ing)?|WARN(?:ING)?|[Ee]rr(?:or)?|ERR(?:OR)?|[Cc]rit(?:ical)?|CRIT(?:ICAL)?|[Ff]atal|FATAL|[Ss]evere|SEVERE|EMERG(?:ENCY)?|[Ee]merg(?:ency)?)",
+        "URIPROTO" => r"[A-Za-z][A-Za-z0-9+.-]*",
+        "URIPATH" => r"(?:/[A-Za-z0-9$.+!*'(){},~:;=@#%&_\-]*)+",
+        "URIPARAM" => r"\?[A-Za-z0-9$.+!*'|(){},~@#%&/=:;_?\-\[\]<>]*",
+        "URIPATHPARAM" => r"%{URIPATH}(?:%{URIPARAM})?",
+        "COMMONAPACHELOG" => "%{IPORHOST:clientip} %{USER:ident} %{USER:auth} \\[%{HTTPDATE:timestamp}\\] \"(?:%{WORD:verb} %{NOTSPACE:request}(?: HTTP/%{NUMBER:httpversion})?|%{DATA:rawrequest})\" %{INT:response:int} (?:%{INT:bytes:int}|-)",
+        "COMBINEDAPACHELOG" => r"%{COMMONAPACHELOG} %{QS:referrer} %{QS:agent}",
+        _ => return .None,
+    }
+    .Some(p.clone())
+}
+
+priv struct Capture {
+    pub group: str,
+    pub field: str,
+    pub cast: str,
+}
+
+/// Replaces `%{NAME:field:type}` and `(?<field>` with numbered named groups.
+priv fn expand_grok(pattern: str, defs: seeker_core.JsonVal, depth: u64, mut caps: Vec<Capture>, mut budget: u64) -> str fails { seeker_core.SeekerError } {
+    if depth > 16 {
+        fail bad("circular or too deeply nested grok pattern")
+    }
+    let out = std.bytes.Bytes.new()
+    let n = pattern.len()
+    let i: u64 = 0
+    while i < n {
+        let c = pattern.byte(i)
+        if c == '\\' && i + 1 < n {
+            out.push_byte(c)
+            out.push_byte(pattern.byte(i + 1))
+            i += 2
+            continue
+        }
+        if c == '%' && i + 1 < n && pattern.byte(i + 1) == '{' {
+            let found: Option<u64> = try pattern.find_from("}", i + 2)
+            let .Some(end) = found else { fail bad("unterminated grok reference in [$pattern]") }
+            let reference = pattern[i + 2..end].clone()
+            let parts = reference.split(":")
+            let name = parts.get_cloned(0) ?? ""
+            let body = match defs.get(name) {
+                .Some(custom) => text(custom),
+                .None => {
+                    let .Some(b) = grok_builtin(name) else { fail bad("unable to find grok pattern [$name]") }
+                    b.clone()
+                },
+            }
+            if budget == 0 {
+                fail bad("grok pattern expands too far")
+            }
+            budget -= 1
+            if parts.len() > 1 {
+                let group = "g${caps.len()}"
+                caps.push(Capture { group: group.clone(), field: parts.get_cloned(1) ?? "", cast: parts.get_cloned(2) ?? "" })
+                out.push_str("(?P<")
+                out.push_str(group)
+                out.push_str(">")
+            } else {
+                out.push_str("(?:")
+            }
+            let inner = expand_grok(body, defs, depth + 1, mut caps, mut budget)?
+            out.push_str(inner)
+            out.push_str(")")
+            if out.len() > 8192 {
+                fail bad("grok pattern expands too far")
+            }
+            i = end + 1
+            continue
+        }
+        if c == '(' && i + 3 < n && pattern.byte(i + 1) == '?' && pattern.byte(i + 2) == '<' && pattern.byte(i + 3) != '=' && pattern.byte(i + 3) != '!' {
+            let found: Option<u64> = try pattern.find_from(">", i + 3)
+            let .Some(end) = found else { fail bad("unterminated named group in [$pattern]") }
+            let group = "g${caps.len()}"
+            caps.push(Capture { group: group.clone(), field: pattern[i + 3..end].clone(), cast: "" })
+            out.push_str("(?P<")
+            out.push_str(group)
+            out.push_str(">")
+            i = end + 1
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The first matching pattern's index and its captured `(field, value)` pairs.
+priv fn grok_match(input: str, patterns: Vec<str>, defs: seeker_core.JsonVal) -> (u64, Vec<(str, seeker_core.JsonVal)>) fails { seeker_core.SeekerError } {
+    if input.len() > 65536 {
+        fail bad("grok input is too long")
+    }
+    let data = std.bytes.of_str(input)
+    for k in 0..patterns.len() {
+        let caps: Vec<Capture> = []
+        let budget: u64 = 256
+        let source = expand_grok(patterns[k], defs, 0, mut caps, mut budget)?
+        let p = compile(source)?
+        let w = p.work()
+        let .Some(found) = regex.captures_bytes(p, mut w, data, 0) else { continue }
+        let out: Vec<(str, seeker_core.JsonVal)> = []
+        for cap in caps {
+            let .Some(span) = found.named(cap.group) else { continue }
+            if !input.is_char_boundary(span.0) || !input.is_char_boundary(span.1) {
+                fail bad("grok capture splits a character")
+            }
+            let value = input[span.0..span.1].clone()
+            out.push((cap.field.clone(), typed_capture(value, cap.cast)))
+        }
+        return (k, out)
+    }
+    fail bad("Provided Grok expressions do not match field value: [$input]")
+}
+
+priv fn typed_capture(value: str, cast: str) -> seeker_core.JsonVal {
+    if cast == "int" || cast == "long" {
+        if parse_int(value) is .Some(x) {
+            return seeker_core.json_int(x)
+        }
+    } else if cast == "float" || cast == "double" {
+        if parse_float(value) is .Some(f) {
+            return seeker_core.json_float(f)
+        }
+    } else if cast == "boolean" {
+        return seeker_core.json_bool(lower(value) == "true")
+    }
+    seeker_core.json_str(value)
+}
+
+/// `%{key}`, `%{+key}` (append), `%{}`/`%{?key}` (skip), `%{key->}` (eat padding).
+priv fn dissect(input: str, pattern: str, separator: str) -> Vec<(str, str)> fails { seeker_core.SeekerError } {
+    let keys: Vec<str> = []
+    let delims: Vec<str> = []
+    let at: u64 = 0
+    let lead = ""
+    loop {
+        let found: Option<u64> = try pattern.find_from("%{", at)
+        let .Some(open) = found else { break }
+        let closed: Option<u64> = try pattern.find_from("}", open + 2)
+        let .Some(close) = closed else { fail bad("unterminated dissect key in [$pattern]") }
+        if keys.is_empty() {
+            lead = pattern[0..open].clone()
+        } else {
+            delims.push(pattern[at..open].clone())
+        }
+        keys.push(pattern[open + 2..close].clone())
+        at = close + 1
+    }
+    if keys.is_empty() {
+        fail bad("unable to find any keys or delimiters in dissect pattern [$pattern]")
+    }
+    delims.push(pattern[at..pattern.len()].clone())
+    let mismatch = "Unable to find match for dissect pattern: $pattern against source: $input"
+    if !input.starts_with(lead) {
+        fail bad(mismatch)
+    }
+    let out: Vec<(str, str)> = []
+    let pos = lead.len()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let delim = delims[i].clone()
+        let pad = key.ends_with("->")
+        if pad {
+            key = key[0..key.len() - 2].clone()
+        }
+        let end = input.len()
+        if !delim.is_empty() {
+            if i + 1 == keys.len() {
+                if !input.ends_with(delim) || input.len() < pos + delim.len() {
+                    fail bad(mismatch)
+                }
+                end = input.len() - delim.len()
+            } else {
+                let found: Option<u64> = try input.find_from(delim, pos)
+                let .Some(e) = found else { fail bad(mismatch) }
+                end = e
+            }
+        } else if i + 1 != keys.len() {
+            fail bad("dissect keys must be separated by a delimiter")
+        }
+        let value = input[pos..end].clone()
+        pos = if end + delim.len() > input.len() { input.len() } else { end + delim.len() }
+        if pad && !delim.is_empty() {
+            while pos + delim.len() <= input.len() {
+                let found: Option<u64> = try input.find_from(delim, pos)
+                let .Some(next) = found else { break }
+                if next != pos {
+                    break
+                }
+                pos += delim.len()
+            }
+        }
+        if key.is_empty() || key.starts_with("?") {
+            continue
+        }
+        if key.starts_with("+") {
+            let name = key[1..key.len()].clone()
+            let merged = false
+            for j in 0..out.len() {
+                if out[j].0 == name {
+                    let old = out[j].1.clone()
+                    out[j].1 = "$old$separator$value"
+                    merged = true
+                }
+            }
+            if !merged {
+                out.push((name, value))
+            }
+        } else {
+            out.push((key, value))
+        }
+    }
+    out
+}

@@ -1,0 +1,170 @@
+namespace seeker_ingest
+
+// Composable index templates: components in `composed_of` order, then the template itself.
+
+priv fn merge_settings(mut base: seeker_core.IndexSettings, over: seeker_core.IndexSettings) {
+    let d = seeker_core.IndexSettings.default()
+    if over.number_of_shards != d.number_of_shards { base.number_of_shards = over.number_of_shards }
+    if over.number_of_replicas != d.number_of_replicas { base.number_of_replicas = over.number_of_replicas }
+    if over.refresh_interval_ms != d.refresh_interval_ms { base.refresh_interval_ms = over.refresh_interval_ms }
+    if over.max_result_window != d.max_result_window { base.max_result_window = over.max_result_window }
+    if over.codec != d.codec { base.codec = over.codec.clone() }
+    if over.bm25_k1 != d.bm25_k1 { base.bm25_k1 = over.bm25_k1 }
+    if over.bm25_b != d.bm25_b { base.bm25_b = over.bm25_b }
+    if over.read_only { base.read_only = true }
+    if over.write_blocked { base.write_blocked = true }
+    merge_analyzers(mut base.analysis.analyzers, over.analysis.analyzers)
+    merge_analyzers(mut base.analysis.normalizers, over.analysis.normalizers)
+    merge_named(mut base.analysis.tokenizers, over.analysis.tokenizers)
+    merge_named(mut base.analysis.char_filters, over.analysis.char_filters)
+    merge_named(mut base.analysis.token_filters, over.analysis.token_filters)
+    base.extra = seeker_core.JsonVal.deep_merge(base.extra, over.extra)
+}
+
+priv fn merge_analyzers(mut base: Vec<seeker_core.AnalyzerDef>, over: Vec<seeker_core.AnalyzerDef>) {
+    for a in over {
+        let at = base.len()
+        for i in 0..base.len() {
+            if base[i].name == a.name {
+                at = i
+            }
+        }
+        if at == base.len() {
+            base.push(a.clone())
+        } else {
+            base[at] = a.clone()
+        }
+    }
+}
+
+priv fn merge_named(mut base: Vec<(str, seeker_core.JsonVal)>, over: Vec<(str, seeker_core.JsonVal)>) {
+    for e in over {
+        let at = base.len()
+        for i in 0..base.len() {
+            if base[i].0 == e.0 {
+                at = i
+            }
+        }
+        if at == base.len() {
+            base.push((e.0.clone(), e.1.clone()))
+        } else {
+            base[at].1 = e.1.clone()
+        }
+    }
+}
+
+/// Later definitions win; object fields merge their children.
+priv fn merge_fields_over(mut base: Vec<seeker_core.FieldMapping>, over: Vec<seeker_core.FieldMapping>) {
+    for f in over {
+        let at = base.len()
+        for i in 0..base.len() {
+            if base[i].name == f.name {
+                at = i
+            }
+        }
+        if at == base.len() {
+            base.push(f.clone())
+            continue
+        }
+        let merged = f.clone()
+        if base[at].field_type == f.field_type {
+            let properties = base[at].properties.clone()
+            merge_fields_over(mut properties, f.properties)
+            merged.properties = properties
+            let sub_fields = base[at].sub_fields.clone()
+            merge_fields_over(mut sub_fields, f.sub_fields)
+            merged.sub_fields = sub_fields
+        }
+        base[at] = merged
+    }
+}
+
+priv fn merge_mapping(mut base: seeker_core.IndexMapping, over: seeker_core.IndexMapping) {
+    merge_fields_over(mut base.properties, over.properties)
+    if over.dynamic_set || over.dynamic != .True {
+        base.dynamic = over.dynamic
+        base.dynamic_set = true
+    }
+    if over.source_set || !over.source_enabled || !over.source_includes.is_empty() || !over.source_excludes.is_empty() {
+        base.source_enabled = over.source_enabled
+        base.source_includes = over.source_includes.clone()
+        base.source_excludes = over.source_excludes.clone()
+        base.source_set = true
+    }
+    for t in over.dynamic_templates {
+        let at = base.dynamic_templates.len()
+        for i in 0..base.dynamic_templates.len() {
+            if base.dynamic_templates[i].name == t.name {
+                at = i
+            }
+        }
+        if at == base.dynamic_templates.len() {
+            base.dynamic_templates.push(t.clone())
+        } else {
+            base.dynamic_templates[at] = t.clone()
+        }
+    }
+}
+
+priv fn merge_aliases(mut base: Vec<seeker_core.AliasDef>, over: Vec<seeker_core.AliasDef>, index_name: str) {
+    for a in over {
+        let next = a.clone()
+        next.alias = a.alias.replace("{index}", index_name)
+        next.index = index_name.clone()
+        let at = base.len()
+        for i in 0..base.len() {
+            if base[i].alias == next.alias {
+                at = i
+            }
+        }
+        if at == base.len() {
+            base.push(next)
+        } else {
+            base[at] = next
+        }
+    }
+}
+
+/// Settings, mappings and aliases for a new index from the highest-priority matching template.
+/// Ties go to the lexicographically first template name.
+pub fn resolve_templates(index_name: str, templates: [seeker_core.IndexTemplateDef], components: [seeker_core.ComponentTemplateDef]) -> (seeker_core.IndexSettings, seeker_core.IndexMapping, Vec<seeker_core.AliasDef>) {
+    let settings = seeker_core.IndexSettings.default()
+    let mapping = seeker_core.IndexMapping.new()
+    let aliases: Vec<seeker_core.AliasDef> = []
+    let best = templates.len()
+    for i in 0..templates.len() {
+        let matched = false
+        for p in templates[i].index_patterns {
+            if glob(p, index_name) {
+                matched = true
+            }
+        }
+        if !matched {
+            continue
+        }
+        if best == templates.len() || templates[i].priority > templates[best].priority || (templates[i].priority == templates[best].priority && templates[i].name < templates[best].name) {
+            best = i
+        }
+    }
+    if best == templates.len() {
+        return (settings, mapping, aliases)
+    }
+    for wanted in templates[best].composed_of {
+        for i in 0..components.len() {
+            if components[i].name != wanted {
+                continue
+            }
+            if components[i].settings is .Some(s) {
+                merge_settings(mut settings, s)
+            }
+            if components[i].mapping is .Some(m) {
+                merge_mapping(mut mapping, m)
+            }
+            merge_aliases(mut aliases, components[i].aliases, index_name)
+        }
+    }
+    merge_settings(mut settings, templates[best].settings)
+    merge_mapping(mut mapping, templates[best].mapping)
+    merge_aliases(mut aliases, templates[best].aliases, index_name)
+    (settings, mapping, aliases)
+}

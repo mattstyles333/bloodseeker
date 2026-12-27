@@ -1,0 +1,386 @@
+namespace seeker_ingest
+
+// Value formats: CSV, percent encoding, HTML, byte sizes, dates, GeoIP and user agents.
+
+priv fn csv_split(line: str, separator: u8, quote: u8, trim: bool) -> Vec<str> fails { seeker_core.SeekerError } {
+    let out: Vec<str> = []
+    let cell = std.bytes.Bytes.new()
+    let quoted = false
+    let was_quoted = false
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if quoted {
+            if c == quote && i + 1 < line.len() && line.byte(i + 1) == quote {
+                cell.push_byte(quote)
+                i += 2
+                continue
+            }
+            if c == quote {
+                quoted = false
+            } else {
+                cell.push_byte(c)
+            }
+        } else if c == quote && cell.is_empty() {
+            quoted = true
+            was_quoted = true
+        } else if c == separator {
+            out.push(csv_cell(cell, trim && !was_quoted))
+            cell.clear()
+            was_quoted = false
+        } else {
+            cell.push_byte(c)
+        }
+        i += 1
+    }
+    if quoted {
+        fail bad("unmatched quote in CSV value")
+    }
+    out.push(csv_cell(cell, trim && !was_quoted))
+    out
+}
+
+priv fn csv_cell(cell: std.bytes.Bytes, trim: bool) -> str {
+    let s = std.text.from_utf8_lossy(cell.view_of())
+    if trim { s.trim().clone() } else { s }
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if is_digit(c) {
+        .Some(c - '0')
+    } else if c >= 'a' && c <= 'f' {
+        .Some(c - 'a' + 10)
+    } else if c >= 'A' && c <= 'F' {
+        .Some(c - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// Form decoding: `+` is a space and `%XX` a byte.
+priv fn url_decode(s: str) -> str fails { seeker_core.SeekerError } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' {
+            if i + 2 >= s.len() {
+                fail bad("URLDecoder: incomplete trailing escape (%) pattern")
+            }
+            let .Some(hi) = hex_value(s.byte(i + 1)) else { fail bad("URLDecoder: illegal hex characters in escape") }
+            let .Some(lo) = hex_value(s.byte(i + 2)) else { fail bad("URLDecoder: illegal hex characters in escape") }
+            out.push_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push_byte(if c == '+' { ' ' } else { c })
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn html_strip(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '<' && i + 1 < s.len() && (is_alpha(s.byte(i + 1)) || s.byte(i + 1) == '/' || s.byte(i + 1) == '!') {
+            let found: Option<u64> = try s.find_from(">", i + 1)
+            if found is .Some(end) {
+                let tag = lower(s[i + 1..end])
+                if tag.starts_with("br") || tag.starts_with("/p") || tag.starts_with("/div") || tag.starts_with("/li") {
+                    out.push_byte('\n')
+                }
+                i = end + 1
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    let stripped = std.text.from_utf8_lossy(out.view_of())
+    stripped.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ").replace("&amp;", "&")
+}
+
+/// `1kb`, `1.5 MB`, `10b` to a byte count (1024 based).
+priv fn parse_bytes_size(s: str) -> i64 fails { seeker_core.SeekerError } {
+    let t = lower(s.trim())
+    let i: u64 = 0
+    while i < t.len() && (is_digit(t.byte(i)) || t.byte(i) == '.' || t.byte(i) == '-') {
+        i += 1
+    }
+    let unit = t[i..t.len()].trim().clone()
+    let scale: f64 = match unit {
+        "b" | "" => 1.0,
+        "k" | "kb" => 1024.0,
+        "m" | "mb" => 1048576.0,
+        "g" | "gb" => 1073741824.0,
+        "t" | "tb" => 1099511627776.0,
+        "p" | "pb" => 1125899906842624.0,
+        _ => fail bad("failed to parse [$s] as a byte size"),
+    }
+    let .Some(x) = parse_float(t[0..i]) else { fail bad("failed to parse [$s] as a byte size") }
+    let total = x * scale
+    if total < 0.0 || total >= 9000000000000000000.0 {
+        fail bad("byte size [$s] is out of range")
+    }
+    std.f64.trunc(total).to_i64()
+}
+
+priv fn month_number(s: str) -> Option<u64> {
+    if s.len() < 3 {
+        return .None
+    }
+    let names: Vec<str> = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+    let head = lower(s)
+    for i in 0..names.len() {
+        if head.starts_with(names[i]) {
+            return .Some(i + 1)
+        }
+    }
+    .None
+}
+
+priv fn pad2(v: str) -> str {
+    if v.len() == 1 { "0$v" } else { v.clone() }
+}
+
+/// Matches a Java-style pattern (`yyyy`, `MM`, `MMM`, `dd`, `HH`, `mm`, `ss`, `SSS`, `Z`, `XXX`, `'T'`)
+/// and returns the local ISO datetime and the zone text, if any.
+priv fn parse_pattern(s: str, format: str, default_year: str) -> (str, str) fails { seeker_core.SeekerError } {
+    let year = default_year.clone()
+    let month = "01"
+    let day = "01"
+    let hour = "00"
+    let minute = "00"
+    let second = "00"
+    let fraction = "000"
+    let zone = ""
+    let mismatch = "failed to parse date [$s] with format [$format]"
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < format.len() {
+        let f = format.byte(i)
+        let run: u64 = 1
+        while i + run < format.len() && format.byte(i + run) == f {
+            run += 1
+        }
+        if f == '\'' {
+            let closed: Option<u64> = try format.find_from("'", i + 1)
+            let .Some(end) = closed else { fail bad(mismatch) }
+            for k in i + 1..end {
+                if at >= s.len() || s.byte(at) != format.byte(k) {
+                    fail bad(mismatch)
+                }
+                at += 1
+            }
+            i = end + 1
+            continue
+        }
+        i += run
+        if f == 'Z' || f == 'X' || f == 'x' || f == 'z' {
+            let j = at
+            while j < s.len() && s.byte(j) != ' ' && s.byte(j) != ']' {
+                j += 1
+            }
+            if !s.is_char_boundary(at) || !s.is_char_boundary(j) {
+                fail bad(mismatch)
+            }
+            zone = s[at..j].clone()
+            at = j
+        } else if f == 'M' && run >= 3 {
+            let j = at
+            while j < s.len() && is_alpha(s.byte(j)) {
+                j += 1
+            }
+            if !s.is_char_boundary(at) || !s.is_char_boundary(j) {
+                fail bad(mismatch)
+            }
+            let .Some(m) = month_number(s[at..j]) else { fail bad(mismatch) }
+            month = pad2("$m")
+            at = j
+        } else if f == 'y' || f == 'u' || f == 'M' || f == 'd' || f == 'H' || f == 'm' || f == 's' || f == 'S' {
+            while at < s.len() && s.byte(at) == ' ' {
+                at += 1
+            }
+            let max: u64 = if f == 'y' || f == 'u' { 4 } else if f == 'S' { 9 } else { 2 }
+            let j = at
+            while j < s.len() && j - at < max && is_digit(s.byte(j)) {
+                j += 1
+            }
+            if j == at {
+                fail bad(mismatch)
+            }
+            let v = s[at..j].clone()
+            at = j
+            if f == 'y' || f == 'u' {
+                year = if v.len() == 2 { "20$v" } else { v.clone() }
+            } else if f == 'M' {
+                month = pad2(v)
+            } else if f == 'd' {
+                day = pad2(v)
+            } else if f == 'H' {
+                hour = pad2(v)
+            } else if f == 'm' {
+                minute = pad2(v)
+            } else if f == 's' {
+                second = pad2(v)
+            } else {
+                let padded = "${v}00"
+                fraction = padded[0..3].clone()
+            }
+        } else {
+            for _ in 0..run {
+                if at >= s.len() || s.byte(at) != f {
+                    fail bad(mismatch)
+                }
+                at += 1
+            }
+        }
+    }
+    if at != s.len() {
+        fail bad(mismatch)
+    }
+    ("$year-$month-${day}T$hour:$minute:$second.$fraction", zone)
+}
+
+priv fn parse_date(s: str, format: str, tz: str, now_ms: i64) -> i64 fails { seeker_core.SeekerError } {
+    if format == "UNIX" {
+        let .Some(x) = parse_float(s) else { fail bad("failed to parse UNIX date [$s]") }
+        if x > 400000000000.0 || x < -400000000000.0 {
+            fail bad("date is out of range")
+        }
+        return std.f64.trunc(x * 1000.0).to_i64()
+    }
+    if format == "UNIX_MS" {
+        let .Some(x) = parse_int(s) else { fail bad("failed to parse UNIX_MS date [$s]") }
+        return x
+    }
+    let local = ""
+    let zone = ""
+    if format == "ISO8601" || format == "strict_date_optional_time" || format == "date_optional_time" {
+        local = s.clone()
+        let timed: Option<u64> = try s.find("T")
+        if timed is .Some(t) {
+            let rest = s[t..s.len()].clone()
+            if rest.ends_with("Z") || rest.contains("+") || rest.contains("-") {
+                return seeker_core.parse_epoch_ms(local)?
+            }
+        }
+    } else {
+        let today = seeker_core.format_iso_utc(now_ms)
+        let parsed = parse_pattern(s, format, today[0..4])?
+        local = parsed.0.clone()
+        zone = parsed.1.clone()
+    }
+    let utc = seeker_core.parse_epoch_ms(local)?
+    let name = if zone.is_empty() { tz.clone() } else if zone == "UTC" || zone == "GMT" { "Z" } else { zone.clone() }
+    if !seeker_core.is_known_tz(name) {
+        fail bad("unknown time zone [$name]")
+    }
+    let offset = seeker_core.tz_offset_ms_for(name, utc)
+    utc - seeker_core.tz_offset_ms_for(name, utc - offset)
+}
+
+priv fn geo_record(country: str, iso: str, continent: str, lat: f64, lon: f64, org: str) -> Vec<(str, seeker_core.JsonVal)> {
+    [
+        ("continent_name", seeker_core.json_str(continent)),
+        ("country_iso_code", seeker_core.json_str(iso)),
+        ("country_name", seeker_core.json_str(country)),
+        ("location", seeker_core.json_obj([("lat", seeker_core.json_float(lat)), ("lon", seeker_core.json_float(lon))])),
+        ("organization_name", seeker_core.json_str(org)),
+    ]
+}
+
+priv fn in_net(cidr: str, ip: std.sys.IpAddr) -> bool {
+    let parsed: Option<trie.IpNet> = try trie.IpNet.parse(cidr)
+    let .Some(net) = parsed else { return false }
+    net.contains(ip)
+}
+
+/// Built-in table only: private ranges and a few well-known public resolvers.
+priv fn geo_lookup(address: str) -> Option<Vec<(str, seeker_core.JsonVal)>> fails { seeker_core.SeekerError } {
+    let parsed: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(address)
+    let .Some(ip) = parsed else { fail bad("'$address' is not an IP string literal.") }
+    let private_nets: Vec<str> = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16", "100.64.0.0/10", "::1/128", "fc00::/7", "fe80::/10"]
+    for cidr in private_nets {
+        if in_net(cidr, ip) {
+            return .Some([("network_type", seeker_core.json_str("private"))])
+        }
+    }
+    if in_net("8.8.8.0/24", ip) || in_net("8.8.4.0/24", ip) || in_net("2001:4860::/32", ip) {
+        return .Some(geo_record("United States", "US", "North America", 37.751, -97.822, "Google LLC"))
+    }
+    if in_net("1.1.1.0/24", ip) || in_net("1.0.0.0/24", ip) || in_net("2606:4700::/32", ip) {
+        return .Some(geo_record("Australia", "AU", "Oceania", -33.494, 143.2104, "Cloudflare, Inc."))
+    }
+    if in_net("9.9.9.0/24", ip) {
+        return .Some(geo_record("Switzerland", "CH", "Europe", 47.1449, 8.1551, "Quad9"))
+    }
+    if in_net("208.67.222.0/24", ip) || in_net("208.67.220.0/24", ip) {
+        return .Some(geo_record("United States", "US", "North America", 37.751, -97.822, "Cisco OpenDNS"))
+    }
+    .None
+}
+
+/// The dotted or underscored version following `marker`.
+priv fn version_after(agent: str, marker: str) -> str {
+    let found: Option<u64> = try agent.find(marker)
+    let .Some(at) = found else { return "" }
+    let start = at + marker.len()
+    let end = start
+    while end < agent.len() && (is_digit(agent.byte(end)) || agent.byte(end) == '.' || agent.byte(end) == '_') {
+        end += 1
+    }
+    let version = agent[start..end].clone()
+    let dotted = version.replace("_", ".").clone()
+    dotted
+}
+
+priv fn user_agent(agent: str) -> Vec<(str, seeker_core.JsonVal)> {
+    let browsers: Vec<(str, str)> = [("Edg/", "Edge"), ("OPR/", "Opera"), ("SamsungBrowser/", "Samsung Internet"), ("Firefox/", "Firefox"), ("Chrome/", "Chrome"), ("Version/", "Safari"), ("curl/", "curl"), ("Wget/", "Wget"), ("MSIE ", "IE"), ("Googlebot/", "Googlebot"), ("bingbot/", "bingbot")]
+    let name = "Other"
+    let version = ""
+    for b in browsers {
+        if agent.contains(b.0) {
+            name = b.1.clone()
+            version = version_after(agent, b.0)
+            break
+        }
+    }
+    let systems: Vec<(str, str, str)> = [("Windows NT ", "Windows", "Windows NT "), ("Android", "Android", "Android "), ("iPhone", "iOS", "iPhone OS "), ("iPad", "iOS", "CPU OS "), ("Mac OS X", "Mac OS X", "Mac OS X "), ("CrOS", "Chrome OS", "CrOS x86_64 "), ("Linux", "Linux", "Linux ")]
+    let os = "Other"
+    let os_version = ""
+    for o in systems {
+        if agent.contains(o.0) {
+            os = o.1.clone()
+            os_version = version_after(agent, o.2)
+            break
+        }
+    }
+    let device = if agent.contains("bot") || agent.contains("spider") || agent.contains("crawl") {
+        "Spider"
+    } else if agent.contains("iPad") {
+        "iPad"
+    } else if agent.contains("iPhone") {
+        "iPhone"
+    } else if agent.contains("Android") {
+        "Generic Smartphone"
+    } else if agent.contains("Macintosh") {
+        "Mac"
+    } else {
+        "Other"
+    }
+    let os_fields: Vec<(str, seeker_core.JsonVal)> = [("name", seeker_core.json_str(os))]
+    if !os_version.is_empty() {
+        os_fields.push(("version", seeker_core.json_str(os_version)))
+    }
+    let out: Vec<(str, seeker_core.JsonVal)> = [("name", seeker_core.json_str(name))]
+    if !version.is_empty() {
+        out.push(("version", seeker_core.json_str(version)))
+    }
+    out.push(("os", seeker_core.json_obj(move os_fields)))
+    out.push(("device", seeker_core.json_obj([("name", seeker_core.json_str(device))])))
+    out.push(("original", seeker_core.json_str(agent)))
+    out
+}
