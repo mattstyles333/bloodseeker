@@ -267,8 +267,17 @@ priv fn reduce_values(mode: str, values: Vec<seeker_core.JsonVal>) -> Option<see
     .Some(seeker_core.json_float(if mode == "avg" { total / numbers.len().to_f64() } else { total }))
 }
 
-/// A document's value for one sort key; `.None` when it has none.
-priv fn sort_value<R: seeker_core.ShardReader>(r: R, k: SortKey, doc: ScoredDoc, mut ctx: Ctx) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+/// Whether a single-level `nested` sort key can be read from stored columns.
+priv fn columnar_sort<R: seeker_core.ShardReader>(r: R, k: SortKey, ctx: Ctx) -> bool {
+    if k.kind != "field" || k.scopes.len() != 1 {
+        return false
+    }
+    let path = k.scopes[0].path.clone()
+    r.has_nested_columns(path) && column_field(path, k.field, ctx) && all_columnar(path, k.scopes[0].filter, ctx)
+}
+
+/// A document's value for one sort key; `.None` when it has none. `columnar` is `columnar_sort`.
+priv fn sort_value<R: seeker_core.ShardReader>(r: R, k: SortKey, columnar: bool, doc: ScoredDoc, mut ctx: Ctx) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
     if k.kind == "score" {
         return .Some(seeker_core.json_float(doc.score))
     }
@@ -286,7 +295,9 @@ priv fn sort_value<R: seeker_core.ShardReader>(r: R, k: SortKey, doc: ScoredDoc,
         return .Some(move result)
     }
     let values: Vec<seeker_core.JsonVal> = []
-    if !k.scopes.is_empty() {
+    if columnar {
+        values = column_sort_values(r, doc.doc_id, k.scopes[0].path, k.scopes[0].filter, k.field, mut ctx)?
+    } else if !k.scopes.is_empty() {
         let elements: Vec<seeker_core.JsonVal> = []
         if take_record(r, doc.doc_id, mut ctx) is .Some(record) {
             scoped_elements(r, record.source, k.scopes, 0, mut ctx, mut elements)?
@@ -356,10 +367,15 @@ priv fn values_order(keys: Vec<SortKey>, a: Vec<seeker_core.JsonVal>, b: Vec<see
 
 priv fn rows_of<R: seeker_core.ShardReader>(r: R, keys: Vec<SortKey>, docs: Vec<ScoredDoc>, mut ctx: Ctx) -> Vec<Row> fails { seeker_core.SeekerError } {
     let rows: Vec<Row> = []
+    let columnar: Vec<bool> = []
+    for k in keys {
+        columnar.push(columnar_sort(r, k, ctx))
+    }
     for d in docs {
         let values: Vec<seeker_core.JsonVal> = []
-        for k in keys {
-            let found = sort_value(r, k, d, mut ctx)?
+        for i in 0..keys.len() {
+            let k = keys[i]
+            let found = sort_value(r, k, columnar[i], d, mut ctx)?
             let fallback = if scalar_text(k.missing) == "_first" || scalar_text(k.missing) == "_last" { seeker_core.json_null() } else { k.missing.clone() }
             values.push(found ?? fallback.clone())
         }
