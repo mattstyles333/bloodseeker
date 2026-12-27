@@ -16,7 +16,8 @@ priv struct Doc {
 
 /// What one `accumulate_shard` call reads from its shard at most once.
 priv struct Cache {
-    mapping: seeker_core.IndexMapping,
+    /// Type of each field looked up so far (`.None`: unmapped), so the mapping is never cloned.
+    fields: Map<str, Option<seeker_core.FieldType>>,
     /// `_source` by doc id.
     sources: Map<u32, seeker_core.JsonVal>,
     /// External id by doc id, filled alongside `sources`.
@@ -30,12 +31,21 @@ priv struct Field {
     missing: Option<seeker_core.DocValue>,
 }
 
-priv fn field_of(cache: Cache, params: seeker_core.JsonVal) -> Field fails { seeker_core.SeekerError } {
-    let name = p_str(params, "field", "")
-    let ftype: Option<seeker_core.FieldType> = .None
-    if cache.mapping.lookup_field(name) is .Some(m) {
-        ftype = .Some(m.field_type)
+priv fn lookup_type<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, name: str) -> Option<seeker_core.FieldType> {
+    if cache.fields.lookup(name) is .Some(known) {
+        return known
     }
+    let out: Option<seeker_core.FieldType> = .None
+    if r.field_mapping(name) is .Some(m) {
+        out = .Some(m.field_type)
+    }
+    cache.fields.insert(name.clone(), out)
+    out
+}
+
+priv fn field_of<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, params: seeker_core.JsonVal) -> Field fails { seeker_core.SeekerError } {
+    let name = p_str(params, "field", "")
+    let ftype = lookup_type(r, mut cache, name)
     let missing: Option<seeker_core.DocValue> = .None
     if params.get("missing") is .Some(v) {
         missing = convert(ftype, v)?
@@ -43,8 +53,8 @@ priv fn field_of(cache: Cache, params: seeker_core.JsonVal) -> Field fails { see
     Field { name, ftype, missing }
 }
 
-priv fn named_field(cache: Cache, name: str) -> Field fails { seeker_core.SeekerError } {
-    field_of(cache, seeker_core.json_obj([("field", seeker_core.json_str(name))]))?
+priv fn named_field<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, name: str) -> Field fails { seeker_core.SeekerError } {
+    field_of(r, mut cache, seeker_core.json_obj([("field", seeker_core.json_str(name))]))?
 }
 
 priv fn is_date(f: Field) -> bool {
