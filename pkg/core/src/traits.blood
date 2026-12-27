@@ -38,6 +38,26 @@ pub trait TextAnalyzer {
     fn normalize(a: Self, normalizer_name: str, text: str) -> str;
 }
 
+/// Typed columnar values for `n` items (documents or nested elements).
+/// For item `i` in `0..n`, its values are at `vals[off[i]..off[i + 1]]` (`off.len() == n + 1`).
+/// `Empty` means no item has a value.
+pub enum TypedCol {
+    Empty,
+    Ints { off: Vec<u32>, vals: Vec<i64> },
+    Floats { off: Vec<u32>, vals: Vec<f64> },
+    Strs { off: Vec<u32>, vals: Vec<str> },
+    Bools { off: Vec<u32>, vals: Vec<bool> },
+    Mixed { off: Vec<u32>, vals: Vec<DocValue> },
+}
+
+/// Columnar batch of nested elements for a requested slice of `doc_ids`.
+/// For document `d` in `0..doc_ids.len()`, its elements are `doc_elem_off[d]..doc_elem_off[d + 1]`.
+/// `cols[c]` corresponds 1-to-1 with the requested `fields[c]` slice (each with `off.len() == total_elems + 1`, or `Empty` if absent).
+pub struct NestedBatch {
+    pub doc_elem_off: Vec<u32>,
+    pub cols: Vec<TypedCol>,
+}
+
 /// A read view of one shard; take it as a generic `<R: seeker_core.ShardReader>`.
 pub trait ShardReader {
     fn index_name(r: Self) -> str;
@@ -50,18 +70,24 @@ pub trait ShardReader {
     fn doc_by_id(r: Self, doc_id: u32) -> Option<DocRecord>;
     fn doc_id_for_external_id(r: Self, ext_id: str) -> Option<u32>;
     fn postings(r: Self, field: str, term: str) -> Vec<PostingHit>;
+    /// Sorted live doc_ids containing `term` in `field`, without decoding positions or offsets.
+    fn postings_docs(r: Self, field: str, term: str) -> Vec<u32>;
     fn terms_with_prefix(r: Self, field: str, prefix: str) -> Vec<str>;
     fn all_terms(r: Self, field: str) -> Vec<str>;
     fn term_stats(r: Self, field: str, term: str) -> TermStats;
     fn field_length(r: Self, field: str, doc_id: u32) -> u32;
     fn avg_field_length(r: Self, field: str) -> f64;
     fn doc_values(r: Self, field: str, doc_id: u32) -> Vec<DocValue>;
+    /// Columnar doc values for every doc_id in `doc_ids` (in the same order as `doc_ids`).
+    fn doc_values_batch(r: Self, field: str, doc_ids: [u32]) -> TypedCol;
     /// Whether the nested object at `path` is stored as columns.
     fn has_nested_columns(r: Self, path: str) -> bool;
     /// How many elements `doc_id` has under the nested `path`.
     fn nested_elem_count(r: Self, path: str, doc_id: u32) -> u32;
     /// One element's values; `field` is the full dotted name, such as `price.min_price`.
     fn nested_elem_values(r: Self, path: str, doc_id: u32, elem_idx: u32, field: str) -> Vec<DocValue>;
+    /// Columnar nested subfield values for every doc_id in `doc_ids` (in the same order as `doc_ids`).
+    fn nested_batch(r: Self, path: str, fields: [str], doc_ids: [u32]) -> NestedBatch;
     fn range_i64(r: Self, field: str, lo: Option<i64>, lo_inc: bool, hi: Option<i64>, hi_inc: bool) -> Vec<u32>;
     fn range_f64(r: Self, field: str, lo: Option<f64>, lo_inc: bool, hi: Option<f64>, hi_inc: bool) -> Vec<u32>;
     fn field_exists_docs(r: Self, field: str) -> Vec<u32>;
