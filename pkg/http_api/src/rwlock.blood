@@ -32,7 +32,7 @@ priv fn drop_engine(move slot: Option<std.sync.Shared<BloodseekerEngine>>) {
 }
 
 /// Wakes every waiter on the flag, if anyone made one, and releases this handle.
-priv fn signal(move slot: Option<std.sync.Shared<std.sync.WaitFlag>>) {
+fn signal(move slot: Option<std.sync.Shared<std.sync.WaitFlag>>) {
     match move slot {
         .Some(flag) => {
             std.sync.Shared.with(flag, { f => f.notify_all() })
@@ -43,7 +43,7 @@ priv fn signal(move slot: Option<std.sync.Shared<std.sync.WaitFlag>>) {
 }
 
 /// A handle on the flag in `slot`, made on first use.
-priv fn waiter(mut slot: Option<std.sync.Shared<std.sync.WaitFlag>>) -> std.sync.Shared<std.sync.WaitFlag> {
+fn waiter(mut slot: Option<std.sync.Shared<std.sync.WaitFlag>>) -> std.sync.Shared<std.sync.WaitFlag> {
     let flag = match move std.mem.replace(mut slot, .None) {
         .Some(f) => move f,
         .None => std.sync.Shared.new(std.sync.WaitFlag.new()),
@@ -53,7 +53,7 @@ priv fn waiter(mut slot: Option<std.sync.Shared<std.sync.WaitFlag>>) -> std.sync
     move mine
 }
 
-priv fn wait_on(move flag: std.sync.Shared<std.sync.WaitFlag>) {
+fn wait_on(move flag: std.sync.Shared<std.sync.WaitFlag>) {
     std.sync.Shared.with(flag, { f =>
         let _ = f.wait_timeout(GATE_RECHECK_NS)
     })
@@ -173,9 +173,14 @@ struct AuxState {
     pub search_total: u64,
     pub cache_hits: u64,
     pub cache_misses: u64,
+    /// Counted by writer cells since the engine last took them.
+    pub indexed_total: u64,
+    pub bulk_total: u64,
 }
 
 fn AuxState.swap(mut a: AuxState, mut e: BloodseekerEngine) {
+    e.indexed_total += std.mem.replace(mut a.indexed_total, 0)
+    e.bulk_total += std.mem.replace(mut a.bulk_total, 0)
     std.mem.swap(mut a.req_cache, mut e.req_cache)
     std.mem.swap(mut a.latency, mut e.latency)
     std.mem.swap(mut a.request_total, mut e.request_total)

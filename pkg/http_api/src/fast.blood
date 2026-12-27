@@ -1,0 +1,203 @@
+namespace seeker_http
+
+/// The one index every action of a `_bulk` body writes, when a writer alone can apply it: it
+/// exists, and no action needs a pipeline.
+priv fn bulk_only_target(v: View, default_index: str, body: [u8], q: Vec<(str, str)>) -> Option<str> {
+    let text = std.text.from_utf8_lossy(body)
+    let lines = lines_of(text)
+    let ops: Vec<BulkOp> = []
+    // A faulty request is reported by the engine, after the actions before it.
+    let parsed: Result<(), seeker_core.SeekerError> = try parse_actions(default_index, lines, q, mut ops)
+    if parsed is .Err(_) || ops.is_empty() {
+        return .None
+    }
+    let found = ""
+    let written = ""
+    for k in 0..ops.len() {
+        if ops[k].broken is .Some(_) || ops[k].args.index.is_empty() || (!ops[k].args.pipeline.is_empty() && ops[k].args.pipeline != "_none") {
+            return .None
+        }
+        if k > 0 && ops[k].args.index == written {
+            continue
+        }
+        written = ops[k].args.index.clone()
+        let resolved: Option<str> = try seeker_ingest.resolve_write_target(v.cluster, written)
+        let .Some(target) = resolved else { return .None }
+        if k > 0 && target != found {
+            return .None
+        }
+        found = move target
+    }
+    .Some(move found)
+}
+
+/// Whether every document of an `<index>/_mget` is in that index.
+priv fn mget_only(body: [u8], index: str) -> bool {
+    let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try parse_body(body)
+    let .Ok(value) = parsed else { return false }
+    let specs: Result<Vec<seeker_core.JsonVal>, seeker_core.SeekerError> = try mget_specs(value)
+    let .Ok(wanted) = specs else { return false }
+    for w in wanted {
+        if meta_text(w, "_index", index) != index {
+            return false
+        }
+    }
+    true
+}
+
+/// The concrete index a request can be applied to by its writer alone; empty when the global
+/// engine is needed.
+priv fn fast_name(v: View, c: Call, body: [u8]) -> str {
+    let n = c.segs.len()
+    if n == 0 || n > 3 {
+        return ""
+    }
+    let posted = c.method == "PUT" || c.method == "POST"
+    // A document read the snapshot could not answer: the writer has the unrefreshed writes.
+    if is_point_read(c) {
+        let single = (n == 3 && (c.segs[1] == "_doc" || c.segs[1] == "_source")) || (n == 2 && c.segs[1] == "_mget" && mget_only(body, c.segs[0]))
+        if !single {
+            return ""
+        }
+        let resolved: Option<Vec<str>> = try v.resolve(c.segs[0])
+        let .Some(names) = resolved else { return "" }
+        return if names.len() == 1 { names[0].clone() } else { "" }
+    }
+    if c.segs[n - 1] == "_bulk" && n <= 2 && posted {
+        let default_index: str = if n == 2 { c.segs[0].clone() } else { "" }
+        return bulk_only_target(v, default_index, body, c.q) ?? ""
+    }
+    if n < 2 || c.segs[0].starts_with("_") {
+        return ""
+    }
+    let op = c.segs[1].clone()
+    if n == 2 && (op == "_refresh" || op == "_flush" || op == "_forcemerge") {
+        let resolved: Option<Vec<str>> = try v.resolve(c.segs[0])
+        let .Some(names) = resolved else { return "" }
+        return if names.len() == 1 { names[0].clone() } else { "" }
+    }
+    let writes = ((op == "_doc" || op == "_create" || op == "_update") && posted) || (op == "_doc" && c.method == "DELETE" && n == 3)
+    let pipeline = param(c.q, "pipeline") ?? ""
+    if !writes || (!pipeline.is_empty() && pipeline != "_none") {
+        return ""
+    }
+    let resolved: Option<str> = try seeker_ingest.resolve_write_target(v.cluster, c.segs[0])
+    resolved ?? ""
+}
+
+/// The index a request's cell may serve, as `v` resolves it; empty when the engine is needed.
+priv fn fast_target(v: View, r: Inbound, body: [u8]) -> str {
+    let name = if r.unpacked is .Some(bytes) { fast_name(v, r.call, bytes.view_of()) } else { fast_name(v, r.call, body) }
+    if name.is_empty() {
+        return ""
+    }
+    let .Some(i) = v.find(name) else { return "" }
+    // A default pipeline runs only in the global engine.
+    let piped = false
+    std.sync.Shared.with(v.indices[i], { x => piped = x.piped })
+    if piped && !is_point_read(r.call) { "" } else { move name }
+}
+
+/// A handle on the cell of the index a request writes, if it may skip the global engine.
+fn fast_cell(view: std.sync.Shared<View>, r: Inbound, body: [u8]) -> Option<std.sync.Shared<std.sync.Mutex<Cell>>> {
+    if r.early is .Some(_) {
+        return .None
+    }
+    let out: Option<std.sync.Shared<std.sync.Mutex<Cell>>> = .None
+    std.sync.Shared.with(view, { v =>
+        let name = fast_target(v, r, body)
+        if v.find(name) is .Some(i) {
+            std.sync.Shared.with(v.indices[i], { x =>
+                if x.cell is .Some(cell) {
+                    drop_cell(std.mem.replace(mut out, .Some(std.sync.Shared.share(cell))))
+                }
+            })
+        }
+    })
+    out
+}
+
+/// Whether the request still means the writer's index. An alias, a rollover or a pipeline may
+/// have changed while the cell was waited for; none can while it is held.
+priv fn still_targets(hub: std.sync.Shared<std.sync.Mutex<Hub>>, writer: BloodseekerEngine, r: Inbound, body: [u8]) -> bool {
+    if writer.indices.len() != 1 {
+        return false
+    }
+    let .Some(view) = hub_view(hub) else { return false }
+    let same = false
+    std.sync.Shared.with(view, { v => same = fast_target(v, r, body) == writer.indices[0].name })
+    release_view(move view)
+    same
+}
+
+fn drop_cell(move slot: Option<std.sync.Shared<std.sync.Mutex<Cell>>>) {
+    match move slot {
+        .Some(c) => cell_release(move c),
+        .None => {},
+    }
+}
+
+/// Runs a single-index request in its cell. `None`, leaving `ahead`, when the engine is needed.
+fn fast_write(move cell: std.sync.Shared<std.sync.Mutex<Cell>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, hub: std.sync.Shared<std.sync.Mutex<Hub>>, r: Inbound, body: [u8], mut ahead: Vec<Option<Ready>>) -> Option<HttpResponseData> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    // Searches wait out a read rather than serve an older snapshot.
+    let claim: Claim = if is_point_read(r.call) { .Brief } else { .Writer }
+    let .Some(writer) = cell_checkout(cell, claim) else {
+        cell_release(move cell)
+        return .None
+    }
+    if !still_targets(hub, writer, r, body) {
+        cell_checkin(cell, move writer)
+        cell_release(move cell)
+        return .None
+    }
+    writer.ahead = std.mem.replace(mut ahead, [])
+    let out = writer.execute(r, body)
+    writer.ahead = []
+    std.sync.Shared.with_mutex(aux, { mut a =>
+        a.request_total += std.mem.replace(mut writer.request_total, 0)
+        a.indexed_total += std.mem.replace(mut writer.indexed_total, 0)
+        a.bulk_total += std.mem.replace(mut writer.bulk_total, 0)
+    })
+    // Before the cell is free, so that a reply never precedes what it acknowledges.
+    writer.publish_one(hub, cell)
+    cell_checkin(cell, move writer)
+    cell_release(move cell)
+    .Some(move out)
+}
+
+/// Refreshes the dirty indices that readers asked for and no writer holds. `true` when the
+/// view is worth reading again.
+fn refresh_wanted(hub: std.sync.Shared<std.sync.Mutex<Hub>>) -> bool needs { std.sys.Fs } {
+    let .Some(view) = hub_view(hub) else { return false }
+    let cells: Vec<std.sync.Shared<std.sync.Mutex<Cell>>> = Vec.new_linear()
+    std.sync.Shared.with(view, { v =>
+        for i in 0..v.indices.len() {
+            std.sync.Shared.with(v.indices[i], { x =>
+                let asked = false
+                std.sync.Shared.with(x.wanted, { w => asked = w.load(std.sync.Ordering.Acquire) })
+                if asked && x.dirty && !x.closed {
+                    if x.cell is .Some(cell) {
+                        cells.push_linear(std.sync.Shared.share(cell))
+                    }
+                }
+            })
+        }
+    })
+    release_view(move view)
+    let again = !cells.is_empty()
+    let failed = false
+    std.Vec.drain_with(move cells, { move cell =>
+        if cell_checkout(cell, .Refresh) is .Some(writer) {
+            // A failed refresh leaves it dirty, and the engine reports the fault.
+            if writer.indices.len() == 1 {
+                if try { writer.prepare(0)? } is .Err(_) {
+                    failed = true
+                }
+                writer.publish_one(hub, cell)
+            }
+            cell_checkin(cell, move writer)
+        }
+        cell_release(move cell)
+    })
+    again && !failed
+}

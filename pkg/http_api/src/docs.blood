@@ -341,7 +341,7 @@ pub fn BloodseekerEngine.bulk_item(mut e: BloodseekerEngine, verb: str, a: Write
     e.index_document(a, doc)?
 }
 
-pub fn BloodseekerEngine.mget(e: BloodseekerEngine, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+fn mget_specs(body: seeker_core.JsonVal) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
     let wanted: Vec<seeker_core.JsonVal> = []
     if body.get("docs") is .Some(docs) {
         wanted = docs.as_array() ?? []
@@ -352,6 +352,15 @@ pub fn BloodseekerEngine.mget(e: BloodseekerEngine, default_index: str, body: se
     } else {
         fail bad("_mget requires [docs] or [ids]")
     }
+    move wanted
+}
+
+fn mget_error(index: str, id: str, err: seeker_core.SeekerError) -> seeker_core.JsonVal {
+    jo([("_index", js(index)), ("_id", js(id)), ("error", seeker_core.SeekerError.to_es_json(err))])
+}
+
+pub fn BloodseekerEngine.mget(e: BloodseekerEngine, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let wanted = mget_specs(body)?
     let base = search_request(jobj0(), q)?.source_filter
     let docs: Vec<seeker_core.JsonVal> = []
     for w in wanted {
@@ -364,7 +373,7 @@ pub fn BloodseekerEngine.mget(e: BloodseekerEngine, default_index: str, body: se
                 let _ = status
                 docs.push(doc)
             },
-            .Err(err) => docs.push(jo([("_index", js(index)), ("_id", js(id)), ("error", seeker_core.SeekerError.to_es_json(err))])),
+            .Err(err) => docs.push(mget_error(index, id, err)),
         }
     }
     jo([("docs", ja(move docs))])

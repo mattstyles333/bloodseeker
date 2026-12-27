@@ -283,16 +283,53 @@ priv fn replicate_to(peers: Vec<str>, ops: Vec<seeker_core.JsonVal>) needs { std
     }
 }
 
-/// Searches and other view reads take no lock on the engine. Other reads share it; writes, and
-/// a read that finds unrefreshed writes while it is free, take it alone.
+/// Whether a concurrent read may run on the engine of a split server, whose indices are stubs:
+/// it needs names and cluster state only.
+priv fn needs_no_index(c: Call) -> bool {
+    let n = c.segs.len()
+    if n == 0 {
+        return true
+    }
+    let first = c.segs[0].clone()
+    let second: str = if n > 1 { c.segs[1].clone() } else { "" }
+    if first.starts_with("_") {
+        return match first {
+            "_alias" | "_aliases" | "_nodes" | "_ui" | "_cluster" => true,
+            "_cat" => second.is_empty() || second == "health" || second == "aliases" || second == "nodes" || second == "master" || second == "cluster_manager" || second == "plugins" || second == "repositories" || second == "snapshots" || second == "tasks" || second == "templates",
+            _ => false,
+        }
+    }
+    (second.is_empty() && c.method == "HEAD") || second == "_alias" || second == "_aliases"
+}
+
+/// Searches, document reads and statistics come from the published view and take no lock on
+/// the engine. A write to one index takes only that index's cell. Catalog changes, and what
+/// neither covers, take the engine alone, which first takes every cell.
 priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, hub: std.sync.Shared<std.sync.Mutex<Hub>>, request: Inbound, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let ahead: Vec<Option<Ready>> = []
-    if hub_view(hub) is .Some(view) {
+    let split = false
+    let tries: u64 = 0
+    while tries < 8 {
+        tries += 1
+        let .Some(view) = hub_view(hub) else { break }
+        std.sync.Shared.with(view, { v => split = v.split })
         let ctx = ReadContext { busy: gate_busy(gate), aux: std.sync.Shared.share(aux) }
         let found = answer_from_view(view, ctx, request, body)
         let ReadContext { busy: _, aux: held } = move ctx
         std.sync.Shared.release_mutex(move held)
-        if found is .None && request.early is .None && request.call.segs.len() > 0 && request.call.segs.len() <= 2 && request.call.segs[request.call.segs.len() - 1] == "_bulk" {
+        if found is .Some(out) {
+            release_view(move view)
+            return out.clone()
+        }
+        if is_view_read(request.call) {
+            release_view(move view)
+            if split && refresh_wanted(hub) {
+                continue
+            }
+            break
+        }
+        let cell: Option<std.sync.Shared<std.sync.Mutex<Cell>>> = if split { fast_cell(view, request, body) } else { Option.None }
+        if request.early is .None && request.call.segs.len() > 0 && request.call.segs.len() <= 2 && request.call.segs[request.call.segs.len() - 1] == "_bulk" {
             let target: str = if request.call.segs.len() == 2 { request.call.segs[0].clone() } else { "" }
             if request.unpacked is .Some(bytes) {
                 ahead = prepare_ahead(view, target, bytes.view_of(), request.call.q)
@@ -300,13 +337,16 @@ priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.S
                 ahead = prepare_ahead(view, target, body, request.call.q)
             }
         }
-        // Released before the engine is waited for, so that old snapshots are not pinned.
+        // Released before a writer is waited for, so that old snapshots are not pinned.
         release_view(move view)
-        if found is .Some(out) {
-            return out.clone()
+        if move cell is .Some(mine) {
+            if fast_write(move mine, aux, hub, request, body, mut ahead) is .Some(out) {
+                return out.clone()
+            }
         }
+        break
     }
-    if is_concurrent_read(request.call) {
+    if is_concurrent_read(request.call) && (!split || needs_no_index(request.call)) {
         let found: Option<HttpResponseData> = .None
         let snap = gate_acquire_read(gate)
         std.sync.Shared.with(snap, { e => found = e.execute_read(aux, request, body) })
@@ -316,13 +356,16 @@ priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.S
         }
     }
     let engine = gate_acquire_write(gate)
+    engine.attach()
     std.sync.Shared.with_mutex(aux, { mut a => a.swap(mut engine) })
     engine.ahead = move ahead
     let out = engine.execute(request, body)
     engine.ahead = []
     std.sync.Shared.with_mutex(aux, { mut a => a.give_back(mut engine) })
-    // Before the gate opens, so that a reply never precedes what it acknowledges.
+    // Before the cells and the gate open, so that a reply never precedes what it acknowledges.
+    engine.ensure_cells()
     engine.publish(hub)
+    engine.detach()
     gate_release_write(gate, move engine)
     out
 }
@@ -557,10 +600,14 @@ pub fn serve_node(config: seeker_core.NodeConfig) -> u8 needs { std.sys.Host, st
     }
     let max_body = config.max_body_bytes
     let hub = hub_new()
+    // Peers replicate through the one engine, and security authorizes there.
+    engine.split = !engine.sec.enabled && engine.cm.raft.peers.is_empty()
+    engine.ensure_cells()
     engine.publish(hub)
+    engine.detach()
     let req_cache = std.mem.replace(mut engine.req_cache, empty)
     let gate = gate_new(move engine)
-    let aux = std.sync.Shared.new_mutex(AuxState { req_cache: move req_cache, latency: Latency.new(), request_total: 0, search_total: 0, cache_hits: 0, cache_misses: 0 })
+    let aux = std.sync.Shared.new_mutex(AuxState { req_cache: move req_cache, latency: Latency.new(), request_total: 0, search_total: 0, cache_hits: 0, cache_misses: 0, indexed_total: 0, bulk_total: 0 })
     std.sys.Stdio.eprintln("bloodseeker: listening on http://${config.http_host}:${config.http_port}")
     scope {
         let serving = fork { workers64(listener, gate, aux, hub, max_body) }
