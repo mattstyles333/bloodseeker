@@ -1,8 +1,21 @@
 namespace seeker_http
 
-/// The node's engine. Wave 2 adds the stores it wraps (shards, cluster, pipelines, caches, security).
+/// The node's engine: shards, cluster state, pipelines, snapshots, security and tasks.
 pub struct BloodseekerEngine {
     pub config: seeker_core.NodeConfig,
+    pub cm: seeker_cluster.ClusterManager,
+    pub indices: Vec<IndexState>,
+    pub pipes: seeker_ingest.PipelineRegistry,
+    pub snaps: seeker_cluster.SnapshotManager,
+    pub sec: seeker_cluster.SecurityStore,
+    pub tasks: seeker_cluster.TaskManager,
+    /// Writes waiting to be sent to peers by the server.
+    pub outbox: Vec<seeker_core.JsonVal>,
+    pub replicate: bool,
+    pub id_counter: u64,
+    pub request_total: u64,
+    pub indexed_total: u64,
+    pub search_total: u64,
 }
 
 pub struct HttpResponseData {
@@ -12,28 +25,41 @@ pub struct HttpResponseData {
     pub body: Vec<u8>,
 }
 
-/// Stub: keeps the config and opens nothing on disk yet.
+/// Opens the data directory and reloads every index, alias, template and pipeline.
 pub fn BloodseekerEngine.open(config: seeker_core.NodeConfig) -> BloodseekerEngine needs { std.sys.Host } fails { seeker_core.SeekerError } {
     if config.data_dir.is_empty() {
         fail seeker_core.SeekerError.bad_request("data_dir is empty")
     }
-    BloodseekerEngine { config: config.clone() }
-}
-
-/// Stub: answers 501 to every request.
-pub fn BloodseekerEngine.dispatch(mut e: BloodseekerEngine, method: str, path: str, query: str, headers: Vec<(str, str)>, body: [u8]) -> HttpResponseData needs { std.sys.Host, std.tasks.Tasks } {
-    let reason = "not implemented: $method $path on node ${e.config.node_name} (${std.tasks.Tasks.width()} workers)"
-    let error = seeker_core.SeekerError.new(501, "not_implemented_exception", reason)
-    HttpResponseData {
-        status: error.status,
-        content_type: "application/json",
-        headers: [],
-        body: std.bytes.of_str(seeker_core.SeekerError.to_es_json(error).to_json()),
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(config.data_dir, "indices"))?
+        std.sys.Fs.make_dir_all(std.path.join(config.data_dir, "_state"))?
+    } catch {
+        std.sys.IoError { .. } => fail io_err("cannot create the data directory"),
     }
-}
-
-/// Stub: reports that the server is not built yet and exits 1.
-pub fn serve_node(config: seeker_core.NodeConfig) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
-    std.sys.Stdio.eprintln("bloodseeker: HTTP server not implemented (${config.http_host}:${config.http_port}, ${std.tasks.Tasks.width()} workers)")
-    1
+    let cm = seeker_cluster.ClusterManager.open(config)?
+    let pipes = seeker_ingest.PipelineRegistry.load_from_defs(cm.cluster.pipelines)
+    let snaps = seeker_cluster.SnapshotManager.new(config.data_dir)
+    snaps.load()?
+    let sec = seeker_cluster.SecurityStore.new(config.security_enabled)
+    sec.load(config.data_dir)?
+    let e = BloodseekerEngine {
+        config: config.clone(),
+        cm: move cm,
+        indices: [],
+        pipes: move pipes,
+        snaps: move snaps,
+        sec: move sec,
+        tasks: seeker_cluster.TaskManager.new(),
+        outbox: [],
+        replicate: true,
+        id_counter: 0,
+        request_total: 0,
+        indexed_total: 0,
+        search_total: 0,
+    }
+    let names = e.cm.cluster.indices.clone()
+    for name in names {
+        let _ = e.load_index(name)?
+    }
+    e
 }

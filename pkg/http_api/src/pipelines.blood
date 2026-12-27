@@ -1,0 +1,305 @@
+namespace seeker_http
+
+priv fn save_pipelines(mut e: BloodseekerEngine) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    e.cm.cluster.pipelines = e.pipes.all_defs()
+    e.cm.save_state()?
+}
+
+pub fn BloodseekerEngine.ingest_route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    if c.segs.len() < 2 || c.segs[1] != "pipeline" {
+        fail unsupported(c)
+    }
+    let id: str = if c.segs.len() > 2 { c.segs[2].clone() } else { "" }
+    let request = parse_body(body)?
+    if id == "_simulate" {
+        return ok(seeker_ingest.simulate_pipeline(e.pipes, .None, request, now_ms())?)
+    }
+    if c.segs.len() > 3 && c.segs[3] == "_simulate" {
+        return ok(seeker_ingest.simulate_pipeline(e.pipes, .Some(id.clone()), request, now_ms())?)
+    }
+    if c.method == "PUT" || c.method == "POST" {
+        e.pipes.put(id, request)?
+        save_pipelines(mut e)?
+        e.replicate_op(("PUT", "/_ingest/pipeline/$id", ""), request.to_json())
+        return ok(ack())
+    }
+    if c.method == "DELETE" {
+        if !e.pipes.delete(id) {
+            fail seeker_core.SeekerError.not_found("pipeline [$id] is missing")
+        }
+        save_pipelines(mut e)?
+        e.replicate_op(("DELETE", "/_ingest/pipeline/$id", ""), "")
+        return ok(ack())
+    }
+    let found = e.pipes.list_json(id)
+    let status: u16 = if fields_of(found).is_empty() && !id.is_empty() { 404 } else { 200 }
+    coded(status, found)
+}
+
+priv fn strings_of(v: Option<seeker_core.JsonVal>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(x) = v else { return out }
+    if x.as_str() is .Some(s) {
+        out.push(s.clone())
+    }
+    for item in x.as_array() ?? [] {
+        out.push(item.as_str() ?? "")
+    }
+    out
+}
+
+priv fn strings_json(v: Vec<str>) -> seeker_core.JsonVal {
+    let out: Vec<seeker_core.JsonVal> = []
+    for s in v {
+        out.push(js(s))
+    }
+    ja(move out)
+}
+
+priv fn alias_defs(v: seeker_core.JsonVal) -> Vec<seeker_core.AliasDef> {
+    let out: Vec<seeker_core.AliasDef> = []
+    for a in fields_of(v) {
+        let routing: Option<str> = .None
+        if a.1.get("routing") is .Some(r) {
+            routing = r.as_str()
+        }
+        out.push(seeker_core.AliasDef { alias: a.0.clone(), index: "", filter: a.1.get("filter"), routing: move routing, is_write_index: (a.1.get("is_write_index") ?? jb(false)).as_bool() ?? false })
+    }
+    out
+}
+
+priv fn aliases_of(defs: Vec<seeker_core.AliasDef>) -> seeker_core.JsonVal {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for a in defs {
+        let spec = jobj0()
+        if a.filter is .Some(f) {
+            spec.set_field("filter", f.clone())
+        }
+        out.push((a.alias.clone(), move spec))
+    }
+    jo(move out)
+}
+
+priv fn template_body(t: seeker_core.IndexTemplateDef) -> seeker_core.JsonVal {
+    jo([
+        ("index_patterns", strings_json(t.index_patterns)),
+        ("priority", ji(t.priority)),
+        ("composed_of", strings_json(t.composed_of)),
+        ("template", jo([("settings", seeker_core.IndexSettings.to_json(t.settings)), ("mappings", seeker_core.IndexMapping.to_json(t.mapping)), ("aliases", aliases_of(t.aliases))])),
+    ])
+}
+
+priv fn matches_name(pattern: str, name: str) -> bool {
+    pattern.is_empty() || seeker_query.glob_match(pattern, name)
+}
+
+pub fn BloodseekerEngine.template_route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let kind = c.segs[0].clone()
+    let name: str = if c.segs.len() > 1 { c.segs[1].clone() } else { "" }
+    let component = kind == "_component_template"
+    if c.method == "PUT" || c.method == "POST" {
+        if name.is_empty() {
+            fail bad("template name is required")
+        }
+        let request = parse_body(body)?
+        // Legacy `_template` bodies carry settings and mappings at the top level.
+        let inner: seeker_core.JsonVal = if kind == "_template" { request.clone() } else { request.get("template") ?? jobj0() }
+        if component {
+            let settings: Option<seeker_core.IndexSettings> = .None
+            let mapping: Option<seeker_core.IndexMapping> = .None
+            if inner.get("settings") is .Some(s) {
+                settings = .Some(seeker_core.IndexSettings.from_json(s)?)
+            }
+            if inner.get("mappings") is .Some(m) {
+                mapping = .Some(seeker_core.IndexMapping.from_json(m)?)
+            }
+            let kept: Vec<seeker_core.ComponentTemplateDef> = []
+            for t in e.cm.cluster.component_templates {
+                if t.name != name {
+                    kept.push(t.clone())
+                }
+            }
+            kept.push(seeker_core.ComponentTemplateDef { name: name.clone(), settings: move settings, mapping: move mapping, aliases: alias_defs(inner.get("aliases") ?? jobj0()) })
+            e.cm.cluster.component_templates = move kept
+        } else {
+            let patterns = strings_of(request.get("index_patterns"))
+            if patterns.is_empty() {
+                fail bad("index_patterns is missing")
+            }
+            let def = seeker_core.IndexTemplateDef {
+                name: name.clone(),
+                index_patterns: move patterns,
+                priority: (request.get("priority") ?? (request.get("order") ?? ji(0))).as_i64() ?? 0,
+                composed_of: strings_of(request.get("composed_of")),
+                settings: seeker_core.IndexSettings.from_json(inner.get("settings") ?? jobj0())?,
+                mapping: seeker_core.IndexMapping.from_json(inner.get("mappings") ?? jobj0())?,
+                aliases: alias_defs(inner.get("aliases") ?? jobj0()),
+            }
+            let kept: Vec<seeker_core.IndexTemplateDef> = []
+            for t in e.cm.cluster.index_templates {
+                if t.name != name {
+                    kept.push(t.clone())
+                }
+            }
+            kept.push(move def)
+            e.cm.cluster.index_templates = move kept
+        }
+        e.cm.save_state()?
+        e.replicate_op(("PUT", "/$kind/$name", ""), request.to_json())
+        return ok(ack())
+    }
+    let found: Vec<seeker_core.JsonVal> = []
+    let legacy: Vec<(str, seeker_core.JsonVal)> = []
+    let components: Vec<seeker_core.ComponentTemplateDef> = []
+    let templates: Vec<seeker_core.IndexTemplateDef> = []
+    let removed: u64 = 0
+    if component {
+        for t in e.cm.cluster.component_templates {
+            if matches_name(name, t.name) {
+                removed += 1
+                let inner = jobj0()
+                if t.settings is .Some(s) {
+                    inner.set_field("settings", seeker_core.IndexSettings.to_json(s))
+                }
+                if t.mapping is .Some(m) {
+                    inner.set_field("mappings", seeker_core.IndexMapping.to_json(m))
+                }
+                inner.set_field("aliases", aliases_of(t.aliases))
+                found.push(jo([("name", js(t.name)), ("component_template", jo([("template", move inner)]))]))
+            } else {
+                components.push(t.clone())
+            }
+        }
+    } else {
+        for t in e.cm.cluster.index_templates {
+            if matches_name(name, t.name) {
+                removed += 1
+                let full = template_body(t)
+                found.push(jo([("name", js(t.name)), ("index_template", full.clone())]))
+                let flat = full.get("template") ?? jobj0()
+                flat.set_field("index_patterns", strings_json(t.index_patterns))
+                flat.set_field("order", ji(t.priority))
+                legacy.push((t.name.clone(), move flat))
+            } else {
+                templates.push(t.clone())
+            }
+        }
+    }
+    let missing = removed == 0 && !name.is_empty() && !name.contains("*")
+    if c.method == "HEAD" {
+        return reply(if missing { 404 } else { 200 }, "application/json", "")
+    }
+    if missing {
+        fail seeker_core.SeekerError.not_found("index template matching [$name] not found")
+    }
+    if c.method == "DELETE" {
+        if component {
+            e.cm.cluster.component_templates = move components
+        } else {
+            e.cm.cluster.index_templates = move templates
+        }
+        e.cm.save_state()?
+        e.replicate_op(("DELETE", "/$kind/$name", ""), "")
+        return ok(ack())
+    }
+    if kind == "_template" {
+        return ok(jo(move legacy))
+    }
+    ok(jo([(if component { "component_templates" } else { "index_templates" }, ja(move found))]))
+}
+
+pub fn BloodseekerEngine.data_stream_route(mut e: BloodseekerEngine, c: Call) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let name: str = if c.segs.len() > 1 { c.segs[1].clone() } else { "" }
+    if c.method == "PUT" {
+        let next = e.cm.cluster.clone()
+        let backing = seeker_ingest.create_data_stream(mut next, name, "@timestamp")?
+        if e.find(backing) is .None {
+            e.create_index(backing, jo([("mappings", jo([("properties", jo([("@timestamp", jo([("type", js("date"))]))]))]))]))?
+        }
+        let _ = seeker_ingest.create_data_stream(mut e.cm.cluster, name, "@timestamp")?
+        e.cm.save_state()?
+        return ok(ack())
+    }
+    let found: Vec<seeker_core.JsonVal> = []
+    let kept: Vec<seeker_core.DataStreamDef> = []
+    let doomed: Vec<str> = []
+    for d in e.cm.cluster.data_streams {
+        if matches_name(name, d.name) {
+            found.push(jo([("name", js(d.name)), ("timestamp_field", jo([("name", js(d.timestamp_field))])), ("indices", strings_json(d.indices)), ("generation", ju(d.generation))]))
+            for x in d.indices {
+                doomed.push(x.clone())
+            }
+        } else {
+            kept.push(d.clone())
+        }
+    }
+    if found.is_empty() && !name.is_empty() && !name.contains("*") {
+        fail seeker_core.SeekerError.index_not_found(name)
+    }
+    if c.method == "DELETE" {
+        e.cm.cluster.data_streams = move kept
+        for x in doomed {
+            if e.find(x) is .Some(_) {
+                e.delete_index(x)?
+            }
+        }
+        e.cm.save_state()?
+        return ok(ack())
+    }
+    ok(jo([("data_streams", ja(move found))]))
+}
+
+pub fn BloodseekerEngine.rollover(mut e: BloodseekerEngine, target: str, new_name: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let current = seeker_ingest.resolve_write_target(e.cm.cluster, target)?
+    let i = e.need(current)?
+    let totals = e.totals(i)
+    let age = now_ms() - e.indices[i].created_ms
+    let wanted: Option<str> = if new_name.is_empty() { .None } else { .Some(new_name.clone()) }
+    let dry = flag(q, "dry_run")
+    let next = e.cm.cluster.clone()
+    let out = seeker_ingest.rollover_target(mut next, target, wanted, body, totals.0, totals.2, age, dry)?
+    if !dry && ((out.get("rolled_over") ?? jb(false)).as_bool() ?? false) {
+        let fresh = sget(out, "new_index")
+        if e.find(fresh) is .None {
+            e.create_index(fresh, body)?
+        }
+        let _ = seeker_ingest.rollover_target(mut e.cm.cluster, target, wanted, body, totals.0, totals.2, age, dry)?
+        e.cm.save_state()?
+    }
+    out
+}
+
+pub fn BloodseekerEngine.ilm_route(mut e: BloodseekerEngine, c: Call, body: [u8], name: str) -> HttpResponseData needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    if c.method == "PUT" || c.method == "POST" {
+        let request = parse_body(body)?
+        let policy = request.get("policy") ?? request.clone()
+        let kept: Vec<seeker_core.IlmPolicyDef> = []
+        for p in e.cm.cluster.ilm_policies {
+            if p.name != name {
+                kept.push(p.clone())
+            }
+        }
+        kept.push(seeker_core.IlmPolicyDef { name: name.clone(), phases: policy.get("phases") ?? policy.clone() })
+        e.cm.cluster.ilm_policies = move kept
+        e.cm.save_state()?
+        return ok(ack())
+    }
+    let found: Vec<(str, seeker_core.JsonVal)> = []
+    let kept: Vec<seeker_core.IlmPolicyDef> = []
+    for p in e.cm.cluster.ilm_policies {
+        if matches_name(name, p.name) {
+            found.push((p.name.clone(), jo([("version", ji(1)), ("policy", jo([("phases", p.phases.clone())]))])))
+        } else {
+            kept.push(p.clone())
+        }
+    }
+    if found.is_empty() && !name.is_empty() {
+        fail seeker_core.SeekerError.not_found("lifecycle policy [$name] not found")
+    }
+    if c.method == "DELETE" {
+        e.cm.cluster.ilm_policies = move kept
+        e.cm.save_state()?
+        return ok(ack())
+    }
+    ok(jo(move found))
+}

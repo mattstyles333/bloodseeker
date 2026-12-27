@@ -1,0 +1,230 @@
+namespace seeker_http
+
+priv struct Table {
+    pub columns: Vec<str>,
+    pub rows: Vec<Vec<str>>,
+}
+
+priv fn table(columns: str) -> Table {
+    let names: Vec<str> = []
+    for c in columns.split(" ") {
+        names.push(c.clone())
+    }
+    Table { columns: move names, rows: [] }
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn render(t: Table, q: Vec<(str, str)>) -> HttpResponseData {
+    let picked: Vec<u64> = []
+    if param(q, "h") is .Some(spec) {
+        for want in spec.split(",") {
+            for k in 0..t.columns.len() {
+                if t.columns[k] == want {
+                    picked.push(k)
+                }
+            }
+        }
+    } else {
+        for k in 0..t.columns.len() {
+            picked.push(k)
+        }
+    }
+    let rows = t.rows.clone()
+    if param(q, "s") is .Some(spec) {
+        let parts: Vec<str> = []
+        for x in spec.split(":") {
+            parts.push(x.clone())
+        }
+        for k in 0..t.columns.len() {
+            if parts.len() > 0 && t.columns[k] == parts[0] {
+                rows.sort_by({ a, b => a[k].cmp(b[k]) })
+                if parts.len() > 1 && parts[1] == "desc" {
+                    let flipped: Vec<Vec<str>> = []
+                    for n in 0..rows.len() {
+                        flipped.push(rows[rows.len() - 1 - n].clone())
+                    }
+                    rows = move flipped
+                }
+            }
+        }
+    }
+    if (param(q, "format") ?? "") == "json" {
+        let out: Vec<seeker_core.JsonVal> = []
+        for row in rows {
+            let fields: Vec<(str, seeker_core.JsonVal)> = []
+            for k in picked {
+                fields.push((t.columns[k].clone(), js(row[k])))
+            }
+            out.push(jo(move fields))
+        }
+        return ok(ja(move out))
+    }
+    let lines: Vec<Vec<str>> = []
+    if flag(q, "v") {
+        lines.push(t.columns.clone())
+    }
+    for row in rows {
+        lines.push(row.clone())
+    }
+    let widths: Vec<u64> = []
+    for k in picked {
+        let w: u64 = 0
+        for line in lines {
+            if line[k].len() > w {
+                w = line[k].len()
+            }
+        }
+        widths.push(w)
+    }
+    let text = ""
+    for line in lines {
+        for n in 0..picked.len() {
+            if n > 0 {
+                text.push(" ")
+            }
+            text.push(if n + 1 == picked.len() { line[picked[n]].clone() } else { pad(line[picked[n]], widths[n]) })
+        }
+        text.push("\n")
+    }
+    reply(200, "text/plain; charset=UTF-8", text)
+}
+
+pub fn BloodseekerEngine.cat(e: BloodseekerEngine, c: Call) -> HttpResponseData needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let what: str = if c.segs.len() > 1 { c.segs[1].clone() } else { "" }
+    let filter: str = if c.segs.len() > 2 { c.segs[2].clone() } else { "" }
+    let out = table("index")
+    match what {
+        "" => return reply(200, "text/plain; charset=UTF-8", "=^.^=\n/_cat/health\n/_cat/indices\n/_cat/shards\n/_cat/nodes\n/_cat/master\n/_cat/aliases\n/_cat/count\n/_cat/segments\n/_cat/plugins\n/_cat/repositories\n/_cat/snapshots\n/_cat/tasks\n/_cat/templates\n/_cat/allocation\n"),
+        "health" => {
+            let h = e.cm.cluster_health_json([])
+            out = table("cluster status node.total node.data shards pri relo init unassign active_shards_percent")
+            out.rows.push([e.config.cluster_name.clone(), sget(h, "status"), sget(h, "number_of_nodes"), sget(h, "number_of_data_nodes"), sget(h, "active_shards"), sget(h, "active_primary_shards"), sget(h, "relocating_shards"), sget(h, "initializing_shards"), sget(h, "unassigned_shards"), sget(h, "active_shards_percent_as_number")])
+        },
+        "indices" => {
+            out = table("health status index uuid pri rep docs.count docs.deleted store.size pri.store.size")
+            for name in e.resolve(filter)? {
+                let i = e.need(name)?
+                let t = e.totals(i)
+                let state: str = if e.indices[i].closed { "close" } else { "open" }
+                out.rows.push([e.cm.health_status(.Some(name.clone())), move state, name.clone(), e.indices[i].uuid.clone(), "${e.indices[i].settings.number_of_shards}", "${e.indices[i].settings.number_of_replicas}", "${t.0}", "${t.1}", "${t.2}b", "${t.2}b"])
+            }
+        },
+        "shards" => {
+            out = table("index shard prirep state docs store node")
+            for r in e.cm.cluster.routing {
+                if e.find(r.index) is .Some(i) {
+                    let st = e.indices[i].shards[r.shard_id.to_u64()].shard.stats()
+                    out.rows.push([r.index.clone(), "${r.shard_id}", if r.primary { "p" } else { "r" }, r.state.clone(), "${st.docs_count}", "${st.store_bytes}b", r.node_id.clone()])
+                }
+            }
+        },
+        "nodes" => {
+            out = table("ip heap.percent ram.percent cpu node.role cluster_manager name")
+            for n in e.cm.cluster.nodes {
+                out.rows.push([n.host.clone(), "0", "0", "0", "dim", if n.node_id == e.cm.cluster.master_node_id { "*" } else { "-" }, n.name.clone()])
+            }
+        },
+        "master" | "cluster_manager" => {
+            out = table("id host ip node")
+            for n in e.cm.cluster.nodes {
+                if n.node_id == e.cm.cluster.master_node_id {
+                    out.rows.push([n.node_id.clone(), n.host.clone(), n.host.clone(), n.name.clone()])
+                }
+            }
+        },
+        "aliases" => {
+            out = table("alias index filter routing.index routing.search is_write_index")
+            for a in e.cm.cluster.aliases {
+                if filter.is_empty() || seeker_query.glob_match(filter, a.alias) {
+                    let routing = a.routing ?? "-"
+                    out.rows.push([a.alias.clone(), a.index.clone(), if a.filter is .Some(_) { "*" } else { "-" }, routing.clone(), routing.clone(), "${a.is_write_index}"])
+                }
+            }
+        },
+        "count" => {
+            let total: u64 = 0
+            for name in e.resolve(filter)? {
+                total += e.totals(e.need(name)?).0
+            }
+            let now = now_secs()
+            out = table("epoch count")
+            out.rows.push(["$now", "$total"])
+        },
+        "segments" => {
+            out = table("index shard segment docs.count docs.deleted size committed")
+            for name in e.resolve(filter)? {
+                let i = e.need(name)?
+                for s in 0..e.indices[i].shards.len() {
+                    for g in e.indices[i].shards[s].shard.segments() {
+                        out.rows.push([name.clone(), "$s", "_${g.seg_id}", "${g.live_count}", "${g.deleted_count}", "${g.size_bytes}b", "${g.committed}"])
+                    }
+                }
+            }
+        },
+        "plugins" => {
+            out = table("name component version")
+            for p in ["analysis-icu", "analysis-phonetic"] {
+                out.rows.push([e.config.node_name.clone(), p.clone(), "2.19.0"])
+            }
+        },
+        "repositories" => {
+            out = table("id type")
+            for f in fields_of(e.snaps.get_repo("")) {
+                out.rows.push([f.0.clone(), sget(f.1, "type")])
+            }
+        },
+        "snapshots" => {
+            out = table("id status indices")
+            if !filter.is_empty() {
+                let listed = e.snaps.get_snapshot(filter, "_all")?
+                for s in (listed.get("snapshots") ?? ja([])).as_array() ?? [] {
+                    out.rows.push([sget(s, "snapshot"), sget(s, "state"), sget(s, "indices")])
+                }
+            }
+        },
+        "tasks" => {
+            out = table("action task_id type")
+            let listed = e.tasks.list_json(e.config.node_id, 0)
+            for n in fields_of(listed.get("nodes") ?? jobj0()) {
+                for t in fields_of(n.1.get("tasks") ?? jobj0()) {
+                    out.rows.push([sget(t.1, "action"), t.0.clone(), sget(t.1, "type")])
+                }
+            }
+        },
+        "templates" => {
+            out = table("name index_patterns order composed_of")
+            for t in e.cm.cluster.index_templates {
+                out.rows.push([t.name.clone(), std.text.join(t.index_patterns, ","), "${t.priority}", std.text.join(t.composed_of, ",")])
+            }
+        },
+        "allocation" => {
+            out = table("shards disk.indices node")
+            for n in e.cm.cluster.nodes {
+                let shards: u64 = 0
+                for r in e.cm.cluster.routing {
+                    if r.node_id == n.node_id {
+                        shards += 1
+                    }
+                }
+                let bytes: u64 = 0
+                if n.node_id == e.config.node_id {
+                    for i in 0..e.indices.len() {
+                        bytes += e.totals(i).2
+                    }
+                }
+                out.rows.push(["$shards", "${bytes}b", n.name.clone()])
+            }
+        },
+        _ => fail unsupported(c),
+    }
+    render(out, c.q)
+}
+
+priv fn now_secs() -> i64 { 0 }

@@ -1,0 +1,307 @@
+namespace seeker_http
+
+/// Builds a request from the body and the URI search parameters.
+pub fn search_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
+    let merged = if body is .Object { .. } { body.clone() } else { jobj0() }
+    if param(q, "q") is .Some(text) {
+        let qs = jo([("query", js(text)), ("default_operator", js(param(q, "default_operator") ?? "OR"))])
+        if param(q, "df") is .Some(df) {
+            qs.set_field("default_field", js(df))
+        }
+        merged.set_field("query", jo([("query_string", move qs)]))
+    }
+    if num_param(q, "from") is .Some(n) {
+        merged.set_field("from", ju(n))
+    }
+    if num_param(q, "size") is .Some(n) {
+        merged.set_field("size", ju(n))
+    }
+    if param(q, "sort") is .Some(spec) {
+        let sorts: Vec<seeker_core.JsonVal> = []
+        for part in spec.split(",") {
+            let pieces: Vec<str> = []
+            for x in part.split(":") {
+                pieces.push(x.clone())
+            }
+            if pieces.len() == 2 {
+                sorts.push(jo([(pieces[0].clone(), jo([("order", js(pieces[1]))]))]))
+            } else {
+                sorts.push(js(pieces[0]))
+            }
+        }
+        merged.set_field("sort", ja(move sorts))
+    }
+    if param(q, "_source") is .Some(s) {
+        if s == "true" || s == "false" {
+            merged.set_field("_source", jb(s == "true"))
+        } else {
+            let names: Vec<seeker_core.JsonVal> = []
+            for n in s.split(",") {
+                names.push(js(n))
+            }
+            merged.set_field("_source", ja(move names))
+        }
+    }
+    let req = seeker_core.SearchRequest.from_json([], merged)?
+    req.routing = param(q, "routing")
+    req
+}
+
+priv fn alias_filter(e: BloodseekerEngine, expr: str, index: str) -> Option<seeker_core.JsonVal> {
+    let filters: Vec<seeker_core.JsonVal> = []
+    for part in expr.split(",") {
+        if part == index {
+            return .None
+        }
+        for a in e.cm.cluster.aliases {
+            if a.index == index && a.alias == part {
+                let .Some(f) = a.filter else { return .None }
+                filters.push(f.clone())
+            }
+        }
+    }
+    if filters.is_empty() { .None } else { .Some(jo([("bool", jo([("should", ja(move filters)), ("minimum_should_match", ji(1))]))])) }
+}
+
+/// Runs one search over every shard behind `expr` and reduces hits and aggregations.
+pub fn BloodseekerEngine.search(mut e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let started = std.sys.Clock.now()
+    let names = e.resolve(expr)?
+    let now = now_ms()
+    for name in names {
+        let i = e.need(name)?
+        let window = e.indices[i].settings.max_result_window
+        if req.scroll_ttl_ms is .None && (req.from > window || req.size > window - req.from) {
+            fail bad("Result window is too large, from + size must be less than or equal to: [$window]")
+        }
+    }
+    let has_aggs = !fields_of(req.aggs).is_empty()
+    let specs = seeker_agg.parse_aggs(req.aggs)?
+    let states: Vec<seeker_agg.ShardAggState> = []
+    let responses: Vec<seeker_core.SearchResponse> = []
+    let suggest: Option<seeker_core.JsonVal> = .None
+    let shard_count: u32 = 0
+    for name in names {
+        let i = e.need(name)?
+        if e.indices[i].closed {
+            continue
+        }
+        e.prepare(i)?
+        let local = req.clone()
+        local.indices = [name.clone()]
+        local.from = 0
+        local.size = if req.size > std.u64.MAX - req.from { std.u64.MAX } else { req.from + req.size }
+        if alias_filter(e, expr, name) is .Some(f) {
+            // Alias filters narrow the query itself, so aggregations see them too.
+            local.query = jo([("bool", jo([("must", ja([local.query.clone()])), ("filter", ja([f.clone()]))]))])
+        }
+        for s in 0..e.indices[i].shards.len() {
+            let out = seeker_query.execute_search(e.indices[i].shards[s].reader[0], local, now)?
+            shard_count += 1
+            if has_aggs {
+                let matched: Vec<(u32, f64)> = []
+                for d in out.matched_docs {
+                    matched.push((d.doc_id, d.score))
+                }
+                states.push(seeker_agg.accumulate_shard(e.indices[i].shards[s].reader[0], specs, matched.view_of(), now)?)
+            }
+            let resp = seeker_core.SearchResponse.new(1)
+            resp.total_hits = out.total_hits
+            resp.total_relation = out.total_relation.clone()
+            resp.max_score = out.max_score
+            resp.hits = out.hits.clone()
+            if suggest is .None {
+                suggest = out.suggest.clone()
+            }
+            responses.push(move resp)
+        }
+    }
+    let merged = seeker_cluster.merge_shard_responses_sorted(responses, req.sort.view_of(), req.from, req.size, req.track_total_hits)
+    merged.shards = seeker_core.ShardSummary.ok(shard_count)
+    merged.suggest = move suggest
+    if has_aggs {
+        merged.aggregations = .Some(seeker_agg.reduce_aggs(specs, states)?)
+    }
+    merged.took_ms = (std.sys.Clock.now() - started) / 1_000_000
+    e.search_total += 1
+    merged
+}
+
+pub fn search_json(resp: seeker_core.SearchResponse, req_tracked: i64) -> seeker_core.JsonVal {
+    let out = seeker_core.SearchResponse.to_es_json(resp)
+    if req_tracked < 0 {
+        if out.get("hits") is .Some(h) {
+            let hits = h.clone()
+            let _ = hits.remove_field("total")
+            out.set_field("hits", move hits)
+        }
+    }
+    out
+}
+
+/// The `_search` endpoint, including hybrid RRF, scroll and PIT.
+pub fn BloodseekerEngine.search_api(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let req = search_request(body, q)?
+    let target = expr.clone()
+    if req.pit_id is .Some(pit) {
+        let indices = e.cm.pits.indices(pit, now_ms())?
+        target = std.text.join(indices, ",")
+    }
+    let resp = seeker_core.SearchResponse.new(0)
+    if req.rank is .Some(rank) {
+        // Reciprocal rank fusion of the lexical query and every knn clause.
+        let rrf = rank.get("rrf") ?? jobj0()
+        let lists: Vec<Vec<seeker_core.SearchHit>> = []
+        let window = (rrf.get("rank_window_size") ?? (rrf.get("window_size") ?? ju(100))).as_i64() ?? 100
+        let constant = (rrf.get("rank_constant") ?? ji(60)).as_i64() ?? 60
+        if body.get("query") is .Some(_) {
+            let lexical = req.clone()
+            lexical.knn = .None
+            lexical.rank = .None
+            lexical.from = 0
+            lexical.size = window.to_u64()
+            let first = e.search(target, lexical)?
+            lists.push(first.hits.clone())
+        }
+        if req.knn is .Some(knn) {
+            let clauses: Vec<seeker_core.JsonVal> = knn.as_array() ?? [knn.clone()]
+            for clause in clauses {
+                let vector = req.clone()
+                vector.query = jo([("match_all", jobj0())])
+                vector.knn = .Some(clause.clone())
+                vector.rank = .None
+                vector.from = 0
+                vector.size = window.to_u64()
+                let found = e.search(target, vector)?
+                lists.push(found.hits.clone())
+            }
+        }
+        let fused = seeker_vector.rrf_fuse(lists, constant.to_u64(), window.to_u64())
+        resp.total_hits = fused.len()
+        for k in 0..fused.len() {
+            if k >= req.from && resp.hits.len() < req.size {
+                resp.hits.push(fused[k].clone())
+            }
+        }
+    } else if num_or_scroll(q) is .Some(ttl) {
+        let keep = seeker_core.parse_interval_ms(ttl)?
+        let full = req.clone()
+        full.from = 0
+        full.size = 100000
+        full.scroll_ttl_ms = .Some(keep)
+        let all = e.search(target, full)?
+        resp = e.cm.scroll_open(move all, req.size, keep, now_ms())?
+    } else {
+        resp = e.search(target, req)?
+    }
+    if req.pit_id is .Some(pit) {
+        resp.pit_id = .Some(pit.clone())
+    }
+    search_json(resp, req.track_total_hits)
+}
+
+priv fn num_or_scroll(q: Vec<(str, str)>) -> Option<str> { param(q, "scroll") }
+
+pub fn BloodseekerEngine.count(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (u64, u32) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let req = search_request(body, q)?
+    req.size = 0
+    req.track_total_hits = std.i64.MAX
+    req.aggs = jobj0()
+    let resp = e.search(expr, req)?
+    (resp.total_hits, resp.shards.total)
+}
+
+/// Every matching hit as `(index, id, source)`, for reindex and the by-query APIs.
+pub fn BloodseekerEngine.matching(mut e: BloodseekerEngine, expr: str, query: seeker_core.JsonVal, limit: u64) -> Vec<seeker_core.SearchHit> needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let req = seeker_core.SearchRequest.new([])
+    req.query = query.clone()
+    req.size = limit
+    req.track_total_hits = std.i64.MAX
+    req.scroll_ttl_ms = .Some(60000)
+    let resp = e.search(expr, req)?
+    resp.hits.clone()
+}
+
+pub fn BloodseekerEngine.by_query(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, delete: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let req = search_request(body, q)?
+    let limit = (body.get("max_docs") ?? ju(1000000)).as_i64() ?? 1000000
+    let hits = e.matching(expr, req.query, limit.to_u64())?
+    let done: u64 = 0
+    let failures: Vec<seeker_core.JsonVal> = []
+    for h in hits {
+        let a = WriteArgs.new(h.index, h.id)
+        if h.index.is_empty() {
+            continue
+        }
+        let i = e.need(h.index)?
+        let .Some(current) = e.get_record(i, h.id, "") else { continue }
+        a.routing = current.routing.clone()
+        let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = if delete {
+            try e.delete_document(a)
+        } else {
+            let source = current.source.clone()
+            if body.get("script") is .Some(script) {
+                let (code, params) = script_parts(script)
+                let (_, after) = seeker_query.eval_painless(code, source, params, 0.0)?
+                source = after.clone()
+            }
+            a.pipeline = param(q, "pipeline") ?? ""
+            try e.index_document(a, source)
+        }
+        match result {
+            .Ok(_) => done += 1,
+            .Err(err) => failures.push(seeker_core.SeekerError.to_es_json(err)),
+        }
+    }
+    let out = jo([("took", ji(0)), ("timed_out", jb(false)), ("total", ju(hits.len())), ("batches", ji(1)), ("version_conflicts", ji(0)), ("noops", ji(0)), ("failures", ja(move failures))])
+    out.set_field(if delete { "deleted" } else { "updated" }, ju(done))
+    out
+}
+
+pub fn BloodseekerEngine.reindex(mut e: BloodseekerEngine, body: seeker_core.JsonVal) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let source = body.get("source") ?? jobj0()
+    let dest = body.get("dest") ?? jobj0()
+    let from = source.get("index") ?? js("")
+    let expr: str = if from.as_array() is .Some(list) {
+        let names: Vec<str> = []
+        for n in list {
+            names.push(n.as_str() ?? "")
+        }
+        std.text.join(names, ",")
+    } else {
+        from.as_str() ?? ""
+    }
+    let target = sget(dest, "index")
+    if expr.is_empty() || target.is_empty() {
+        fail bad("_reindex requires source.index and dest.index")
+    }
+    for n in e.resolve(expr)? {
+        if n == target {
+            fail bad("reindex cannot write into an index its reading from [$target]")
+        }
+    }
+    let limit = (body.get("max_docs") ?? ju(1000000)).as_i64() ?? 1000000
+    let hits = e.matching(expr, source.get("query") ?? jo([("match_all", jobj0())]), limit.to_u64())?
+    let created: u64 = 0
+    let updated: u64 = 0
+    let failures: Vec<seeker_core.JsonVal> = []
+    for h in hits {
+        let doc = h.source ?? jobj0()
+        if body.get("script") is .Some(script) {
+            let (code, params) = script_parts(script)
+            let (_, after) = seeker_query.eval_painless(code, doc, params, 0.0)?
+            doc = after.clone()
+        }
+        let a = WriteArgs.new(target, h.id)
+        a.pipeline = sget(dest, "pipeline")
+        if sget(dest, "op_type") == "create" {
+            a.op_type = "create"
+        }
+        let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.index_document(a, doc)
+        match result {
+            .Ok(r) => if r.1 == 201 { created += 1 } else { updated += 1 },
+            .Err(err) => failures.push(seeker_core.SeekerError.to_es_json(err)),
+        }
+    }
+    jo([("took", ji(0)), ("timed_out", jb(false)), ("total", ju(hits.len())), ("created", ju(created)), ("updated", ju(updated)), ("deleted", ji(0)), ("batches", ji(1)), ("failures", ja(move failures))])
+}

@@ -1,0 +1,201 @@
+namespace seeker_http
+
+pub fn jo(move fields: Vec<(str, seeker_core.JsonVal)>) -> seeker_core.JsonVal { seeker_core.json_obj(move fields) }
+pub fn ja(move items: Vec<seeker_core.JsonVal>) -> seeker_core.JsonVal { seeker_core.json_arr(move items) }
+pub fn js(v: str) -> seeker_core.JsonVal { seeker_core.json_str(v) }
+pub fn jb(v: bool) -> seeker_core.JsonVal { seeker_core.json_bool(v) }
+pub fn ji(v: i64) -> seeker_core.JsonVal { seeker_core.json_int(v) }
+pub fn ju(v: u64) -> seeker_core.JsonVal { seeker_core.json_int(v.to_i64()) }
+pub fn jobj0() -> seeker_core.JsonVal { seeker_core.json_obj([]) }
+pub fn ack() -> seeker_core.JsonVal { jo([("acknowledged", jb(true))]) }
+
+pub fn bad(reason: str) -> seeker_core.SeekerError { seeker_core.SeekerError.bad_request(reason) }
+
+pub fn sget(v: seeker_core.JsonVal, key: str) -> str {
+    let .Some(x) = v.get(key) else { return "" }
+    x.as_str() ?? x.to_json()
+}
+
+pub fn fields_of(v: seeker_core.JsonVal) -> Vec<(str, seeker_core.JsonVal)> { v.as_object() ?? [] }
+
+pub fn param(q: Vec<(str, str)>, key: str) -> Option<str> {
+    for p in q {
+        if p.0 == key {
+            return .Some(p.1.clone())
+        }
+    }
+    .None
+}
+
+pub fn flag(q: Vec<(str, str)>, key: str) -> bool {
+    let .Some(v) = param(q, key) else { return false }
+    v != "false"
+}
+
+pub fn num_param(q: Vec<(str, str)>, key: str) -> Option<u64> {
+    let .Some(v) = param(q, key) else { return .None }
+    let n: Option<u64> = try std.num.parse_u64(v)
+    n
+}
+
+priv fn hex_val(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 }
+}
+
+pub fn url_decode(s: str, plus: bool) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < n && hex_val(s.byte(i + 1)) < 16 && hex_val(s.byte(i + 2)) < 16 {
+            out.push(hex_val(s.byte(i + 1)) * 16 + hex_val(s.byte(i + 2)))
+            i += 3
+            continue
+        }
+        out.push(if plus && c == '+' { ' ' } else { c })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn parse_query_pairs(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in query.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        let text: str = part.clone()
+        let at: u64 = text.len()
+        for i in 0..text.len() {
+            if text.byte(i) == '=' {
+                at = i
+                break
+            }
+        }
+        let key: str = text[0..at].clone()
+        let val: str = ""
+        if at < text.len() {
+            val = text[at + 1..text.len()].clone()
+        }
+        out.push((url_decode(key, true), url_decode(val, true)))
+    }
+    out
+}
+
+pub fn header_of(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for h in headers {
+        if lower(h.0) == name {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+pub fn lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+pub fn parse_body(body: [u8]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let blank = for i in 0..body.len() {
+        let c = body[i]
+        if c != ' ' && c != '\n' && c != '\r' && c != '\t' {
+            break false
+        }
+    } else {
+        true
+    }
+    if blank {
+        return jobj0()
+    }
+    seeker_core.JsonVal.parse_bytes(body)?
+}
+
+pub fn io_err(what: str) -> seeker_core.SeekerError { seeker_core.SeekerError.io_error(what) }
+
+pub fn read_json(path: str) -> Option<seeker_core.JsonVal> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    try {
+        if !std.sys.Fs.exists(path)? {
+            return .None
+        }
+        let data = std.sys.Fs.read(path)?
+        .Some(seeker_core.JsonVal.parse_bytes(data.view_of())?)
+    } catch {
+        std.sys.IoError { .. } => fail io_err("cannot read $path"),
+        _ => ?,
+    }
+}
+
+pub fn write_file_atomic(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    try {
+        let tmp = "$path.tmp"
+        std.sys.Fs.write(tmp, data)?
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        std.sys.IoError { .. } => fail io_err("cannot write $path"),
+    }
+}
+
+/// Compact JSON reduced to the dotted `filter_path` patterns (`*` matches one segment).
+pub fn filter_path(v: seeker_core.JsonVal, spec: str) -> seeker_core.JsonVal {
+    let patterns: Vec<str> = []
+    for p in spec.split(",") {
+        patterns.push(p.clone())
+    }
+    keep_paths(v, patterns) ?? jobj0()
+}
+
+priv fn keep_paths(v: seeker_core.JsonVal, patterns: Vec<str>) -> Option<seeker_core.JsonVal> {
+    match v {
+        .Array { items } => {
+            let out: Vec<seeker_core.JsonVal> = []
+            for item in items {
+                if keep_paths(item, patterns) is .Some(x) {
+                    out.push(x.clone())
+                }
+            }
+            if out.is_empty() { .None } else { .Some(ja(move out)) }
+        },
+        .Object { fields } => {
+            let out: Vec<(str, seeker_core.JsonVal)> = []
+            for f in fields {
+                let whole = false
+                let rest: Vec<str> = []
+                for p in patterns {
+                    let segs: Vec<str> = []
+                    for s in p.split(".") {
+                        segs.push(s.clone())
+                    }
+                    if segs.len() > 0 && segs[0] == "**" {
+                        whole = true
+                    } else if segs.len() > 0 && seeker_query.glob_match(segs[0], f.0) {
+                        if segs.len() == 1 {
+                            whole = true
+                        } else {
+                            let tail: str = p[segs[0].len() + 1..p.len()].clone()
+                            rest.push(tail)
+                        }
+                    }
+                }
+                if whole {
+                    out.push((f.0.clone(), f.1.clone()))
+                } else if !rest.is_empty() {
+                    if keep_paths(f.1, rest) is .Some(x) {
+                        out.push((f.0.clone(), x.clone()))
+                    }
+                }
+            }
+            if out.is_empty() { .None } else { .Some(jo(move out)) }
+        },
+        _ => .None,
+    }
+}
