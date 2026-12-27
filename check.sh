@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Full local gate: check, lint, build both binaries and run the proofs.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+./tools/blood.sh check .
+./tools/blood.sh lint .
+
+mkdir -p build
+./tools/blood.sh build seeker_cli.main -o build/bloodseeker
+./tools/blood.sh build seeker_tear.main -o build/bloodseeker-tear
+
+./build/bloodseeker version
+./build/bloodseeker-tear --self-check
+
+rm -rf /tmp/bloodseeker-proof
+./build/bloodseeker proof-suite /tmp/bloodseeker-proof

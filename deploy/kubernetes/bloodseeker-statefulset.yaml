@@ -1,0 +1,116 @@
+# 3-node Bloodseeker cluster. Set `image` to one you have built and pushed.
+# Security is off by default: keep the Services cluster-internal, or put a
+# TLS + auth proxy (Caddy, nginx, Ingress) in front.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bloodseeker-config
+data:
+  bloodseeker.yml: |
+    cluster.name: bloodseeker
+    node.name: __NODE_NAME__
+    node.roles: [master, data, ingest]
+    http.host: 0.0.0.0
+    http.port: 9200
+    transport.port: 9300
+    path.data: /var/lib/bloodseeker
+    discovery.seed_hosts: ["bloodseeker-0.bloodseeker-headless:9300", "bloodseeker-1.bloodseeker-headless:9300", "bloodseeker-2.bloodseeker-headless:9300"]
+    index.number_of_shards: 3
+    index.number_of_replicas: 1
+    security.enabled: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bloodseeker-headless
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: bloodseeker
+  ports:
+    - name: http
+      port: 9200
+    - name: transport
+      port: 9300
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bloodseeker
+spec:
+  type: ClusterIP
+  selector:
+    app: bloodseeker
+  ports:
+    - name: http
+      port: 9200
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: bloodseeker
+spec:
+  serviceName: bloodseeker-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: bloodseeker
+  template:
+    metadata:
+      labels:
+        app: bloodseeker
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      initContainers:
+        - name: render-config
+          image: bloodseeker:local
+          command: ["sh", "-c", "sed \"s/__NODE_NAME__/$(hostname)/\" /template/bloodseeker.yml > /etc/bloodseeker/bloodseeker.yml"]
+          volumeMounts:
+            - name: template
+              mountPath: /template
+            - name: config
+              mountPath: /etc/bloodseeker
+      containers:
+        - name: bloodseeker
+          image: bloodseeker:local
+          ports:
+            - name: http
+              containerPort: 9200
+            - name: transport
+              containerPort: 9300
+          readinessProbe:
+            httpGet:
+              path: /_cluster/health
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          volumeMounts:
+            - name: config
+              mountPath: /etc/bloodseeker
+            - name: data
+              mountPath: /var/lib/bloodseeker
+      volumes:
+        - name: template
+          configMap:
+            name: bloodseeker-config
+        - name: config
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi
