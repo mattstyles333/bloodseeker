@@ -1,0 +1,322 @@
+namespace seeker_http
+
+priv fn lines_of(body: [u8]) -> Vec<str> {
+    let text = std.text.from_utf8_lossy(body)
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let trimmed: str = line.trim().clone()
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+/// Honors `?refresh`: the written index becomes searchable before the reply.
+pub fn BloodseekerEngine.after_write(mut e: BloodseekerEngine, target: str, q: Vec<(str, str)>) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    for i in 0..e.indices.len() {
+        if flag(q, "refresh") && !e.indices[i].closed {
+            e.prepare(i)?
+        }
+        // Keep the translog bounded.
+        for s in 0..e.indices[i].shards.len() {
+            if e.indices[i].shards[s].shard.stats().translog_ops > 5000 {
+                e.flush_index(i)?
+                break
+            }
+        }
+    }
+    let _ = target
+}
+
+priv fn meta_text(meta: seeker_core.JsonVal, key: str, fallback: str) -> str {
+    let v = sget(meta, key)
+    if v.is_empty() { fallback.clone() } else { v }
+}
+
+priv fn meta_num(meta: seeker_core.JsonVal, key: str) -> Option<u64> {
+    let .Some(v) = meta.get(key) else { return .None }
+    let .Some(n) = v.as_i64() else { return .None }
+    .Some(n.to_u64())
+}
+
+/// NDJSON bulk; a failing item is reported in place and the rest still run.
+pub fn BloodseekerEngine.bulk(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let lines = lines_of(body)
+    if lines.is_empty() {
+        fail bad("request body is required")
+    }
+    let items: Vec<seeker_core.JsonVal> = []
+    let errors = false
+    let at: u64 = 0
+    while at < lines.len() {
+        let action: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse(lines[at])
+        at += 1
+        let line: seeker_core.JsonVal = jobj0()
+        match action {
+            .Ok(v) => line = v.clone(),
+            .Err(err) => {
+                errors = true
+                items.push(jo([("index", jo([("status", ji(400)), ("error", seeker_core.SeekerError.to_es_json(err))]))]))
+                continue
+            },
+        }
+        let entry = fields_of(line)
+        if entry.len() != 1 {
+            fail bad("Malformed action/metadata line [$at]")
+        }
+        let verb = entry[0].0.clone()
+        let meta = entry[0].1.clone()
+        if verb != "index" && verb != "create" && verb != "update" && verb != "delete" {
+            fail bad("Unknown action [$verb] on line [$at]")
+        }
+        let source = ""
+        if verb != "delete" {
+            if at >= lines.len() {
+                fail bad("missing source line for [$verb] on line [$at]")
+            }
+            source = lines[at].clone()
+            at += 1
+        }
+        let index = meta_text(meta, "_index", default_index)
+        let a = WriteArgs.new(index, sget(meta, "_id"))
+        a.routing = meta_text(meta, "routing", sget(meta, "_routing"))
+        if a.routing.is_empty() {
+            a.routing = param(q, "routing") ?? ""
+        }
+        a.pipeline = meta_text(meta, "pipeline", param(q, "pipeline") ?? "")
+        a.if_seq_no = meta_num(meta, "if_seq_no")
+        a.if_primary_term = meta_num(meta, "if_primary_term")
+        a.version = meta_num(meta, "version")
+        a.version_type = meta_text(meta, "version_type", "internal")
+        a.op_type = if verb == "create" { "create" } else { meta_text(meta, "op_type", "index") }
+        let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.bulk_item(verb, a, source)
+        match result {
+            .Ok(r) => {
+                let item = r.0.clone()
+                item.set_field("status", ju(r.1.to_u64()))
+                items.push(jo([(verb.clone(), move item)]))
+            },
+            .Err(err) => {
+                errors = true
+                let wrapped = seeker_core.SeekerError.to_es_json(err)
+                let item = jo([("_index", js(a.index)), ("_id", js(a.id)), ("status", ju(err.status.to_u64())), ("error", wrapped.get("error") ?? wrapped.clone())])
+                items.push(jo([(verb.clone(), move item)]))
+            },
+        }
+    }
+    e.after_write(default_index, q)?
+    jo([("took", ji(0)), ("errors", jb(errors)), ("items", ja(move items))])
+}
+
+pub fn BloodseekerEngine.bulk_item(mut e: BloodseekerEngine, verb: str, a: WriteArgs, source: str) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    if a.index.is_empty() {
+        fail bad("index is missing")
+    }
+    if (verb == "update" || verb == "delete") && a.id.is_empty() {
+        fail bad("id is missing")
+    }
+    if verb == "delete" {
+        return e.delete_document(a)?
+    }
+    let doc = seeker_core.JsonVal.parse(source)?
+    if verb == "update" {
+        return e.update_document(a, doc)?
+    }
+    e.index_document(a, doc)?
+}
+
+pub fn BloodseekerEngine.mget(mut e: BloodseekerEngine, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let wanted: Vec<seeker_core.JsonVal> = []
+    if body.get("docs") is .Some(docs) {
+        wanted = docs.as_array() ?? []
+    } else if body.get("ids") is .Some(ids) {
+        for id in ids.as_array() ?? [] {
+            wanted.push(jo([("_id", id.clone())]))
+        }
+    } else {
+        fail bad("_mget requires [docs] or [ids]")
+    }
+    let base = search_request(jobj0(), q)?.source_filter
+    let docs: Vec<seeker_core.JsonVal> = []
+    for w in wanted {
+        let index = meta_text(w, "_index", default_index)
+        let id = sget(w, "_id")
+        let found: Result<u64, seeker_core.SeekerError> = try e.single(index)
+        match found {
+            .Ok(i) => {
+                let (doc, status) = e.doc_json(i, id, sget(w, "routing"), w.get("_source") ?? base)
+                let _ = status
+                docs.push(doc)
+            },
+            .Err(err) => docs.push(jo([("_index", js(index)), ("_id", js(id)), ("error", seeker_core.SeekerError.to_es_json(err))])),
+        }
+    }
+    jo([("docs", ja(move docs))])
+}
+
+pub fn BloodseekerEngine.msearch(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let lines = lines_of(body)
+    let responses: Vec<seeker_core.JsonVal> = []
+    let at: u64 = 0
+    while at + 1 < lines.len() {
+        let header = seeker_core.JsonVal.parse(lines[at])?
+        let text = lines[at + 1].clone()
+        at += 2
+        let index: str = default_index.clone()
+        if header.get("index") is .Some(v) {
+            if v.as_array() is .Some(list) {
+                let names: Vec<str> = []
+                for n in list {
+                    names.push(n.as_str() ?? "")
+                }
+                index = std.text.join(names, ",")
+            } else {
+                index = v.as_str() ?? ""
+            }
+        }
+        let params: Vec<(str, str)> = []
+        for p in q {
+            if p.0 != "filter_path" && p.0 != "scroll" {
+                params.push(p.clone())
+            }
+        }
+        let result: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.one_search(index, text, params)
+        match result {
+            .Ok(v) => {
+                let item = v.clone()
+                item.set_field("status", ji(200))
+                responses.push(move item)
+            },
+            .Err(err) => {
+                let item = seeker_core.SeekerError.to_es_json(err)
+                item.set_field("status", ju(err.status.to_u64()))
+                responses.push(move item)
+            },
+        }
+    }
+    jo([("took", ji(0)), ("responses", ja(move responses))])
+}
+
+pub fn BloodseekerEngine.one_search(mut e: BloodseekerEngine, index: str, text: str, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    e.search_api(index, seeker_core.JsonVal.parse(text)?, q)?
+}
+
+pub fn BloodseekerEngine.scroll(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    let request = parse_body(body)?
+    let ids: Vec<str> = []
+    let given = request.get("scroll_id") ?? js(param(c.q, "scroll_id") ?? (if c.segs.len() > 2 { c.segs[2].clone() } else { "" }))
+    if given.as_array() is .Some(list) {
+        for x in list {
+            ids.push(x.as_str() ?? "")
+        }
+    } else {
+        ids.push(given.as_str() ?? "")
+    }
+    if c.method == "DELETE" {
+        let freed: u64 = 0
+        for id in ids {
+            if e.cm.scroll_clear(id) {
+                freed += 1
+            }
+        }
+        return ok(jo([("succeeded", jb(true)), ("num_freed", ju(freed))]))
+    }
+    let keep: Option<i64> = .None
+    let ttl = sget(request, "scroll")
+    let text: str = if ttl.is_empty() { param(c.q, "scroll") ?? "" } else { ttl }
+    if !text.is_empty() {
+        keep = .Some(seeker_core.parse_interval_ms(text)?)
+    }
+    let resp = e.cm.scroll_next(ids[0], keep, now_ms())?
+    ok(seeker_core.SearchResponse.to_es_json(resp))
+}
+
+pub fn BloodseekerEngine.close_pit(mut e: BloodseekerEngine, body: [u8]) -> HttpResponseData fails { seeker_core.SeekerError } {
+    let request = parse_body(body)?
+    let given = request.get("id") ?? (request.get("pit_id") ?? js(""))
+    let ids: Vec<seeker_core.JsonVal> = given.as_array() ?? [given.clone()]
+    let freed: u64 = 0
+    for id in ids {
+        if e.cm.pit_close(id.as_str() ?? "") {
+            freed += 1
+        }
+    }
+    ok(jo([("succeeded", jb(true)), ("num_freed", ju(freed))]))
+}
+
+pub fn BloodseekerEngine.explain(mut e: BloodseekerEngine, target: str, id: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let i = e.single(target)?
+    e.prepare(i)?
+    let query = seeker_query.parse_query(search_request(body, q)?.query)?
+    let name = e.indices[i].name.clone()
+    for s in 0..e.indices[i].shards.len() {
+        let found = e.indices[i].shards[s].reader[0].view.doc_id_for_external_id(id)
+        if found is .Some(doc) {
+            let why = seeker_query.explain_doc(e.indices[i].shards[s].reader[0], query, doc, now_ms())?
+            return jo([("_index", js(name)), ("_id", js(id)), ("matched", jb(why.value > 0.0)), ("explanation", seeker_core.Explanation.to_json(why))])
+        }
+    }
+    jo([("_index", js(name)), ("_id", js(id)), ("matched", jb(false))])
+}
+
+pub fn BloodseekerEngine.termvectors(mut e: BloodseekerEngine, target: str, id: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let i = e.single(target)?
+    e.prepare(i)?
+    let fields: Vec<str> = []
+    if body.get("fields") is .Some(list) {
+        for f in list.as_array() ?? [] {
+            fields.push(f.as_str() ?? "")
+        }
+    } else if param(q, "fields") is .Some(spec) {
+        for f in spec.split(",") {
+            fields.push(f.clone())
+        }
+    }
+    for s in 0..e.indices[i].shards.len() {
+        if e.indices[i].shards[s].shard.exists_doc(id) {
+            return e.indices[i].shards[s].shard.termvectors(id, fields.view_of())
+        }
+    }
+    jo([("_index", js(e.indices[i].name)), ("_id", js(id)), ("found", jb(false))])
+}
+
+pub fn BloodseekerEngine.mtermvectors(mut e: BloodseekerEngine, default_index: str, body: seeker_core.JsonVal) -> seeker_core.JsonVal needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let wanted: Vec<seeker_core.JsonVal> = []
+    if body.get("docs") is .Some(docs) {
+        wanted = docs.as_array() ?? []
+    } else if body.get("ids") is .Some(ids) {
+        let shared = body.get("parameters") ?? jobj0()
+        for id in ids.as_array() ?? [] {
+            let spec = shared.clone()
+            spec.set_field("_id", id.clone())
+            wanted.push(move spec)
+        }
+    }
+    let docs: Vec<seeker_core.JsonVal> = []
+    for w in wanted {
+        docs.push(e.termvectors(meta_text(w, "_index", default_index), sget(w, "_id"), w, [])?)
+    }
+    jo([("docs", ja(move docs))])
+}
+
+/// `_analyze`, using the index's analyzers and a field's configured analyzer when named.
+pub fn BloodseekerEngine.analyze(e: BloodseekerEngine, target: str, body: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if target.is_empty() {
+        return seeker_analysis.AnalyzerRegistry.analyze_request(seeker_analysis.AnalyzerRegistry.new(), body)?
+    }
+    let i = e.single(target)?
+    let request = body.clone()
+    let field = sget(body, "field")
+    if !field.is_empty() {
+        if e.merged_mapping(i).lookup_field(field) is .Some(f) {
+            if f.field_type == .Keyword {
+                request.set_field("analyzer", js("keyword"))
+            } else if !f.analyzer.is_empty() {
+                request.set_field("analyzer", js(f.analyzer))
+            }
+        }
+        let _ = request.remove_field("field")
+    }
+    seeker_analysis.AnalyzerRegistry.analyze_request(e.indices[i].analyzer, request)?
+}

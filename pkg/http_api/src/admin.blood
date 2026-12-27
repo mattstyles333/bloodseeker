@@ -1,0 +1,448 @@
+namespace seeker_http
+
+pub fn BloodseekerEngine.index_json(mut e: BloodseekerEngine, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for name in e.resolve(expr)? {
+        let i = e.need(name)?
+        let aliases = e.aliases_json(name, "")?.get(name) ?? jo([("aliases", jobj0())])
+        out.push((name.clone(), jo([
+            ("aliases", aliases.get("aliases") ?? jobj0()),
+            ("mappings", seeker_core.IndexMapping.to_json(e.merged_mapping(i))),
+            ("settings", e.settings_of(i)),
+        ])))
+    }
+    jo(move out)
+}
+
+/// Keyed by concrete index name, also when `expr` is an alias.
+pub fn BloodseekerEngine.mapping_json(e: BloodseekerEngine, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for name in e.resolve(expr)? {
+        let i = e.need(name)?
+        out.push((name.clone(), jo([("mappings", seeker_core.IndexMapping.to_json(e.merged_mapping(i)))])))
+    }
+    jo(move out)
+}
+
+pub fn BloodseekerEngine.settings_of(e: BloodseekerEngine, i: u64) -> seeker_core.JsonVal {
+    let out = seeker_core.IndexSettings.to_json(e.indices[i].settings)
+    out.set_path("index.uuid", js(e.indices[i].uuid))
+    out.set_path("index.creation_date", js("${e.indices[i].created_ms}"))
+    out.set_path("index.provided_name", js(e.indices[i].name))
+    out.set_path("index.version.created", js("136408127"))
+    out
+}
+
+pub fn BloodseekerEngine.settings_json(e: BloodseekerEngine, expr: str, pattern: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for name in e.resolve(expr)? {
+        let i = e.need(name)?
+        let settings = e.settings_of(i)
+        if !pattern.is_empty() && pattern != "_all" && pattern != "*" {
+            let kept = jobj0()
+            for leaf in settings.flatten_leaves("") {
+                for p in pattern.split(",") {
+                    if seeker_query.glob_match(p, leaf.0) {
+                        kept.set_path(leaf.0, leaf.1.clone())
+                    }
+                }
+            }
+            settings = kept
+        }
+        out.push((name.clone(), jo([("settings", move settings)])))
+    }
+    jo(move out)
+}
+
+pub fn BloodseekerEngine.put_mapping(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let incoming = seeker_core.IndexMapping.from_json(body)?
+    for name in e.resolve(expr)? {
+        let i = e.need(name)?
+        let next = e.merged_mapping(i)
+        seeker_core.IndexMapping.merge(mut next, incoming)?
+        for s in 0..e.indices[i].shards.len() {
+            e.indices[i].shards[s].shard.update_mapping(incoming)?
+            e.indices[i].shards[s].dirty = true
+        }
+        e.indices[i].mapping = move next
+        e.save_meta(i)?
+        e.rebuild_graphs(i)?
+    }
+}
+
+pub fn BloodseekerEngine.put_settings(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let patch = flat_settings(body.get("settings") ?? body.clone())
+    for name in e.resolve(expr)? {
+        let i = e.need(name)?
+        let current = flat_settings(seeker_core.IndexSettings.to_json(e.indices[i].settings))
+        let next = seeker_core.IndexSettings.from_json(seeker_core.JsonVal.deep_merge(current, patch))?
+        if next.number_of_shards != e.indices[i].settings.number_of_shards {
+            fail bad("final index setting [index.number_of_shards], not updateable")
+        }
+        let analyzer = seeker_analysis.AnalyzerRegistry.from_settings(next.analysis)?
+        for s in 0..e.indices[i].shards.len() {
+            e.indices[i].shards[s].shard.update_settings(next)
+            e.indices[i].shards[s].dirty = true
+        }
+        e.indices[i].analyzer = move analyzer
+        e.indices[i].settings = move next
+        e.save_meta(i)?
+    }
+}
+
+priv fn shards_ok(n: u64) -> seeker_core.JsonVal {
+    jo([("total", ju(n)), ("successful", ju(n)), ("failed", ji(0))])
+}
+
+/// `_refresh`, `_flush`, `_forcemerge` and `_cache/clear`.
+pub fn BloodseekerEngine.maintain(mut e: BloodseekerEngine, expr: str, op: str, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let count: u64 = 0
+    for name in e.resolve(expr)? {
+        let i = e.need(name)?
+        if e.indices[i].closed {
+            continue
+        }
+        count += e.indices[i].shards.len()
+        if op == "_flush" {
+            e.flush_index(i)?
+        } else if op == "_forcemerge" {
+            for s in 0..e.indices[i].shards.len() {
+                let analyzer = e.indices[i].analyzer.clone()
+                e.indices[i].shards[s].shard.force_merge(analyzer, num_param(q, "max_num_segments") ?? 1)?
+                e.indices[i].shards[s].dirty = true
+            }
+            e.flush_index(i)?
+        }
+        if op == "_cache" {
+            for s in 0..e.indices[i].shards.len() {
+                e.indices[i].shards[s].reader = []
+            }
+        } else {
+            e.prepare(i)?
+        }
+    }
+    jo([("_shards", shards_ok(count))])
+}
+
+pub fn BloodseekerEngine.stats_json(e: BloodseekerEngine, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let indices: Vec<(str, seeker_core.JsonVal)> = []
+    let all_docs: u64 = 0
+    let all_bytes: u64 = 0
+    let shards: u64 = 0
+    for name in e.resolve(expr)? {
+        let i = e.need(name)?
+        let (docs, deleted, bytes, segments) = e.totals(i)
+        shards += e.indices[i].shards.len()
+        all_docs += docs
+        all_bytes += bytes
+        let block = jo([("docs", jo([("count", ju(docs)), ("deleted", ju(deleted))])), ("store", jo([("size_in_bytes", ju(bytes))])), ("segments", jo([("count", ju(segments))]))])
+        indices.push((name.clone(), jo([("uuid", js(e.indices[i].uuid)), ("primaries", block.clone()), ("total", block.clone())])))
+    }
+    let block = jo([("docs", jo([("count", ju(all_docs)), ("deleted", ji(0))])), ("store", jo([("size_in_bytes", ju(all_bytes))]))])
+    jo([("_shards", shards_ok(shards)), ("_all", jo([("primaries", block.clone()), ("total", block.clone())])), ("indices", jo(move indices))])
+}
+
+/// `(docs, deleted, bytes, segments)` of one index.
+pub fn BloodseekerEngine.totals(e: BloodseekerEngine, i: u64) -> (u64, u64, u64, u64) {
+    let docs: u64 = 0
+    let deleted: u64 = 0
+    let bytes: u64 = 0
+    let segments: u64 = 0
+    for s in 0..e.indices[i].shards.len() {
+        let st = e.indices[i].shards[s].shard.stats()
+        docs += st.docs_count
+        deleted += st.docs_deleted
+        bytes += st.store_bytes + st.translog_bytes
+        segments += st.segments_count
+    }
+    (docs, deleted, bytes, segments)
+}
+
+pub fn BloodseekerEngine.segments_json(e: BloodseekerEngine, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let indices: Vec<(str, seeker_core.JsonVal)> = []
+    let count: u64 = 0
+    for name in e.resolve(expr)? {
+        let i = e.need(name)?
+        let shards: Vec<(str, seeker_core.JsonVal)> = []
+        for s in 0..e.indices[i].shards.len() {
+            let segments: Vec<(str, seeker_core.JsonVal)> = []
+            for g in e.indices[i].shards[s].shard.segments() {
+                segments.push(("_${g.seg_id}", jo([("num_docs", ju(g.live_count)), ("deleted_docs", ju(g.deleted_count)), ("size_in_bytes", ju(g.size_bytes)), ("committed", jb(g.committed)), ("search", jb(true))])))
+            }
+            shards.push(("$s", ja([jo([("num_search_segments", ju(segments.len())), ("segments", jo(move segments))])])))
+            count += 1
+        }
+        indices.push((name.clone(), jo([("shards", jo(move shards))])))
+    }
+    jo([("_shards", shards_ok(count)), ("indices", jo(move indices))])
+}
+
+priv fn collect_caps(fields: Vec<seeker_core.FieldMapping>, prefix: str, patterns: str, mut out: seeker_core.JsonVal) {
+    for f in fields {
+        let path = "$prefix${f.name}"
+        let wanted = false
+        for p in patterns.split(",") {
+            wanted = wanted || seeker_query.glob_match(p, path)
+        }
+        if wanted {
+            let type_name = seeker_core.FieldType.name(f.field_type)
+            let searchable = f.index && f.field_type != .Object && f.field_type != .Nested
+            let caps = jo([("type", js(type_name)), ("searchable", jb(searchable)), ("aggregatable", jb(f.doc_values && f.field_type != .Text && searchable))])
+            let entry = out.get(path) ?? jobj0()
+            entry.set_field(type_name, move caps)
+            out.set_field(path, move entry)
+        }
+        collect_caps(f.properties, "$path.", patterns, mut out)
+        collect_caps(f.sub_fields, "$path.", patterns, mut out)
+    }
+}
+
+pub fn BloodseekerEngine.field_caps(e: BloodseekerEngine, expr: str, q: Vec<(str, str)>, body: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let patterns: str = param(q, "fields") ?? "*"
+    if body.get("fields") is .Some(list) {
+        let names: Vec<str> = []
+        for f in list.as_array() ?? [] {
+            names.push(f.as_str() ?? "")
+        }
+        patterns = std.text.join(names, ",")
+    }
+    let fields = jobj0()
+    let indices: Vec<seeker_core.JsonVal> = []
+    for name in e.resolve(expr)? {
+        let i = e.need(name)?
+        indices.push(js(name))
+        collect_caps(e.merged_mapping(i).properties, "", patterns, mut fields)
+    }
+    jo([("indices", ja(move indices)), ("fields", move fields)])
+}
+
+priv fn alias_spec(a: seeker_core.AliasDef) -> seeker_core.JsonVal {
+    let spec = jobj0()
+    if a.filter is .Some(f) {
+        spec.set_field("filter", f.clone())
+    }
+    if a.routing is .Some(r) {
+        spec.set_field("index_routing", js(r))
+        spec.set_field("search_routing", js(r))
+    }
+    if a.is_write_index {
+        spec.set_field("is_write_index", jb(true))
+    }
+    spec
+}
+
+pub fn BloodseekerEngine.aliases_json(e: BloodseekerEngine, expr: str, name: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for index in e.resolve(expr)? {
+        let aliases: Vec<(str, seeker_core.JsonVal)> = []
+        for a in e.cm.cluster.aliases {
+            let wanted = name.is_empty() || name == "_all"
+            for p in name.split(",") {
+                wanted = wanted || seeker_query.glob_match(p, a.alias)
+            }
+            if a.index == index && wanted {
+                aliases.push((a.alias.clone(), alias_spec(a)))
+            }
+        }
+        if !aliases.is_empty() || name.is_empty() {
+            out.push((index.clone(), jo([("aliases", jo(move aliases))])))
+        }
+    }
+    jo(move out)
+}
+
+/// Applies `_aliases` actions atomically: all of them, or none.
+pub fn BloodseekerEngine.alias_actions(mut e: BloodseekerEngine, body: seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let next = e.cm.cluster.clone()
+    seeker_ingest.apply_alias_actions(mut next, body)?
+    // `remove_index` actions drop names from the state; their data goes too.
+    let removed: Vec<str> = []
+    for name in e.cm.cluster.indices {
+        if !next.indices.contains(name) {
+            removed.push(name.clone())
+        }
+    }
+    next.indices = e.cm.cluster.indices.clone()
+    e.cm.cluster = move next
+    for name in removed {
+        if e.find(name) is .Some(_) {
+            e.delete_index(name)?
+        }
+    }
+    e.cm.save_state()?
+    e.replicate_op(("POST", "/_aliases", ""), body.to_json())
+}
+
+pub fn BloodseekerEngine.cluster_route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let op: str = if c.segs.len() > 1 { c.segs[1].clone() } else { "" }
+    let rest: str = if c.segs.len() > 2 { c.segs[2].clone() } else { "" }
+    if op == "health" {
+        let names: Vec<str> = if rest.is_empty() { [] } else { e.resolve(rest)? }
+        return ok(e.cm.cluster_health_json(names.view_of()))
+    }
+    if op == "state" {
+        return ok(e.cm.cluster_state_json(rest))
+    }
+    if op == "stats" {
+        let docs: u64 = 0
+        let bytes: u64 = 0
+        for i in 0..e.indices.len() {
+            let t = e.totals(i)
+            docs += t.0
+            bytes += t.2
+        }
+        return ok(jo([("cluster_name", js(e.config.cluster_name)), ("cluster_uuid", js(e.cm.cluster.cluster_uuid)), ("status", js(e.cm.health_status(.None))), ("indices", jo([("count", ju(e.indices.len())), ("docs", jo([("count", ju(docs))])), ("store", jo([("size_in_bytes", ju(bytes))]))])), ("nodes", jo([("count", jo([("total", ju(e.cm.cluster.nodes.len()))])), ("versions", ja([js("2.19.0")]))]))]))
+    }
+    if op == "settings" {
+        if c.method == "PUT" {
+            let request = parse_body(body)?
+            for kind in ["persistent", "transient"] {
+                if request.get(kind) is .Some(patch) {
+                    let current = if kind == "persistent" { e.cm.cluster.persistent_settings.clone() } else { e.cm.cluster.transient_settings.clone() }
+                    let next = seeker_core.JsonVal.deep_merge(current, flat_settings_keep(patch))
+                    if kind == "persistent" {
+                        e.cm.cluster.persistent_settings = move next
+                    } else {
+                        e.cm.cluster.transient_settings = move next
+                    }
+                }
+            }
+            e.cm.save_state()?
+        }
+        return ok(jo([("acknowledged", jb(true)), ("persistent", e.cm.cluster.persistent_settings.clone()), ("transient", e.cm.cluster.transient_settings.clone())]))
+    }
+    if op == "allocation" {
+        return ok(e.cm.allocation_explain_json(parse_body(body)?)?)
+    }
+    fail unsupported(c)
+}
+
+priv fn flat_settings_keep(v: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    let out = jobj0()
+    for f in fields_of(v) {
+        let patch = jobj0()
+        patch.set_path(f.0, f.1.clone())
+        out = seeker_core.JsonVal.deep_merge(out, patch)
+    }
+    out
+}
+
+pub fn BloodseekerEngine.security_route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let kind: str = if c.segs.len() > 1 { c.segs[1].clone() } else { "" }
+    let name: str = if c.segs.len() > 2 { c.segs[2].clone() } else { "" }
+    let request = parse_body(body)?
+    let out = jobj0()
+    if kind == "user" {
+        if c.method == "PUT" || c.method == "POST" {
+            out = e.sec.put_user(name, request)?
+        } else if c.method == "DELETE" {
+            out = jo([("found", jb(e.sec.delete_user(name)))])
+        } else {
+            return ok(e.sec.get_user(name))
+        }
+    } else if kind == "role" {
+        if c.method == "PUT" || c.method == "POST" {
+            out = e.sec.put_role(name, request)?
+        } else if c.method == "DELETE" {
+            out = jo([("found", jb(e.sec.delete_role(name)))])
+        } else {
+            return ok(e.sec.get_role(name))
+        }
+    } else if kind == "api_key" {
+        if c.method == "PUT" || c.method == "POST" {
+            let who = e.sec.authenticate(header_of(c.headers, "authorization"), now_ms())?
+            out = e.sec.create_api_key(who, request, now_ms())?
+        } else if c.method == "DELETE" {
+            out = e.sec.invalidate_api_key(request)
+        } else {
+            return ok(e.sec.get_api_keys())
+        }
+    } else {
+        fail unsupported(c)
+    }
+    e.sec.save(e.config.data_dir)?
+    ok(out)
+}
+
+pub fn BloodseekerEngine.snapshot_route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let repo: str = if c.segs.len() > 1 { c.segs[1].clone() } else { "" }
+    let snap: str = if c.segs.len() > 2 { c.segs[2].clone() } else { "" }
+    let request = parse_body(body)?
+    if snap.is_empty() {
+        if c.method == "PUT" || c.method == "POST" {
+            e.snaps.put_repo(repo, request)?
+            e.snaps.save()?
+            return ok(ack())
+        }
+        if c.method == "DELETE" {
+            if !e.snaps.delete_repo(repo) {
+                fail seeker_core.SeekerError.new(404, "repository_missing_exception", "[$repo] missing")
+            }
+            e.snaps.save()?
+            return ok(ack())
+        }
+        return ok(e.snaps.get_repo(repo))
+    }
+    if c.segs.len() > 3 && c.segs[3] == "_restore" {
+        let (targets, response) = e.snaps.restore_snapshot(repo, snap, request, e.config.data_dir)?
+        for name in targets {
+            if !e.load_index(name)? {
+                fail seeker_core.SeekerError.internal("restored index [$name] has no metadata")
+            }
+            let i = e.need(name)?
+            let shards = e.indices[i].settings.number_of_shards
+            let replicas = e.indices[i].settings.number_of_replicas
+            e.cm.allocate_index_shards(name, shards, replicas)
+        }
+        e.cm.save_state()?
+        return ok(response)
+    }
+    if c.method == "PUT" || c.method == "POST" {
+        let expr = sget(request, "indices")
+        if request.get("indices") is .Some(v) {
+            if v.as_array() is .Some(list) {
+                let names: Vec<str> = []
+                for n in list {
+                    names.push(n.as_str() ?? "")
+                }
+                expr = std.text.join(names, ",")
+            }
+        }
+        let names = e.resolve(expr)?
+        for name in names {
+            let i = e.need(name)?
+            if !e.indices[i].closed {
+                e.flush_index(i)?
+            }
+        }
+        return ok(e.snaps.create_snapshot(repo, snap, names, e.config.data_dir, e.cm.cluster)?)
+    }
+    if c.method == "DELETE" {
+        e.snaps.delete_snapshot(repo, snap)?
+        return ok(ack())
+    }
+    ok(e.snaps.get_snapshot(repo, snap)?)
+}
+
+pub fn BloodseekerEngine.metrics(e: BloodseekerEngine) -> HttpResponseData {
+    let docs: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..e.indices.len() {
+        let t = e.totals(i)
+        docs += t.0
+        bytes += t.2
+    }
+    let out = ""
+    let rows: Vec<(str, str, u64)> = [
+        ("bloodseeker_http_requests_total", "counter", e.request_total),
+        ("bloodseeker_indexed_documents_total", "counter", e.indexed_total),
+        ("bloodseeker_searches_total", "counter", e.search_total),
+        ("bloodseeker_indices", "gauge", e.indices.len()),
+        ("bloodseeker_documents", "gauge", docs),
+        ("bloodseeker_store_bytes", "gauge", bytes),
+    ]
+    for r in rows {
+        out.push("# TYPE ${r.0} ${r.1}\n${r.0} ${r.2}\n")
+    }
+    reply(200, "text/plain; version=0.0.4", out)
+}

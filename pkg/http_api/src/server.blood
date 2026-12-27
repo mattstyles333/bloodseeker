@@ -1,0 +1,499 @@
+namespace seeker_http
+
+const MAX_HEAD_BYTES: u64 = 65536
+const IDLE_SECONDS: i64 = 30
+
+priv struct Request {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+    pub keep_alive: bool,
+}
+
+/// One parsed request, or the status that refuses the connection (0: the peer is gone).
+priv enum Incoming {
+    Ready { req: Request },
+    Refused { status: u16 },
+}
+
+priv fn find_bytes(data: [u8], from: u64, needle: str) -> Option<u64> {
+    let n = needle.len()
+    if data.len() < n {
+        return .None
+    }
+    for i in from..data.len() - n + 1 {
+        let hit = for k in 0..n {
+            if data[i + k] != needle.byte(k) {
+                break false
+            }
+        } else {
+            true
+        }
+        if hit {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Reads more bytes into `buf`; `false` on close, error or idle timeout.
+priv fn fill(conn: std.os.Fd, mut buf: Vec<u8>) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let timed: Result<std.bytes.Bytes, std.tasks.Timeout> = try {
+        with_timeout(std.time.seconds(IDLE_SECONDS)) {
+            let chunk = std.bytes.Bytes.new()
+            let _read: Option<u64> = try std.sys.Net.recv(conn, mut chunk)
+            move chunk
+        }
+    }
+    let .Ok(chunk) = timed else { return false }
+    if chunk.len() == 0 {
+        return false
+    }
+    for b in chunk.view_of() {
+        buf.push(b)
+    }
+    true
+}
+
+priv fn drop_front(mut buf: Vec<u8>, n: u64) {
+    let rest: Vec<u8> = []
+    for i in n..buf.len() {
+        rest.push(buf[i])
+    }
+    buf = move rest
+}
+
+priv fn hex_size(line: str) -> Option<u64> {
+    let size: u64 = 0
+    let digits: u64 = 0
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == ';' || c == ' ' {
+            break
+        }
+        let v: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        digits += 1
+        if digits > 8 {
+            return .None
+        }
+        size = size * 16 + v.to_u64()
+    }
+    if digits == 0 { .None } else { .Some(size) }
+}
+
+priv fn read_request(conn: std.os.Fd, mut buf: Vec<u8>, max_body: u64) -> Incoming needs { std.sys.Net, std.tasks.Tasks } {
+    let head_end: u64 = 0
+    loop {
+        if find_bytes(buf.view_of(), 0, "\r\n\r\n") is .Some(at) {
+            head_end = at
+            break
+        }
+        if buf.len() > MAX_HEAD_BYTES {
+            return .Refused { status: 431 }
+        }
+        if !fill(conn, mut buf) {
+            return .Refused { status: 0 }
+        }
+    }
+    if head_end > MAX_HEAD_BYTES {
+        return .Refused { status: 431 }
+    }
+    let head = std.text.from_utf8_lossy(buf[0..head_end])
+    drop_front(mut buf, head_end + 4)
+    let lines: Vec<str> = []
+    for l in head.split("\r\n") {
+        lines.push(l.clone())
+    }
+    let parts: Vec<str> = []
+    for p in lines[0].split(" ") {
+        parts.push(p.clone())
+    }
+    if parts.len() != 3 || !parts[2].starts_with("HTTP/1.") || !parts[1].starts_with("/") {
+        return .Refused { status: 400 }
+    }
+    let headers: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        let colon: u64 = line.len()
+        for k in 0..line.len() {
+            if line.byte(k) == ':' {
+                colon = k
+                break
+            }
+        }
+        if colon == line.len() {
+            return .Refused { status: 400 }
+        }
+        let name: str = line[0..colon].clone()
+        let value: str = line[colon + 1..line.len()].trim().clone()
+        headers.push((lower(name), move value))
+    }
+    let length: Option<u64> = .None
+    let chunked = false
+    for h in headers {
+        if h.0 == "content-length" {
+            let n: Option<u64> = try std.num.parse_u64(h.1)
+            // Disagreeing lengths would let one request hide another.
+            let .Some(v) = n else { return .Refused { status: 400 } }
+            if length is .Some(old) {
+                if old != v {
+                    return .Refused { status: 400 }
+                }
+            }
+            length = .Some(v)
+        }
+        if h.0 == "transfer-encoding" {
+            if lower(h.1) != "chunked" {
+                return .Refused { status: 501 }
+            }
+            chunked = true
+        }
+    }
+    if chunked && length is .Some(_) {
+        return .Refused { status: 400 }
+    }
+    if (header_of(headers, "expect") ?? "").contains("100-continue") {
+        if (length ?? 0) > max_body {
+            return .Refused { status: 413 }
+        }
+        let go = std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n")
+        std.sys.Net.send(conn, go.view_of()) catch { std.sys.IoError { .. } => return .Refused { status: 0 } }
+    }
+    let body: Vec<u8> = []
+    if chunked {
+        loop {
+            let line_end: u64 = 0
+            loop {
+                if find_bytes(buf.view_of(), 0, "\r\n") is .Some(at) {
+                    line_end = at
+                    break
+                }
+                if buf.len() > 1024 || !fill(conn, mut buf) {
+                    return .Refused { status: 400 }
+                }
+            }
+            let .Some(size) = hex_size(std.text.from_utf8_lossy(buf[0..line_end])) else { return .Refused { status: 400 } }
+            drop_front(mut buf, line_end + 2)
+            if size > max_body || body.len() + size > max_body {
+                return .Refused { status: 413 }
+            }
+            while buf.len() < size + 2 {
+                if !fill(conn, mut buf) {
+                    return .Refused { status: 0 }
+                }
+            }
+            for i in 0..size {
+                body.push(buf[i])
+            }
+            drop_front(mut buf, size + 2)
+            if size == 0 {
+                break
+            }
+        }
+    } else {
+        let want = length ?? 0
+        if want > max_body {
+            return .Refused { status: 413 }
+        }
+        while buf.len() < want {
+            if !fill(conn, mut buf) {
+                return .Refused { status: 0 }
+            }
+        }
+        for i in 0..want {
+            body.push(buf[i])
+        }
+        drop_front(mut buf, want)
+    }
+    let target = parts[1].clone()
+    let cut: u64 = target.len()
+    for i in 0..target.len() {
+        if target.byte(i) == '?' {
+            cut = i
+            break
+        }
+    }
+    let path: str = target[0..cut].clone()
+    let query: str = ""
+    if cut < target.len() {
+        query = target[cut + 1..target.len()].clone()
+    }
+    let connection = lower(header_of(headers, "connection") ?? "")
+    let keep = if parts[2] == "HTTP/1.0" { connection == "keep-alive" } else { connection != "close" }
+    .Ready { req: Request { method: parts[0].clone(), path: move path, query: move query, headers: move headers, body: move body, keep_alive: keep } }
+}
+
+priv fn reason_of(status: u16) -> str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Content Too Large",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        _ => "Status",
+    }
+}
+
+priv fn send_reply(conn: std.os.Fd, out: HttpResponseData, keep: bool, head: bool) -> bool needs { std.sys.Net } {
+    let text = "HTTP/1.1 ${out.status} ${reason_of(out.status)}\r\nContent-Type: ${out.content_type}\r\n"
+    for h in out.headers {
+        // Echoed values must not split the response.
+        if !h.1.contains("\r") && !h.1.contains("\n") {
+            text.push("${h.0}: ${h.1}\r\n")
+        }
+    }
+    if !head {
+        text.push("Content-Length: ${out.body.len()}\r\n")
+    }
+    if !keep {
+        text.push("Connection: close\r\n")
+    }
+    text.push("\r\n")
+    let bytes = std.bytes.of_str(text)
+    for b in out.body {
+        bytes.push(b)
+    }
+    let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(conn, bytes.view_of())
+    sent.is_ok()
+}
+
+/// Sends queued writes to every peer; runs outside the engine lock so peers cannot deadlock.
+priv fn replicate_to(peers: Vec<str>, ops: Vec<seeker_core.JsonVal>) needs { std.sys.Host, std.tasks.Tasks } {
+    let client = seeker_cluster.TransportClient.new(5000)
+    for op in ops {
+        for peer in peers {
+            let sent: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try client.shard_write(peer, op)
+            if sent is .Err(err) {
+                std.sys.Stdio.eprintln("bloodseeker: replication to $peer failed: ${err.reason}")
+            }
+        }
+    }
+}
+
+priv fn serve_connection(move conn: std.os.Fd, shared: std.sync.Shared<std.sync.Mutex<BloodseekerEngine>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let buf: Vec<u8> = []
+    loop {
+        match read_request(conn, mut buf, max_body) {
+            .Refused { status } => {
+                if status != 0 {
+                    let err = seeker_core.SeekerError.new(status, "illegal_argument_exception", reason_of(status))
+                    let _ = send_reply(conn, error_reply(err), false, false)
+                }
+                break
+            },
+            .Ready { req } => {
+                let out = reply(500, "application/json", "")
+                std.sync.Shared.with_mutex(shared, { mut e => {
+                    out = e.dispatch(req.method, req.path, req.query, req.headers, req.body.view_of())
+                } })
+                if !send_reply(conn, out, req.keep_alive, req.method == "HEAD") || !req.keep_alive {
+                    break
+                }
+            },
+        }
+    }
+    std.sys.Net.close_quiet(move conn)
+}
+
+priv fn pause(ms: i64) needs { std.tasks.Tasks } {
+    if try { std.tasks.sleep(std.time.millis(ms))? } is .Err(_) {
+        return
+    }
+}
+
+priv fn accept_loop(listener: std.os.Fd, shared: std.sync.Shared<std.sync.Mutex<BloodseekerEngine>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    while true {
+        let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+        match accepted {
+            .Ok(conn) => serve_connection(move conn, shared, max_body),
+            .Err(_) => pause(50),
+        }
+    }
+}
+
+/// Sixty-four accept loops, one task each.
+priv fn workers4(listener: std.os.Fd, shared: std.sync.Shared<std.sync.Mutex<BloodseekerEngine>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let a = fork { accept_loop(listener, shared, max_body) }
+        let b = fork { accept_loop(listener, shared, max_body) }
+        let c = fork { accept_loop(listener, shared, max_body) }
+        accept_loop(listener, shared, max_body)
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+    }
+}
+
+priv fn workers16(listener: std.os.Fd, shared: std.sync.Shared<std.sync.Mutex<BloodseekerEngine>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let a = fork { workers4(listener, shared, max_body) }
+        let b = fork { workers4(listener, shared, max_body) }
+        let c = fork { workers4(listener, shared, max_body) }
+        workers4(listener, shared, max_body)
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+    }
+}
+
+priv fn workers64(listener: std.os.Fd, shared: std.sync.Shared<std.sync.Mutex<BloodseekerEngine>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let a = fork { workers16(listener, shared, max_body) }
+        let b = fork { workers16(listener, shared, max_body) }
+        let c = fork { workers16(listener, shared, max_body) }
+        workers16(listener, shared, max_body)
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+    }
+}
+
+/// Raft heartbeats and elections for a node with peers. Network calls run outside the lock.
+priv fn cluster_loop(shared: std.sync.Shared<std.sync.Mutex<BloodseekerEngine>>) needs { std.sys.Host, std.tasks.Tasks } {
+    let client = seeker_cluster.TransportClient.new(1000)
+    let peers: Vec<str> = []
+    let me: Vec<seeker_core.NodeInfo> = []
+    std.sync.Shared.with_mutex(shared, { mut e => {
+        peers = e.cm.raft.peers.clone()
+        for n in e.cm.cluster.nodes {
+            if n.node_id == e.config.node_id {
+                me.push(n.clone())
+            }
+        }
+    } })
+    if peers.is_empty() {
+        return
+    }
+    let last_heard = std.sys.Clock.now()
+    let seen_term: u64 = 0
+    // Different nodes wait different times, so elections rarely collide.
+    let jitter: u64 = 0
+    for n in me {
+        jitter = seeker_core.fnv1a64(std.bytes.of_str(n.node_id).view_of()) % 1500
+    }
+    let round: u64 = 0
+    while true {
+        if round % 100 == 0 {
+            for peer in peers {
+                for n in me {
+                    let joined: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try client.node_join(peer, n)
+                    if joined is .Err(err) {
+                        std.sys.Stdio.eprintln("bloodseeker: join $peer failed: ${err.reason}")
+                    }
+                }
+            }
+        }
+        let ops: Vec<seeker_core.JsonVal> = []
+        std.sync.Shared.with_mutex(shared, { mut e => {
+            ops = std.mem.take(mut e.outbox)
+        } })
+        if !ops.is_empty() {
+            replicate_to(peers, ops)
+        }
+        let beats: Vec<(str, seeker_cluster.AppendReq)> = []
+        let votes: Vec<(str, seeker_cluster.VoteReq)> = []
+        std.sync.Shared.with_mutex(shared, { mut e => {
+            if e.cm.raft.is_leader() {
+                beats = e.cm.raft.build_heartbeats()
+            } else {
+                // A term that moved means another node is campaigning or leading.
+                let term = e.cm.raft.current_term()
+                if term != seen_term {
+                    seen_term = term
+                    last_heard = std.sys.Clock.now()
+                }
+                if !e.cm.raft.leader_id().is_empty() && e.cm.cluster.master_node_id != e.cm.raft.leader_id() {
+                    e.cm.cluster.master_node_id = e.cm.raft.leader_id()
+                }
+                if std.sys.Clock.now() - last_heard > (2000 + jitter) * 1_000_000 {
+                    let started: Result<Vec<(str, seeker_cluster.VoteReq)>, seeker_core.SeekerError> = try e.cm.raft_election()
+                    if started is .Ok(list) {
+                        votes = list.clone()
+                    }
+                    last_heard = std.sys.Clock.now()
+                }
+            }
+        } })
+        for beat in beats {
+            let answered: Result<seeker_cluster.AppendResp, seeker_core.SeekerError> = try client.raft_append(beat.0, beat.1)
+            if answered is .Ok(resp) {
+                std.sync.Shared.with_mutex(shared, { mut e => {
+                    let applied = try e.cm.raft_append_reply(beat.0, resp.clone())
+                    if applied is .Err(err) {
+                        std.sys.Stdio.eprintln("bloodseeker: heartbeat reply failed: ${err.reason}")
+                    }
+                } })
+            }
+        }
+        for vote in votes {
+            let answered: Result<seeker_cluster.VoteResp, seeker_core.SeekerError> = try client.raft_vote(vote.0, vote.1)
+            if answered is .Ok(resp) {
+                std.sync.Shared.with_mutex(shared, { mut e => {
+                    let won: Result<bool, seeker_core.SeekerError> = try e.cm.raft_vote_reply(vote.0, resp.clone())
+                    if won is .Ok(yes) {
+                        if yes {
+                            e.cm.cluster.master_node_id = e.config.node_id.clone()
+                        }
+                    }
+                } })
+            }
+        }
+        pause(100)
+        round += 1
+    }
+}
+
+priv fn bind(host: str, port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let octets: [u8; 4] = [0, 0, 0, 0]
+    let at: u64 = 0
+    for part in (if host == "localhost" { "127.0.0.1" } else { host.clone() }).split(".") {
+        let n: Option<u64> = try std.num.parse_u64(part)
+        if at < 4 {
+            octets[at] = (n ?? 0).to_u8()
+        }
+        at += 1
+    }
+    let ip = std.sys.Ipv4Addr.from_octets(octets)
+    std.sys.Net.listen(std.sys.SocketAddr.v4(ip, port), std.sys.ListenOptions { backlog: 1024 })?
+}
+
+/// Opens the engine and serves HTTP on `http_host:http_port` until the process ends.
+pub fn serve_node(config: seeker_core.NodeConfig) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let opened: Result<BloodseekerEngine, seeker_core.SeekerError> = try BloodseekerEngine.open(config)
+    let engine = match opened {
+        .Ok(e) => e.clone(),
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bloodseeker: cannot open ${config.data_dir}: ${err.reason}")
+            return 1
+        },
+    }
+    let listening: Result<std.os.Fd, std.sys.IoError> = try bind(config.http_host, config.http_port)
+    let listener = match listening {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("bloodseeker: cannot listen on ${config.http_host}:${config.http_port}")
+            return 1
+        },
+    }
+    let max_body = config.max_body_bytes
+    let shared = std.sync.Shared.new_mutex(move engine)
+    std.sys.Stdio.eprintln("bloodseeker: listening on http://${config.http_host}:${config.http_port}")
+    scope {
+        let serving = fork { workers64(listener, shared, max_body) }
+        // Peer traffic stays on this thread: the HTTP client is not shareable between tasks.
+        cluster_loop(shared)
+        std.tasks.Task.join_ok(move serving)
+    }
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.release_mutex(move shared)
+    0
+}

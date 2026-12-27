@@ -1,0 +1,534 @@
+namespace seeker_http
+
+pub struct Call {
+    pub method: str,
+    pub path: str,
+    pub segs: Vec<str>,
+    pub q: Vec<(str, str)>,
+    pub headers: Vec<(str, str)>,
+}
+
+pub fn reply(status: u16, content_type: str, body: str) -> HttpResponseData {
+    HttpResponseData { status, content_type: content_type.clone(), headers: [], body: std.bytes.of_str(body) }
+}
+
+pub fn ok(v: seeker_core.JsonVal) -> HttpResponseData { reply(200, "application/json", v.to_json()) }
+pub fn coded(status: u16, v: seeker_core.JsonVal) -> HttpResponseData { reply(status, "application/json", v.to_json()) }
+
+pub fn error_reply(err: seeker_core.SeekerError) -> HttpResponseData {
+    coded(err.status, seeker_core.SeekerError.to_es_json(err))
+}
+
+pub fn unsupported(c: Call) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "illegal_argument_exception", "no handler found for uri [${c.path}] and method [${c.method}]")
+}
+
+priv fn not_allowed() -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(405, "method_not_allowed_exception", "incorrect HTTP method for this endpoint")
+}
+
+priv fn seg(c: Call, i: u64) -> str {
+    if i < c.segs.len() { c.segs[i].clone() } else { "" }
+}
+
+priv fn one_of(x: str, list: [str]) -> bool {
+    for i in 0..list.len() {
+        if list[i] == x {
+            return true
+        }
+    }
+    false
+}
+
+priv fn writes(method: str) -> bool { method == "PUT" || method == "POST" }
+
+priv fn banner(e: BloodseekerEngine) -> seeker_core.JsonVal {
+    jo([
+        ("name", js(e.config.node_name)),
+        ("cluster_name", js(e.config.cluster_name)),
+        ("cluster_uuid", js(e.cm.cluster.cluster_uuid)),
+        ("version", jo([
+            ("distribution", js("opensearch")),
+            ("number", js("2.19.0")),
+            ("build_type", js("blood")),
+            ("build_flavor", js("bloodseeker")),
+            ("lucene_version", js("9.12.0")),
+            ("minimum_wire_compatibility_version", js("7.10.0")),
+            ("minimum_index_compatibility_version", js("7.0.0")),
+        ])),
+        ("tagline", js("The OpenSearch Project: https://opensearch.org/")),
+    ])
+}
+
+priv fn nodes_info(e: BloodseekerEngine) -> seeker_core.JsonVal {
+    let nodes: Vec<(str, seeker_core.JsonVal)> = []
+    for n in e.cm.cluster.nodes {
+        let plugins: Vec<seeker_core.JsonVal> = []
+        for name in ["analysis-icu", "analysis-phonetic"] {
+            plugins.push(jo([("name", js(name)), ("component", js(name)), ("version", js("2.19.0")), ("opensearch_version", js("2.19.0"))]))
+        }
+        let roles: Vec<seeker_core.JsonVal> = []
+        for r in n.roles {
+            roles.push(js(r))
+        }
+        nodes.push((n.node_id.clone(), jo([
+            ("name", js(n.name)),
+            ("version", js("2.19.0")),
+            ("host", js(n.host)),
+            ("ip", js(n.host)),
+            ("roles", ja(move roles)),
+            ("http", jo([("publish_address", js("${n.host}:${n.http_port}"))])),
+            ("plugins", ja(move plugins)),
+            ("modules", ja([])),
+        ])))
+    }
+    jo([("_nodes", jo([("total", ju(nodes.len())), ("successful", ju(nodes.len())), ("failed", ji(0))])), ("cluster_name", js(e.config.cluster_name)), ("nodes", jo(move nodes))])
+}
+
+priv fn action_of(c: Call) -> (str, str) {
+    let first = seg(c, 0)
+    let read = c.method == "GET" || c.method == "HEAD"
+    if first == "_security" {
+        return ("manage_security", "")
+    }
+    let reads: Vec<str> = ["_search", "_msearch", "_count", "_mget", "_analyze", "_sql", "_ppl", "_plugins", "_eql", "_knn_search", "_explain", "_termvectors", "_mtermvectors", "_field_caps", "_validate"]
+    let second = seg(c, 1)
+    if first.starts_with("_") {
+        if one_of(first, reads.view_of()) {
+            return ("read", "*")
+        }
+        if first == "_bulk" || first == "_reindex" || first == "_aliases" {
+            return ("write", "*")
+        }
+        return (if read { "monitor" } else { "manage" }, "")
+    }
+    if second.is_empty() {
+        let action = if read { "read" } else if c.method == "DELETE" { "delete_index" } else { "create_index" }
+        return (action, first)
+    }
+    if read || one_of(second, reads.view_of()) {
+        return ("read", first)
+    }
+    if second == "_doc" || second == "_create" || second == "_update" || second == "_bulk" || second == "_delete_by_query" || second == "_update_by_query" {
+        return ("write", first)
+    }
+    ("manage", first)
+}
+
+/// Routes one decoded request.
+pub fn BloodseekerEngine.route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { seeker_core.SeekerError } {
+    let first = seg(c, 0)
+    if first == "_internal" {
+        return e.internal(c, body)?
+    }
+    if e.sec.enabled {
+        let (action, index) = action_of(c)
+        let _ = e.sec.check(header_of(c.headers, "authorization"), action, index, now_ms())?
+    }
+    if c.segs.is_empty() {
+        if c.method == "GET" || c.method == "HEAD" {
+            return ok(banner(e))
+        }
+        fail not_allowed()
+    }
+    if !first.starts_with("_") {
+        return e.index_route(c, body)?
+    }
+    match first {
+        "_search" => {
+            if seg(c, 1) == "scroll" {
+                return e.scroll(c, body)?
+            }
+            if seg(c, 1) == "point_in_time" && c.method == "DELETE" {
+                return e.close_pit(body)?
+            }
+            ok(e.search_api("", parse_body(body)?, c.q)?)
+        },
+        "_msearch" => ok(e.msearch("", body, c.q)?),
+        "_bulk" => ok(e.bulk("", body, c.q)?),
+        "_mget" => ok(e.mget("", parse_body(body)?, c.q)?),
+        "_count" => e.count_reply("", parse_body(body)?, c.q)?,
+        "_mtermvectors" => ok(e.mtermvectors("", parse_body(body)?)?),
+        "_pit" => {
+            if c.method != "DELETE" {
+                fail not_allowed()
+            }
+            e.close_pit(body)?
+        },
+        "_analyze" => ok(e.analyze("", parse_body(body)?)?),
+        "_reindex" => ok(e.reindex(parse_body(body)?)?),
+        "_aliases" => {
+            if !writes(c.method) {
+                return ok(e.aliases_json("", "")?)
+            }
+            e.alias_actions(parse_body(body)?)?
+            ok(ack())
+        },
+        "_alias" => ok(e.aliases_json("", seg(c, 1))?),
+        "_mapping" => ok(e.mapping_json("")?),
+        "_settings" => ok(e.settings_json("", seg(c, 1))?),
+        "_stats" => ok(e.stats_json("")?),
+        "_refresh" | "_flush" | "_forcemerge" | "_cache" => ok(e.maintain("", first, c.q)?),
+        "_field_caps" => ok(e.field_caps("", c.q, parse_body(body)?)?),
+        "_cluster" => e.cluster_route(c, body)?,
+        "_nodes" => ok(nodes_info(e)),
+        "_tasks" => {
+            if seg(c, 2) == "_cancel" {
+                let id = seeker_cluster.parse_task_id(seg(c, 1))?
+                let _ = e.tasks.cancel(id)
+                return ok(ack())
+            }
+            if seg(c, 1).is_empty() {
+                return ok(e.tasks.list_json(e.config.node_id, now_ms()))
+            }
+            ok(e.tasks.get_json(seg(c, 1), e.config.node_id, now_ms())?)
+        },
+        "_cat" => e.cat(c)?,
+        "_prometheus" => e.metrics(),
+        "_security" => e.security_route(c, body)?,
+        "_ui" => reply(200, "text/html; charset=utf-8", console_page()),
+        "_ingest" => e.ingest_route(c, body)?,
+        "_index_template" | "_component_template" | "_template" => e.template_route(c, body)?,
+        "_data_stream" => e.data_stream_route(c)?,
+        "_ilm" => e.ilm_route(c, body, seg(c, 2))?,
+        "_plugins" => {
+            if seg(c, 1) == "_sql" {
+                return e.sql(c, body, SqlMode { ppl: false, translate: seg(c, 2) == "_explain" })?
+            }
+            if seg(c, 1) == "_ppl" {
+                return e.sql(c, body, SqlMode { ppl: true, translate: seg(c, 2) == "_explain" })?
+            }
+            if seg(c, 1) == "_ism" {
+                return e.ilm_route(c, body, seg(c, 3))?
+            }
+            fail unsupported(c)
+        },
+        "_sql" => e.sql(c, body, SqlMode { ppl: false, translate: seg(c, 1) == "translate" })?,
+        "_ppl" => e.sql(c, body, SqlMode { ppl: true, translate: seg(c, 1) == "translate" })?,
+        "_snapshot" => e.snapshot_route(c, body)?,
+        _ => fail unsupported(c),
+    }
+}
+
+pub fn BloodseekerEngine.count_reply(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let (total, shards) = e.count(expr, body, q)?
+    ok(jo([("count", ju(total)), ("_shards", jo([("total", ju(shards.to_u64())), ("successful", ju(shards.to_u64())), ("skipped", ji(0)), ("failed", ji(0))]))]))
+}
+
+priv fn exists(found: bool) -> HttpResponseData {
+    reply(if found { 200 } else { 404 }, "application/json", "")
+}
+
+pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let target = seg(c, 0)
+    let op = seg(c, 1)
+    let id = seg(c, 2)
+    if op.is_empty() {
+        if c.method == "PUT" {
+            e.create_index(target, parse_body(body)?)?
+            e.replicate_op(("PUT", "/$target", ""), parse_body(body)?.to_json())
+            return ok(jo([("acknowledged", jb(true)), ("shards_acknowledged", jb(true)), ("index", js(target))]))
+        }
+        if c.method == "DELETE" {
+            let names: Vec<str> = e.resolve(target)?
+            for n in names {
+                for a in e.cm.cluster.aliases {
+                    if a.alias == target && !e.cm.cluster.indices.contains(target) {
+                        fail bad("the provided expression [$target] matches an alias, specify the corresponding concrete indices instead")
+                    }
+                }
+                e.delete_index(n)?
+            }
+            e.replicate_op(("DELETE", "/$target", ""), "")
+            return ok(ack())
+        }
+        if c.method == "HEAD" {
+            let found: Option<Vec<str>> = try e.resolve(target)
+            let names = found ?? []
+            return exists(!names.is_empty())
+        }
+        if c.method == "GET" {
+            return ok(e.index_json(target)?)
+        }
+        fail not_allowed()
+    }
+    match op {
+        "_doc" => {
+            if writes(c.method) {
+                let (out, status) = e.index_document(WriteArgs.from_query(target, id, c.q), parse_body(body)?)?
+                e.after_write(target, c.q)?
+                return coded(status, out)
+            }
+            if c.method == "DELETE" {
+                let (out, status) = e.delete_document(WriteArgs.from_query(target, id, c.q))?
+                e.after_write(target, c.q)?
+                return coded(status, out)
+            }
+            let i = e.single(target)?
+            let filter = search_request(jobj0(), c.q)?.source_filter
+            let (out, status) = e.doc_json(i, id, param(c.q, "routing") ?? "", filter)
+            if c.method == "HEAD" {
+                return exists(status == 200)
+            }
+            coded(status, out)
+        },
+        "_create" => {
+            let a = WriteArgs.from_query(target, id, c.q)
+            a.op_type = "create"
+            let (out, status) = e.index_document(a, parse_body(body)?)?
+            e.after_write(target, c.q)?
+            coded(status, out)
+        },
+        "_source" => {
+            let i = e.single(target)?
+            let found = e.get_record(i, id, param(c.q, "routing") ?? "")
+            if c.method == "HEAD" {
+                return exists(found is .Some(_))
+            }
+            let .Some(d) = found else { fail seeker_core.SeekerError.doc_missing(target, id) }
+            ok(d.source)
+        },
+        "_update" => {
+            let (out, status) = e.update_document(WriteArgs.from_query(target, id, c.q), parse_body(body)?)?
+            e.after_write(target, c.q)?
+            coded(status, out)
+        },
+        "_bulk" => ok(e.bulk(target, body, c.q)?),
+        "_mget" => ok(e.mget(target, parse_body(body)?, c.q)?),
+        "_search" => ok(e.search_api(target, parse_body(body)?, c.q)?),
+        "_msearch" => ok(e.msearch(target, body, c.q)?),
+        "_knn_search" => {
+            let request = parse_body(body)?
+            let knn = request.get("knn") ?? jobj0()
+            if request.get("size") is .None {
+                request.set_field("size", knn.get("k") ?? ji(10))
+            }
+            ok(e.search_api(target, request, c.q)?)
+        },
+        "_count" => e.count_reply(target, parse_body(body)?, c.q)?,
+        "_explain" => ok(e.explain(target, id, parse_body(body)?, c.q)?),
+        "_termvectors" => ok(e.termvectors(target, id, parse_body(body)?, c.q)?),
+        "_mtermvectors" => ok(e.mtermvectors(target, parse_body(body)?)?),
+        "_pit" => {
+            let keep = seeker_core.parse_interval_ms(param(c.q, "keep_alive") ?? "1m")?
+            let names = e.resolve(target)?
+            let pit = e.cm.pit_open(names, keep, now_ms())?
+            ok(jo([("id", js(pit)), ("pit_id", js(pit))]))
+        },
+        "_search_shards" => ok(e.stats_json(target)?),
+        "_analyze" => ok(e.analyze(target, parse_body(body)?)?),
+        "_update_by_query" | "_delete_by_query" => {
+            let out = e.by_query(target, parse_body(body)?, c.q, op == "_delete_by_query")?
+            e.after_write(target, c.q)?
+            ok(out)
+        },
+        "_mapping" | "_mappings" => {
+            if writes(c.method) {
+                let request = parse_body(body)?
+                e.put_mapping(target, request)?
+                e.replicate_op(("PUT", "/$target/_mapping", ""), request.to_json())
+                return ok(ack())
+            }
+            ok(e.mapping_json(target)?)
+        },
+        "_settings" => {
+            if c.method == "PUT" {
+                let request = parse_body(body)?
+                e.put_settings(target, request)?
+                e.replicate_op(("PUT", "/$target/_settings", ""), request.to_json())
+                return ok(ack())
+            }
+            ok(e.settings_json(target, id)?)
+        },
+        "_stats" => ok(e.stats_json(target)?),
+        "_segments" => ok(e.segments_json(target)?),
+        "_refresh" | "_flush" | "_forcemerge" | "_cache" => ok(e.maintain(target, op, c.q)?),
+        "_open" | "_close" => {
+            for n in e.resolve(target)? {
+                let i = e.need(n)?
+                if op == "_close" {
+                    e.flush_index(i)?
+                }
+                e.indices[i].closed = op == "_close"
+                e.save_meta(i)?
+            }
+            e.replicate_op(("POST", "/$target/$op", ""), "")
+            ok(jo([("acknowledged", jb(true)), ("shards_acknowledged", jb(true))]))
+        },
+        "_field_caps" => ok(e.field_caps(target, c.q, parse_body(body)?)?),
+        "_validate" => {
+            let _ = e.resolve(target)?
+            let request = parse_body(body)?
+            let query = search_request(request, c.q)?.query
+            let (valid, reason) = seeker_query.validate_query(query)
+            let out = jo([("valid", jb(valid)), ("_shards", jo([("total", ji(1)), ("successful", ji(1)), ("failed", ji(0))]))])
+            if !valid {
+                out.set_field("error", js(reason))
+            }
+            ok(out)
+        },
+        "_alias" | "_aliases" => {
+            if writes(c.method) {
+                let spec = parse_body(body)?
+                spec.set_field("index", js(target))
+                spec.set_field("alias", js(id))
+                e.alias_actions(jo([("actions", ja([jo([("add", move spec)])]))]))?
+                return ok(ack())
+            }
+            if c.method == "DELETE" {
+                let spec = jo([("index", js(target)), ("alias", js(id))])
+                e.alias_actions(jo([("actions", ja([jo([("remove", move spec)])]))]))?
+                return ok(ack())
+            }
+            let out = e.aliases_json(target, id)?
+            let empty = fields_of(out).is_empty() && !id.is_empty()
+            if c.method == "HEAD" {
+                return exists(!empty)
+            }
+            if empty {
+                return coded(404, jo([("error", js("alias [$id] missing")), ("status", ji(404))]))
+            }
+            ok(out)
+        },
+        "_rollover" => ok(e.rollover(target, id, parse_body(body)?, c.q)?),
+        "_eql" => e.eql(target, parse_body(body)?)?,
+        _ => fail unsupported(c),
+    }
+}
+
+pub fn BloodseekerEngine.internal(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    if e.cm.raft.peers.is_empty() {
+        fail seeker_core.SeekerError.forbidden("this node has no peers")
+    }
+    let request = parse_body(body)?
+    let kind = "${seg(c, 1)}/${seg(c, 2)}"
+    match kind {
+        "raft/vote" => {
+            let resp = e.cm.raft_vote(seeker_cluster.VoteReq.from_json(request)?)?
+            ok(seeker_cluster.VoteResp.to_json(resp))
+        },
+        "raft/append" => {
+            let resp = e.cm.raft_append(seeker_cluster.AppendReq.from_json(request))?
+            e.cm.cluster.master_node_id = e.cm.raft.leader_id()
+            ok(seeker_cluster.AppendResp.to_json(resp))
+        },
+        "node/join" => {
+            e.cm.register_peer(seeker_cluster.node_from_json(request)?)
+            e.cm.save_state()?
+            ok(ack())
+        },
+        "shard/write" => {
+            let inner = Call { method: sget(request, "method"), path: sget(request, "path"), segs: path_segments(sget(request, "path")), q: parse_query_pairs(sget(request, "query")), headers: [] }
+            if seg(inner, 0) == "_internal" {
+                fail bad("nested internal write")
+            }
+            e.replicate = false
+            let data = std.bytes.of_str(sget(request, "body"))
+            let result: Result<HttpResponseData, seeker_core.SeekerError> = try e.index_or_cluster(inner, data.view_of())
+            e.replicate = true
+            match result {
+                .Ok(r) => ok(jo([("status", ju(r.status.to_u64()))])),
+                .Err(err) => fail err.clone(),
+            }
+        },
+        "shard/search" => ok(e.search_api(sget(request, "index"), request.get("body") ?? jobj0(), [])?),
+        "shard/get" => {
+            let i = e.single(sget(request, "index"))?
+            let (out, status) = e.doc_json(i, sget(request, "id"), sget(request, "routing"), jb(true))
+            let _ = status
+            ok(out)
+        },
+        _ => fail unsupported(c),
+    }
+}
+
+/// Replays a replicated request, which is never an internal one.
+pub fn BloodseekerEngine.index_or_cluster(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let first = seg(c, 0)
+    if !first.starts_with("_") {
+        return e.index_route(c, body)?
+    }
+    if first == "_aliases" {
+        e.alias_actions(parse_body(body)?)?
+        return ok(ack())
+    }
+    if first == "_ingest" {
+        return e.ingest_route(c, body)?
+    }
+    if first == "_index_template" || first == "_component_template" || first == "_template" {
+        return e.template_route(c, body)?
+    }
+    fail unsupported(c)
+}
+
+pub fn path_segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        if !part.is_empty() {
+            out.push(url_decode(part, false))
+        }
+    }
+    out
+}
+
+priv fn finish(mut out: HttpResponseData, q: Vec<(str, str)>, headers: Vec<(str, str)>, head: bool) {
+    let json = out.content_type == "application/json"
+    if json && !out.body.is_empty() && (param(q, "filter_path") is .Some(_) || flag(q, "pretty")) {
+        let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse_bytes(out.body.view_of())
+        if parsed is .Ok(value) {
+            let shaped = value.clone()
+            if param(q, "filter_path") is .Some(spec) {
+                if out.status < 400 {
+                    shaped = filter_path(shaped, spec)
+                }
+            }
+            out.body = std.bytes.of_str(if flag(q, "pretty") { shaped.to_pretty_json() } else { shaped.to_json() })
+        }
+    }
+    if header_of(headers, "x-opaque-id") is .Some(id) {
+        out.headers.push(("X-Opaque-Id", id.clone()))
+    }
+    out.headers.push(("X-Elastic-Product", "Elasticsearch"))
+    if head {
+        out.body = []
+        return
+    }
+    let accept = header_of(headers, "accept-encoding") ?? ""
+    if accept.contains("gzip") && out.body.len() > 1024 {
+        out.body = std.compress.gzip.compress(out.body.view_of())
+        out.headers.push(("Content-Encoding", "gzip"))
+    }
+}
+
+/// Handles one request and always answers, turning failures into Elasticsearch error bodies.
+pub fn BloodseekerEngine.dispatch(mut e: BloodseekerEngine, method: str, path: str, query: str, headers: Vec<(str, str)>, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    e.request_total += 1
+    let q = parse_query_pairs(query)
+    let c = Call { method: method.clone(), path: path.clone(), segs: path_segments(path), q: q.clone(), headers: headers.clone() }
+    let out = reply(200, "application/json", "")
+    let data: Vec<u8> = body.to_vec()
+    let encoding = header_of(headers, "content-encoding") ?? ""
+    let early: Option<seeker_core.SeekerError> = .None
+    if encoding.contains("gzip") {
+        let unpacked: Option<Vec<u8>> = try std.compress.gzip.decompress(body, e.config.max_body_bytes)
+        if unpacked is .Some(bytes) {
+            data = bytes.clone()
+        } else {
+            early = .Some(bad("request body is not valid gzip or is too large"))
+        }
+    }
+    if data.len() > e.config.max_body_bytes {
+        early = .Some(seeker_core.SeekerError.new(413, "content_too_long_exception", "entity content is too long"))
+    }
+    if early is .Some(err) {
+        out = error_reply(err)
+    } else {
+        let result: Result<HttpResponseData, seeker_core.SeekerError> = try e.route(c, data.view_of())
+        match result {
+            .Ok(r) => out = r.clone(),
+            .Err(err) => out = error_reply(err),
+        }
+    }
+    finish(mut out, q, headers, method == "HEAD")
+    out
+}

@@ -1,0 +1,68 @@
+namespace seeker_http
+
+@derive(Copy)
+pub struct SqlMode {
+    pub ppl: bool,
+    pub translate: bool,
+}
+
+priv fn row_hit(source: seeker_core.JsonVal) -> seeker_core.SearchHit {
+    let hit = seeker_core.SearchHit.new("", "")
+    hit.source = .Some(source.clone())
+    hit
+}
+
+/// Rows for `SHOW TABLES` and `DESCRIBE`.
+priv fn meta_rows(e: BloodseekerEngine, plan: seeker_sql.SqlPlan) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
+    let resp = seeker_core.SearchResponse.new(1)
+    if plan.meta_cmd == "show_tables" {
+        let pattern = plan.target_index.replace("%", "*")
+        for i in 0..e.indices.len() {
+            if pattern.is_empty() || seeker_query.glob_match(pattern, e.indices[i].name) {
+                resp.hits.push(row_hit(jo([("name", js(e.indices[i].name)), ("type", js("TABLE")), ("kind", js("INDEX"))])))
+            }
+        }
+    } else if plan.meta_cmd == "describe" {
+        let i = e.single(plan.target_index)?
+        for leaf in e.merged_mapping(i).properties {
+            let type_name = seeker_core.FieldType.name(leaf.field_type)
+            resp.hits.push(row_hit(jo([("column", js(leaf.name)), ("type", js(type_name)), ("mapping", js(type_name))])))
+        }
+    }
+    resp.total_hits = resp.hits.len()
+    resp
+}
+
+pub fn BloodseekerEngine.sql(mut e: BloodseekerEngine, c: Call, body: [u8], mode: SqlMode) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let ppl = mode.ppl
+    let translate = mode.translate
+    let request = parse_body(body)?
+    let text = sget(request, "query")
+    if text.is_empty() {
+        fail bad("[query] is required")
+    }
+    let fetch = (request.get("fetch_size") ?? ji(1000)).as_i64() ?? 1000
+    let plan = if ppl { seeker_sql.translate_ppl(text)? } else { seeker_sql.translate_sql(text, fetch.to_u64())? }
+    if translate {
+        return ok(plan.dsl_body)
+    }
+    let resp = seeker_core.SearchResponse.new(1)
+    if !plan.meta_cmd.is_empty() {
+        resp = meta_rows(e, plan)?
+    } else {
+        let search = seeker_core.SearchRequest.from_json([], plan.dsl_body)?
+        resp = e.search(plan.target_index, search)?
+    }
+    let format = param(c.q, "format") ?? "jdbc"
+    let (content_type, out) = if ppl { seeker_sql.format_ppl_response(plan, resp, format)? } else { seeker_sql.format_sql_response(plan, resp, format)? }
+    reply(200, content_type, out)
+}
+
+pub fn BloodseekerEngine.eql(mut e: BloodseekerEngine, target: str, body: seeker_core.JsonVal) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let plan = seeker_sql.parse_eql(sget(body, "query"))?
+    let search = seeker_core.SearchRequest.from_json([], plan.dsl_body)?
+    search.size = 10000
+    search.sort = [jo([("@timestamp", jo([("order", js("asc"))]))])]
+    let resp = e.search(target, search)?
+    ok(seeker_sql.eval_eql(plan, resp.hits.view_of()))
+}
