@@ -7,15 +7,34 @@ fn mapper_fail(reason: str) -> seeker_core.SeekerError {
     seeker_core.SeekerError.mapper_error(reason)
 }
 
-/// Parses `source` against `mapping`, extending `mapping` with dynamic fields.
-fn parse_document<A: seeker_core.TextAnalyzer>(mut mapping: seeker_core.IndexMapping, analyzer: A, source: seeker_core.JsonVal) -> ParsedDoc fails { seeker_core.SeekerError } {
+/// Every mapped field by dotted path, with `IndexMapping.lookup_field`'s precedence.
+fn field_table(mapping: seeker_core.IndexMapping) -> Map<str, seeker_core.FieldMapping> {
+    let out: Map<str, seeker_core.FieldMapping> = Map.new()
+    collect_fields(mut out, "", mapping.properties)
+    out
+}
+
+fn collect_fields(mut out: Map<str, seeker_core.FieldMapping>, prefix: str, fields: Vec<seeker_core.FieldMapping>) {
+    for f in fields {
+        let path = if prefix.is_empty() { f.name.clone() } else { "$prefix.${f.name}" }
+        if !out.contains(path) {
+            out.insert(path.clone(), f.clone())
+        }
+        collect_fields(mut out, path, f.properties)
+        collect_fields(mut out, path, f.sub_fields)
+    }
+}
+
+/// Parses `source` against `base`. `added` stays empty unless dynamic fields are needed,
+/// and then holds the one extended copy of `base`; `table` is `field_table(base)`.
+fn parse_document<A: seeker_core.TextAnalyzer>(base: seeker_core.IndexMapping, table: Map<str, seeker_core.FieldMapping>, mut added: Vec<seeker_core.IndexMapping>, analyzer: A, source: seeker_core.JsonVal) -> ParsedDoc fails { seeker_core.SeekerError } {
     let .Some(entries) = source.as_object() else { fail mapper_fail("document source must be an object") }
     let doc = ParsedDoc.new()
     let copies: Vec<(str, seeker_core.JsonVal)> = []
-    walk_object(mut mapping, analyzer, mut doc, mut copies, "", entries, 0)?
+    walk_object(base, table, mut added, analyzer, mut doc, mut copies, "", entries, 0)?
     for c in copies {
         let ignored: Vec<(str, seeker_core.JsonVal)> = []
-        walk_member(mut mapping, analyzer, mut doc, mut ignored, c.0, leaf_name(c.0), c.1, 0)?
+        walk_member(base, table, mut added, analyzer, mut doc, mut ignored, c.0, c.1, 0)?
     }
     doc
 }
@@ -25,37 +44,49 @@ fn leaf_name(path: str) -> str {
     parts[parts.len() - 1].clone()
 }
 
-fn walk_object<A: seeker_core.TextAnalyzer>(mut mapping: seeker_core.IndexMapping, analyzer: A, mut doc: ParsedDoc, mut copies: Vec<(str, seeker_core.JsonVal)>, prefix: str, entries: Vec<(str, seeker_core.JsonVal)>, depth: u64) fails { seeker_core.SeekerError } {
+fn walk_object<A: seeker_core.TextAnalyzer>(base: seeker_core.IndexMapping, table: Map<str, seeker_core.FieldMapping>, mut added: Vec<seeker_core.IndexMapping>, analyzer: A, mut doc: ParsedDoc, mut copies: Vec<(str, seeker_core.JsonVal)>, prefix: str, entries: Vec<(str, seeker_core.JsonVal)>, depth: u64) fails { seeker_core.SeekerError } {
     if depth > MAX_DEPTH {
         fail mapper_fail("document is nested too deeply")
     }
     for e in entries {
         let path = if prefix.is_empty() { e.0.clone() } else { "$prefix.${e.0}" }
-        walk_member(mut mapping, analyzer, mut doc, mut copies, path, leaf_name(path), e.1, depth)?
+        walk_member(base, table, mut added, analyzer, mut doc, mut copies, path, e.1, depth)?
     }
 }
 
-fn walk_member<A: seeker_core.TextAnalyzer>(mut mapping: seeker_core.IndexMapping, analyzer: A, mut doc: ParsedDoc, mut copies: Vec<(str, seeker_core.JsonVal)>, path: str, name: str, value: seeker_core.JsonVal, depth: u64) fails { seeker_core.SeekerError } {
-    if depth > MAX_DEPTH || path.split(".").len() > MAX_DEPTH {
+fn walk_member<A: seeker_core.TextAnalyzer>(base: seeker_core.IndexMapping, table: Map<str, seeker_core.FieldMapping>, mut added: Vec<seeker_core.IndexMapping>, analyzer: A, mut doc: ParsedDoc, mut copies: Vec<(str, seeker_core.JsonVal)>, path: str, value: seeker_core.JsonVal, depth: u64) fails { seeker_core.SeekerError } {
+    let dots: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '.' {
+            dots += 1
+        }
+    }
+    if depth > MAX_DEPTH || dots >= MAX_DEPTH {
         fail mapper_fail("document is nested too deeply")
     }
-    let found = mapping.lookup_field(path)
-    if found is .Some(f) {
-        return index_value(mut mapping, analyzer, mut doc, mut copies, path, f, value, depth)?
+    if added.is_empty() {
+        if table.get_view(path) is .Some(f) {
+            return index_value(base, table, mut added, analyzer, mut doc, mut copies, path, f, value, depth)?
+        }
+    } else if added[0].lookup_field(path) is .Some(f) {
+        return index_value(base, table, mut added, analyzer, mut doc, mut copies, path, f, value, depth)?
     }
-    if mapping.dynamic == .False {
+    if base.dynamic == .False {
         return
     }
     let sample = first_value(value)
     if sample is .Null {
         return
     }
-    if mapping.dynamic == .Strict {
+    if base.dynamic == .Strict {
         fail seeker_core.SeekerError.new(400, "strict_dynamic_mapping_exception", "mapping set to strict, dynamic introduction of [$path] is not allowed")
     }
-    let f = infer_field(mapping, name, sample)
-    add_field(mut mapping, path, f.clone())
-    index_value(mut mapping, analyzer, mut doc, mut copies, path, f, value, depth)?
+    let f = infer_field(base, leaf_name(path), sample)
+    if added.is_empty() {
+        added.push(base.clone())
+    }
+    add_field(mut added[0], path, f.clone())
+    index_value(base, table, mut added, analyzer, mut doc, mut copies, path, f, value, depth)?
 }
 
 fn first_value(v: seeker_core.JsonVal) -> seeker_core.JsonVal {
@@ -194,7 +225,7 @@ fn graft(base: Vec<seeker_core.FieldMapping>, patch: Vec<seeker_core.FieldMappin
     out
 }
 
-fn index_value<A: seeker_core.TextAnalyzer>(mut mapping: seeker_core.IndexMapping, analyzer: A, mut doc: ParsedDoc, mut copies: Vec<(str, seeker_core.JsonVal)>, path: str, f: seeker_core.FieldMapping, value: seeker_core.JsonVal, depth: u64) fails { seeker_core.SeekerError } {
+fn index_value<A: seeker_core.TextAnalyzer>(base: seeker_core.IndexMapping, table: Map<str, seeker_core.FieldMapping>, mut added: Vec<seeker_core.IndexMapping>, analyzer: A, mut doc: ParsedDoc, mut copies: Vec<(str, seeker_core.JsonVal)>, path: str, f: seeker_core.FieldMapping, value: seeker_core.JsonVal, depth: u64) fails { seeker_core.SeekerError } {
     if f.field_type == .DenseVector {
         if !(value is .Null) {
             index_vector(mut doc, path, f, value)?
@@ -202,11 +233,11 @@ fn index_value<A: seeker_core.TextAnalyzer>(mut mapping: seeker_core.IndexMappin
         return
     }
     if f.field_type == .GeoPoint && !(value is .Null) && is_single_point(value) {
-        return index_scalar(mut mapping, analyzer, mut doc, path, f, value)?
+        return index_scalar(analyzer, mut doc, path, f, value)?
     }
     if value.as_array() is .Some(items) {
         for item in items {
-            index_value(mut mapping, analyzer, mut doc, mut copies, path, f, item, depth + 1)?
+            index_value(base, table, mut added, analyzer, mut doc, mut copies, path, f, item, depth + 1)?
         }
         return
     }
@@ -216,7 +247,7 @@ fn index_value<A: seeker_core.TextAnalyzer>(mut mapping: seeker_core.IndexMappin
         }
         let .Some(entries) = value.as_object() else { fail mapper_fail("object mapping for [$path] tried to parse a concrete value") }
         let _ = doc.slot(path)
-        return walk_object(mut mapping, analyzer, mut doc, mut copies, path, entries, depth + 1)?
+        return walk_object(base, table, mut added, analyzer, mut doc, mut copies, path, entries, depth + 1)?
     }
     let actual = value.clone()
     if value is .Null {
@@ -226,7 +257,7 @@ fn index_value<A: seeker_core.TextAnalyzer>(mut mapping: seeker_core.IndexMappin
     for target in f.copy_to {
         copies.push((target.clone(), actual.clone()))
     }
-    index_scalar(mut mapping, analyzer, mut doc, path, f, actual)?
+    index_scalar(analyzer, mut doc, path, f, actual)?
 }
 
 fn is_single_point(v: seeker_core.JsonVal) -> bool {
@@ -344,7 +375,7 @@ fn text_value<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, slot
     doc.fields[slot].next_offset = shift + raw.len() + 1
 }
 
-fn index_scalar<A: seeker_core.TextAnalyzer>(mut mapping: seeker_core.IndexMapping, analyzer: A, mut doc: ParsedDoc, path: str, f: seeker_core.FieldMapping, value: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+fn index_scalar<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, path: str, f: seeker_core.FieldMapping, value: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
     if f.field_type == .Alias {
         return
     }
@@ -451,7 +482,7 @@ fn index_scalar<A: seeker_core.TextAnalyzer>(mut mapping: seeker_core.IndexMappi
     }
     for sub in f.sub_fields {
         let child = "$path.${sub.name}"
-        index_scalar(mut mapping, analyzer, mut doc, child, sub, value)?
+        index_scalar(analyzer, mut doc, child, sub, value)?
     }
 }
 
