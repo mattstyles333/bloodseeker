@@ -58,6 +58,8 @@ pub struct SearchHit {
     pub explanation: Option<Explanation>,
     pub inner_hits: Option<JsonVal>,
     pub matched_queries: Vec<str>,
+    /// Stored UTF-8 JSON `_source`, used when `source` is `.None`.
+    pub raw_source: Option<Vec<u8>>,
 }
 
 @derive(Copy, Eq, Show)
@@ -249,6 +251,7 @@ pub fn SearchHit.new(index: str, id: str) -> SearchHit {
         explanation: .None,
         inner_hits: .None,
         matched_queries: [],
+        raw_source: .None,
     }
 }
 
@@ -273,6 +276,9 @@ pub fn SearchHit.to_es_json(h: SearchHit) -> JsonVal {
     out.push(("_score", score_json(h.score)))
     if h.source is .Some(source) {
         out.push(("_source", source.clone()))
+    } else if h.raw_source is .Some(raw) {
+        let parsed: Option<JsonVal> = try JsonVal.parse_bytes(raw.view_of())
+        out.push(("_source", parsed ?? json_obj([])))
     }
     if h.fields is .Some(fields) {
         out.push(("fields", fields.clone()))
@@ -354,4 +360,142 @@ pub fn SearchResponse.to_es_json(r: SearchResponse) -> JsonVal {
         out.push(("profile", profile.clone()))
     }
     json_obj(move out)
+}
+
+/// Appends `,"key":value`; `key` must not need escaping.
+priv fn put_member(mut out: std.bytes.Bytes, key: str, value: JsonVal) {
+    put_key(mut out, key)
+    JsonVal.write_json(value, mut out)
+}
+
+priv fn put_key(mut out: std.bytes.Bytes, key: str) {
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+}
+
+/// The bytes of `SearchHit.to_es_json`, with `raw_source` copied verbatim.
+priv fn SearchHit.write_es_json(h: SearchHit, mut out: std.bytes.Bytes) {
+    out.push_str("{\"_index\":")
+    std.json.push_str(mut out, h.index)
+    put_key(mut out, "_id")
+    std.json.push_str(mut out, h.id)
+    if h.version is .Some(v) {
+        put_member(mut out, "_version", json_int(v.to_i64()))
+    }
+    if h.seq_no is .Some(n) {
+        put_member(mut out, "_seq_no", json_int(n.to_i64()))
+    }
+    if h.primary_term is .Some(t) {
+        put_member(mut out, "_primary_term", json_int(t.to_i64()))
+    }
+    put_member(mut out, "_score", score_json(h.score))
+    if h.source is .Some(source) {
+        put_key(mut out, "_source")
+        JsonVal.write_json(source, mut out)
+    } else if h.raw_source is .Some(raw) {
+        put_key(mut out, "_source")
+        if raw.is_empty() {
+            out.push_str("{}")
+        } else {
+            out.push_bytes(raw.view_of())
+        }
+    }
+    if h.fields is .Some(fields) {
+        put_key(mut out, "fields")
+        JsonVal.write_json(fields, mut out)
+    }
+    if h.highlight is .Some(highlight) {
+        put_key(mut out, "highlight")
+        out.push_byte('{')
+        for i in 0..highlight.len() {
+            if i > 0 {
+                out.push_byte(',')
+            }
+            std.json.push_str(mut out, highlight[i].0)
+            out.push_byte(':')
+            JsonVal.write_json(strings_json(highlight[i].1), mut out)
+        }
+        out.push_byte('}')
+    }
+    if !h.sort.is_empty() {
+        put_key(mut out, "sort")
+        out.push_byte('[')
+        for i in 0..h.sort.len() {
+            if i > 0 {
+                out.push_byte(',')
+            }
+            JsonVal.write_json(h.sort[i], mut out)
+        }
+        out.push_byte(']')
+    }
+    if h.explanation is .Some(explanation) {
+        put_member(mut out, "_explanation", Explanation.to_json(explanation))
+    }
+    if h.inner_hits is .Some(inner) {
+        put_key(mut out, "inner_hits")
+        JsonVal.write_json(inner, mut out)
+    }
+    if !h.matched_queries.is_empty() {
+        put_member(mut out, "matched_queries", strings_json(h.matched_queries))
+    }
+    out.push_byte('}')
+}
+
+/// The compact wire form of `SearchResponse.to_es_json`, without building a `JsonVal` tree
+/// for hits: each `raw_source` is copied verbatim, so it must be valid UTF-8 JSON.
+/// `hits.total` is left out when `!include_total` (`track_total_hits: false`).
+pub fn SearchResponse.to_es_json_bytes(r: SearchResponse, include_total: bool) -> Vec<u8> {
+    let size: u64 = 512
+    for h in r.hits {
+        size += 256
+        if h.raw_source is .Some(raw) {
+            size += raw.len()
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str("{\"took\":")
+    out.push_i64(r.took_ms.to_i64())
+    put_member(mut out, "timed_out", json_bool(r.timed_out))
+    put_member(mut out, "_shards", ShardSummary.to_json(r.shards))
+    put_key(mut out, "hits")
+    out.push_byte('{')
+    if include_total {
+        out.push_str("\"total\":")
+        JsonVal.write_json(json_obj([("value", json_int(r.total_hits.to_i64())), ("relation", json_str(r.total_relation))]), mut out)
+        out.push_byte(',')
+    }
+    out.push_str("\"max_score\":")
+    JsonVal.write_json(score_json(r.max_score), mut out)
+    put_key(mut out, "hits")
+    out.push_byte('[')
+    for i in 0..r.hits.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        SearchHit.write_es_json(r.hits[i], mut out)
+    }
+    out.push_str("]}")
+    if r.aggregations is .Some(aggs) {
+        put_key(mut out, "aggregations")
+        JsonVal.write_json(aggs, mut out)
+    }
+    if r.suggest is .Some(suggest) {
+        put_key(mut out, "suggest")
+        JsonVal.write_json(suggest, mut out)
+    }
+    if r.scroll_id is .Some(id) {
+        put_key(mut out, "_scroll_id")
+        std.json.push_str(mut out, id)
+    }
+    if r.pit_id is .Some(id) {
+        put_key(mut out, "pit_id")
+        std.json.push_str(mut out, id)
+    }
+    if r.profile is .Some(profile) {
+        put_key(mut out, "profile")
+        JsonVal.write_json(profile, mut out)
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_vec(move out)
 }
