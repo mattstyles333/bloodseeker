@@ -55,6 +55,11 @@ struct Trial {
     pub world: World
 }
 
+fn Trial.close(move t: Trial) {
+    let Trial { dir: _, world } = move t
+    World.close(move world)
+}
+
 struct Host {
     conn: Conn
     bug: str
@@ -65,8 +70,27 @@ struct Host {
     single: bool
 }
 
+/// Releases the host and any trial still open.
+fn Host.close(move h: Host) {
+    let Host { conn: _, bug: _, trial, dir: _, single: _ } = move h
+    match move trial {
+        .Some(t) => Trial.close(move t),
+        .None => {},
+    }
+}
+
+fn Host.set_trial(mut h: Host, move t: Trial) {
+    match move std.mem.replace(mut h.trial, .Some(move t)) {
+        .Some(old) => Trial.close(move old),
+        .None => {},
+    }
+}
+
 fn Host.end(mut h: Host) needs { std.sys.Fs, std.sys.Stdio } {
-    h.trial = .None
+    match move std.mem.replace(mut h.trial, .None) {
+        .Some(t) => Trial.close(move t),
+        .None => {},
+    }
     if !h.dir.is_empty() {
         remove_dir(h.dir)
         h.dir = ""
@@ -79,8 +103,9 @@ fn Host.start(mut h: Host, id: u64, seed: u64, base: str) -> str needs { std.sys
     h.dir = dir.clone()
     try {
         let world = World.open(dir, seed, h.bug)?
+        errdefer World.close(move world)
         world.check()?
-        h.trial = .Some(Trial { dir: dir.clone(), world })
+        h.set_trial(Trial { dir: dir.clone(), world })
         reply_ok(id)
     } catch {
         Violation { name, message } => reply_violation(id, broken(name, message)),
@@ -102,7 +127,7 @@ fn Host.drive(mut h: Host, id: u64, x: Option<Action>) -> str needs { std.sys.Fs
     } catch {
         Violation { name, message } => reply_violation(id, broken(name, message)),
     }
-    h.trial = .Some(move trial)
+    h.set_trial(move trial)
     out
 }
 
@@ -212,6 +237,7 @@ pub fn main() -> u8 {
         }
         let host = Host { conn, bug, trial: .None, dir: "", single: false }
         host.serve()
+        Host.close(move host)
         0
     }
 }

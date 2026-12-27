@@ -309,7 +309,7 @@ priv fn within_bound(kind: u8, order: i64) -> bool {
 }
 
 /// The general test, for a value whose type has no shortcut; mirrors `object_match`.
-priv fn json_passes<R: seeker_core.ShardReader>(r: R, p: Probe, matcher: Option<regex.Matcher>, value: seeker_core.JsonVal, now_ms: i64) -> bool {
+priv fn json_passes<R: ?Discard + seeker_core.ShardReader>(r: R, p: Probe, matcher: Option<regex.Matcher>, value: seeker_core.JsonVal, now_ms: i64) -> bool {
     if p.op == OP_EXISTS {
         return true
     }
@@ -345,7 +345,7 @@ priv fn token_passes(p: Probe, matcher: Option<regex.Matcher>, value: str) -> bo
     false
 }
 
-priv fn text_passes<R: seeker_core.ShardReader>(r: R, p: Probe, matcher: Option<regex.Matcher>, value: str, now_ms: i64) -> bool {
+priv fn text_passes<R: ?Discard + seeker_core.ShardReader>(r: R, p: Probe, matcher: Option<regex.Matcher>, value: str, now_ms: i64) -> bool {
     if p.op == OP_EXISTS {
         return true
     }
@@ -403,7 +403,7 @@ priv fn date_passes(p: Probe, value: i64) -> bool {
     false
 }
 
-priv fn int_passes<R: seeker_core.ShardReader>(r: R, p: Probe, matcher: Option<regex.Matcher>, value: i64, now_ms: i64) -> bool {
+priv fn int_passes<R: ?Discard + seeker_core.ShardReader>(r: R, p: Probe, matcher: Option<regex.Matcher>, value: i64, now_ms: i64) -> bool {
     if p.op == OP_EXISTS {
         return true
     }
@@ -416,7 +416,7 @@ priv fn int_passes<R: seeker_core.ShardReader>(r: R, p: Probe, matcher: Option<r
     json_passes(r, p, matcher, seeker_core.json_int(value), now_ms)
 }
 
-priv fn float_passes<R: seeker_core.ShardReader>(r: R, p: Probe, matcher: Option<regex.Matcher>, value: f64, now_ms: i64) -> bool {
+priv fn float_passes<R: ?Discard + seeker_core.ShardReader>(r: R, p: Probe, matcher: Option<regex.Matcher>, value: f64, now_ms: i64) -> bool {
     if p.op == OP_EXISTS {
         return true
     }
@@ -427,7 +427,7 @@ priv fn float_passes<R: seeker_core.ShardReader>(r: R, p: Probe, matcher: Option
 }
 
 /// Per item, whether `col` has a value and whether one passes `p`.
-priv fn column_flags<R: seeker_core.ShardReader>(r: R, p: Probe, col: seeker_core.TypedCol, count: u64, now_ms: i64) -> Vec<u8> fails { seeker_core.SeekerError } {
+priv fn column_flags<R: ?Discard + seeker_core.ShardReader>(r: R, p: Probe, col: seeker_core.TypedCol, count: u64, now_ms: i64) -> Vec<u8> fails { seeker_core.SeekerError } {
     let out: Vec<u8> = []
     if col is .Empty {
         for _ in 0..count {
@@ -480,6 +480,19 @@ priv fn column_flags<R: seeker_core.ShardReader>(r: R, p: Probe, col: seeker_cor
                 out.push(flag)
             }
         },
+        .Ords { off, ords, dict } => {
+            for e in 0..count {
+                let flag = NO_VALUE
+                for i in off[e].to_u64()..off[e + 1].to_u64() {
+                    flag = MISSED
+                    if text_passes(r, p, matcher, dict[ords[i].to_u64()], now_ms) {
+                        flag = PASSED
+                        break
+                    }
+                }
+                out.push(flag)
+            }
+        },
         .Bools { off, vals } => {
             // Two possible values, so two verdicts.
             let on_true = json_passes(r, p, matcher, seeker_core.json_bool(true), now_ms)
@@ -523,7 +536,7 @@ priv fn column_flags<R: seeker_core.ShardReader>(r: R, p: Probe, col: seeker_cor
 }
 
 /// Per probe, which of the batch's `count` elements pass it.
-priv fn plan_flags<R: seeker_core.ShardReader>(r: R, plan: Plan, batch: seeker_core.NestedBatch, count: u64, now_ms: i64) -> Vec<Vec<bool>> fails { seeker_core.SeekerError } {
+priv fn plan_flags<R: ?Discard + seeker_core.ShardReader>(r: R, plan: Plan, batch: seeker_core.NestedBatch, count: u64, now_ms: i64) -> Vec<Vec<bool>> fails { seeker_core.SeekerError } {
     let out: Vec<Vec<bool>> = []
     for p in plan.probes {
         let own = column_flags(r, p, batch.cols[p.col], count, now_ms)?
@@ -542,7 +555,7 @@ priv fn plan_flags<R: seeker_core.ShardReader>(r: R, plan: Plan, batch: seeker_c
 }
 
 /// The `nested` matches of `q` over `docs`, from one batch.
-priv fn batch_nested_hits<R: seeker_core.ShardReader>(r: R, path: str, q: Query, docs: Vec<u32>, score_mode: str, boost: f64, ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+priv fn batch_nested_hits<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, q: Query, docs: Vec<u32>, score_mode: str, boost: f64, ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let plan = new_plan(path)
     let root = compile_node(mut plan, q, ctx)
     let batch = r.nested_batch(path, plan.fields.view_of(), docs.view_of())
@@ -606,6 +619,12 @@ priv fn gather(col: seeker_core.TypedCol, at: u64, mut bag: Bag) -> bool {
         .Strs { off, vals } => {
             for i in off[at].to_u64()..off[at + 1].to_u64() {
                 bag.strs.push(vals[i].clone())
+                found = true
+            }
+        },
+        .Ords { off, ords, dict } => {
+            for i in off[at].to_u64()..off[at + 1].to_u64() {
+                bag.strs.push(dict[ords[i].to_u64()].clone())
                 found = true
             }
         },
@@ -744,7 +763,7 @@ priv fn single_int_leaf(plan: Plan, root: Option<u64>, batch: seeker_core.Nested
 }
 
 /// Whether one of item `e`'s integers passes `p`.
-priv fn any_int_passes<R: seeker_core.ShardReader>(r: R, p: Probe, col: seeker_core.TypedCol, e: u64, now_ms: i64) -> bool {
+priv fn any_int_passes<R: ?Discard + seeker_core.ShardReader>(r: R, p: Probe, col: seeker_core.TypedCol, e: u64, now_ms: i64) -> bool {
     let matcher: Option<regex.Matcher> = .None
     if col is .Ints { off, vals } {
         for i in off[e].to_u64()..off[e + 1].to_u64() {
@@ -778,7 +797,7 @@ priv fn fold_floats(max: bool, off: Vec<u32>, vals: Vec<f64>, at: u64, mut best:
 }
 
 /// `batch_nested_keys` for a numeric `min`/`max`: no per-document allocation.
-priv fn nested_extremes<R: seeker_core.ShardReader>(r: R, plan: Plan, root: Option<u64>, batch: seeker_core.NestedBatch, col: u64, max: bool, docs: u64, now_ms: i64) -> Vec<Option<seeker_core.JsonVal>> fails { seeker_core.SeekerError } {
+priv fn nested_extremes<R: ?Discard + seeker_core.ShardReader>(r: R, plan: Plan, root: Option<u64>, batch: seeker_core.NestedBatch, col: u64, max: bool, docs: u64, now_ms: i64) -> Vec<Option<seeker_core.JsonVal>> fails { seeker_core.SeekerError } {
     let leaf = single_int_leaf(plan, root, batch)
     let count = batch.doc_elem_off[docs].to_u64()
     let passed: Vec<Vec<bool>> = []
@@ -826,7 +845,7 @@ priv fn nested_extremes<R: seeker_core.ShardReader>(r: R, plan: Plan, root: Opti
 }
 
 /// A single-level `nested` sort key for every one of `docs`, from one batch.
-priv fn batch_nested_keys<R: seeker_core.ShardReader>(r: R, path: str, filter: Vec<Query>, field: str, mode: str, docs: Vec<u32>, ctx: Ctx) -> Vec<Option<seeker_core.JsonVal>> fails { seeker_core.SeekerError } {
+priv fn batch_nested_keys<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, filter: Vec<Query>, field: str, mode: str, docs: Vec<u32>, ctx: Ctx) -> Vec<Option<seeker_core.JsonVal>> fails { seeker_core.SeekerError } {
     let plan = new_plan(path)
     let root: Option<u64> = .None
     if !filter.is_empty() {
@@ -860,7 +879,7 @@ priv fn batch_nested_keys<R: seeker_core.ShardReader>(r: R, path: str, filter: V
 
 /// A top-level field sort key for every one of `docs`: one batch of doc values, and the
 /// `_source` of only the documents it has nothing for.
-priv fn batch_field_keys<R: seeker_core.ShardReader>(r: R, field: str, mode: str, docs: Vec<u32>, ctx: Ctx) -> Vec<Option<seeker_core.JsonVal>> {
+priv fn batch_field_keys<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, mode: str, docs: Vec<u32>, ctx: Ctx) -> Vec<Option<seeker_core.JsonVal>> {
     let name = real_field(ctx.mapping, field)
     let col = r.doc_values_batch(name, docs.view_of())
     let is_date = field_type(ctx.mapping, field) is .Some(t) && t == .Date

@@ -28,13 +28,13 @@ priv fn scored(hits: Vec<Hit>, names: Map<u32, Vec<str>>) -> Vec<ScoredDoc> {
     out
 }
 
-pub fn collect_matches<R: seeker_core.ShardReader>(r: R, q: Query, now_ms: i64) -> Vec<ScoredDoc> fails { seeker_core.SeekerError } {
+pub fn collect_matches<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, now_ms: i64) -> Vec<ScoredDoc> fails { seeker_core.SeekerError } {
     let ctx = new_ctx(r, now_ms)
     let hits = eval(r, q, mut ctx)?
     scored(hits, names_of(ctx.names))
 }
 
-pub fn count_matches<R: seeker_core.ShardReader>(r: R, q: Query, now_ms: i64) -> u64 fails { seeker_core.SeekerError } {
+pub fn count_matches<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, now_ms: i64) -> u64 fails { seeker_core.SeekerError } {
     let ctx = new_ctx(r, now_ms)
     eval(r, q, mut ctx)?.len()
 }
@@ -92,7 +92,7 @@ priv fn describe(q: Query) -> str {
     }
 }
 
-priv fn explain_node<R: seeker_core.ShardReader>(r: R, q: Query, doc: u32, mut ctx: Ctx) -> Option<seeker_core.Explanation> fails { seeker_core.SeekerError } {
+priv fn explain_node<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, doc: u32, mut ctx: Ctx) -> Option<seeker_core.Explanation> fails { seeker_core.SeekerError } {
     let hits = eval(r, q, mut ctx)?
     let found: Option<f64> = .None
     for h in hits {
@@ -114,7 +114,7 @@ priv fn explain_node<R: seeker_core.ShardReader>(r: R, q: Query, doc: u32, mut c
     .Some(move out)
 }
 
-pub fn explain_doc<R: seeker_core.ShardReader>(r: R, q: Query, doc_id: u32, now_ms: i64) -> seeker_core.Explanation fails { seeker_core.SeekerError } {
+pub fn explain_doc<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, doc_id: u32, now_ms: i64) -> seeker_core.Explanation fails { seeker_core.SeekerError } {
     let ctx = new_ctx(r, now_ms)
     if explain_node(r, q, doc_id, mut ctx)? is .Some(e) {
         return e.clone()
@@ -219,7 +219,7 @@ priv fn sort_key(spec: seeker_core.JsonVal) -> SortKey fails { seeker_core.Seeke
 }
 
 /// Walks the nested scopes, returning the elements that survive every filter.
-priv fn scoped_elements<R: seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, scopes: Vec<Scope>, at: u64, mut ctx: Ctx, mut out: Vec<seeker_core.JsonVal>) -> () fails { seeker_core.SeekerError } {
+priv fn scoped_elements<R: ?Discard + seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, scopes: Vec<Scope>, at: u64, mut ctx: Ctx, mut out: Vec<seeker_core.JsonVal>) -> () fails { seeker_core.SeekerError } {
     if at == scopes.len() {
         out.push(obj.clone())
         return
@@ -276,7 +276,7 @@ priv fn reduce_values(mode: str, values: Vec<seeker_core.JsonVal>) -> Option<see
 }
 
 /// Whether a single-level `nested` sort key can be read from stored columns.
-priv fn columnar_sort<R: seeker_core.ShardReader>(r: R, k: SortKey, ctx: Ctx) -> bool {
+priv fn columnar_sort<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey, ctx: Ctx) -> bool {
     if k.kind != "field" || k.scopes.len() != 1 {
         return false
     }
@@ -301,7 +301,7 @@ priv fn reduce_field(mode: str, field: str, values: Vec<seeker_core.JsonVal>, ct
 
 /// A document's value for one sort key; `.None` when it has none. Keys `batch_keys`
 /// answers never get here.
-priv fn sort_value<R: seeker_core.ShardReader>(r: R, k: SortKey, doc: ScoredDoc, mut ctx: Ctx) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+priv fn sort_value<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey, doc: ScoredDoc, mut ctx: Ctx) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
     if k.kind == "score" {
         return .Some(seeker_core.json_float(doc.score))
     }
@@ -349,7 +349,7 @@ priv fn sort_value<R: seeker_core.ShardReader>(r: R, k: SortKey, doc: ScoredDoc,
 }
 
 /// One key's value for every document at once, when columns can give it.
-priv fn batch_keys<R: seeker_core.ShardReader>(r: R, k: SortKey, ids: Vec<u32>, ctx: Ctx) -> Option<Vec<Option<seeker_core.JsonVal>>> fails { seeker_core.SeekerError } {
+priv fn batch_keys<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey, ids: Vec<u32>, ctx: Ctx) -> Option<Vec<Option<seeker_core.JsonVal>>> fails { seeker_core.SeekerError } {
     if columnar_sort(r, k, ctx) {
         return .Some(batch_nested_keys(r, k.scopes[0].path, k.scopes[0].filter, k.field, k.mode, ids, ctx)?)
     }
@@ -388,7 +388,7 @@ priv fn values_order(keys: Vec<SortKey>, a: Vec<seeker_core.JsonVal>, b: Vec<see
     0
 }
 
-priv fn rows_of<R: seeker_core.ShardReader>(r: R, keys: Vec<SortKey>, docs: Vec<ScoredDoc>, mut ctx: Ctx) -> Vec<Row> fails { seeker_core.SeekerError } {
+priv fn rows_of<R: ?Discard + seeker_core.ShardReader>(r: R, keys: Vec<SortKey>, docs: Vec<ScoredDoc>, mut ctx: Ctx) -> Vec<Row> fails { seeker_core.SeekerError } {
     let rows: Vec<Row> = []
     let ids: Vec<u32> = []
     for d in docs {
@@ -431,7 +431,7 @@ priv fn rows_of<R: seeker_core.ShardReader>(r: R, keys: Vec<SortKey>, docs: Vec<
 }
 
 /// Re-scores the top window of the score-ordered rows.
-priv fn rescore_rows<R: seeker_core.ShardReader>(r: R, rows: Vec<Row>, spec: seeker_core.JsonVal, mut ctx: Ctx) -> Vec<Row> fails { seeker_core.SeekerError } {
+priv fn rescore_rows<R: ?Discard + seeker_core.ShardReader>(r: R, rows: Vec<Row>, spec: seeker_core.JsonVal, mut ctx: Ctx) -> Vec<Row> fails { seeker_core.SeekerError } {
     let window = opt_count(spec, "window_size", 10)
     let options = spec.get("query") ?? seeker_core.json_null()
     let query = parse_query(options.get("rescore_query") ?? seeker_core.json_null())?
@@ -473,7 +473,7 @@ priv fn rescore_rows<R: seeker_core.ShardReader>(r: R, rows: Vec<Row>, spec: see
 }
 
 /// Adds the `fields`, `docvalue_fields`, `stored_fields` and `script_fields` of one hit.
-priv fn hit_fields<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, doc: ScoredDoc, source: seeker_core.JsonVal, ctx: Ctx) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+priv fn hit_fields<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, doc: ScoredDoc, source: seeker_core.JsonVal, ctx: Ctx) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
     let out = seeker_core.json_obj([])
     let any = false
     let requested: Vec<str> = []
@@ -544,7 +544,7 @@ priv fn hits_block(total: u64, max: Option<f64>, move hits: Vec<seeker_core.Json
     seeker_core.json_obj([("hits", seeker_core.json_obj([("total", count), ("max_score", max_json), ("hits", seeker_core.json_arr(move hits))]))])
 }
 
-priv fn nested_inner_hits<R: seeker_core.ShardReader>(r: R, q: Query, record: seeker_core.DocRecord, mut ctx: Ctx, mut out: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
+priv fn nested_inner_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, record: seeker_core.DocRecord, mut ctx: Ctx, mut out: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
     let .Nested { path, query, inner_hits, .. } = q else { return }
     let options = inner_hits ?? seeker_core.json_obj([])
     let matches = nested_matches(r, record.source, path, query[0], mut ctx)?
@@ -572,7 +572,7 @@ priv fn nested_inner_hits<R: seeker_core.ShardReader>(r: R, q: Query, record: se
 }
 
 /// Keeps the best row per value of the collapse field.
-priv fn collapse_rows<R: seeker_core.ShardReader>(r: R, rows: Vec<Row>, field: str, mut keys: Vec<str>, mut members: Map<str, Vec<u64>>) -> Vec<u64> {
+priv fn collapse_rows<R: ?Discard + seeker_core.ShardReader>(r: R, rows: Vec<Row>, field: str, mut keys: Vec<str>, mut members: Map<str, Vec<u64>>) -> Vec<u64> {
     let heads: Vec<u64> = []
     for i in 0..rows.len() {
         let values = field_values(r, field, rows[i].doc.doc_id)
@@ -589,7 +589,7 @@ priv fn collapse_rows<R: seeker_core.ShardReader>(r: R, rows: Vec<Row>, field: s
 }
 
 /// The expanded hits of one collapsed group.
-priv fn collapse_inner<R: seeker_core.ShardReader>(r: R, spec: seeker_core.JsonVal, rows: Vec<Row>, group: Vec<u64>, mut ctx: Ctx, mut out: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
+priv fn collapse_inner<R: ?Discard + seeker_core.ShardReader>(r: R, spec: seeker_core.JsonVal, rows: Vec<Row>, group: Vec<u64>, mut ctx: Ctx, mut out: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
     let expansions = list_of(spec.get("inner_hits"))
     for options in expansions {
         let keys: Vec<SortKey> = []
@@ -623,7 +623,7 @@ priv fn collapse_inner<R: seeker_core.ShardReader>(r: R, spec: seeker_core.JsonV
 }
 
 /// Adds the request's `knn` clauses to the query result, summing scores.
-priv fn add_knn<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, main: Vec<Hit>, only_knn: bool, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+priv fn add_knn<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, main: Vec<Hit>, only_knn: bool, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let .Some(knn) = req.knn else { return main.clone() }
     let groups: Vec<Vec<Hit>> = []
     if !only_knn {
@@ -640,7 +640,7 @@ priv fn add_knn<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest
 }
 
 /// The parts of a hit that need no `_source`.
-priv fn fill_hit<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, query: Query, row: Row, scoring: bool, version: u64, seq_no: u64, primary_term: u64, now_ms: i64, mut hit: seeker_core.SearchHit) -> () fails { seeker_core.SeekerError } {
+priv fn fill_hit<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, query: Query, row: Row, scoring: bool, version: u64, seq_no: u64, primary_term: u64, now_ms: i64, mut hit: seeker_core.SearchHit) -> () fails { seeker_core.SeekerError } {
     if scoring {
         hit.score = .Some(row.doc.score)
     }
@@ -658,7 +658,7 @@ priv fn fill_hit<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchReques
     }
 }
 
-pub fn execute_search<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, now_ms: i64) -> ShardSearchOutput fails { seeker_core.SeekerError } {
+pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, now_ms: i64) -> ShardSearchOutput fails { seeker_core.SeekerError } {
     let ctx = new_ctx(r, now_ms)
     let query = parse_query(req.query)?
     if req.hybrid is .Some(hybrid) {

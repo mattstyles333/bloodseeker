@@ -55,7 +55,7 @@ priv fn can_eval_columnar(path: str, q: Query, ctx: Ctx) -> bool {
 }
 
 /// Analyzed tokens of every value of `field` in a loose object, with positions.
-priv fn object_tokens<R: seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, field: str, ctx: Ctx) -> Vec<(str, u64)> {
+priv fn object_tokens<R: ?Discard + seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, field: str, ctx: Ctx) -> Vec<(str, u64)> {
     let out: Vec<(str, u64)> = []
     let values = source_values(obj, field)
     let exact = field_type(ctx.mapping, field) is .Some(t) && t != .Text
@@ -79,7 +79,7 @@ priv fn object_tokens<R: seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal
 }
 
 /// BM25 over one object's tokens with the index's term statistics.
-priv fn object_score<R: seeker_core.ShardReader>(r: R, field: str, term: str, tokens: Vec<(str, u64)>, ctx: Ctx) -> f64 {
+priv fn object_score<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, term: str, tokens: Vec<(str, u64)>, ctx: Ctx) -> f64 {
     let tf: u64 = 0
     for t in tokens {
         if t.0 == term {
@@ -89,7 +89,7 @@ priv fn object_score<R: seeker_core.ShardReader>(r: R, field: str, term: str, to
     term_idf(r, field, term) * tf_norm(tf.to_f64(), ctx.k1, ctx.b, tokens.len().to_f64(), r.avg_field_length(field))
 }
 
-priv fn object_match_text<R: seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, field: str, text: str, require_all: bool, msm: str, fuzziness: str, boost: f64, prefix_last_term: bool, ctx: Ctx) -> Option<f64> {
+priv fn object_match_text<R: ?Discard + seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, field: str, text: str, require_all: bool, msm: str, fuzziness: str, boost: f64, prefix_last_term: bool, ctx: Ctx) -> Option<f64> {
     let tokens = object_tokens(r, obj, field, ctx)
     let groups = term_groups(r, field, text, "")
     let matched: u64 = 0
@@ -115,7 +115,7 @@ priv fn object_match_text<R: seeker_core.ShardReader>(r: R, obj: seeker_core.Jso
     .Some(score * boost)
 }
 
-priv fn object_phrase<R: seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, field: str, text: str, slop: u64, boost: f64, prefix: bool, ctx: Ctx) -> Option<f64> {
+priv fn object_phrase<R: ?Discard + seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, field: str, text: str, slop: u64, boost: f64, prefix: bool, ctx: Ctx) -> Option<f64> {
     let tokens = object_tokens(r, obj, field, ctx)
     let groups = term_groups(r, field, text, "")
     if groups.is_empty() {
@@ -142,7 +142,7 @@ priv fn object_phrase<R: seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal
 }
 
 /// Whether a term-level predicate holds for any analyzed token.
-priv fn any_token<R: seeker_core.ShardReader>(r: R, q: Query, obj: seeker_core.JsonVal, field: str, ctx: Ctx) -> bool fails { seeker_core.SeekerError } {
+priv fn any_token<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, obj: seeker_core.JsonVal, field: str, ctx: Ctx) -> bool fails { seeker_core.SeekerError } {
     let tokens = object_tokens(r, obj, field, ctx)
     for t in tokens {
         let hit = match q {
@@ -169,7 +169,7 @@ priv fn any_token<R: seeker_core.ShardReader>(r: R, q: Query, obj: seeker_core.J
     false
 }
 
-priv fn object_values<R: seeker_core.ShardReader>(r: R, q: Query, obj: seeker_core.JsonVal, field: str, boost: f64, ctx: Ctx) -> Option<f64> {
+priv fn object_values<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, obj: seeker_core.JsonVal, field: str, boost: f64, ctx: Ctx) -> Option<f64> {
     let ftype = field_type(ctx.mapping, field)
     let values = source_values(obj, field)
     for v in values {
@@ -194,7 +194,7 @@ priv fn nested_elements(obj: seeker_core.JsonVal, path: str) -> Vec<(u64, seeker
 }
 
 /// The elements at `path` that satisfy `q` on their own, with their scores.
-priv fn nested_matches<R: seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, path: str, q: Query, mut ctx: Ctx) -> Vec<(u64, seeker_core.JsonVal, f64)> fails { seeker_core.SeekerError } {
+priv fn nested_matches<R: ?Discard + seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, path: str, q: Query, mut ctx: Ctx) -> Vec<(u64, seeker_core.JsonVal, f64)> fails { seeker_core.SeekerError } {
     let out: Vec<(u64, seeker_core.JsonVal, f64)> = []
     let elements = nested_elements(obj, path)
     for e in elements {
@@ -218,7 +218,7 @@ priv fn nested_score(mode: str, matches: Vec<(u64, seeker_core.JsonVal, f64)>) -
 
 /// Runs a query against one loose object (a nested element or a percolated document);
 /// `.Some(score)` when it matches.
-priv fn object_match<R: seeker_core.ShardReader>(r: R, q: Query, obj: seeker_core.JsonVal, mut ctx: Ctx) -> Option<f64> fails { seeker_core.SeekerError } {
+priv fn object_match<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, obj: seeker_core.JsonVal, mut ctx: Ctx) -> Option<f64> fails { seeker_core.SeekerError } {
     match q {
         .MatchAll { boost } => .Some(boost),
         .MatchNone => .None,

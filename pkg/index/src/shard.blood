@@ -95,6 +95,15 @@ pub struct Shard {
     field_table: Map<str, seeker_core.FieldMapping>,
     /// Set when the disk state is unknown; writes stop until the shard is reopened.
     failed: bool,
+    /// Makes `Shard`, and every type holding one, consume-once yet still `Shareable` (a
+    /// `linear struct` is neither). Replace it with the shared segment handles.
+    pin: std.sync.Shared<u64>,
+}
+
+/// Releases the shard. Unsynced bulk records are dropped; `flush_wal` first to keep them.
+pub fn Shard.close(move s: Shard) {
+    let Shard { dir: _, index_name: _, shard_id: _, mapping: _, settings: _, primary_term: _, next_seq_no: _, next_doc_id: _, next_seg_id: _, segments: _, pending_segments: _, buffer_unparsed: _, buffer: _, buffer_at: _, tombstones: _, commit_gen: _, wal_gen: _, wal_bytes: _, wal_size: _, wal_ops: _, bulk_mode: _, wal_pending: _, wal_pending_ops: _, field_table: _, failed: _, pin } = move s
+    std.sync.Shared.release(move pin)
 }
 
 /// Opens or creates the shard in `dir`, loading the last commit and replaying the translog.
@@ -126,7 +135,9 @@ pub fn Shard.open(dir: str, index_name: str, shard_id: u32, mapping: seeker_core
         wal_pending_ops: 0,
         field_table: field_table(mapping),
         failed: false,
+        pin: std.sync.Shared.new(0),
     }
+    errdefer Shard.close(move s)
     let names = list_names(dir)?
     let wals: Vec<u64> = []
     for name in names {

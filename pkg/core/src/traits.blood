@@ -46,6 +46,9 @@ pub enum TypedCol {
     Ints { off: Vec<u32>, vals: Vec<i64> },
     Floats { off: Vec<u32>, vals: Vec<f64> },
     Strs { off: Vec<u32>, vals: Vec<str> },
+    /// Dictionary-encoded strings: `dict` is sorted ascending unique strings;
+    /// item `i` has ordinals `ords[off[i]..off[i + 1]]`, each indexing `dict`.
+    Ords { off: Vec<u32>, ords: Vec<u32>, dict: Vec<str> },
     Bools { off: Vec<u32>, vals: Vec<bool> },
     Mixed { off: Vec<u32>, vals: Vec<DocValue> },
 }
@@ -69,7 +72,7 @@ pub struct DocMeta {
     pub primary_term: u64,
 }
 
-/// A read view of one shard; take it as a generic `<R: seeker_core.ShardReader>`.
+/// A read view of one shard; take it as a generic `<R: ?Discard + seeker_core.ShardReader>`.
 pub trait ShardReader {
     fn index_name(r: Self) -> str;
     fn mapping(r: Self) -> IndexMapping;
@@ -107,4 +110,8 @@ pub trait ShardReader {
     fn field_exists_docs(r: Self, field: str) -> Vec<u32>;
     fn knn_search(r: Self, field: str, query_vec: [f32], k: u64, ef: u64, allowed_docs: Option<Vec<u32>>) -> Vec<KnnHit>;
     fn analyze_field(r: Self, field: str, text: str, for_search: bool) -> Vec<Token>;
+    /// Cached bitset of matching live `doc_id`s for `key` (word `d / 64`, bit `d % 64`), or `.None` on miss.
+    fn filter_cache_get(r: Self, key: str) -> Option<Vec<u64>>;
+    /// Stores a computed filter bitset under `key` for this shard's current generation.
+    fn filter_cache_put(r: Self, key: str, bits: Vec<u64>);
 }

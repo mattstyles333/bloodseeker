@@ -23,6 +23,20 @@ pub struct IndexState {
     pub gen: u64,
 }
 
+pub fn ShardSlot.close(move s: ShardSlot) {
+    let ShardSlot { shard, graphs: _, analyzer: _, dirty: _ } = move s
+    seeker_index.Shard.close(move shard)
+}
+
+priv fn close_slots(move slots: Vec<ShardSlot>) {
+    std.Vec.drain_with(move slots, { move s => ShardSlot.close(move s) })
+}
+
+pub fn IndexState.close(move i: IndexState) {
+    let IndexState { name: _, uuid: _, created_ms: _, settings: _, mapping: _, analyzer: _, shards, closed: _, vec_fields: _, gen: _ } = move i
+    close_slots(move shards)
+}
+
 /// The arguments of one document write.
 pub struct WriteArgs {
     pub index: str,
@@ -280,12 +294,14 @@ pub fn check_counts(settings: seeker_core.IndexSettings) -> () fails { seeker_co
 }
 
 priv fn open_shards(data_dir: str, name: str, count: u32, mapping: seeker_core.IndexMapping, settings: seeker_core.IndexSettings, analyzer: seeker_analysis.AnalyzerRegistry) -> Vec<ShardSlot> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
-    let out: Vec<ShardSlot> = []
+    let out: Vec<ShardSlot> = Vec.new_linear()
+    errdefer close_slots(move out)
     for id in 0..count {
         let dir = std.path.join(index_root(data_dir, name), "shard-$id")
         let shard = seeker_index.Shard.open(dir, name, id, mapping, settings)?
+        errdefer seeker_index.Shard.close(move shard)
         shard.replay_wal_with_analyzer(analyzer)?
-        out.push(ShardSlot { shard: move shard, graphs: [], analyzer: analyzer.clone(), dirty: true })
+        out.push_linear(ShardSlot { shard: move shard, graphs: [], analyzer: analyzer.clone(), dirty: true })
     }
     out
 }
@@ -303,7 +319,7 @@ pub fn BloodseekerEngine.load_index(mut e: BloodseekerEngine, name: str) -> bool
     let mapping = seeker_core.IndexMapping.from_json(meta.get("mapping") ?? jobj0())?
     let analyzer = seeker_analysis.AnalyzerRegistry.from_settings(settings.analysis)?
     let shards = open_shards(e.config.data_dir, name, settings.number_of_shards, mapping, settings, analyzer)?
-    e.indices.push(IndexState {
+    e.indices.push_linear(IndexState {
         name: name.clone(),
         uuid: sget(meta, "uuid"),
         created_ms: (meta.get("created_ms") ?? ji(0)).as_i64() ?? 0,
@@ -388,7 +404,7 @@ pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body:
     let replicas = settings.number_of_replicas
     let vec_fields: Vec<(str, seeker_core.FieldMapping)> = []
     vector_fields(mapping.properties, "", mut vec_fields)
-    e.indices.push(IndexState { name: name.clone(), uuid, created_ms: now, settings: move settings, mapping: move mapping, analyzer: move analyzer, shards: move shards, closed: false, vec_fields: move vec_fields, gen: 0 })
+    e.indices.push_linear(IndexState { name: name.clone(), uuid, created_ms: now, settings: move settings, mapping: move mapping, analyzer: move analyzer, shards: move shards, closed: false, vec_fields: move vec_fields, gen: 0 })
     e.alias_gen += 1
     e.cm.allocate_index_shards(name, num_shards, replicas)
     let aliases = fields_of(body.get("aliases") ?? jobj0())
@@ -412,13 +428,10 @@ pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body:
 
 pub fn BloodseekerEngine.delete_index(mut e: BloodseekerEngine, name: str) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let i = e.need(name)?
-    let kept: Vec<IndexState> = []
-    for k in 0..e.indices.len() {
-        if k != i {
-            kept.push(e.indices[k].clone())
-        }
+    match move e.indices.try_remove(i) {
+        .Some(gone) => IndexState.close(move gone),
+        .None => {},
     }
-    e.indices = move kept
     e.alias_gen += 1
     e.cm.remove_index_routes(name)
     let aliases: Vec<seeker_core.AliasDef> = []

@@ -4,7 +4,7 @@ namespace seeker_query
 const RECORD_CACHE: u64 = 20000
 
 /// The record of `doc`, moved out of the per-search cache or loaded; give it back with `keep_record`.
-priv fn take_record<R: seeker_core.ShardReader>(r: R, doc: u32, mut ctx: Ctx) -> Option<seeker_core.DocRecord> {
+priv fn take_record<R: ?Discard + seeker_core.ShardReader>(r: R, doc: u32, mut ctx: Ctx) -> Option<seeker_core.DocRecord> {
     if ctx.records.remove(doc) is .Some(record) {
         return .Some(move record)
     }
@@ -118,7 +118,7 @@ priv fn index_number(v: seeker_core.JsonVal) -> Option<f64> {
     if std.f64.is_finite(n) && n < 9.0e15 && n > -9.0e15 { .Some(n) } else { .None }
 }
 
-priv fn term_docs<R: seeker_core.ShardReader>(r: R, path: str, field: str, value: seeker_core.JsonVal, exact: bool, ctx: Ctx) -> Option<Vec<u32>> {
+priv fn term_docs<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, field: str, value: seeker_core.JsonVal, exact: bool, ctx: Ctx) -> Option<Vec<u32>> {
     let .Some(f) = indexed_under(path, field, exact, ctx) else { return .None }
     let kind = f.field_type
     let text = scalar_text(value)
@@ -147,7 +147,7 @@ priv fn term_docs<R: seeker_core.ShardReader>(r: R, path: str, field: str, value
     .Some(move out)
 }
 
-priv fn range_docs<R: seeker_core.ShardReader>(r: R, q: Query, path: str, exact: bool, ctx: Ctx) -> Option<Vec<u32>> {
+priv fn range_docs<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, path: str, exact: bool, ctx: Ctx) -> Option<Vec<u32>> {
     let .Range { field, gt, gte, lt, lte, .. } = q else { return .None }
     // Without bounds, or with two on one side, leave it to the element test.
     if (gt is .None && gte is .None && lt is .None && lte is .None) || (gt is .Some(_) && gte is .Some(_)) || (lt is .Some(_) && lte is .Some(_)) {
@@ -205,7 +205,7 @@ priv fn range_docs<R: seeker_core.ShardReader>(r: R, q: Query, path: str, exact:
 
 /// Documents the index gives for one `term`, `terms` or `range` under `path`. With `exact`
 /// these are the matches; without it they are a superset of them.
-priv fn leaf_docs<R: seeker_core.ShardReader>(r: R, q: Query, path: str, exact: bool, ctx: Ctx) -> Option<Vec<u32>> {
+priv fn leaf_docs<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, path: str, exact: bool, ctx: Ctx) -> Option<Vec<u32>> {
     match q {
         .Term { field, value, ci, .. } => if ci { .None } else { term_docs(r, path, field, value, exact, ctx) },
         .Terms { field, values, .. } => {
@@ -230,7 +230,7 @@ priv fn leaf_docs<R: seeker_core.ShardReader>(r: R, q: Query, path: str, exact: 
 /// A superset of the documents with an element at `path` matching `q`; `.None` when the
 /// index cannot narrow it. `must_not` never narrows: another element may still match.
 /// `exists`, `prefix` and `wildcard` never narrow either, as a missing multi-field reads its parent.
-priv fn nested_candidates<R: seeker_core.ShardReader>(r: R, q: Query, path: str, ctx: Ctx) -> Option<Vec<u32>> {
+priv fn nested_candidates<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, path: str, ctx: Ctx) -> Option<Vec<u32>> {
     match q {
         .Term { .. } | .Terms { .. } => leaf_docs(r, q, path, false, ctx),
         .Range { .. } => leaf_docs(r, q, path, false, ctx),
@@ -307,7 +307,7 @@ priv fn single_leaf(q: Query) -> Option<(Query, f64)> {
 }
 
 /// A `nested` query over the shard, or over `within` only.
-priv fn nested_hits<R: seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+priv fn nested_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let .Nested { path, query, score_mode, inner_hits, boost } = q else { return [] }
     let found: Vec<Hit> = []
     // One predicate cannot be split across elements, so the index alone decides. `sum` counts elements.
@@ -347,7 +347,7 @@ priv fn nested_hits<R: seeker_core.ShardReader>(r: R, q: Query, within: Option<S
     found
 }
 
-priv fn script_hits<R: seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+priv fn script_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let .Script { source, params, boost } = q else { return [] }
     let program = parse_script(source)?
     let found: Vec<Hit> = []
@@ -399,7 +399,7 @@ priv fn is_deferred(q: Query) -> bool {
 }
 
 /// `eval`, keeping only documents in `within` and reading no other `_source` where it can.
-priv fn eval_within<R: seeker_core.ShardReader>(r: R, q: Query, within: Set<u32>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+priv fn eval_within<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Set<u32>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let found: Vec<Hit> = match q {
         .Nested { .. } => nested_hits(r, q, .Some(within.clone()), mut ctx)?,
         .Script { .. } => script_hits(r, q, .Some(within.clone()), mut ctx)?,
@@ -417,7 +417,7 @@ priv fn eval_within<R: seeker_core.ShardReader>(r: R, q: Query, within: Set<u32>
     out
 }
 
-priv fn eval_clause<R: seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+priv fn eval_clause<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     if within is .Some(w) && is_deferred(q) {
         return eval_within(r, q, w, mut ctx)?
     }
