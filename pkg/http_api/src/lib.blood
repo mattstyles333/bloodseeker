@@ -18,6 +18,14 @@ pub struct BloodseekerEngine {
     /// Set while one request makes many writes: their WAL records are synced together by `end_batch`.
     pub batching: bool,
     pub search_total: u64,
+    pub bulk_total: u64,
+    /// Bumped when an index or alias appears, changes or goes.
+    pub alias_gen: u64,
+    /// `_search` and `_count` replies, keyed by the request and the indices' generations.
+    pub req_cache: cache.Cache<str, Vec<u8>>,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub latency: Latency,
 }
 
 pub struct HttpResponseData {
@@ -44,6 +52,11 @@ pub fn BloodseekerEngine.open(config: seeker_core.NodeConfig) -> BloodseekerEngi
     snaps.load()?
     let sec = seeker_cluster.SecurityStore.new(config.security_enabled)
     sec.load(config.data_dir)?
+    let req_cache = try {
+        cache.Cache.new<str, Vec<u8>>(cache.Config { max_entries: 10000, max_weight: 67108864 })?
+    } catch {
+        _ => fail seeker_core.SeekerError.internal("cannot create the request cache"),
+    }
     let e = BloodseekerEngine {
         config: config.clone(),
         cm: move cm,
@@ -59,6 +72,12 @@ pub fn BloodseekerEngine.open(config: seeker_core.NodeConfig) -> BloodseekerEngi
         indexed_total: 0,
         batching: false,
         search_total: 0,
+        bulk_total: 0,
+        alias_gen: 0,
+        req_cache: move req_cache,
+        cache_hits: 0,
+        cache_misses: 0,
+        latency: Latency.new(),
     }
     let names = e.cm.cluster.indices.clone()
     for name in names {

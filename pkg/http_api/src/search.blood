@@ -47,7 +47,7 @@ pub fn search_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_c
     req
 }
 
-priv fn alias_filter(e: BloodseekerEngine, expr: str, index: str) -> Option<seeker_core.JsonVal> {
+fn alias_filter(e: BloodseekerEngine, expr: str, index: str) -> Option<seeker_core.JsonVal> {
     let filters: Vec<seeker_core.JsonVal> = []
     for part in expr.split(",") {
         if part == index {
@@ -96,27 +96,33 @@ pub fn BloodseekerEngine.search(mut e: BloodseekerEngine, expr: str, req: seeker
             local.query = jo([("bool", jo([("must", ja([local.query.clone()])), ("filter", ja([f.clone()]))]))])
         }
         for s in 0..e.indices[i].shards.len() {
-            let out = seeker_query.execute_search(e.indices[i].shards[s].reader[0], local, now)?
+            let out = seeker_query.execute_search(e.indices[i].shards[s], local, now)?
             shard_count += 1
             if has_aggs {
                 let matched: Vec<(u32, f64)> = []
                 for d in out.matched_docs {
                     matched.push((d.doc_id, d.score))
                 }
-                states.push(seeker_agg.accumulate_shard(e.indices[i].shards[s].reader[0], specs, matched.view_of(), now)?)
+                states.push(seeker_agg.accumulate_shard(e.indices[i].shards[s], specs, matched.view_of(), now)?)
             }
             let resp = seeker_core.SearchResponse.new(1)
             resp.total_hits = out.total_hits
             resp.total_relation = out.total_relation.clone()
             resp.max_score = out.max_score
-            resp.hits = out.hits.clone()
+            resp.hits = std.mem.replace(mut out.hits, [])
             if suggest is .None {
                 suggest = out.suggest.clone()
             }
             responses.push(move resp)
         }
     }
-    let merged = seeker_cluster.merge_shard_responses_sorted(responses, req.sort.view_of(), req.from, req.size, req.track_total_hits)
+    // One shard of one index from the top is already merged, sorted and cut to size.
+    let direct = names.len() == 1 && responses.len() == 1 && req.from == 0
+    let merged = if direct {
+        std.mem.replace(mut responses[0], seeker_core.SearchResponse.new(1))
+    } else {
+        seeker_cluster.merge_shard_responses_sorted(responses, req.sort.view_of(), req.from, req.size, req.track_total_hits)
+    }
     merged.shards = seeker_core.ShardSummary.ok(shard_count)
     merged.suggest = move suggest
     if has_aggs {

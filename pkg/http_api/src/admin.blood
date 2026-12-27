@@ -66,7 +66,7 @@ pub fn BloodseekerEngine.put_mapping(mut e: BloodseekerEngine, expr: str, body: 
         }
         e.indices[i].mapping = move next
         e.save_meta(i)?
-        e.rebuild_graphs(i)?
+        e.rebuild_graphs(i, false)?
     }
 }
 
@@ -83,8 +83,10 @@ pub fn BloodseekerEngine.put_settings(mut e: BloodseekerEngine, expr: str, body:
         let analyzer = seeker_analysis.AnalyzerRegistry.from_settings(next.analysis)?
         for s in 0..e.indices[i].shards.len() {
             e.indices[i].shards[s].shard.update_settings(next)
+            e.indices[i].shards[s].analyzer = analyzer.clone()
             e.indices[i].shards[s].dirty = true
         }
+        e.indices[i].gen += 1
         e.indices[i].analyzer = move analyzer
         e.indices[i].settings = move next
         e.save_meta(i)?
@@ -98,6 +100,9 @@ priv fn shards_ok(n: u64) -> seeker_core.JsonVal {
 /// `_refresh`, `_flush`, `_forcemerge` and `_cache/clear`.
 pub fn BloodseekerEngine.maintain(mut e: BloodseekerEngine, expr: str, op: str, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let count: u64 = 0
+    if op == "_cache" {
+        e.req_cache.clear()
+    }
     for name in e.resolve(expr)? {
         let i = e.need(name)?
         if e.indices[i].closed {
@@ -114,11 +119,8 @@ pub fn BloodseekerEngine.maintain(mut e: BloodseekerEngine, expr: str, op: str, 
             }
             e.flush_index(i)?
         }
-        if op == "_cache" {
-            for s in 0..e.indices[i].shards.len() {
-                e.indices[i].shards[s].reader = []
-            }
-        } else {
+        if op != "_cache" {
+            e.indices[i].gen += 1
             e.prepare(i)?
         }
     }
@@ -265,6 +267,7 @@ pub fn BloodseekerEngine.alias_actions(mut e: BloodseekerEngine, body: seeker_co
     }
     next.indices = e.cm.cluster.indices.clone()
     e.cm.cluster = move next
+    e.alias_gen += 1
     for name in removed {
         if e.find(name) is .Some(_) {
             e.delete_index(name)?
@@ -437,7 +440,11 @@ pub fn BloodseekerEngine.metrics(e: BloodseekerEngine) -> HttpResponseData {
     let rows: Vec<(str, str, u64)> = [
         ("bloodseeker_http_requests_total", "counter", e.request_total),
         ("bloodseeker_indexed_documents_total", "counter", e.indexed_total),
+        ("bloodseeker_bulk_requests_total", "counter", e.bulk_total),
         ("bloodseeker_searches_total", "counter", e.search_total),
+        ("bloodseeker_request_cache_hits_total", "counter", e.cache_hits),
+        ("bloodseeker_request_cache_misses_total", "counter", e.cache_misses),
+        ("bloodseeker_request_cache_bytes", "gauge", e.req_cache.weight()),
         ("bloodseeker_indices", "gauge", e.indices.len()),
         ("bloodseeker_documents", "gauge", docs),
         ("bloodseeker_store_bytes", "gauge", bytes),
@@ -445,5 +452,6 @@ pub fn BloodseekerEngine.metrics(e: BloodseekerEngine) -> HttpResponseData {
     for r in rows {
         out.push("# TYPE ${r.0} ${r.1}\n${r.0} ${r.2}\n")
     }
+    e.latency.render(mut out)
     reply(200, "text/plain; version=0.0.4", out)
 }
