@@ -34,15 +34,16 @@ fn section_body(src: [u8], r: SectionRef) -> Vec<u8> fails { seeker_core.SeekerE
     body
 }
 
-/// Rewrites the `BSK4` image `src` of `path` as `BSK5`, one section in memory at a time.
-fn upgrade_bsk4(dir: str, path: str, src: [u8]) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+/// Rewrites the `BSK4` or `BSK5` image `src` of `path` as `BSK6`, one section in memory at a
+/// time.
+fn upgrade_mapped(dir: str, path: str, src: [u8]) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let w = SegWriter.create(path)?
-    let filled: Result<(), seeker_core.SeekerError> = try { fill_upgraded(mut w, src)? }
+    let filled: Result<(), seeker_core.SeekerError> = try { if has_magic(src, '4') { fill_upgraded(mut w, src)? } else { fill_from_bsk5(mut w, src)? } }
     if filled is .Err(e) {
         SegWriter.discard(move w)
         fail e.clone()
     }
-    SegWriter.publish(move w, dir, path)?
+    SegWriter.publish(move w, dir, path, true)?
 }
 
 fn fill_upgraded(mut w: SegWriter, src: [u8]) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
@@ -76,4 +77,29 @@ fn fill_upgraded(mut w: SegWriter, src: [u8]) needs { std.sys.Fs } fails { seeke
         tables.push(w.table(get_table(body.view_of(), mut pos, true)?)?)
     }
     w.toc(Toc { seg_id, doc_ids: std.mem.take(mut table.ids), bloom: bloom.clone(), records_off: index.0, sorted_off: index.1, fields, tables })?
+}
+
+fn fill_from_bsk5(mut w: SegWriter, src: [u8]) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let old = read_toc(src)?
+    let table = DocTable.new()
+    for slot in 0..old.doc_ids.len() {
+        let .Some(d) = record_at(src, old.records_off + slot * RECORD) else { fail corrupt("segment document") }
+        w.doc(mut table, d)?
+    }
+    let index = w.doc_index(mut table)?
+    let fields: Vec<FieldRef> = []
+    for i in 0..old.fields.len() {
+        if !check_blob(src, old.fields[i].blob, old.fields[i].crc) {
+            fail corrupt("segment field")
+        }
+        fields.push(w.field(old.fields[i].decode(src))?)
+    }
+    let tables: Vec<TableRef> = []
+    for i in 0..old.tables.len() {
+        if !check_blob(src, old.tables[i].blob, old.tables[i].crc) {
+            fail corrupt("segment nested table")
+        }
+        tables.push(w.table(old.tables[i].decode(src))?)
+    }
+    w.toc(Toc { seg_id: old.seg_id, doc_ids: std.mem.take(mut table.ids), bloom: old.bloom.clone(), records_off: index.0, sorted_off: index.1, fields, tables })?
 }

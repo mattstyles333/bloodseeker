@@ -1,0 +1,371 @@
+namespace seeker_index
+
+/// Terms per LZ4 block of a compressed dictionary; smaller dictionaries stay raw.
+const TERM_BLOCK: u64 = 64
+
+/// Posting bytes per LZ4 chunk.
+const POST_BLOCK: u64 = 65536
+
+/// Fields with fewer posting bytes than this stay raw.
+const POST_MIN: u64 = 4096
+
+/// The arrays of one run of dictionary entries: spans into the mapping for a raw field, or
+/// into one inflated block.
+struct Terms {
+    pub count: u64,
+    /// `count + 1` offsets into `bytes`.
+    pub off: Span,
+    pub bytes: Span,
+    pub df: Span,
+    /// Posting starts; a block also holds the end of its last term.
+    pub start: Span,
+    /// The end of the last posting when `start` does not hold it.
+    pub end: u64,
+}
+
+/// One block of a dictionary; `body` is empty for a raw field, which reads the mapping.
+struct Dict {
+    pub body: Vec<u8>,
+    pub terms: Terms,
+}
+
+/// The posting bytes inflated last, so a walk over terms inflates each chunk once.
+struct PostCache {
+    pub lo: u64,
+    pub data: Vec<u8>,
+}
+
+fn PostCache.new() -> PostCache {
+    PostCache { lo: 0, data: [] }
+}
+
+fn inflate(src: [u8], max: u64) -> Vec<u8> {
+    let out: Option<Vec<u8>> = try lz4.decompress_frame(src, max)
+    out ?? []
+}
+
+fn no_terms() -> Terms {
+    let none = Span { off: 0, len: 0 }
+    Terms { count: 0, off: none, bytes: none, df: none, start: none, end: 0 }
+}
+
+/// The layout of an inflated block: `count`, `off`, `df`, `start`, term bytes. A damaged one
+/// holds no terms.
+fn block_terms(body: [u8]) -> Terms {
+    if body.len() < 4 {
+        return no_terms()
+    }
+    let count = le32(body, 0).to_u64()
+    let head = 4 + (count + 1) * 4 * 2 + count * 4
+    if count > TERM_BLOCK || head > body.len() {
+        return no_terms()
+    }
+    let off = Span { off: 4, len: (count + 1) * 4 }
+    let df = Span { off: off.off + off.len, len: count * 4 }
+    let start = Span { off: df.off + df.len, len: (count + 1) * 4 }
+    Terms { count, off, bytes: Span { off: head, len: body.len() - head }, df, start, end: 0 }
+}
+
+fn Terms.term(t: Terms, buf: [u8], i: u64) -> Span {
+    slice_at(buf, t.off, t.bytes, i)
+}
+
+fn Terms.compare(t: Terms, buf: [u8], i: u64, want: [u8]) -> i64 {
+    let s = t.term(buf, i)
+    compare_bytes(buf[s.off..s.off + s.len], want)
+}
+
+/// The first entry whose term is not below `want`.
+fn Terms.lower_bound(t: Terms, buf: [u8], want: [u8]) -> u64 {
+    let a: u64 = 0
+    let b: u64 = t.count
+    while a < b {
+        let mid = a + (b - a) / 2
+        if t.compare(buf, mid, want) < 0 {
+            a = mid + 1
+        } else {
+            b = mid
+        }
+    }
+    a
+}
+
+/// The logical range of the postings of entry `i`.
+fn Terms.postings(t: Terms, buf: [u8], i: u64) -> (u64, u64) {
+    let end = if i + 1 < u32_count(t.start) { u32_at(buf, t.start, i + 1).to_u64() } else { t.end }
+    (u32_at(buf, t.start, i).to_u64(), end)
+}
+
+fn FieldRef.dict_blocks(f: FieldRef) -> u64 {
+    if f.terms_blocked {
+        u32_count(f.block_off) - 1
+    } else {
+        if f.term_count > 0 { 1 } else { 0 }
+    }
+}
+
+fn FieldRef.dict(f: FieldRef, src: [u8], b: u64) -> Dict {
+    if !f.terms_blocked {
+        return Dict { body: [], terms: Terms { count: f.term_count, off: f.term_off, bytes: f.term_bytes, df: f.term_df, start: f.term_start, end: f.posts_raw_len } }
+    }
+    let s = slice_at(src, f.block_off, f.blocks, b)
+    let body = inflate(src[s.off..s.off + s.len], s.len * 255 + 64)
+    let terms = block_terms(body.view_of())
+    Dict { body, terms }
+}
+
+/// The block that holds `want` if any does: the last whose first term is not above it.
+fn FieldRef.seek_block(f: FieldRef, src: [u8], want: [u8]) -> u64 {
+    if !f.terms_blocked {
+        return 0
+    }
+    let a: u64 = 0
+    let b: u64 = f.dict_blocks()
+    while a < b {
+        let mid = a + (b - a) / 2
+        let s = slice_at(src, f.first_off, f.first_bytes, mid)
+        if compare_bytes(src[s.off..s.off + s.len], want) <= 0 {
+            a = mid + 1
+        } else {
+            b = mid
+        }
+    }
+    if a == 0 { 0 } else { a - 1 }
+}
+
+/// Where the postings of `term` lie, and its length.
+fn FieldRef.find_term(f: FieldRef, src: [u8], term: str) -> Option<(u64, u64, u64)> {
+    if f.term_count == 0 {
+        return .None
+    }
+    let want = std.bytes.of_str(term)
+    let d = f.dict(src, f.seek_block(src, want.view_of()))
+    let buf = if f.terms_blocked { d.body.view_of() } else { src }
+    let i = d.terms.lower_bound(buf, want.view_of())
+    if i >= d.terms.count || d.terms.compare(buf, i, want.view_of()) != 0 {
+        return .None
+    }
+    let range = d.terms.postings(buf, i)
+    .Some((range.0, range.1, d.terms.term(buf, i).len))
+}
+
+/// Inflates the chunks covering logical posting bytes `from..to` into `cache`.
+fn FieldRef.fill_posts(f: FieldRef, src: [u8], from: u64, to: u64, mut cache: PostCache) {
+    let first = from / POST_BLOCK
+    let last = (std.num.max(to, from + 1) - 1) / POST_BLOCK
+    let data: Vec<u8> = []
+    if first != last {
+        data = Vec.with_capacity(std.num.min((last + 1) * POST_BLOCK, f.posts_raw_len) - first * POST_BLOCK)
+    }
+    for k in first..=last {
+        let s = slice_at(src, f.post_block_off, f.posts, k)
+        let part = inflate(src[s.off..s.off + s.len], POST_BLOCK)
+        if k == first && first == last {
+            data = part
+        } else {
+            data.push_bytes(part.view_of())
+        }
+    }
+    cache.lo = first * POST_BLOCK
+    cache.data = data
+}
+
+/// Calls `g` on logical posting bytes `from..to`: the mapping itself for a raw field, else
+/// the inflated chunks. Damaged chunks read as no postings.
+fn FieldRef.with_posts<R>(f: FieldRef, src: [u8], from: u64, to: u64, mut cache: PostCache, g: |[u8]| -> R from { g }) -> R {
+    let end = std.num.min(to, f.posts_raw_len)
+    let start = std.num.min(from, end)
+    if !f.posts_blocked {
+        return g(src[f.posts.off + start..f.posts.off + end])
+    }
+    if cache.data.is_empty() || start < cache.lo || end > cache.lo + cache.data.len() {
+        f.fill_posts(src, start, end, mut cache)
+    }
+    if end > cache.lo + cache.data.len() {
+        let none: Vec<u8> = []
+        return g(none.view_of())
+    }
+    g(cache.data[start - cache.lo..end - cache.lo])
+}
+
+fn hits_of(posts: [u8], live: bitmap.Dense, term_len: u64) -> Vec<seeker_core.PostingHit> {
+    let out: Vec<seeker_core.PostingHit> = []
+    for d in term_postings(posts) {
+        if live.contains(d.0.to_u64()) {
+            let at = d.1
+            out.push(decode_payload_hit(posts, mut at, term_len, d.0))
+        }
+    }
+    out
+}
+
+/// The hits of term `t` for the documents `live` holds.
+fn FieldRef.live_hits(f: FieldRef, src: [u8], live: bitmap.Dense, term: str) -> Vec<seeker_core.PostingHit> {
+    let .Some(t) = f.find_term(src, term) else { return [] }
+    let cache = PostCache.new()
+    f.with_posts(src, t.0, t.1, mut cache, { posts => hits_of(posts, live, t.2) })
+}
+
+fn docs_of(posts: [u8], live: bitmap.Dense) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let pos: u64 = 0
+    let doc: u32 = 0
+    while pos < posts.len() {
+        doc += read_n(posts, mut pos).to_u32()
+        let _ = skip_payload(posts, mut pos)
+        if live.contains(doc.to_u64()) {
+            out.push(doc)
+        }
+    }
+    out
+}
+
+fn FieldRef.live_docs(f: FieldRef, src: [u8], live: bitmap.Dense, term: str) -> Vec<u32> {
+    let .Some(t) = f.find_term(src, term) else { return [] }
+    let cache = PostCache.new()
+    f.with_posts(src, t.0, t.1, mut cache, { posts => docs_of(posts, live) })
+}
+
+fn stats_of(posts: [u8], live: bitmap.Dense) -> (u64, u64) {
+    let df: u64 = 0
+    let ttf: u64 = 0
+    let pos: u64 = 0
+    let doc: u32 = 0
+    while pos < posts.len() {
+        doc += read_n(posts, mut pos).to_u32()
+        let tf = skip_payload(posts, mut pos)
+        if live.contains(doc.to_u64()) {
+            df += 1
+            ttf += tf.to_u64()
+        }
+    }
+    (df, ttf)
+}
+
+/// Document and total term frequency, without decoding positions.
+fn FieldRef.live_term_stats(f: FieldRef, src: [u8], live: bitmap.Dense, term: str) -> (u64, u64) {
+    let .Some(t) = f.find_term(src, term) else { return (0, 0) }
+    let cache = PostCache.new()
+    f.with_posts(src, t.0, t.1, mut cache, { posts => stats_of(posts, live) })
+}
+
+fn any_live(posts: [u8], live: bitmap.Dense) -> bool {
+    let pos: u64 = 0
+    let doc: u32 = 0
+    while pos < posts.len() {
+        doc += read_n(posts, mut pos).to_u32()
+        if live.contains(doc.to_u64()) {
+            return true
+        }
+        let _ = skip_payload(posts, mut pos)
+    }
+    false
+}
+
+/// Terms under `prefix` with at least one live document; `untouched` skips that check.
+fn FieldRef.live_prefixed(f: FieldRef, src: [u8], live: bitmap.Dense, untouched: bool, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let want = std.bytes.of_str(prefix)
+    let cache = PostCache.new()
+    for b in f.seek_block(src, want.view_of())..f.dict_blocks() {
+        let d = f.dict(src, b)
+        let buf = if f.terms_blocked { d.body.view_of() } else { src }
+        for i in d.terms.lower_bound(buf, want.view_of())..d.terms.count {
+            let term = text_at(buf, d.terms.term(buf, i))
+            if !term.starts_with(prefix) {
+                return out
+            }
+            let range = d.terms.postings(buf, i)
+            if untouched || f.with_posts(src, range.0, range.1, mut cache, { posts => any_live(posts, live) }) {
+                out.push(term)
+            }
+        }
+    }
+    out
+}
+
+/// The whole dictionary and posting lists in memory, for a merge.
+fn FieldRef.decode_terms(f: FieldRef, src: [u8], mut out: FieldIndex) {
+    for b in 0..f.dict_blocks() {
+        let d = f.dict(src, b)
+        let buf = if f.terms_blocked { d.body.view_of() } else { src }
+        for i in 0..d.terms.count {
+            let s = d.terms.term(buf, i)
+            out.term_bytes.push_bytes(buf[s.off..s.off + s.len])
+            out.term_off.push(out.term_bytes.len().to_u32())
+            out.term_df.push(u32_at(buf, d.terms.df, i))
+            out.term_start.push(u32_at(buf, d.terms.start, i))
+        }
+    }
+    if f.posts_blocked {
+        let cache = PostCache.new()
+        f.fill_posts(src, 0, f.posts_raw_len, mut cache)
+        out.posts = std.mem.take(mut cache.data)
+    } else {
+        out.posts = owned(src[f.posts.off..f.posts.off + f.posts.len])
+    }
+    // The blob was checksummed, so a short result means a bug; never merge a truncated field.
+    assert out.term_df.len() == f.term_count && out.posts.len() == f.posts_raw_len
+}
+
+fn owned(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    out.push_bytes(src)
+    out
+}
+
+/// Appends the dictionary as LZ4 blocks of `TERM_BLOCK` terms, plus each block's first term.
+fn put_term_blocks(mut b: std.bytes.Bytes, base: u64, f: FieldIndex, mut out: FieldRef) {
+    let data = std.bytes.Bytes.new()
+    let offs: Vec<u32> = [0]
+    let firsts = std.bytes.Bytes.new()
+    let first_off: Vec<u32> = [0]
+    let count = f.term_count()
+    loop (at: u64 = 0) {
+        if at >= count {
+            break
+        }
+        let n = std.num.min(TERM_BLOCK, count - at)
+        let from = f.term_off[at]
+        let to = f.term_off[at + n]
+        let body = std.bytes.Bytes.new()
+        body.push_u32_le(n.to_u32())
+        for i in at..=at + n {
+            body.push_u32_le(f.term_off[i] - from)
+        }
+        for i in at..at + n {
+            body.push_u32_le(f.term_df[i])
+        }
+        for i in at..at + n {
+            body.push_u32_le(f.term_start[i])
+        }
+        body.push_u32_le(f.term_end(at + n - 1).to_u32())
+        body.push_bytes(f.term_bytes[from.to_u64()..to.to_u64()])
+        data.push_bytes(lz4.compress_frame(body.view_of()).view_of())
+        offs.push(data.len().to_u32())
+        firsts.push_bytes(f.term_bytes[from.to_u64()..f.term_off[at + 1].to_u64()])
+        first_off.push(firsts.len().to_u32())
+        continue(at + n)
+    }
+    out.first_bytes = put_raw(mut b, base, firsts.view_of())
+    out.first_off = put_u32s(mut b, base, first_off)
+    out.block_off = put_u32s(mut b, base, offs)
+    out.blocks = put_raw(mut b, base, data.view_of())
+}
+
+/// Appends the posting bytes as LZ4 chunks of `POST_BLOCK` bytes.
+fn put_post_blocks(mut b: std.bytes.Bytes, base: u64, posts: [u8], mut out: FieldRef) {
+    let data = std.bytes.Bytes.new()
+    let offs: Vec<u32> = [0]
+    loop (at: u64 = 0) {
+        if at >= posts.len() {
+            break
+        }
+        let end = std.num.min(at + POST_BLOCK, posts.len())
+        data.push_bytes(lz4.compress_frame(posts[at..end]).view_of())
+        offs.push(data.len().to_u32())
+        continue(end)
+    }
+    out.post_block_off = put_u32s(mut b, base, offs)
+    out.posts = put_raw(mut b, base, data.view_of())
+}

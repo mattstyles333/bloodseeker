@@ -3,7 +3,7 @@ namespace seeker_index
 /// Small writes are gathered up to this many bytes.
 const WRITE_BUFFER: u64 = 262144
 
-/// Streams a `BSK5` file to a sibling temporary file.
+/// Streams a `BSK6` file to a sibling temporary file.
 linear struct SegWriter {
     pub fd: std.os.Fd,
     pub buf: std.bytes.Bytes,
@@ -33,7 +33,7 @@ fn SegWriter.create(path: str) -> SegWriter needs { std.sys.Fs } fails { seeker_
         std.sys.IoError { .. } => fail io_fail("create $temp"),
     }
     let w = SegWriter { fd, buf: std.bytes.Bytes.new(), len: 0 }
-    let magic: Result<(), seeker_core.SeekerError> = try { w.put_str("BSK5")? }
+    let magic: Result<(), seeker_core.SeekerError> = try { w.put_str("BSK6")? }
     if magic is .Err(e) {
         SegWriter.discard(move w)
         fail e.clone()
@@ -78,10 +78,11 @@ fn SegWriter.put_str(mut w: SegWriter, s: str) needs { std.sys.Fs } fails { seek
     w.put(std.bytes.of_str(s).view_of())?
 }
 
-/// Syncs the finished file and atomically moves it over `path`.
-fn SegWriter.publish(move w: SegWriter, dir: str, path: str) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+/// Atomically moves the finished file over `path`. Without `durable` nothing is synced: the
+/// translog still holds every document, and the commit syncs the file before naming it.
+fn SegWriter.publish(move w: SegWriter, dir: str, path: str, durable: bool) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let out = w
-    let synced: Result<(), seeker_core.SeekerError> = try out.sync()
+    let synced: Result<(), seeker_core.SeekerError> = try { if durable { out.sync()? } else { out.flush()? } }
     if synced is .Err(e) {
         SegWriter.discard(move out)
         fail e.clone()
@@ -90,7 +91,9 @@ fn SegWriter.publish(move w: SegWriter, dir: str, path: str) needs { std.sys.Fs 
     try {
         std.sys.Fs.close(move fd)?
         std.sys.Fs.rename(temp_path(path), path)?
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        if durable {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        }
     } catch {
         std.sys.IoError { .. } => fail io_fail("write $path"),
     }
@@ -228,12 +231,27 @@ fn put_column(mut b: std.bytes.Bytes, base: u64, c: ColData) -> ColRef {
 /// Writes one sealed field and returns where its parts lie.
 fn SegWriter.field(mut w: SegWriter, f: FieldIndex) -> FieldRef needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let base = w.len
-    let b = std.bytes.Bytes.new()
-    let term_bytes = put_raw(mut b, base, f.term_bytes.view_of())
-    let term_off = put_u32s(mut b, base, f.term_off)
-    let term_df = put_u32s(mut b, base, f.term_df)
-    let term_start = put_u32s(mut b, base, f.term_start)
-    let posts = put_raw(mut b, base, f.posts.view_of())
+    // An upper bound for all but long strings and vectors.
+    let cap = f.term_bytes.len() + f.term_off.len() * 16 + f.posts.len() + (f.exists.len() + f.len_val.len() * 2) * 4 + (f.ints.len() + f.floats.len() + f.dv_doc_id.len()) * 12 + f.dv.len() * 8
+    let b = std.bytes.Bytes.with_capacity(cap)
+    let out = FieldRef.empty(f.name)
+    out.term_count = f.term_count()
+    out.posts_raw_len = f.posts.len()
+    out.terms_blocked = out.term_count >= TERM_BLOCK
+    out.posts_blocked = out.posts_raw_len >= POST_MIN
+    if out.terms_blocked {
+        put_term_blocks(mut b, base, f, mut out)
+    } else {
+        out.term_bytes = put_raw(mut b, base, f.term_bytes.view_of())
+        out.term_off = put_u32s(mut b, base, f.term_off)
+        out.term_df = put_u32s(mut b, base, f.term_df)
+        out.term_start = put_u32s(mut b, base, f.term_start)
+    }
+    if out.posts_blocked {
+        put_post_blocks(mut b, base, f.posts.view_of(), mut out)
+    } else {
+        out.posts = put_raw(mut b, base, f.posts.view_of())
+    }
     let exists = put_u32s(mut b, base, f.exists)
     let len_doc = put_u32s(mut b, base, f.len_doc_id)
     let len_val = put_u32s(mut b, base, f.len_val)
@@ -269,23 +287,59 @@ fn SegWriter.field(mut w: SegWriter, f: FieldIndex) -> FieldRef needs { std.sys.
     let crc = std.hash.crc32c(b.view_of())
     w.put(b.view_of())?
     let blob = Span { off: base, len: b.len() }
-    FieldRef { name: f.name.clone(), blob, crc, total_len, term_bytes, term_off, term_df, term_start, posts, exists, len_doc, len_val, ints, floats, dv_doc, dv_start, dv_len, dv, vec_docs, vec_data }
+    out.blob = blob
+    out.crc = crc
+    out.total_len = total_len
+    out.exists = exists
+    out.len_doc = len_doc
+    out.len_val = len_val
+    out.ints = ints
+    out.floats = floats
+    out.dv_doc = dv_doc
+    out.dv_start = dv_start
+    out.dv_len = dv_len
+    out.dv = dv
+    out.vec_docs = vec_docs
+    out.vec_data = vec_data
+    out
+}
+
+/// Whether element `e` of the column holds exactly value `e`.
+fn one_each(c: NestedCol) -> bool {
+    if c.val_len.len() != c.data.len() {
+        return false
+    }
+    for e in 0..c.val_len.len() {
+        if c.val_len[e] != 1 || c.val_start[e] != e.to_u32() {
+            return false
+        }
+    }
+    true
 }
 
 fn SegWriter.table(mut w: SegWriter, t: NestedTable) -> TableRef needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let base = w.len
-    let b = std.bytes.Bytes.new()
+    let cap = t.doc_ids.len() * 12
+    for i in 0..t.cols.len() {
+        cap += t.cols[i].val_len.len() * 8 + t.cols[i].data.len() * 8
+    }
+    let b = std.bytes.Bytes.with_capacity(cap)
     let doc_ids = put_u32s(mut b, base, t.doc_ids)
     let elem_start = put_u32s(mut b, base, t.elem_start)
     let elem_count = put_u32s(mut b, base, t.elem_count)
     let cols: Vec<NestedColRef> = []
     let col_at: Map<str, u64> = Map.new()
     for i in 0..t.cols.len() {
-        let val_start = put_u32s(mut b, base, t.cols[i].val_start)
-        let val_len = put_u32s(mut b, base, t.cols[i].val_len)
+        let dense_one = one_each(t.cols[i])
+        let val_start = Span { off: 0, len: 0 }
+        let val_len = Span { off: 0, len: 0 }
+        if !dense_one {
+            val_start = put_u32s(mut b, base, t.cols[i].val_start)
+            val_len = put_u32s(mut b, base, t.cols[i].val_len)
+        }
         let col = put_column(mut b, base, t.cols[i].data)
         col_at.insert(t.cols[i].field.clone(), i)
-        cols.push(NestedColRef { field: t.cols[i].field.clone(), val_start, val_len, col })
+        cols.push(NestedColRef { field: t.cols[i].field.clone(), val_start, val_len, dense_one, col })
     }
     let crc = std.hash.crc32c(b.view_of())
     w.put(b.view_of())?
@@ -306,9 +360,9 @@ fn SegWriter.toc(mut w: SegWriter, toc: Toc) needs { std.sys.Fs } fails { seeker
     w.put(t.view_of())?
 }
 
-/// Writes a sealed segment durably, freeing each field and table once written, and maps
-/// it back.
-fn write_segment(dir: str, move mem: MemSegment) -> std.sync.Shared<Segment> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+/// Writes a sealed segment (see `publish` on `durable`), freeing each field and table once
+/// written, and maps it back.
+fn write_segment(dir: str, move mem: MemSegment, durable: bool) -> std.sync.Shared<Segment> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let path = segment_path(dir, mem.seg_id)
     let w = SegWriter.create(path)?
     let filled: Result<(), seeker_core.SeekerError> = try { fill_sealed(mut w, move mem)? }
@@ -316,7 +370,7 @@ fn write_segment(dir: str, move mem: MemSegment) -> std.sync.Shared<Segment> nee
         SegWriter.discard(move w)
         fail e.clone()
     }
-    SegWriter.publish(move w, dir, path)?
+    SegWriter.publish(move w, dir, path, durable)?
     mapped_segment(path)?
 }
 
