@@ -124,13 +124,14 @@ priv fn term_docs<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, field:
     let text = scalar_text(value)
     let out: Vec<u32> = []
     if kind == .Keyword || kind == .Boolean {
-        if kind == .Keyword && (!f.normalizer.is_empty() || (f.ignore_above > 0 && text.len() > f.ignore_above)) {
+        // The index drops long source values before normalizing them.
+        if kind == .Keyword && f.ignore_above > 0 && (text.len() > f.ignore_above || (exact && !f.normalizer.is_empty())) {
             return .None
         }
         if kind == .Boolean && text != "true" && text != "false" {
             return .None
         }
-        out = r.postings_docs(field, text)
+        out = r.postings_docs(field, if kind == .Keyword { keyword_term(r, field, text, ctx) } else { text.clone() })
     } else if is_integer_type(kind) {
         let .Some(n) = index_number(value) else { return .None }
         // The index truncates fractions toward zero, so truncate the wanted value too.
@@ -306,43 +307,74 @@ priv fn single_leaf(q: Query) -> Option<(Query, f64)> {
     }
 }
 
-/// A `nested` query over the shard, or over `within` only.
+/// A `nested` query over the shard, or over `within` only; records one set per inner `_name`.
 priv fn nested_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let .Nested { path, query, score_mode, inner_hits, boost } = q else { return [] }
+    let named: Vec<(str, Query)> = []
+    inner_names(query[0], mut named)
+    let marks: Vec<Vec<u64>> = []
+    for _ in named {
+        marks.push(bitset_from_docs([], r.max_doc_id()))
+    }
     let found: Vec<Hit> = []
-    // One predicate cannot be split across elements, so the index alone decides. `sum` counts elements.
-    if (score_mode == "none" || score_mode == "avg" || score_mode == "max" || score_mode == "min") && single_leaf(query[0]) is .Some(single) {
-        if leaf_docs(r, single.0, path, true, ctx) is .Some(docs) {
-            let score = if score_mode == "none" { 0.0 } else { single.1 }
+    // Nothing is under a path the mapping lacks.
+    if ctx.mapping.lookup_field(path) is .Some(_) {
+        // One predicate cannot be split across elements, so the index alone decides. `sum` counts elements.
+        let decided: Option<Vec<u32>> = .None
+        let leaf_score: f64 = 0.0
+        if (score_mode == "none" || score_mode == "avg" || score_mode == "max" || score_mode == "min") && single_leaf(query[0]) is .Some(single) {
+            decided = leaf_docs(r, single.0, path, true, ctx)
+            leaf_score = if score_mode == "none" { 0.0 } else { single.1 }
+        }
+        if decided is .Some(docs) {
             for d in docs {
                 if within is .Some(w) && !w.contains(d) {
                     continue
                 }
-                found.push(Hit { doc: d, score: score * boost })
+                found.push(Hit { doc: d, score: leaf_score * boost })
+                // Every `_name` around the only predicate matches with it.
+                for i in 0..marks.len() {
+                    bitset_add(mut marks[i], d)
+                }
             }
-            return found
+        } else {
+            let candidates = nested_candidates(r, query[0], path, ctx) ?? r.live_doc_ids()
+            let docs: Vec<u32> = []
+            for d in candidates {
+                if within is .Some(w) && !w.contains(d) {
+                    continue
+                }
+                docs.push(d)
+            }
+            // `inner_hits` needs the element JSON later, so it keeps the `_source` path.
+            if docs.is_empty() {
+                found = []
+            } else if inner_hits is .None && r.has_nested_columns(path) && can_eval_columnar(path, query[0], ctx) {
+                found = batch_nested_hits(r, path, query[0], docs, score_mode, boost, ctx, mut marks)?
+            } else {
+                for d in docs {
+                    let .Some(record) = take_record(r, d, mut ctx) else { continue }
+                    let matches = nested_matches(r, record.source, path, query[0], mut ctx)?
+                    if !matches.is_empty() {
+                        found.push(Hit { doc: d, score: nested_score(score_mode, matches) * boost })
+                        for i in 0..named.len() {
+                            for m in matches {
+                                let wrapped = seeker_core.json_obj([])
+                                wrapped.set_path(path, m.1.clone())
+                                if object_match(r, named[i].1, wrapped, mut ctx)? is .Some(_) {
+                                    bitset_add(mut marks[i], d)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    keep_record(move record, mut ctx)
+                }
+            }
         }
     }
-    let candidates = nested_candidates(r, query[0], path, ctx) ?? r.live_doc_ids()
-    // `inner_hits` needs the element JSON later, so it keeps the `_source` path.
-    let columnar = inner_hits is .None && r.has_nested_columns(path) && can_eval_columnar(path, query[0], ctx)
-    let docs: Vec<u32> = []
-    for d in candidates {
-        if within is .Some(w) && !w.contains(d) {
-            continue
-        }
-        docs.push(d)
-    }
-    if columnar {
-        return batch_nested_hits(r, path, query[0], docs, score_mode, boost, ctx)?
-    }
-    for d in docs {
-        let .Some(record) = take_record(r, d, mut ctx) else { continue }
-        let matches = nested_matches(r, record.source, path, query[0], mut ctx)?
-        if !matches.is_empty() {
-            found.push(Hit { doc: d, score: nested_score(score_mode, matches) * boost })
-        }
-        keep_record(move record, mut ctx)
+    for i in 0..named.len() {
+        ctx.names.push((named[i].0.clone(), marks[i].clone()))
     }
     found
 }
@@ -366,19 +398,6 @@ priv fn script_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, withi
     found
 }
 
-priv fn has_named(q: Query) -> bool {
-    if q is .Named { .. } {
-        return true
-    }
-    let children = sub_queries(q)
-    for c in children {
-        if has_named(c.1) {
-            return true
-        }
-    }
-    false
-}
-
 priv fn reads_source(q: Query) -> bool {
     if q is .Nested { .. } || q is .Script { .. } {
         return true
@@ -395,7 +414,7 @@ priv fn reads_source(q: Query) -> bool {
 /// Clauses worth running last, over the documents the cheap ones left. A clause holding a
 /// `_name` is never narrowed, so `matched_queries` stays complete.
 priv fn is_deferred(q: Query) -> bool {
-    (q is .Nested { .. } || q is .Script { .. } || q is .Bool { .. } || q is .ConstantScore { .. }) && reads_source(q) && !has_named(q)
+    (q is .Nested { .. } || q is .Script { .. } || q is .Bool { .. } || q is .ConstantScore { .. }) && reads_source(q) && !deep_named(q)
 }
 
 /// `eval`, keeping only documents in `within` and reading no other `_source` where it can.

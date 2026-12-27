@@ -11,7 +11,7 @@ priv struct Hit {
 priv struct Ctx {
     now_ms: i64
     mapping: seeker_core.IndexMapping
-    names: Vec<(u32, str)>
+    names: Vec<(str, Vec<u64>)>
     /// Records already loaded by this search, so `_source` is parsed once.
     records: Map<u32, seeker_core.DocRecord>
     /// The index's BM25 constants, read once per search.
@@ -240,9 +240,16 @@ priv fn exact_term<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, field:
     term_hits(r, field, keyword_term(r, field, text, ctx), boost, ctx)
 }
 
-/// A clause whose scores the caller throws away: a `term` or `fuzzy` on an indexed string
-/// needs only the documents, not BM25.
+/// A clause whose scores the caller throws away; cacheable ones come from the filter cache.
 priv fn eval_unscored<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    if cacheable(q) {
+        return constant_hits(bitset_to_docs(filter_bits(r, q, mut ctx)?), 0.0)
+    }
+    eval_leaf(r, q, mut ctx)?
+}
+
+/// The uncached form: a `term` or `fuzzy` on an indexed string needs only the documents, not BM25.
+priv fn eval_leaf<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     match q {
         .Term { field, value, ci, .. } => {
             let name = real_field(ctx.mapping, field)
@@ -810,14 +817,40 @@ priv fn interval_spans<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, 
 
 priv fn bool_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let .Bool { must, filter, should, must_not, msm, boost } = q else { return [] }
-    // Cheap clauses run first; `nested` and scripts then see only the documents left.
-    let narrow: Option<Set<u32>> = within.clone()
+    // Cached filters run first, then cheap clauses; `nested` and scripts see only what is left.
+    let mask: Option<Vec<u64>> = .None
     let clauses: Vec<(Query, bool)> = []
     for c in must {
         clauses.push((c.clone(), true))
     }
     for c in filter {
-        clauses.push((c.clone(), false))
+        if !cacheable(c) {
+            clauses.push((c.clone(), false))
+            continue
+        }
+        let bits = filter_bits(r, c, mut ctx)?
+        if mask is .Some(m) {
+            let both = m
+            bitset_and(mut both, bits)
+            mask = .Some(move both)
+        } else {
+            mask = .Some(move bits)
+        }
+    }
+    // The doc set deferred clauses are narrowed to is only built when one exists.
+    let narrows = false
+    for c in clauses {
+        narrows = narrows || is_deferred(c.0)
+    }
+    for c in should {
+        narrows = narrows || is_deferred(c)
+    }
+    for c in must_not {
+        narrows = narrows || (!cacheable(c) && is_deferred(c))
+    }
+    let narrow: Option<Set<u32>> = within.clone()
+    if narrows && mask is .Some(m) {
+        narrow = .Some(narrowed(within, bitset_to_docs(m)))
     }
     let slots: Vec<Vec<Hit>> = []
     for c in clauses {
@@ -830,7 +863,9 @@ priv fn bool_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within:
                 continue
             }
             let hits = if clauses[i].1 || is_deferred(clauses[i].0) { eval_clause(r, clauses[i].0, narrow, mut ctx)? } else { eval_unscored(r, clauses[i].0, mut ctx)? }
-            narrow = .Some(narrowed(narrow, docs_of(hits)))
+            if narrows {
+                narrow = .Some(narrowed(narrow, docs_of(hits)))
+            }
             slots[i] = if clauses[i].1 { move hits } else { rescored(hits, 0.0) }
         }
     }
@@ -843,19 +878,22 @@ priv fn bool_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within:
         optional.push(eval_clause(r, c, narrow, mut ctx)?)
     }
     let excluded: Set<u32> = Set.new()
+    let barred: Vec<u64> = []
     for c in must_not {
         let named = ctx.names.len()
-        let hits = if is_deferred(c) { eval_clause(r, c, narrow, mut ctx)? } else { eval_unscored(r, c, mut ctx)? }
-        while ctx.names.len() > named {
-            ctx.names.pop() ?? (0, "")
+        if cacheable(c) {
+            bitset_or(mut barred, filter_bits(r, c, mut ctx)?)
+        } else {
+            let hits = if is_deferred(c) { eval_clause(r, c, narrow, mut ctx)? } else { eval_unscored(r, c, mut ctx)? }
+            for h in hits {
+                let _ = excluded.insert(h.doc)
+            }
         }
-        for h in hits {
-            let _ = excluded.insert(h.doc)
-        }
+        drop_names(mut ctx, named)
     }
     let need: u64 = if !msm.is_empty() {
         min_match(msm, should.len())
-    } else if required.is_empty() && !should.is_empty() {
+    } else if must.is_empty() && filter.is_empty() && !should.is_empty() {
         1
     } else {
         0
@@ -874,7 +912,7 @@ priv fn bool_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within:
     } else if need > 0 {
         base = rescored(combine(optional, 1, false, 0.0, 1.0), 0.0)
     } else {
-        let every = r.live_doc_ids()
+        let every = if mask is .Some(m) { bitset_to_docs(m) } else { r.live_doc_ids() }
         for d in every {
             if within is .Some(w) && !w.contains(d) {
                 continue
@@ -884,7 +922,10 @@ priv fn bool_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within:
     }
     let out: Vec<Hit> = []
     for h in base {
-        if excluded.contains(h.doc) || (matched.lookup(h.doc) ?? 0) < need {
+        if mask is .Some(m) && !bitset_contains(m, h.doc) {
+            continue
+        }
+        if excluded.contains(h.doc) || bitset_contains(barred, h.doc) || (matched.lookup(h.doc) ?? 0) < need {
             continue
         }
         out.push(Hit { doc: h.doc, score: (h.score + (extra.lookup(h.doc) ?? 0.0)) * boost })
@@ -1347,9 +1388,7 @@ priv fn eval<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx
         },
         .Named { name, inner } => {
             let found = eval(r, inner[0], mut ctx)?
-            for h in found {
-                ctx.names.push((h.doc, name.clone()))
-            }
+            ctx.names.push((name.clone(), bitset_from_docs(docs_of(found), r.max_doc_id())))
             found
         },
     }
