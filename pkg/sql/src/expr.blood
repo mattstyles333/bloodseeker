@@ -1,0 +1,306 @@
+namespace seeker_sql
+
+/// One expression node. `op` is `lit`, `field`, `call`, or an operator.
+priv struct Expr {
+    op: str,
+    name: str,
+    val: seeker_core.JsonVal,
+    args: Vec<Expr>,
+}
+
+priv fn node(op: str, move args: Vec<Expr>) -> Expr {
+    Expr { op: op.clone(), name: "", val: seeker_core.json_null(), args }
+}
+
+priv fn lit(move val: seeker_core.JsonVal) -> Expr {
+    Expr { op: "lit", name: "", val, args: [] }
+}
+
+priv fn field(name: str) -> Expr {
+    Expr { op: "field", name: name.clone(), val: seeker_core.json_null(), args: [] }
+}
+
+priv fn call(name: str, move args: Vec<Expr>) -> Expr {
+    Expr { op: "call", name: name.clone(), val: seeker_core.json_null(), args }
+}
+
+priv fn negate(move e: Expr) -> Expr { node("not", [e]) }
+
+priv fn parse_expr(mut p: Parser) -> Expr fails { seeker_core.SeekerError } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH {
+        fail perr("expression is nested too deeply")
+    }
+    let first = parse_and(mut p)?
+    let out = if p.is_next("or") {
+        let parts: Vec<Expr> = [first]
+        while p.accept("or") {
+            parts.push(parse_and(mut p)?)
+        }
+        node("or", move parts)
+    } else {
+        first
+    }
+    p.depth -= 1
+    out
+}
+
+priv fn parse_and(mut p: Parser) -> Expr fails { seeker_core.SeekerError } {
+    let first = parse_not(mut p)?
+    if !p.is_next("and") {
+        return first
+    }
+    let parts: Vec<Expr> = [first]
+    while p.accept("and") {
+        parts.push(parse_not(mut p)?)
+    }
+    node("and", move parts)
+}
+
+priv fn parse_not(mut p: Parser) -> Expr fails { seeker_core.SeekerError } {
+    let nots: u64 = 0
+    while p.accept("not") {
+        nots += 1
+    }
+    let e = parse_comparison(mut p)?
+    if nots % 2 == 1 { negate(move e) } else { e }
+}
+
+priv fn parse_list(mut p: Parser) -> Vec<Expr> fails { seeker_core.SeekerError } {
+    p.expect("(")?
+    let out: Vec<Expr> = []
+    if !p.accept(")") {
+        loop {
+            out.push(parse_expr(mut p)?)
+            if !p.accept(",") {
+                break
+            }
+        }
+        p.expect(")")?
+    }
+    out
+}
+
+priv fn comparison(op: str, move left: Expr, move right: Expr) -> Expr {
+    let eq = op == "=" || op == "=="
+    let ne = op == "!=" || op == "<>"
+    if (eq || ne) && right.op == "lit" && right.val is .Null {
+        let probe = node("isnull", [left])
+        return if eq { probe } else { negate(move probe) }
+    }
+    let name: str = if eq { "=" } else if ne { "!=" } else { op.clone() }
+    node(name, [left, right])
+}
+
+priv fn parse_comparison(mut p: Parser) -> Expr fails { seeker_core.SeekerError } {
+    let left = parse_additive(mut p)?
+    let op = p.text()
+    if p.kind() == .Sym && (op == "=" || op == "==" || op == "!=" || op == "<>" || op == "<" || op == "<=" || op == ">" || op == ">=") {
+        p.advance()
+        let right = parse_additive(mut p)?
+        return comparison(op, move left, move right)
+    }
+    if p.dialect == .Eql && p.accept(":") {
+        let choices: Vec<Expr> = if p.is_next("(") { parse_list(mut p)? } else { [parse_additive(mut p)?] }
+        let args: Vec<Expr> = [left]
+        for c in choices {
+            args.push(c.clone())
+        }
+        return node("iin", move args)
+    }
+    if p.accept("is") {
+        let inverted = p.accept("not")
+        p.expect("null")?
+        let probe = node("isnull", [left])
+        return if inverted { negate(move probe) } else { probe }
+    }
+    let inverted = p.accept("not")
+    let probe = if p.accept("in") {
+        let ci = p.accept("~")
+        let args: Vec<Expr> = [left]
+        for c in parse_list(mut p)? {
+            args.push(c.clone())
+        }
+        node(if ci { "iin" } else { "in" }, move args)
+    } else if p.accept("between") {
+        let low = parse_additive(mut p)?
+        p.expect("and")?
+        let high = parse_additive(mut p)?
+        node("between", [left, low, high])
+    } else if p.is_next("like") || p.is_next("ilike") || p.is_next("regex") || p.is_next("rlike") {
+        let word = lower(p.advance())
+        let ci = p.dialect == .Eql && p.accept("~")
+        let args: Vec<Expr> = [left]
+        if p.dialect == .Eql && p.is_next("(") {
+            for c in parse_list(mut p)? {
+                args.push(c.clone())
+            }
+        } else {
+            args.push(parse_additive(mut p)?)
+        }
+        // EQL `like` takes `*` and `?` wildcards, not SQL's `%` and `_`.
+        let base: str = if word == "rlike" { "regex" } else if p.dialect == .Eql && word == "like" { if ci { "iin" } else { "glob" } } else { word }
+        node(base, move args)
+    } else if inverted {
+        fail p.unexpected("IN, BETWEEN or LIKE")
+    } else {
+        return left
+    }
+    if inverted { negate(move probe) } else { probe }
+}
+
+priv fn parse_additive(mut p: Parser) -> Expr fails { seeker_core.SeekerError } {
+    let out = parse_term(mut p)?
+    let steps: u64 = 0
+    while p.is_next("+") || p.is_next("-") {
+        let op = p.advance()
+        let right = parse_term(mut p)?
+        out = node(op, [out, right])
+        steps += 1
+        if steps > MAX_DEPTH {
+            fail perr("arithmetic chain is too long")
+        }
+    }
+    out
+}
+
+priv fn parse_term(mut p: Parser) -> Expr fails { seeker_core.SeekerError } {
+    let out = parse_unary(mut p)?
+    let steps: u64 = 0
+    while p.is_next("*") || p.is_next("/") || p.is_next("%") {
+        let op = p.advance()
+        let right = parse_unary(mut p)?
+        out = node(op, [out, right])
+        steps += 1
+        if steps > MAX_DEPTH {
+            fail perr("arithmetic chain is too long")
+        }
+    }
+    out
+}
+
+priv fn number_value(text: str) -> seeker_core.JsonVal {
+    if !(text.contains(".") || text.contains("e") || text.contains("E")) {
+        let whole: Option<i64> = try std.num.parse_i64(text)
+        if whole is .Some(n) {
+            return seeker_core.json_int(n)
+        }
+    }
+    let real: Option<f64> = try std.num.parse_f64(text)
+    match real {
+        .Some(x) => seeker_core.json_float(x),
+        .None => seeker_core.json_null(),
+    }
+}
+
+priv fn parse_unary(mut p: Parser) -> Expr fails { seeker_core.SeekerError } {
+    let negative = false
+    while p.is_next("-") || p.is_next("+") {
+        if p.advance() == "-" {
+            negative = !negative
+        }
+    }
+    if negative && p.kind() == .Number {
+        let digits = p.advance()
+        return lit(number_value("-$digits"))
+    }
+    let e = parse_primary(mut p)?
+    if negative { node("-", [lit(seeker_core.json_int(0)), e]) } else { e }
+}
+
+priv fn parse_primary(mut p: Parser) -> Expr fails { seeker_core.SeekerError } {
+    match p.kind() {
+        .Number => lit(number_value(p.advance())),
+        .Text => lit(seeker_core.json_str(p.advance())),
+        .Quoted => field(p.advance()),
+        .End => { fail p.unexpected("an expression") },
+        .Sym => {
+            if p.accept("(") {
+                let inner = parse_expr(mut p)?
+                p.expect(")")?
+                inner
+            } else if p.accept("*") {
+                field("*")
+            } else {
+                fail p.unexpected("an expression")
+            }
+        },
+        .Word => parse_word(mut p)?,
+    }
+}
+
+priv fn parse_word(mut p: Parser) -> Expr fails { seeker_core.SeekerError } {
+    let word = p.advance()
+    let folded = lower(word)
+    if folded == "true" {
+        return lit(seeker_core.json_bool(true))
+    }
+    if folded == "false" {
+        return lit(seeker_core.json_bool(false))
+    }
+    if folded == "null" {
+        return lit(seeker_core.json_null())
+    }
+    // EQL writes case-insensitive functions as `name~(..)`.
+    let tilde = p.dialect == .Eql && p.is_next("~") && p.peek_is(1, "(")
+    if tilde {
+        p.advance()
+    }
+    if !p.accept("(") {
+        return field(word)
+    }
+    let name: str = if tilde { "$folded~" } else { folded.clone() }
+    let args: Vec<Expr> = []
+    if name == "count" && p.accept("distinct") {
+        name = "distinct_count"
+    }
+    if !p.accept(")") {
+        loop {
+            args.push(parse_expr(mut p)?)
+            if !p.accept(",") {
+                break
+            }
+        }
+        p.expect(")")?
+    }
+    call(name, move args)
+}
+
+priv fn scalar_text(v: seeker_core.JsonVal) -> str {
+    match v {
+        .Str { val } => val.clone(),
+        .Null => "",
+        .Float { val } => {
+            if std.f64.is_finite(val) && std.f64.trunc(val) == val && std.f64.abs(val) < 1000000000000000.0 {
+                "${val.to_i64()}"
+            } else {
+                v.to_json()
+            }
+        },
+        _ => v.to_json(),
+    }
+}
+
+/// The canonical text of an expression, used as its column name and row key.
+priv fn canon(e: Expr) -> str {
+    if e.op == "field" {
+        return e.name.clone()
+    }
+    if e.op == "lit" {
+        if e.val is .Str { .. } {
+            let inner = scalar_text(e.val)
+            return "'$inner'"
+        }
+        return e.val.to_json()
+    }
+    let parts: Vec<str> = []
+    for a in e.args {
+        parts.push(canon(a))
+    }
+    if e.op != "call" && parts.len() == 2 {
+        return "${parts[0]}${e.op}${parts[1]}"
+    }
+    let head: str = if e.op == "call" { e.name.clone() } else { e.op.clone() }
+    let joined = std.text.join(parts, ",")
+    "$head($joined)"
+}

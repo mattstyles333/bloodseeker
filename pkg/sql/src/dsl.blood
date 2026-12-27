@@ -1,0 +1,230 @@
+namespace seeker_sql
+
+priv fn obj1(key: str, move val: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    seeker_core.json_obj([(key.clone(), val)])
+}
+
+priv fn match_all() -> seeker_core.JsonVal { obj1("match_all", seeker_core.json_obj([])) }
+
+priv fn bool_query(clause: str, move items: Vec<seeker_core.JsonVal>) -> seeker_core.JsonVal {
+    let fields: Vec<(str, seeker_core.JsonVal)> = [(clause.clone(), seeker_core.json_arr(move items))]
+    if clause == "should" {
+        fields.push(("minimum_should_match", seeker_core.json_int(1)))
+    }
+    obj1("bool", seeker_core.json_obj(move fields))
+}
+
+priv fn must_not(move q: seeker_core.JsonVal) -> seeker_core.JsonVal { bool_query("must_not", [q]) }
+
+priv fn exists_query(name: str) -> seeker_core.JsonVal {
+    obj1("exists", obj1("field", seeker_core.json_str(name)))
+}
+
+priv fn leaf(kind: str, name: str, move body: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    obj1(kind, obj1(name, move body))
+}
+
+priv fn value_query(kind: str, name: str, move v: seeker_core.JsonVal, ci: bool) -> seeker_core.JsonVal {
+    let body: Vec<(str, seeker_core.JsonVal)> = [("value", v)]
+    if ci {
+        body.push(("case_insensitive", seeker_core.json_bool(true)))
+    }
+    leaf(kind, name, seeker_core.json_obj(move body))
+}
+
+priv fn range_query(name: str, op: str, move v: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    let key = if op == "<" { "lt" } else if op == "<=" { "lte" } else if op == ">" { "gt" } else { "gte" }
+    leaf("range", name, obj1(key, move v))
+}
+
+/// SQL `LIKE` (`%`, `_`, `\` escapes) as an ES wildcard pattern.
+priv fn like_to_wildcard(like: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < like.len() {
+        let c = like.byte(i)
+        let literal = c == '\\' && i + 1 < like.len()
+        let d = if literal { like.byte(i + 1) } else { c }
+        if !literal && d == '%' {
+            out.push_byte('*')
+        } else if !literal && d == '_' {
+            out.push_byte('?')
+        } else {
+            if d == '*' || d == '?' || d == '\\' {
+                out.push_byte('\\')
+            }
+            out.push_byte(d)
+        }
+        i += if literal { 2u64 } else { 1u64 }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn escape_wildcard(s: str) -> str {
+    s.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?")
+}
+
+priv fn field_arg(e: Expr) -> str fails { seeker_core.SeekerError } {
+    if e.op == "field" {
+        return e.name.clone()
+    }
+    if e.op == "lit" && e.val is .Str { .. } {
+        return scalar_text(e.val)
+    }
+    let found = canon(e)
+    fail perr("expected a field name, found [$found]")
+}
+
+priv fn lit_arg(e: Expr) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if e.op != "lit" {
+        let found = canon(e)
+        fail perr("expected a literal value, found [$found]")
+    }
+    e.val.clone()
+}
+
+priv fn flipped(op: str) -> str {
+    if op == "<" { ">" } else if op == "<=" { ">=" } else if op == ">" { "<" } else if op == ">=" { "<=" } else { op.clone() }
+}
+
+priv fn need_args(e: Expr, n: u64) fails { seeker_core.SeekerError } {
+    if e.args.len() < n {
+        fail perr("function [${e.name}] needs $n arguments")
+    }
+}
+
+priv fn call_to_dsl(e: Expr) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let ci = e.name.ends_with("~")
+    let name: str = if ci { e.name[0..e.name.len() - 1].clone() } else { e.name.clone() }
+    if name == "query" || name == "query_string" {
+        need_args(e, 1)?
+        let last = e.args.len() - 1
+        return obj1("query_string", obj1("query", lit_arg(e.args[last])?))
+    }
+    if name == "match" || name == "matchquery" || name == "match_query" || name == "match_phrase" {
+        need_args(e, 2)?
+        let kind = if name == "match_phrase" { "match_phrase" } else { "match" }
+        let f = field_arg(e.args[0])?
+        return leaf(kind, f, obj1("query", lit_arg(e.args[1])?))
+    }
+    if name == "isnull" {
+        need_args(e, 1)?
+        return must_not(exists_query(field_arg(e.args[0])?))
+    }
+    if name == "isnotnull" {
+        need_args(e, 1)?
+        return exists_query(field_arg(e.args[0])?)
+    }
+    if name == "like" {
+        need_args(e, 2)?
+        let pattern = like_to_wildcard(scalar_text(lit_arg(e.args[1])?))
+        return value_query("wildcard", field_arg(e.args[0])?, seeker_core.json_str(pattern), false)
+    }
+    if name == "startswith" || name == "endswith" || name == "stringcontains" {
+        need_args(e, 2)?
+        let v = escape_wildcard(scalar_text(lit_arg(e.args[1])?))
+        let pattern: str = if name == "startswith" { "$v*" } else if name == "endswith" { "*$v" } else { "*$v*" }
+        return value_query("wildcard", field_arg(e.args[0])?, seeker_core.json_str(pattern), ci)
+    }
+    fail perr("unsupported function in filter [${e.name}]")
+}
+
+/// The exact Query DSL for a filter expression.
+priv fn to_dsl(e: Expr) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if e.op == "lit" {
+        return if e.val.as_bool() ?? false { match_all() } else { obj1("match_none", seeker_core.json_obj([])) }
+    }
+    if e.op == "field" {
+        return value_query("term", e.name, seeker_core.json_bool(true), false)
+    }
+    if e.op == "call" {
+        return call_to_dsl(e)?
+    }
+    if e.op == "and" || e.op == "or" {
+        let parts: Vec<seeker_core.JsonVal> = []
+        for a in e.args {
+            parts.push(to_dsl(a)?)
+        }
+        return bool_query(if e.op == "and" { "must" } else { "should" }, move parts)
+    }
+    if e.op == "not" {
+        return must_not(to_dsl(e.args[0])?)
+    }
+    if e.op == "isnull" {
+        return must_not(exists_query(field_arg(e.args[0])?))
+    }
+    if e.op == "=" || e.op == "!=" || e.op == "<" || e.op == "<=" || e.op == ">" || e.op == ">=" {
+        let swap = e.args[0].op == "lit" && e.args[1].op == "field"
+        let left: u64 = if swap { 1 } else { 0 }
+        let name = field_arg(e.args[left])?
+        let value = lit_arg(e.args[1 - left])?
+        let op: str = if swap { flipped(e.op) } else { e.op.clone() }
+        if op == "=" {
+            return value_query("term", name, move value, false)
+        }
+        if op == "!=" {
+            return must_not(value_query("term", name, move value, false))
+        }
+        return range_query(name, op, move value)
+    }
+    if e.op == "in" || e.op == "iin" {
+        let name = field_arg(e.args[0])?
+        let values: Vec<seeker_core.JsonVal> = []
+        for i in 1..e.args.len() {
+            values.push(lit_arg(e.args[i])?)
+        }
+        if e.op == "in" {
+            return leaf("terms", name, seeker_core.json_arr(move values))
+        }
+        let any: Vec<seeker_core.JsonVal> = []
+        for v in values {
+            let text = scalar_text(v)
+            let is_text = v is .Str { .. }
+            let kind = if is_text && (text.contains("*") || text.contains("?")) { "wildcard" } else { "term" }
+            any.push(value_query(kind, name, v.clone(), is_text))
+        }
+        return bool_query("should", move any)
+    }
+    if e.op == "between" {
+        let name = field_arg(e.args[0])?
+        let low = lit_arg(e.args[1])?
+        let high = lit_arg(e.args[2])?
+        return leaf("range", name, seeker_core.json_obj([("gte", low), ("lte", high)]))
+    }
+    if e.op == "like" || e.op == "ilike" || e.op == "regex" || e.op == "glob" {
+        let name = field_arg(e.args[0])?
+        let any: Vec<seeker_core.JsonVal> = []
+        for i in 1..e.args.len() {
+            let text = scalar_text(lit_arg(e.args[i])?)
+            if e.op == "regex" {
+                any.push(value_query("regexp", name, seeker_core.json_str(text), false))
+            } else if e.op == "glob" {
+                any.push(value_query("wildcard", name, seeker_core.json_str(text), false))
+            } else {
+                any.push(value_query("wildcard", name, seeker_core.json_str(like_to_wildcard(text)), e.op == "ilike"))
+            }
+        }
+        if any.len() == 1 {
+            return any[0].clone()
+        }
+        return bool_query("should", move any)
+    }
+    let found = canon(e)
+    fail perr("expression [$found] cannot be used as a filter")
+}
+
+/// A DSL filter matching at least every document `e` matches.
+priv fn loose_dsl(e: Expr) -> seeker_core.JsonVal {
+    if e.op == "and" || e.op == "or" {
+        let parts: Vec<seeker_core.JsonVal> = []
+        for a in e.args {
+            parts.push(loose_dsl(a))
+        }
+        return bool_query(if e.op == "and" { "must" } else { "should" }, move parts)
+    }
+    if e.op == "not" && (e.args[0].op == "and" || e.args[0].op == "or" || e.args[0].op == "not") {
+        return match_all()
+    }
+    let exact: Option<seeker_core.JsonVal> = try to_dsl(e)
+    exact ?? match_all()
+}

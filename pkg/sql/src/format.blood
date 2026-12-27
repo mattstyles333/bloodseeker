@@ -1,0 +1,513 @@
+namespace seeker_sql
+
+priv struct Table {
+    names: Vec<str>,
+    types: Vec<str>,
+    rows: Vec<Vec<seeker_core.JsonVal>>,
+}
+
+/// Dotted leaves of a source object; arrays stay whole.
+priv fn source_fields(v: seeker_core.JsonVal, prefix: str, mut out: Vec<(str, seeker_core.JsonVal)>) {
+    let .Object { fields } = v else { return }
+    for f in fields {
+        let path: str = if prefix.is_empty() { f.0.clone() } else { "$prefix.${f.0}" }
+        if f.1 is .Object { .. } {
+            source_fields(f.1, path, mut out)
+        } else {
+            out.push((path, f.1.clone()))
+        }
+    }
+}
+
+priv fn hit_rows(resp: seeker_core.SearchResponse, mut columns: Vec<str>) -> Vec<seeker_core.JsonVal> {
+    let rows: Vec<seeker_core.JsonVal> = []
+    let seen: Set<str> = Set.new()
+    for h in resp.hits {
+        let row: Vec<(str, seeker_core.JsonVal)> = []
+        if h.source is .Some(source) {
+            source_fields(source, "", mut row)
+        }
+        if h.fields is .Some(extra) {
+            source_fields(extra, "", mut row)
+        }
+        for f in row {
+            if seen.insert(f.0.clone()) {
+                columns.push(f.0.clone())
+            }
+        }
+        row.push(("_id", seeker_core.json_str(h.id)))
+        row.push(("_index", seeker_core.json_str(h.index)))
+        if h.score is .Some(score) {
+            row.push(("_score", seeker_core.json_float(score)))
+        }
+        rows.push(seeker_core.json_obj(move row))
+    }
+    rows
+}
+
+priv fn cell(row: seeker_core.JsonVal, name: str) -> seeker_core.JsonVal {
+    row.get_path(name) ?? seeker_core.json_null()
+}
+
+priv fn compare_keys(x: Vec<seeker_core.JsonVal>, y: Vec<seeker_core.JsonVal>, keys: Vec<str>) -> i64 {
+    for i in 0..keys.len() {
+        let a = x[i].clone()
+        let b = y[i].clone()
+        if a is .Null || b is .Null {
+            if a is .Null && b is .Null {
+                continue
+            }
+            return if a is .Null { 1i64 } else { -1i64 }
+        }
+        let base = cmp_values(a, b) ?? 0
+        if base != 0 {
+            return if keys[i].starts_with("-") { -base } else { base }
+        }
+    }
+    0
+}
+
+/// Sorts by `+name` / `-name` lines; nulls go last and ties keep their order.
+priv fn sort_rows(move rows: Vec<seeker_core.JsonVal>, spec: str) -> Vec<seeker_core.JsonVal> {
+    // A name holding a newline splits into unsigned pieces; those are not keys.
+    let keys: Vec<str> = []
+    for line in spec.split("\n") {
+        if line.starts_with("+") || line.starts_with("-") {
+            keys.push(line.clone())
+        }
+    }
+    let values: Vec<Vec<seeker_core.JsonVal>> = []
+    let order: Vec<u64> = []
+    for i in 0..rows.len() {
+        let v: Vec<seeker_core.JsonVal> = []
+        for k in keys {
+            v.push(cell(rows[i], k[1..k.len()].clone()))
+        }
+        values.push(v)
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        let c = compare_keys(values[a], values[b], keys)
+        if c < 0 || (c == 0 && a < b) {
+            .Less
+        } else if c == 0 && a == b {
+            .Equal
+        } else {
+            .Greater
+        }
+    }
+    let out: Vec<seeker_core.JsonVal> = []
+    for i in order {
+        out.push(rows[i].clone())
+    }
+    out
+}
+
+priv fn row_key(row: seeker_core.JsonVal, names: Vec<str>) -> str {
+    let parts: Vec<seeker_core.JsonVal> = []
+    for n in names {
+        parts.push(cell(row, n))
+    }
+    seeker_core.json_arr(move parts).to_json()
+}
+
+priv fn number_or_zero(text: str) -> u64 {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    n ?? 0
+}
+
+/// Keeps rows `from..from+n`, counted per distinct `by` key.
+priv fn page_rows(move rows: Vec<seeker_core.JsonVal>, n: u64, from: u64, by: Vec<str>) -> Vec<seeker_core.JsonVal> {
+    let counts: Map<str, u64> = Map.new()
+    let out: Vec<seeker_core.JsonVal> = []
+    for row in rows {
+        let key = row_key(row, by)
+        let seen = counts.lookup(key) ?? 0
+        counts.insert(key, seen + 1)
+        if seen >= from && seen - from < n {
+            out.push(row.clone())
+        }
+    }
+    out
+}
+
+priv fn replace_name(columns: Vec<str>, from: str, to: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in columns {
+        out.push(if c == from { to.clone() } else { c.clone() })
+    }
+    out
+}
+
+priv fn filter_rows(arg: str, dialect: Dialect, move rows: Vec<seeker_core.JsonVal>) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let p = parser(arg, dialect)?
+    let e = parse_expr(mut p)?
+    let out: Vec<seeker_core.JsonVal> = []
+    for row in rows {
+        if matches(e, row) {
+            out.push(row.clone())
+        }
+    }
+    out
+}
+
+priv fn move_field(op: str, arg: str, move rows: Vec<seeker_core.JsonVal>, mut columns: Vec<str>) -> Vec<seeker_core.JsonVal> {
+    let parts = arg.split("\n")
+    let from = parts[0].clone()
+    let to = parts[1].clone()
+    let out: Vec<seeker_core.JsonVal> = []
+    for row in rows {
+        let copy = row.clone()
+        let value = cell(row, from)
+        if op == "__rename__" {
+            copy.remove_field(from)
+        }
+        copy.set_field(to, move value)
+        out.push(copy)
+    }
+    if op == "__rename__" {
+        columns = replace_name(columns, from, to)
+    }
+    out
+}
+
+priv fn parse_rows(arg: str, move rows: Vec<seeker_core.JsonVal>, mut columns: Vec<str>) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let parts = arg.split("\n")
+    let re = regex_compile(parts[1])?
+    let out: Vec<seeker_core.JsonVal> = []
+    for row in rows {
+        let copy = row.clone()
+        let found = regex_match(re, scalar_text(cell(row, parts[0])), false)
+        for i in 0..re.names.len() {
+            let value: str = match found {
+                .Some(caps) => caps[i].1.clone(),
+                .None => "",
+            }
+            copy.set_field(re.names[i], seeker_core.json_str(value))
+        }
+        out.push(copy)
+    }
+    for name in re.names {
+        if !columns.contains(name) {
+            columns.push(name.clone())
+        }
+    }
+    out
+}
+
+/// Runs one client-side step of a plan over the rows and their column list.
+priv fn apply_op(op: str, arg: str, dialect: Dialect, move rows: Vec<seeker_core.JsonVal>, mut columns: Vec<str>) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    if op == "__sort__" {
+        return sort_rows(move rows, arg)
+    }
+    if op == "__head__" {
+        let parts = arg.split("|")
+        let by: Vec<str> = []
+        if !parts[2].is_empty() {
+            by = parts[2].split(",")
+        }
+        return page_rows(move rows, number_or_zero(parts[0]), number_or_zero(parts[1]), by)
+    }
+    if op == "__keep__" {
+        columns = arg.split("\n")
+        return rows
+    }
+    if op == "__drop__" {
+        let gone = arg.split("\n")
+        let kept: Vec<str> = []
+        for c in columns {
+            if !gone.contains(c) {
+                kept.push(c.clone())
+            }
+        }
+        columns = kept
+        return rows
+    }
+    if op == "__where__" {
+        return filter_rows(arg, dialect, move rows)?
+    }
+    if op == "__dedup__" {
+        return page_rows(move rows, 1, 0, arg.split("\n"))
+    }
+    if op == "__copy__" || op == "__rename__" {
+        return move_field(op, arg, move rows, mut columns)
+    }
+    if op == "__parse__" {
+        return parse_rows(arg, move rows, mut columns)?
+    }
+    // Any other step assigns the column `op` from an expression.
+    let p = parser(arg, dialect)?
+    let e = parse_expr(mut p)?
+    let out: Vec<seeker_core.JsonVal> = []
+    for row in rows {
+        let copy = row.clone()
+        copy.set_field(op, eval_value(e, row))
+        out.push(copy)
+    }
+    if !columns.contains(op) {
+        columns.push(op.clone())
+    }
+    out
+}
+
+priv fn type_of(rows: Vec<Vec<seeker_core.JsonVal>>, i: u64) -> str {
+    let kind = ""
+    for row in rows {
+        match row[i] {
+            .Null => {},
+            .Bool { .. } => { return "boolean" },
+            .Int { .. } => {
+                if kind.is_empty() {
+                    kind = "long"
+                }
+            },
+            .Float { .. } => { kind = "double" },
+            .Str { .. } => { return "keyword" },
+            .Array { .. } => { return "keyword" },
+            .Object { .. } => { return "object" },
+        }
+    }
+    if kind.is_empty() { "null" } else { kind }
+}
+
+priv const FUNCTIONS: str = "AVG,aggregate COUNT,aggregate MAX,aggregate MIN,aggregate SUM,aggregate PERCENTILE,aggregate HISTOGRAM,grouping MATCH,conditional QUERY,conditional ABS,scalar CEIL,scalar FLOOR,scalar ROUND,scalar LENGTH,scalar LOWER,scalar UPPER,scalar TRIM,scalar SUBSTRING,scalar CONCAT,scalar COALESCE,scalar"
+
+priv fn function_rows() -> Vec<seeker_core.JsonVal> {
+    let rows: Vec<seeker_core.JsonVal> = []
+    for entry in FUNCTIONS.split(" ") {
+        let parts = entry.split(",")
+        rows.push(seeker_core.json_obj([("name", seeker_core.json_str(parts[0])), ("type", seeker_core.json_str(parts[1]))]))
+    }
+    rows
+}
+
+priv fn build_table(plan: SqlPlan, resp: seeker_core.SearchResponse, dialect: Dialect) -> Table fails { seeker_core.SeekerError } {
+    let columns: Vec<str> = []
+    let rows: Vec<seeker_core.JsonVal> = []
+    if plan.meta_cmd == "show_functions" && resp.hits.is_empty() {
+        rows = function_rows()
+    } else if plan.is_agg {
+        rows = agg_rows(plan, resp)
+        for g in plan.group_fields {
+            columns.push(g.clone())
+        }
+        for m in plan.agg_aliases {
+            columns.push(m.0.clone())
+        }
+    } else {
+        rows = hit_rows(resp, mut columns)
+    }
+    if !plan.meta_cmd.is_empty() {
+        columns = []
+        for c in plan.columns {
+            columns.push(c.0.clone())
+        }
+    }
+    // SQL computes aliases first, then HAVING filters before ORDER BY and projection.
+    let having_done = plan.having_expr.is_empty()
+    for op in plan.post_evals {
+        if !having_done && (op.0 == "__sort__" || op.0 == "__keep__") {
+            rows = filter_rows(plan.having_expr, dialect, move rows)?
+            having_done = true
+        }
+        rows = apply_op(op.0, op.1, dialect, move rows, mut columns)?
+    }
+    // PPL carries its limit as a `__head__` step; SQL aggregations page here.
+    if dialect == .Sql && plan.is_agg {
+        let n = plan.limit ?? 1000000000u64
+        let by: Vec<str> = []
+        rows = page_rows(move rows, n, plan.offset, by)
+    }
+    let cells: Vec<Vec<seeker_core.JsonVal>> = []
+    for row in rows {
+        let line: Vec<seeker_core.JsonVal> = []
+        for c in columns {
+            line.push(cell(row, c))
+        }
+        cells.push(line)
+    }
+    let types: Vec<str> = []
+    for i in 0..columns.len() {
+        let declared = ""
+        for c in plan.columns {
+            if c.0 == columns[i] {
+                declared = c.1.clone()
+            }
+        }
+        types.push(if declared.is_empty() { type_of(cells, i) } else { declared.clone() })
+    }
+    Table { names: columns, types, rows: cells }
+}
+
+priv fn text_cell(v: seeker_core.JsonVal) -> str {
+    match v {
+        .Null => "null",
+        .Str { val } => val.clone(),
+        _ => v.to_json(),
+    }
+}
+
+priv fn text_lines(t: Table, null_text: str) -> Vec<Vec<str>> {
+    let lines: Vec<Vec<str>> = [t.names.clone()]
+    for row in t.rows {
+        let line: Vec<str> = []
+        for v in row {
+            line.push(if v is .Null { null_text.clone() } else { text_cell(v) })
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+priv fn delimited(t: Table, csv: bool) -> str {
+    let sep = if csv { "," } else { "\t" }
+    let end = if csv { "\r\n" } else { "\n" }
+    let out = ""
+    for line in text_lines(t, "") {
+        for i in 0..line.len() {
+            if i > 0 {
+                out.push(sep)
+            }
+            if !csv {
+                out.push(line[i].replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r"))
+            } else if line[i].contains(",") || line[i].contains("\"") || line[i].contains("\n") || line[i].contains("\r") {
+                let doubled = line[i].replace("\"", "\"\"")
+                out.push("\"$doubled\"")
+            } else {
+                out.push(line[i])
+            }
+        }
+        out.push(end)
+    }
+    out
+}
+
+priv fn width(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) < 128u8 || s.byte(i) >= 192u8 {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn boxed(t: Table) -> str {
+    let lines: Vec<Vec<str>> = []
+    for line in text_lines(t, "null") {
+        let clean: Vec<str> = []
+        for v in line {
+            clean.push(v.replace("\n", "\\n").replace("\r", "\\r").replace("\t", " "))
+        }
+        lines.push(clean)
+    }
+    let widths: Vec<u64> = []
+    for i in 0..t.names.len() {
+        let w: u64 = 0
+        for line in lines {
+            w = std.num.max(w, width(line[i]))
+        }
+        widths.push(w)
+    }
+    let rule = "+"
+    for w in widths {
+        for _ in 0..w + 2 {
+            rule.push("-")
+        }
+        rule.push("+")
+    }
+    rule.push("\n")
+    let out: str = rule.clone()
+    for n in 0..lines.len() {
+        out.push("|")
+        for i in 0..widths.len() {
+            out.push(" ")
+            out.push(lines[n][i])
+            for _ in 0..widths[i] - width(lines[n][i]) {
+                out.push(" ")
+            }
+            out.push(" |")
+        }
+        out.push("\n")
+        if n == 0 {
+            out.push(rule)
+        }
+    }
+    out.push(rule)
+    out
+}
+
+priv fn columns_json(t: Table) -> Vec<seeker_core.JsonVal> {
+    let out: Vec<seeker_core.JsonVal> = []
+    for i in 0..t.names.len() {
+        out.push(seeker_core.json_obj([("name", seeker_core.json_str(t.names[i])), ("type", seeker_core.json_str(t.types[i]))]))
+    }
+    out
+}
+
+priv fn rows_json(t: Table) -> Vec<seeker_core.JsonVal> {
+    let out: Vec<seeker_core.JsonVal> = []
+    for row in t.rows {
+        out.push(seeker_core.json_arr(row.clone()))
+    }
+    out
+}
+
+/// YAML; JSON scalars are valid YAML scalars.
+priv fn yaml(t: Table) -> str {
+    if t.names.is_empty() {
+        return "columns: []\nrows: []\n"
+    }
+    let out = "columns:\n"
+    for i in 0..t.names.len() {
+        let name = seeker_core.json_str(t.names[i]).to_json()
+        let kind = seeker_core.json_str(t.types[i]).to_json()
+        out.push("- name: $name\n  type: $kind\n")
+    }
+    out.push(if t.rows.is_empty() { "rows: []\n" } else { "rows:\n" })
+    for row in t.rows {
+        for i in 0..row.len() {
+            out.push(if i == 0 { "- - " } else { "  - " })
+            out.push(row[i].to_json())
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn render(t: Table, format: str, move json: seeker_core.JsonVal) -> (str, str) fails { seeker_core.SeekerError } {
+    let f = lower(format)
+    if f.is_empty() || f == "json" || f == "jdbc" {
+        ("application/json; charset=UTF-8", json.to_json())
+    } else if f == "txt" {
+        ("text/plain; charset=UTF-8", boxed(t))
+    } else if f == "csv" {
+        ("text/csv; charset=UTF-8", delimited(t, true))
+    } else if f == "tsv" {
+        ("text/tab-separated-values; charset=UTF-8", delimited(t, false))
+    } else if f == "yaml" {
+        ("application/yaml; charset=UTF-8", yaml(t))
+    } else {
+        fail seeker_core.SeekerError.bad_request("unsupported response format [$format]")
+    }
+}
+
+/// `(content_type, body)` for a SQL result in `json`, `txt`, `csv`, `tsv` or `yaml`.
+pub fn format_sql_response(plan: SqlPlan, resp: seeker_core.SearchResponse, format: str) -> (str, str) fails { seeker_core.SeekerError } {
+    let t = build_table(plan, resp, .Sql)?
+    let json = seeker_core.json_obj([("columns", seeker_core.json_arr(columns_json(t))), ("rows", seeker_core.json_arr(rows_json(t)))])
+    render(t, format, move json)?
+}
+
+/// `(content_type, body)` for a PPL result; JSON uses the OpenSearch `schema`/`datarows` shape.
+pub fn format_ppl_response(plan: SqlPlan, resp: seeker_core.SearchResponse, format: str) -> (str, str) fails { seeker_core.SeekerError } {
+    let t = build_table(plan, resp, .Ppl)?
+    let n = seeker_core.json_int(t.rows.len().to_i64())
+    let json = seeker_core.json_obj([
+        ("schema", seeker_core.json_arr(columns_json(t))),
+        ("datarows", seeker_core.json_arr(rows_json(t))),
+        ("total", n.clone()),
+        ("size", n),
+    ])
+    render(t, format, move json)?
+}

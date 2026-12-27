@@ -1,0 +1,380 @@
+namespace seeker_sql
+
+priv fn cmp_text(x: str, y: str) -> i64 {
+    let n = std.num.min(x.len(), y.len())
+    for i in 0..n {
+        if x.byte(i) != y.byte(i) {
+            return if x.byte(i) < y.byte(i) { -1i64 } else { 1i64 }
+        }
+    }
+    if x.len() < y.len() { -1i64 } else if x.len() > y.len() { 1i64 } else { 0i64 }
+}
+
+priv fn cmp_numbers(x: f64, y: f64) -> i64 {
+    if x < y { -1i64 } else if x > y { 1i64 } else { 0i64 }
+}
+
+priv fn number_like(v: seeker_core.JsonVal) -> Option<f64> {
+    if v.as_str() is .Some(text) {
+        let n: Option<f64> = try std.num.parse_f64(text)
+        return n
+    }
+    v.as_f64()
+}
+
+/// Orders two scalars; `.None` when either is null or they cannot be compared.
+priv fn cmp_values(a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> Option<i64> {
+    if a is .Null || b is .Null {
+        return .None
+    }
+    if a.as_i64() is .Some(x) && b.as_i64() is .Some(y) {
+        return .Some(if x < y { -1i64 } else if x > y { 1i64 } else { 0i64 })
+    }
+    if a.as_f64().is_some() || b.as_f64().is_some() {
+        let .Some(x) = number_like(a) else { return .None }
+        let .Some(y) = number_like(b) else { return .None }
+        return .Some(cmp_numbers(x, y))
+    }
+    .Some(cmp_text(scalar_text(a), scalar_text(b)))
+}
+
+/// Wildcard match with `*`, `?` and `\` escapes.
+priv fn wildcard_match(pattern: str, text: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    let star: u64 = std.u64.MAX
+    let mark: u64 = 0
+    while t < text.len() {
+        let c = byte_at(pattern, p)
+        let inside = p < pattern.len()
+        let escaped = c == '\\' && p + 1 < pattern.len()
+        let want = if escaped { pattern.byte(p + 1) } else { c }
+        if inside && !escaped && c == '*' {
+            star = p
+            mark = t
+            p += 1
+        } else if inside && ((!escaped && c == '?') || want == text.byte(t)) {
+            let any = !escaped && c == '?'
+            p += if escaped { 2u64 } else { 1u64 }
+            t += 1
+            // `?` stands for one character, so skip UTF-8 continuation bytes.
+            while any && t < text.len() && text.byte(t) >= 128u8 && text.byte(t) < 192u8 {
+                t += 1
+            }
+        } else if star != std.u64.MAX {
+            p = star + 1
+            mark += 1
+            t = mark
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' {
+        p += 1
+    }
+    p == pattern.len()
+}
+
+priv fn truth(v: seeker_core.JsonVal) -> Option<bool> { v.as_bool() }
+
+priv fn tri(v: Option<bool>) -> seeker_core.JsonVal {
+    match v {
+        .Some(b) => seeker_core.json_bool(b),
+        .None => seeker_core.json_null(),
+    }
+}
+
+/// The scalars a value stands for: an array passes a test when any element does.
+priv fn any_item(v: seeker_core.JsonVal) -> Vec<seeker_core.JsonVal> {
+    match v {
+        .Array { items } => items.clone(),
+        .Null => [],
+        _ => [v.clone()],
+    }
+}
+
+priv fn compare_op(op: str, a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> Option<bool> {
+    let right = any_item(b)
+    if right.is_empty() {
+        return .None
+    }
+    let seen = false
+    for x in any_item(a) {
+        if cmp_values(x, right[0]) is .Some(n) {
+            seen = true
+            let hit = if op == "=" || op == "!=" { n == 0 } else if op == "<" { n < 0 } else if op == "<=" { n <= 0 } else if op == ">" { n > 0 } else { n >= 0 }
+            if hit {
+                return .Some(op != "!=")
+            }
+        }
+    }
+    if seen { .Some(op == "!=") } else { .None }
+}
+
+priv fn text_test(kind: str, value: seeker_core.JsonVal, pattern: str, ci: bool) -> Option<bool> {
+    let items = any_item(value)
+    if items.is_empty() {
+        return .None
+    }
+    let pat: str = if ci { lower(pattern) } else { pattern.clone() }
+    for item in items {
+        let raw = scalar_text(item)
+        let text: str = if ci { lower(raw) } else { raw.clone() }
+        let hit = if kind == "startswith" {
+            text.starts_with(pat)
+        } else if kind == "endswith" {
+            text.ends_with(pat)
+        } else if kind == "contains" {
+            text.contains(pat)
+        } else if kind == "regex" {
+            let re: Option<Regex> = try regex_compile(pat)
+            match re {
+                .Some(r) => regex_match(r, text, true).is_some(),
+                .None => false,
+            }
+        } else {
+            wildcard_match(pat, text)
+        }
+        if hit {
+            return .Some(true)
+        }
+    }
+    .Some(false)
+}
+
+priv fn number_result(x: f64, whole: bool) -> seeker_core.JsonVal {
+    if !std.f64.is_finite(x) {
+        return seeker_core.json_null()
+    }
+    if whole && std.f64.abs(x) < 9000000000000000.0 {
+        seeker_core.json_int(x.to_i64())
+    } else {
+        seeker_core.json_float(x)
+    }
+}
+
+priv fn arithmetic(op: str, a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    if a is .Null || b is .Null {
+        return seeker_core.json_null()
+    }
+    if op == "+" && (a is .Str { .. } || b is .Str { .. }) {
+        let left = scalar_text(a)
+        let right = scalar_text(b)
+        return seeker_core.json_str("$left$right")
+    }
+    let .Some(x) = a.as_f64() else { return seeker_core.json_null() }
+    let .Some(y) = b.as_f64() else { return seeker_core.json_null() }
+    let whole = a is .Int { .. } && b is .Int { .. }
+    if (op == "/" || op == "%") && y == 0.0 {
+        return seeker_core.json_null()
+    }
+    let r = if op == "+" {
+        x + y
+    } else if op == "-" {
+        x - y
+    } else if op == "*" {
+        x * y
+    } else if op == "/" {
+        if whole { std.f64.trunc(x / y) } else { x / y }
+    } else {
+        x - y * std.f64.trunc(x / y)
+    }
+    number_result(r, whole)
+}
+
+priv fn scalar_call(e: Expr, row: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    let ci = e.name.ends_with("~")
+    let name: str = if ci { e.name[0..e.name.len() - 1].clone() } else { e.name.clone() }
+    let a: Vec<seeker_core.JsonVal> = []
+    for x in e.args {
+        a.push(eval_value(x, row))
+    }
+    if name == "coalesce" || name == "ifnull" {
+        for v in a {
+            if !(v is .Null) {
+                return v.clone()
+            }
+        }
+        return seeker_core.json_null()
+    }
+    if name == "isnull" || name == "isnotnull" {
+        let missing = a.is_empty() || a[0] is .Null
+        return seeker_core.json_bool(missing == (name == "isnull"))
+    }
+    if name == "concat" {
+        let out = ""
+        for v in a {
+            out.push(scalar_text(v))
+        }
+        return seeker_core.json_str(out)
+    }
+    if a.is_empty() {
+        return seeker_core.json_null()
+    }
+    if name == "if" && a.len() > 2 {
+        return if truth(a[0]) ?? false { a[1].clone() } else { a[2].clone() }
+    }
+    if a[0] is .Null {
+        return seeker_core.json_null()
+    }
+    if a.len() > 1 && name == "like" {
+        return tri(text_test("wildcard", a[0], like_to_wildcard(scalar_text(a[1])), ci))
+    }
+    if a.len() > 1 && (name == "startswith" || name == "endswith" || name == "stringcontains" || name == "wildcard") {
+        let kind: str = if name == "stringcontains" { "contains" } else { name.clone() }
+        for i in 1..a.len() {
+            if text_test(kind, a[0], scalar_text(a[i]), ci) ?? false {
+                return seeker_core.json_bool(true)
+            }
+        }
+        return seeker_core.json_bool(false)
+    }
+    let s = scalar_text(a[0])
+    if name == "length" {
+        let n: i64 = 0
+        for i in 0..s.len() {
+            if s.byte(i) < 128u8 || s.byte(i) >= 192u8 {
+                n += 1
+            }
+        }
+        return seeker_core.json_int(n)
+    }
+    if name == "lower" {
+        return seeker_core.json_str(lower(s))
+    }
+    if name == "upper" {
+        let out = std.bytes.Bytes.new()
+        for i in 0..s.len() {
+            let c = s.byte(i)
+            out.push_byte(if c >= 'a' && c <= 'z' { c - 32u8 } else { c })
+        }
+        return seeker_core.json_str(std.text.from_utf8_lossy(out.view_of()))
+    }
+    if name == "trim" {
+        return seeker_core.json_str(s.trim())
+    }
+    if name == "substring" && a.len() > 1 {
+        let from = std.num.clamp(a[1].as_i64() ?? 1, 1, s.len().to_i64() + 1).to_u64() - 1
+        let take = if a.len() > 2 { std.num.clamp(a[2].as_i64() ?? 0, 0, s.len().to_i64()).to_u64() } else { s.len() }
+        let start = s.floor_char_boundary(from)
+        let end = s.floor_char_boundary(std.num.min(s.len(), start + take))
+        return seeker_core.json_str(s[start..end].clone())
+    }
+    let .Some(x) = a[0].as_f64() else { return seeker_core.json_null() }
+    let whole = a[0] is .Int { .. }
+    if name == "abs" {
+        return number_result(std.f64.abs(x), whole)
+    }
+    if name == "floor" || name == "ceil" {
+        let t = std.f64.trunc(x)
+        let r = if name == "floor" && t > x { t - 1.0 } else if name == "ceil" && t < x { t + 1.0 } else { t }
+        return number_result(r, true)
+    }
+    if name == "round" {
+        let places: i64 = 0
+        if a.len() > 1 {
+            places = std.num.clamp(a[1].as_i64() ?? 0, 0, 12)
+        }
+        let scale: f64 = 1.0
+        for _ in 0..places {
+            scale = scale * 10.0
+        }
+        let half = if x < 0.0 { -0.5 } else { 0.5 }
+        return number_result(std.f64.trunc(x * scale + half) / scale, places == 0)
+    }
+    seeker_core.json_null()
+}
+
+priv fn eval_logical(e: Expr, row: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    let decides = e.op == "or"
+    let unknown = false
+    for x in e.args {
+        match truth(eval_value(x, row)) {
+            .Some(b) => {
+                if b == decides {
+                    return seeker_core.json_bool(decides)
+                }
+            },
+            .None => { unknown = true },
+        }
+    }
+    if unknown { seeker_core.json_null() } else { seeker_core.json_bool(!decides) }
+}
+
+/// Evaluates `e` against one row or document; unknown is JSON null.
+priv fn eval_value(e: Expr, row: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    if e.op == "lit" {
+        return e.val.clone()
+    }
+    if e.op == "field" {
+        return row.get_path(e.name) ?? seeker_core.json_null()
+    }
+    if e.op == "call" {
+        if row.get(canon(e)) is .Some(found) {
+            return found.clone()
+        }
+        return scalar_call(e, row)
+    }
+    if e.op == "and" || e.op == "or" {
+        return eval_logical(e, row)
+    }
+    if e.args.is_empty() {
+        return seeker_core.json_null()
+    }
+    let first = eval_value(e.args[0], row)
+    if e.op == "not" {
+        return match truth(first) {
+            .Some(b) => seeker_core.json_bool(!b),
+            .None => seeker_core.json_null(),
+        }
+    }
+    if e.op == "isnull" {
+        return seeker_core.json_bool(any_item(first).is_empty())
+    }
+    if e.args.len() < 2 {
+        return seeker_core.json_null()
+    }
+    let second = eval_value(e.args[1], row)
+    if e.op == "=" || e.op == "!=" || e.op == "<" || e.op == "<=" || e.op == ">" || e.op == ">=" {
+        return tri(compare_op(e.op, first, second))
+    }
+    if e.op == "between" {
+        let low = compare_op(">=", first, second)
+        let high = compare_op("<=", first, eval_value(e.args[2], row))
+        if low is .Some(a) && high is .Some(b) {
+            return seeker_core.json_bool(a && b)
+        }
+        return seeker_core.json_null()
+    }
+    if e.op == "in" || e.op == "iin" || e.op == "like" || e.op == "ilike" || e.op == "regex" || e.op == "glob" {
+        if any_item(first).is_empty() {
+            return seeker_core.json_null()
+        }
+        for i in 1..e.args.len() {
+            if matches_one(e.op, first, eval_value(e.args[i], row)) {
+                return seeker_core.json_bool(true)
+            }
+        }
+        return seeker_core.json_bool(false)
+    }
+    arithmetic(e.op, first, second)
+}
+
+priv fn matches_one(op: str, value: seeker_core.JsonVal, want: seeker_core.JsonVal) -> bool {
+    if op == "in" || (op == "iin" && !(want is .Str { .. })) {
+        return compare_op("=", value, want) ?? false
+    }
+    let text = scalar_text(want)
+    if op == "iin" {
+        return text_test("wildcard", value, text, true) ?? false
+    }
+    if op == "regex" {
+        return text_test("regex", value, text, false) ?? false
+    }
+    if op == "glob" {
+        return text_test("wildcard", value, text, false) ?? false
+    }
+    text_test("wildcard", value, like_to_wildcard(text), op == "ilike") ?? false
+}
+
+priv fn matches(e: Expr, row: seeker_core.JsonVal) -> bool { truth(eval_value(e, row)) ?? false }
