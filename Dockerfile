@@ -58,7 +58,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && chown bloodseeker:bloodseeker /var/lib/bloodseeker
 # Copied from `prove` so a default `docker build` cannot skip the proofs.
 COPY --from=prove /out/bloodseeker /usr/local/bin/bloodseeker
-COPY --chmod=755 deploy/entrypoint.sh /usr/local/bin/bloodseeker-entrypoint
+COPY deploy/entrypoint.sh /usr/local/bin/bloodseeker-entrypoint
 COPY config/bloodseeker.yml /etc/bloodseeker/bloodseeker.yml
 # The sample binds loopback; inside a container it must listen on all interfaces.
 RUN sed -i 's/^http\.host: .*/http.host: 0.0.0.0/' /etc/bloodseeker/bloodseeker.yml

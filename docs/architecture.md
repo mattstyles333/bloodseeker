@@ -23,7 +23,7 @@
 
 1. A write is routed with Elasticsearch-compatible Murmur3 hashing to a shard.
 2. It is framed with CRC32C, appended to the shard WAL (`translog-*.wal`) and synced before it is acknowledged.
-3. Refresh turns buffered documents into an immutable segment file. Columns (doc values, nested tables, norms) are stored raw and read straight from `mmap`; term dictionaries and postings are LZ4 blocks. Segments are synced when a commit first names them; until then the WAL covers them.
+3. Refresh turns buffered documents into an immutable segment file. Columns (doc values, nested tables, norms) are stored raw and read straight from `mmap`; postings and all but small term dictionaries are LZ4 blocks. Segments are synced when a commit first names them; until then the WAL covers them.
 4. Tiered merge and `_forcemerge` compact segments without changing results.
 5. On restart the WAL is replayed; a truncated tail frame is ignored.
 6. Opening a data directory from an older version upgrades its segments. This is one-way (older binaries cannot read them) and needs spare disk while it runs.
@@ -32,7 +32,7 @@ Each write gets an increasing `_seq_no`; `if_seq_no`/`if_primary_term` give opti
 
 ## Host settings
 
-- **`vm.max_map_count`:** each open segment uses 32 mappings, so the common Linux default of 65530 allows about 2,000 open segments. Set it to at least 262144, as for Elasticsearch and OpenSearch.
+- **`vm.max_map_count`:** each open segment uses 32 mappings, so the common Linux default of 65530 allows about 2,000 open segments, or about 2 million documents bulk-loaded with no search, refresh or flush. Set it to at least 262144, as for Elasticsearch and OpenSearch.
 - **`MALLOC_ARENA_MAX`:** the container image sets one arena per CPU, at least 4; do the same when running the binary directly. Unset, glibc allows 8 per CPU, which on 4 CPUs raised peak memory by about a quarter when indexing three stores at once. A cap of 4 on a 96-CPU host more than doubled bulk time.
 
 ## Search
