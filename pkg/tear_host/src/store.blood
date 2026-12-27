@@ -81,6 +81,7 @@ fn open_shard(dir: str, id: u32) -> seeker_index.Shard needs { std.sys.Fs } fail
     try {
         let mapping = seeker_core.IndexMapping.from_json(json)?
         let shard = seeker_index.Shard.open(dir, "idx", id, mapping, seeker_core.IndexSettings.default())?
+        errdefer seeker_index.Shard.close(move shard)
         shard.replay_wal_with_analyzer(seeker_analysis.AnalyzerRegistry.new())?
         shard
     } catch {
@@ -123,6 +124,7 @@ fn refresh_shard(mut s: seeker_index.Shard) needs { std.sys.Fs } fails { Violati
 fn search_lines(s: seeker_index.Shard, query: str) -> Vec<str> fails { Violation } {
     let json = parse_json(query)?
     let view = s.view(seeker_analysis.AnalyzerRegistry.new())
+    defer seeker_index.ShardView.close(move view)
     let req = seeker_core.SearchRequest.new(["idx"])
     req.query = json
     req.size = 100
@@ -147,6 +149,7 @@ fn accumulate(s: seeker_index.Shard) -> (seeker_agg.ShardAggState, u64) fails { 
     let aggs = parse_json(AGGS)?
     let all = parse_json("{\"match_all\":{}}")?
     let view = s.view(seeker_analysis.AnalyzerRegistry.new())
+    defer seeker_index.ShardView.close(move view)
     try {
         let matches = seeker_query.collect_matches(view, seeker_query.parse_query(all)?, NOW_MS)?
         let counted = seeker_query.count_matches(view, seeker_query.parse_query(all)?, NOW_MS)?
@@ -256,10 +259,21 @@ pub struct Store {
     bug: str
 }
 
+priv fn close_parts(move parts: Vec<seeker_index.Shard>) {
+    std.Vec.drain_with(move parts, { move s => seeker_index.Shard.close(move s) })
+}
+
+pub fn Store.close(move s: Store) {
+    let Store { dir: _, main, parts, vectors: _, live: _, versions: _, next_seq: _, next_doc: _, dirty: _, bug: _ } = move s
+    seeker_index.Shard.close(move main)
+    close_parts(move parts)
+}
+
 pub fn Store.open(dir: str, bug: str) -> Store needs { std.sys.Fs } fails { Violation } {
-    let parts: Vec<seeker_index.Shard> = []
+    let parts: Vec<seeker_index.Shard> = Vec.new_linear()
+    errdefer close_parts(move parts)
     for i in 0..PARTS {
-        parts.push(open_shard("$dir/part-$i", i.to_u32())?)
+        parts.push_linear(open_shard("$dir/part-$i", i.to_u32())?)
     }
     Store { dir: dir.clone(), main: open_shard("$dir/main", 0)?, parts, vectors: new_vectors(), live: Map.new(), versions: Map.new(), next_seq: 0, next_doc: 0, dirty: false, bug: bug.clone() }
 }
@@ -427,7 +441,8 @@ pub fn Store.crash(mut s: Store, kind: u64) needs { std.sys.Fs } fails { Violati
     } catch {
         std.sys.IoError { .. } => fail broken("harness", "cannot tear the translog"),
     }
-    s.main = open_shard("${s.dir}/main", 0)?
+    let recovered = open_shard("${s.dir}/main", 0)?
+    seeker_index.Shard.close(std.mem.replace(mut s.main, move recovered))
     s.dirty = true
     s.check_docs("wal-crash-durability")?
 }

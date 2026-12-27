@@ -6,9 +6,9 @@ pub struct ShardView<A> {
     analyzer: A,
 }
 
-pub fn Shard.view<A: seeker_core.TextAnalyzer>(s: Shard, move analyzer: A) -> ShardView<A> {
-    // Readers only see segments, so the write buffer is not copied.
-    let shard = Shard {
+/// A copy holding only what readers see. Readers only see segments, so the write buffer is not copied.
+fn Shard.reader_copy(s: Shard) -> Shard {
+    Shard {
         dir: s.dir.clone(),
         index_name: s.index_name.clone(),
         shard_id: s.shard_id,
@@ -34,8 +34,17 @@ pub fn Shard.view<A: seeker_core.TextAnalyzer>(s: Shard, move analyzer: A) -> Sh
         wal_pending_ops: 0,
         field_table: Map.new(),
         failed: true,
+        pin: std.sync.Shared.share(s.pin),
     }
-    ShardView { shard, analyzer }
+}
+
+pub fn Shard.view<A: seeker_core.TextAnalyzer>(s: Shard, move analyzer: A) -> ShardView<A> {
+    ShardView { shard: s.reader_copy(), analyzer }
+}
+
+pub fn ShardView.close<A>(move v: ShardView<A>) {
+    let ShardView { shard, analyzer: _ } = move v
+    Shard.close(move shard)
 }
 
 /// The segment and slot holding a live, searchable document.
@@ -703,4 +712,6 @@ impl<A: seeker_core.TextAnalyzer> seeker_core.ShardReader for ShardView<A> {
     fn field_exists_docs(r: ShardView<A>, field: str) -> Vec<u32> { r.shard.r_field_exists_docs(field) }
     fn knn_search(r: ShardView<A>, field: str, query_vec: [f32], k: u64, ef: u64, allowed_docs: Option<Vec<u32>>) -> Vec<seeker_core.KnnHit> { r.shard.r_knn_search(field, query_vec, k, ef, allowed_docs) }
     fn analyze_field(r: ShardView<A>, field: str, text: str, for_search: bool) -> Vec<seeker_core.Token> { r.shard.r_analyze_field(r.analyzer, field, text, for_search) }
+    fn filter_cache_get(r: ShardView<A>, key: str) -> Option<Vec<u64>> { .None }
+    fn filter_cache_put(r: ShardView<A>, key: str, bits: Vec<u64>) {}
 }

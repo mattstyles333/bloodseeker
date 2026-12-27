@@ -33,7 +33,7 @@ priv fn clauses(body: seeker_core.JsonVal, key: str) -> Vec<seeker_core.JsonVal>
 }
 
 /// The contexts matching a filter query: term(s), range, exists, ids, match, bool, nested, match_all/none.
-priv fn filter_docs<R: seeker_core.ShardReader>(r: R, mut cache: Cache, query: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
+priv fn filter_docs<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, query: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
     let entries = p_obj(query)
     if entries.len() != 1 {
         fail parse_fail("a filter must have exactly one query type")
@@ -53,7 +53,7 @@ priv fn filter_docs<R: seeker_core.ShardReader>(r: R, mut cache: Cache, query: s
     }
 }
 
-priv fn filter_ids<R: seeker_core.ShardReader>(r: R, body: seeker_core.JsonVal, docs: [Doc]) -> Vec<Doc> {
+priv fn filter_ids<R: ?Discard + seeker_core.ShardReader>(r: R, body: seeker_core.JsonVal, docs: [Doc]) -> Vec<Doc> {
     let ids: Set<u32> = Set.new()
     for v in p_arr(body, "values") {
         if r.doc_id_for_external_id(v.as_str() ?? "") is .Some(id) {
@@ -70,7 +70,7 @@ priv fn filter_ids<R: seeker_core.ShardReader>(r: R, body: seeker_core.JsonVal, 
 }
 
 /// Keeps a context when one single element at `path` matches the inner query.
-priv fn filter_nested<R: seeker_core.ShardReader>(r: R, mut cache: Cache, body: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
+priv fn filter_nested<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, body: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
     let path = p_str(body, "path", "")
     let .Some(query) = body.get("query") else { fail parse_fail("[nested] requires [path] and [query]") }
     if path.is_empty() {
@@ -87,7 +87,7 @@ priv fn filter_nested<R: seeker_core.ShardReader>(r: R, mut cache: Cache, body: 
     out
 }
 
-priv fn filter_exists<R: seeker_core.ShardReader>(r: R, cache: Cache, body: seeker_core.JsonVal, docs: [Doc]) -> Vec<Doc> fails { seeker_core.SeekerError } {
+priv fn filter_exists<R: ?Discard + seeker_core.ShardReader>(r: R, cache: Cache, body: seeker_core.JsonVal, docs: [Doc]) -> Vec<Doc> fails { seeker_core.SeekerError } {
     let f = field_of(cache, body)?
     let ids: Set<u32> = Set.new()
     for id in r.field_exists_docs(f.name) {
@@ -102,7 +102,7 @@ priv fn filter_exists<R: seeker_core.ShardReader>(r: R, cache: Cache, body: seek
     out
 }
 
-priv fn filter_field<R: seeker_core.ShardReader>(r: R, cache: Cache, kind: str, body: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
+priv fn filter_field<R: ?Discard + seeker_core.ShardReader>(r: R, cache: Cache, kind: str, body: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
     let fields: Vec<(str, seeker_core.JsonVal)> = []
     for e in p_obj(body) {
         if e.0 != "boost" && e.0 != "_name" {
@@ -131,7 +131,7 @@ priv fn filter_field<R: seeker_core.ShardReader>(r: R, cache: Cache, kind: str, 
     filter_terms(r, f, wanted, docs)?
 }
 
-priv fn filter_bool<R: seeker_core.ShardReader>(r: R, mut cache: Cache, body: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
+priv fn filter_bool<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, body: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
     let out = all_docs(docs)
     let required = clauses(body, "must")
     for c in clauses(body, "filter") {
@@ -169,7 +169,7 @@ priv fn filter_bool<R: seeker_core.ShardReader>(r: R, mut cache: Cache, body: se
 }
 
 /// Doc-value equality, falling back to the inverted index for fields without doc values.
-priv fn filter_terms<R: seeker_core.ShardReader>(r: R, f: Field, wanted: [seeker_core.JsonVal], docs: [Doc]) -> Vec<Doc> fails { seeker_core.SeekerError } {
+priv fn filter_terms<R: ?Discard + seeker_core.ShardReader>(r: R, f: Field, wanted: [seeker_core.JsonVal], docs: [Doc]) -> Vec<Doc> fails { seeker_core.SeekerError } {
     let targets: Set<str> = Set.new()
     let posted: Set<u32> = Set.new()
     for w in wanted {
@@ -210,7 +210,7 @@ priv fn should_match(arg: seeker_core.JsonVal, total: u64) -> u64 {
     std.num.max(wanted, 1)
 }
 
-priv fn filter_match<R: seeker_core.ShardReader>(r: R, f: Field, arg: seeker_core.JsonVal, docs: [Doc]) -> Vec<Doc> {
+priv fn filter_match<R: ?Discard + seeker_core.ShardReader>(r: R, f: Field, arg: seeker_core.JsonVal, docs: [Doc]) -> Vec<Doc> {
     let text = arg.as_str() ?? p_str(arg, "query", "")
     let all = p_str(arg, "operator", "or") == "and"
     let terms: Set<str> = Set.new()
@@ -293,7 +293,7 @@ priv fn within(k: seeker_core.JsonVal, bound: Option<Bound>, side: Ordering) -> 
     (o is .Greater) == (side is .Greater)
 }
 
-priv fn filter_range<R: seeker_core.ShardReader>(r: R, f: Field, arg: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
+priv fn filter_range<R: ?Discard + seeker_core.ShardReader>(r: R, f: Field, arg: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
     let lo = bound_of(f, arg, "gt", "gte", false, now_ms)?
     let hi = bound_of(f, arg, "lt", "lte", true, now_ms)?
     let out: Vec<Doc> = []

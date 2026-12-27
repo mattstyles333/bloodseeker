@@ -100,6 +100,11 @@ priv fn cell(col: seeker_core.TypedCol, i: u64, f: Field, coerce: bool, mut out:
                 push_str_value(f, coerce, vals[j], mut out)?
             }
         },
+        .Ords { off, ords, dict } => {
+            for j in off[i].to_u64()..off[i + 1].to_u64() {
+                push_str_value(f, coerce, dict[ords[j].to_u64()], mut out)?
+            }
+        },
         .Mixed { off, vals } => {
             for j in off[i].to_u64()..off[i + 1].to_u64() {
                 match vals[j] {
@@ -148,7 +153,7 @@ priv fn tally_col(mut t: Tally, params: seeker_core.JsonVal, f: Field, col: seek
 }
 
 /// `min_doc_count: 0` adds every indexed term as a bucket.
-priv fn add_zero_terms<R: seeker_core.ShardReader>(r: R, mut t: Tally, spec: AggSpec, f: Field) fails { seeker_core.SeekerError } {
+priv fn add_zero_terms<R: ?Discard + seeker_core.ShardReader>(r: R, mut t: Tally, spec: AggSpec, f: Field) fails { seeker_core.SeekerError } {
     if spec.kind == "terms" && p_u64(spec.params, "min_doc_count", 1) == 0 && !is_date(f) {
         let filter: Option<seeker_core.JsonVal> = .Some(spec.params.clone())
         for term in r.all_terms(f.name) {
@@ -183,7 +188,7 @@ priv fn are_roots(docs: [Doc]) -> bool {
 }
 
 /// `terms` over root documents from one column read.
-priv fn root_terms<R: seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, f: Field, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+priv fn root_terms<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, f: Field, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let ids = root_ids(docs)
     let col = r.doc_values_batch(f.name, ids.view_of())
     let items = index_items(docs.len())
@@ -297,7 +302,7 @@ priv fn plan_nested(path: str, specs: [AggSpec], mut fields: Vec<str>, mut field
 }
 
 /// The `nested` bucket state from one `nested_batch`, or `.None` to take the per-element path.
-priv fn batch_nested<R: seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+priv fn batch_nested<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
     let path = p_str(spec.params, "path", "")
     if !are_roots(docs) || !r.has_nested_columns(path) {
         return .None
@@ -320,7 +325,7 @@ priv fn batch_nested<R: seeker_core.ShardReader>(r: R, mut cache: Cache, spec: A
     .Some(elem_bucket(r, mut cache, nest, spec, seeker_core.json_null(), docs, items.view_of(), now_ms)?)
 }
 
-priv fn elem_bucket<R: seeker_core.ShardReader>(r: R, mut cache: Cache, nest: Nest, spec: AggSpec, key: seeker_core.JsonVal, docs: [Doc], items: [u32], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+priv fn elem_bucket<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, nest: Nest, spec: AggSpec, key: seeker_core.JsonVal, docs: [Doc], items: [u32], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     seeker_core.json_obj([("k", key.clone()), ("n", jint(items.len())), ("s", elem_level(r, mut cache, nest, spec.subs, docs, items, now_ms)?)])
 }
 
@@ -329,7 +334,7 @@ priv fn column_of(nest: Nest, f: Field) -> u64 fails { seeker_core.SeekerError }
     c
 }
 
-priv fn elem_level<R: seeker_core.ShardReader>(r: R, mut cache: Cache, nest: Nest, specs: [AggSpec], docs: [Doc], items: [u32], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+priv fn elem_level<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, nest: Nest, specs: [AggSpec], docs: [Doc], items: [u32], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let out: Vec<(str, seeker_core.JsonVal)> = []
     for spec in specs {
         let .Some(family) = family_of(spec.kind) else { continue }
@@ -383,7 +388,7 @@ priv fn elem_level<R: seeker_core.ShardReader>(r: R, mut cache: Cache, nest: Nes
     seeker_core.json_obj(move out)
 }
 
-priv fn elem_terms<R: seeker_core.ShardReader>(r: R, mut cache: Cache, nest: Nest, spec: AggSpec, docs: [Doc], items: [u32], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+priv fn elem_terms<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, nest: Nest, spec: AggSpec, docs: [Doc], items: [u32], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let f = field_of(cache, spec.params)?
     let c = column_of(nest, f)?
     let grouped = !spec.subs.is_empty()

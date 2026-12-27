@@ -9,11 +9,11 @@ priv struct Needle {
     words: Vec<str>
 }
 
-priv fn needle<R: seeker_core.ShardReader>(r: R, field: str, kind: str, text: str, mut out: Vec<Needle>) {
+priv fn needle<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, kind: str, text: str, mut out: Vec<Needle>) {
     out.push(Needle { field: field.clone(), kind: kind.clone(), text: text.clone(), words: [] })
 }
 
-priv fn analyzed<R: seeker_core.ShardReader>(r: R, field: str, text: str) -> Vec<str> {
+priv fn analyzed<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str) -> Vec<str> {
     let out: Vec<str> = []
     let name: str = if field.contains("*") { "_all" } else { field.clone() }
     let tokens = r.analyze_field(name, text, true)
@@ -23,7 +23,7 @@ priv fn analyzed<R: seeker_core.ShardReader>(r: R, field: str, text: str) -> Vec
     out
 }
 
-priv fn text_needles<R: seeker_core.ShardReader>(r: R, field: str, text: str, fuzziness: str, mut out: Vec<Needle>) {
+priv fn text_needles<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str, fuzziness: str, mut out: Vec<Needle>) {
     let words = analyzed(r, field, text)
     for w in words {
         if fuzziness.is_empty() {
@@ -35,7 +35,7 @@ priv fn text_needles<R: seeker_core.ShardReader>(r: R, field: str, text: str, fu
 }
 
 /// Every positive term, pattern and phrase a query names.
-priv fn needles<R: seeker_core.ShardReader>(r: R, q: Query, mut out: Vec<Needle>) {
+priv fn needles<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut out: Vec<Needle>) {
     match q {
         .Term { field, value, .. } => needle(r, field, "term", scalar_text(value), mut out),
         .Terms { field, values, .. } => {
@@ -93,7 +93,7 @@ priv fn token_matches(n: Needle, term: str) -> bool {
 
 /// The byte spans of `text` that the needles hit, ordered and non-overlapping, on character
 /// boundaries.
-priv fn marks<R: seeker_core.ShardReader>(r: R, field: str, text: str, wanted: Vec<Needle>) -> Vec<(u64, u64)> {
+priv fn marks<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str, wanted: Vec<Needle>) -> Vec<(u64, u64)> {
     let tokens = r.analyze_field(field, text, false)
     let found: Vec<(u64, u64)> = []
     for n in wanted {
@@ -214,12 +214,12 @@ priv fn applicable(source: Vec<Needle>, name: str, required: bool, mut out: Vec<
     }
 }
 
-pub fn highlight_doc<R: seeker_core.ShardReader>(r: R, q: Query, doc_id: u32, config: seeker_core.JsonVal) -> Vec<(str, Vec<str>)> {
+pub fn highlight_doc<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, doc_id: u32, config: seeker_core.JsonVal) -> Vec<(str, Vec<str>)> {
     let .Some(record) = r.doc_by_id(doc_id) else { return [] }
     highlight_source(r, q, record.source, config)
 }
 
-priv fn highlight_source<R: seeker_core.ShardReader>(r: R, q: Query, source: seeker_core.JsonVal, config: seeker_core.JsonVal) -> Vec<(str, Vec<str>)> {
+priv fn highlight_source<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, source: seeker_core.JsonVal, config: seeker_core.JsonVal) -> Vec<(str, Vec<str>)> {
     let out: Vec<(str, Vec<str>)> = []
     let mapping = r.mapping()
     let entries: Vec<(str, seeker_core.JsonVal)> = []

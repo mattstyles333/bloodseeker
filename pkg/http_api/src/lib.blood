@@ -35,6 +35,12 @@ pub struct HttpResponseData {
     pub body: Vec<u8>,
 }
 
+/// Releases the engine and every shard it holds.
+pub fn BloodseekerEngine.close(move e: BloodseekerEngine) {
+    let BloodseekerEngine { config: _, cm: _, indices, pipes: _, snaps: _, sec: _, tasks: _, outbox: _, replicate: _, id_counter: _, request_total: _, indexed_total: _, batching: _, search_total: _, bulk_total: _, alias_gen: _, req_cache: _, cache_hits: _, cache_misses: _, latency: _ } = move e
+    std.Vec.drain_with(move indices, { move i => IndexState.close(move i) })
+}
+
 /// Opens the data directory and reloads every index, alias, template and pipeline.
 pub fn BloodseekerEngine.open(config: seeker_core.NodeConfig) -> BloodseekerEngine needs { std.sys.Host } fails { seeker_core.SeekerError } {
     if config.data_dir.is_empty() {
@@ -60,7 +66,7 @@ pub fn BloodseekerEngine.open(config: seeker_core.NodeConfig) -> BloodseekerEngi
     let e = BloodseekerEngine {
         config: config.clone(),
         cm: move cm,
-        indices: [],
+        indices: Vec.new_linear(),
         pipes: move pipes,
         snaps: move snaps,
         sec: move sec,
@@ -79,6 +85,7 @@ pub fn BloodseekerEngine.open(config: seeker_core.NodeConfig) -> BloodseekerEngi
         cache_misses: 0,
         latency: Latency.new(),
     }
+    errdefer BloodseekerEngine.close(move e)
     let names = e.cm.cluster.indices.clone()
     for name in names {
         let _ = e.load_index(name)?
