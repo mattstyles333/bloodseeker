@@ -121,16 +121,16 @@ priv fn push_plan_node(mut plan: Plan, move node: PlanNode) -> u64 {
     plan.nodes.len() - 1
 }
 
-priv fn compile_all(mut plan: Plan, clauses: Vec<Query>, ctx: Ctx) -> Vec<u64> {
+priv fn compile_all<R: ?Discard + seeker_core.ShardReader>(r: R, mut plan: Plan, clauses: Vec<Query>, mut ctx: Ctx) -> Vec<u64> {
     let out: Vec<u64> = []
     for c in clauses {
-        out.push(compile_node(mut plan, c, ctx))
+        out.push(compile_node(r, mut plan, c, mut ctx))
     }
     out
 }
 
-priv fn leaf_node(mut plan: Plan, q: Query, field: str, op: u8, boost: f64, ctx: Ctx) -> u64 {
-    let ftype = field_type(ctx.mapping, field)
+priv fn leaf_node<R: ?Discard + seeker_core.ShardReader>(r: R, mut plan: Plan, q: Query, field: str, op: u8, boost: f64, mut ctx: Ctx) -> u64 {
+    let ftype = field_type(r, field, mut ctx)
     let kind: seeker_core.FieldType = ftype ?? .Keyword
     let family = if kind == .Date { AS_DATE } else if kind == .Boolean { AS_BOOLEAN } else if is_number_type(kind) { AS_NUMBER } else { AS_KEYWORD }
     let col = column_slot(mut plan, field)
@@ -187,23 +187,23 @@ priv fn leaf_node(mut plan: Plan, q: Query, field: str, op: u8, boost: f64, ctx:
 }
 
 /// Compiles a query `can_eval_columnar` accepted; returns its node.
-priv fn compile_node(mut plan: Plan, q: Query, ctx: Ctx) -> u64 {
+priv fn compile_node<R: ?Discard + seeker_core.ShardReader>(r: R, mut plan: Plan, q: Query, mut ctx: Ctx) -> u64 {
     match q {
         .MatchAll { boost } => push_plan_node(mut plan, bare_plan_node(NODE_ALL, boost)),
-        .Term { field, boost, .. } => leaf_node(mut plan, q, field, OP_TERM, boost, ctx),
-        .Terms { field, boost, .. } => leaf_node(mut plan, q, field, OP_TERMS, boost, ctx),
-        .Range { field, boost, .. } => leaf_node(mut plan, q, field, OP_RANGE, boost, ctx),
-        .Exists { field, boost } => leaf_node(mut plan, q, field, OP_EXISTS, boost, ctx),
-        .Prefix { field, boost, .. } => leaf_node(mut plan, q, field, OP_PREFIX, boost, ctx),
-        .Wildcard { field, boost, .. } => leaf_node(mut plan, q, field, OP_WILDCARD, boost, ctx),
-        .Regexp { field, boost, .. } => leaf_node(mut plan, q, field, OP_REGEXP, boost, ctx),
-        .Fuzzy { field, boost, .. } => leaf_node(mut plan, q, field, OP_FUZZY, boost, ctx),
+        .Term { field, boost, .. } => leaf_node(r, mut plan, q, field, OP_TERM, boost, mut ctx),
+        .Terms { field, boost, .. } => leaf_node(r, mut plan, q, field, OP_TERMS, boost, mut ctx),
+        .Range { field, boost, .. } => leaf_node(r, mut plan, q, field, OP_RANGE, boost, mut ctx),
+        .Exists { field, boost } => leaf_node(r, mut plan, q, field, OP_EXISTS, boost, mut ctx),
+        .Prefix { field, boost, .. } => leaf_node(r, mut plan, q, field, OP_PREFIX, boost, mut ctx),
+        .Wildcard { field, boost, .. } => leaf_node(r, mut plan, q, field, OP_WILDCARD, boost, mut ctx),
+        .Regexp { field, boost, .. } => leaf_node(r, mut plan, q, field, OP_REGEXP, boost, mut ctx),
+        .Fuzzy { field, boost, .. } => leaf_node(r, mut plan, q, field, OP_FUZZY, boost, mut ctx),
         .Bool { must, filter, should, must_not, msm, boost } => {
             let node = bare_plan_node(NODE_BOOL, boost)
-            node.must = compile_all(mut plan, must, ctx)
-            node.filter = compile_all(mut plan, filter, ctx)
-            node.should = compile_all(mut plan, should, ctx)
-            node.must_not = compile_all(mut plan, must_not, ctx)
+            node.must = compile_all(r, mut plan, must, mut ctx)
+            node.filter = compile_all(r, mut plan, filter, mut ctx)
+            node.should = compile_all(r, mut plan, should, mut ctx)
+            node.must_not = compile_all(r, mut plan, must_not, mut ctx)
             node.need = if !msm.is_empty() {
                 min_match(msm, should.len())
             } else if must.is_empty() && filter.is_empty() && !should.is_empty() {
@@ -215,30 +215,30 @@ priv fn compile_node(mut plan: Plan, q: Query, ctx: Ctx) -> u64 {
         },
         .ConstantScore { filter, boost } => {
             let node = bare_plan_node(NODE_CONSTANT, boost)
-            node.filter = compile_all(mut plan, filter, ctx)
+            node.filter = compile_all(r, mut plan, filter, mut ctx)
             push_plan_node(mut plan, move node)
         },
         .DisMax { queries, tie_breaker, boost } => {
             let node = bare_plan_node(NODE_DIS_MAX, boost)
             node.tie = tie_breaker
-            node.should = compile_all(mut plan, queries, ctx)
+            node.should = compile_all(r, mut plan, queries, mut ctx)
             push_plan_node(mut plan, move node)
         },
         .Boosting { positive, negative, negative_boost, boost } => {
             let node = bare_plan_node(NODE_BOOSTING, boost)
             node.tie = negative_boost
-            node.must = compile_all(mut plan, positive, ctx)
-            node.filter = compile_all(mut plan, negative, ctx)
+            node.must = compile_all(r, mut plan, positive, mut ctx)
+            node.filter = compile_all(r, mut plan, negative, mut ctx)
             push_plan_node(mut plan, move node)
         },
         .Named { inner, .. } => {
             let at = plan.named.len()
             plan.named.push(0)
-            let node = compile_node(mut plan, inner[0], ctx)
+            let node = compile_node(r, mut plan, inner[0], mut ctx)
             plan.named[at] = node
             node
         },
-        .Wrapper { inner } => compile_node(mut plan, inner[0], ctx),
+        .Wrapper { inner } => compile_node(r, mut plan, inner[0], mut ctx),
         _ => push_plan_node(mut plan, bare_plan_node(NODE_NONE, 0.0)),
     }
 }
@@ -435,11 +435,11 @@ priv fn float_passes<R: ?Discard + seeker_core.ShardReader>(r: R, p: Probe, matc
 }
 
 /// Whether a parent of `name` is mapped `flattened`.
-priv fn under_flattened(mapping: seeker_core.IndexMapping, name: str) -> bool {
+priv fn under_flattened<R: ?Discard + seeker_core.ShardReader>(r: R, name: str, mut ctx: Ctx) -> bool {
     let parts = name.split(".")
     let prefix: str = ""
     for part in parts {
-        if !prefix.is_empty() && field_type(mapping, prefix) is .Some(t) && t == .Flattened {
+        if !prefix.is_empty() && field_type(r, prefix, mut ctx) is .Some(t) && t == .Flattened {
             return true
         }
         if !prefix.is_empty() {
@@ -638,9 +638,9 @@ priv fn plan_flags<R: ?Discard + seeker_core.ShardReader>(r: R, plan: Plan, batc
 }
 
 /// The `nested` matches of `q` over `docs`, from one batch.
-priv fn batch_nested_hits<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, q: Query, docs: Vec<u32>, score_mode: str, boost: f64, ctx: Ctx, mut marks: Vec<Vec<u64>>) -> Vec<Hit> fails { seeker_core.SeekerError } {
+priv fn batch_nested_hits<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, q: Query, docs: Vec<u32>, score_mode: str, boost: f64, mut ctx: Ctx, mut marks: Vec<Vec<u64>>) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let plan = new_plan(path)
-    let root = compile_node(mut plan, normalized(r, q, ctx), ctx)
+    let root = compile_node(r, mut plan, normalized(r, q, mut ctx), mut ctx)
     let batch = r.nested_batch(path, plan.fields.view_of(), docs.view_of())
     let count = batch.doc_elem_off[docs.len()].to_u64()
     let passed = plan_flags(r, plan, batch, count, ctx.now_ms)?
@@ -832,9 +832,58 @@ priv fn reduce_bag(mode: str, is_date: bool, mut bag: Bag, now_ms: i64) -> Optio
     reduce_values(mode, values)
 }
 
-/// Whether `min`/`max` over `col` can be kept in a register, with no `Bag`.
-priv fn numeric_extreme(mode: str, is_date: bool, col: seeker_core.TypedCol) -> bool {
-    (mode == "min" || mode == "max") && !is_date && (col is .Ints { .. } || col is .Floats { .. })
+/// One sort key over every matching document, unboxed where the values allow.
+enum FastSortCol {
+    /// Numbers, dates as millis; `is_int` says which JSON number each one becomes.
+    Nums { has: Vec<bool>, vals: Vec<f64>, ints: Vec<i64>, is_int: bool },
+    /// Ordinals into the sorted `dict`.
+    Ords { has: Vec<bool>, ords: Vec<u32>, dict: Vec<str> },
+    Boxed { vals: Vec<Option<seeker_core.JsonVal>> },
+}
+
+/// The value of item `n`, built only when asked for.
+priv fn sort_cell(col: FastSortCol, n: u64) -> Option<seeker_core.JsonVal> {
+    if col is .Nums { has, vals, ints, is_int } {
+        if !has[n] {
+            return .None
+        }
+        return .Some(if is_int { seeker_core.json_int(ints[n]) } else { seeker_core.json_float(vals[n]) })
+    }
+    if col is .Ords { has, ords, dict } {
+        return if has[n] { .Some(seeker_core.json_str(dict[ords[n].to_u64()])) } else { .None }
+    }
+    if col is .Boxed { vals } {
+        return vals[n].clone()
+    }
+    .None
+}
+
+/// A numeric column being filled; `ints` stays empty for floats.
+priv struct Numbers {
+    has: Vec<bool>
+    vals: Vec<f64>
+    ints: Vec<i64>
+}
+
+priv fn push_int(mut out: Numbers, v: Option<i64>) {
+    out.has.push(v is .Some(_))
+    out.vals.push((v ?? 0).to_f64())
+    out.ints.push(v ?? 0)
+}
+
+priv fn push_float(mut out: Numbers, v: Option<f64>) {
+    out.has.push(v is .Some(_))
+    out.vals.push(v ?? 0.0)
+}
+
+priv fn numbers_col(move out: Numbers, is_int: bool) -> FastSortCol {
+    .Nums { has: std.mem.replace(mut out.has, []), vals: std.mem.replace(mut out.vals, []), ints: std.mem.replace(mut out.ints, []), is_int }
+}
+
+/// Whether `mode` over `col` can be folded in registers, with no `Bag`. Dates fold only from
+/// an integer column.
+priv fn numeric_fold(mode: str, is_date: bool, col: seeker_core.TypedCol) -> bool {
+    (mode == "min" || mode == "max" || mode == "avg" || mode == "sum") && (col is .Ints { .. } || (!is_date && col is .Floats { .. }))
 }
 
 /// The probe of a filter that is one leaf over an integer column, testable in place.
@@ -884,8 +933,8 @@ priv fn fold_floats(max: bool, off: Vec<u32>, vals: Vec<f64>, at: u64, mut best:
     }
 }
 
-/// `batch_nested_keys` for a numeric `min`/`max`: no per-document allocation.
-priv fn nested_extremes<R: ?Discard + seeker_core.ShardReader>(r: R, plan: Plan, root: Option<u64>, batch: seeker_core.NestedBatch, col: u64, max: bool, docs: u64, now_ms: i64) -> Vec<Option<seeker_core.JsonVal>> fails { seeker_core.SeekerError } {
+/// `batch_nested_keys` for numbers and ordinals: no per-document allocation.
+priv fn nested_extremes<R: ?Discard + seeker_core.ShardReader>(r: R, plan: Plan, root: Option<u64>, batch: seeker_core.NestedBatch, col: u64, mode: str, docs: u64, now_ms: i64) -> FastSortCol fails { seeker_core.SeekerError } {
     let leaf = single_int_leaf(plan, root, batch)
     let count = batch.doc_elem_off[docs].to_u64()
     let passed: Vec<Vec<bool>> = []
@@ -903,32 +952,62 @@ priv fn nested_extremes<R: ?Discard + seeker_core.ShardReader>(r: R, plan: Plan,
         }
         kept.push(keep)
     }
-    let out: Vec<Option<seeker_core.JsonVal>> = []
+    let max = mode == "max"
+    let by_value = max || mode == "min"
+    let out = Numbers { has: [], vals: [], ints: [] }
     match batch.cols[col] {
         .Ints { off, vals } => {
             for d in 0..docs {
                 let best: Option<i64> = .None
+                let total: f64 = 0.0
+                let count: u64 = 0
                 for e in batch.doc_elem_off[d].to_u64()..batch.doc_elem_off[d + 1].to_u64() {
-                    if kept[e] {
+                    if !kept[e] {
+                        continue
+                    }
+                    if by_value {
                         fold_ints(max, off, vals, e, mut best)
+                        continue
+                    }
+                    for i in off[e].to_u64()..off[e + 1].to_u64() {
+                        total += vals[i].to_f64()
+                        count += 1
                     }
                 }
-                out.push(best.map { move v => seeker_core.json_int(v) })
+                if by_value {
+                    push_int(mut out, best)
+                } else {
+                    push_float(mut out, blend_of(mode, total, count))
+                }
             }
+            return numbers_col(move out, by_value)
         },
         .Floats { off, vals } => {
             for d in 0..docs {
                 let best: Option<f64> = .None
+                let total: f64 = 0.0
+                let count: u64 = 0
                 for e in batch.doc_elem_off[d].to_u64()..batch.doc_elem_off[d + 1].to_u64() {
-                    if kept[e] {
+                    if !kept[e] {
+                        continue
+                    }
+                    if by_value {
                         fold_floats(max, off, vals, e, mut best)
+                        continue
+                    }
+                    for i in off[e].to_u64()..off[e + 1].to_u64() {
+                        total += vals[i]
+                        count += 1
                     }
                 }
-                out.push(best.map { move v => seeker_core.json_float(v) })
+                push_float(mut out, if by_value { best } else { blend_of(mode, total, count) })
             }
+            return numbers_col(move out, false)
         },
         .Ords { off, ords, dict } => {
             // `dict` is sorted, so ordinals order as their strings do.
+            let has: Vec<bool> = []
+            let picked: Vec<u32> = []
             for d in 0..docs {
                 let best: Option<u32> = .None
                 for e in batch.doc_elem_off[d].to_u64()..batch.doc_elem_off[d + 1].to_u64() {
@@ -936,29 +1015,39 @@ priv fn nested_extremes<R: ?Discard + seeker_core.ShardReader>(r: R, plan: Plan,
                         fold_ords(max, off, ords, e, mut best)
                     }
                 }
-                out.push(best.map { move v => seeker_core.json_str(dict[v.to_u64()]) })
+                has.push(best is .Some(_))
+                picked.push(best ?? 0)
             }
+            return .Ords { has: move has, ords: move picked, dict: dict.clone() }
         },
         _ => {},
     }
-    out
+    .Boxed { vals: [] }
+}
+
+/// `avg` or `sum` of `count` numbers adding to `total`; `.None` for none.
+priv fn blend_of(mode: str, total: f64, count: u64) -> Option<f64> {
+    if count == 0 {
+        return .None
+    }
+    .Some(if mode == "avg" { total / count.to_f64() } else { total })
 }
 
 /// A single-level `nested` sort key for every one of `docs`, from one batch.
-priv fn batch_nested_keys<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, filter: Vec<Query>, field: str, mode: str, docs: Vec<u32>, ctx: Ctx) -> Vec<Option<seeker_core.JsonVal>> fails { seeker_core.SeekerError } {
+priv fn batch_nested_keys<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, filter: Vec<Query>, field: str, mode: str, docs: Vec<u32>, mut ctx: Ctx) -> FastSortCol fails { seeker_core.SeekerError } {
     let plan = new_plan(path)
     let root: Option<u64> = .None
     if !filter.is_empty() {
-        root = .Some(compile_node(mut plan, normalized(r, filter[0], ctx), ctx))
+        root = .Some(compile_node(r, mut plan, normalized(r, filter[0], mut ctx), mut ctx))
     }
     let col = column_slot(mut plan, field)
     let parent = parent_slot(mut plan, field)
     let batch = r.nested_batch(path, plan.fields.view_of(), docs.view_of())
-    let is_date = field_type(ctx.mapping, field) is .Some(t) && t == .Date
+    let is_date = field_type(r, field, mut ctx) is .Some(t) && t == .Date
     let alone = parent == NO_COL || batch.cols[parent] is .Empty
     // Every mode picks the smallest or largest of strings.
-    if alone && (numeric_extreme(mode, is_date, batch.cols[col]) || (!is_date && batch.cols[col] is .Ords { .. })) {
-        return nested_extremes(r, plan, root, batch, col, mode == "max", docs.len(), ctx.now_ms)?
+    if alone && (numeric_fold(mode, is_date, batch.cols[col]) || (!is_date && batch.cols[col] is .Ords { .. })) {
+        return nested_extremes(r, plan, root, batch, col, mode, docs.len(), ctx.now_ms)?
     }
     let count = batch.doc_elem_off[docs.len()].to_u64()
     let passed = plan_flags(r, plan, batch, count, ctx.now_ms)?
@@ -976,73 +1065,155 @@ priv fn batch_nested_keys<R: ?Discard + seeker_core.ShardReader>(r: R, path: str
         }
         out.push(reduce_bag(mode, is_date, mut bag, ctx.now_ms))
     }
-    out
+    .Boxed { vals: move out }
 }
 
 /// A top-level field sort key for every one of `docs`: one batch of doc values, and the
 /// `_source` of only the documents it has nothing for.
-priv fn batch_field_keys<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, mode: str, docs: Vec<u32>, ctx: Ctx) -> Vec<Option<seeker_core.JsonVal>> {
-    let name = real_field(ctx.mapping, field)
-    let out: Vec<Option<seeker_core.JsonVal>> = []
+priv fn batch_field_keys<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, mode: str, docs: Vec<u32>, mut ctx: Ctx) -> FastSortCol {
+    let name = real_field(r, field, mut ctx)
     // An unmapped field is missing everywhere (`unmapped_type`), with no `_source` read.
-    // Metadata fields and keys of a `flattened` object have values without a mapping.
-    if ctx.mapping.lookup_field(name) is .None && !name.starts_with("_") && !under_flattened(ctx.mapping, name) {
-        for _ in docs {
-            out.push(.None)
-        }
-        return out
+    if never_present(r, name, mut ctx) {
+        return .Boxed { vals: Vec.filled(docs.len(), .None) }
     }
     let col = r.doc_values_batch(name, docs.view_of())
-    let is_date = field_type(ctx.mapping, field) is .Some(t) && t == .Date
+    let is_date = field_type(r, field, mut ctx) is .Some(t) && t == .Date
     if !is_date && col is .Ords { off, ords, dict } {
+        let has: Vec<bool> = []
+        let picked: Vec<u32> = []
         for d in 0..docs.len() {
             let best: Option<u32> = .None
             fold_ords(mode == "max", off, ords, d, mut best)
-            if best is .Some(v) {
-                out.push(.Some(seeker_core.json_str(dict[v.to_u64()])))
-            } else {
-                out.push(reduce_field(mode, field, source_values(source_of(r, docs[d]), name), ctx))
-            }
+            has.push(best is .Some(_))
+            picked.push(best ?? 0)
         }
-        return out
+        let found = from_source(r, field, name, mode, docs, has, mut ctx)
+        return patched(.Ords { has: move has, ords: move picked, dict: dict.clone() }, found, docs.len())
     }
-    if numeric_extreme(mode, is_date, col) {
+    if numeric_fold(mode, is_date, col) {
         let max = mode == "max"
+        let by_value = max || mode == "min"
+        let out = Numbers { has: [], vals: [], ints: [] }
+        let is_int = false
         match col {
             .Ints { off, vals } => {
+                is_int = by_value
                 for d in 0..docs.len() {
-                    let best: Option<i64> = .None
-                    fold_ints(max, off, vals, d, mut best)
-                    if best is .Some(v) {
-                        out.push(.Some(seeker_core.json_int(v)))
-                    } else {
-                        out.push(reduce_field(mode, field, source_values(source_of(r, docs[d]), name), ctx))
+                    if by_value {
+                        let best: Option<i64> = .None
+                        fold_ints(max, off, vals, d, mut best)
+                        push_int(mut out, best)
+                        continue
                     }
+                    let total: f64 = 0.0
+                    for i in off[d].to_u64()..off[d + 1].to_u64() {
+                        total += vals[i].to_f64()
+                    }
+                    push_float(mut out, blend_of(mode, total, (off[d + 1] - off[d]).to_u64()))
                 }
             },
             .Floats { off, vals } => {
                 for d in 0..docs.len() {
-                    let best: Option<f64> = .None
-                    fold_floats(max, off, vals, d, mut best)
-                    if best is .Some(v) {
-                        out.push(.Some(seeker_core.json_float(v)))
-                    } else {
-                        out.push(reduce_field(mode, field, source_values(source_of(r, docs[d]), name), ctx))
+                    if by_value {
+                        let best: Option<f64> = .None
+                        fold_floats(max, off, vals, d, mut best)
+                        push_float(mut out, best)
+                        continue
                     }
+                    let total: f64 = 0.0
+                    for i in off[d].to_u64()..off[d + 1].to_u64() {
+                        total += vals[i]
+                    }
+                    push_float(mut out, blend_of(mode, total, (off[d + 1] - off[d]).to_u64()))
                 }
             },
             _ => {},
         }
-        return out
+        let found = from_source(r, field, name, mode, docs, out.has, mut ctx)
+        return patched(numbers_col(move out, is_int), found, docs.len())
     }
+    let out: Vec<Option<seeker_core.JsonVal>> = []
     let bag = new_bag()
     for d in 0..docs.len() {
         empty_bag(mut bag)
         if gather(col, d, mut bag) {
             out.push(reduce_bag(mode, is_date, mut bag, ctx.now_ms))
         } else {
-            out.push(reduce_field(mode, field, source_values(source_of(r, docs[d]), name), ctx))
+            out.push(reduce_field(r, mode, field, source_values(source_of(r, docs[d]), name), mut ctx))
+        }
+    }
+    .Boxed { vals: move out }
+}
+
+/// Whether no document can have a value for `name`: it is unmapped, and neither a metadata
+/// field nor a key of a `flattened` object, which have values without a mapping.
+priv fn never_present<R: ?Discard + seeker_core.ShardReader>(r: R, name: str, mut ctx: Ctx) -> bool {
+    field_of(r, name, mut ctx) is .None && !name.starts_with("_") && !under_flattened(r, name, mut ctx)
+}
+
+/// What `_source` says for the documents a column has nothing for, by position.
+priv fn from_source<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, name: str, mode: str, docs: Vec<u32>, has: Vec<bool>, mut ctx: Ctx) -> Vec<(u64, seeker_core.JsonVal)> {
+    let out: Vec<(u64, seeker_core.JsonVal)> = []
+    for d in 0..docs.len() {
+        if has[d] {
+            continue
+        }
+        if reduce_field(r, mode, field, source_values(source_of(r, docs[d]), name), mut ctx) is .Some(v) {
+            out.push((d, v.clone()))
         }
     }
     out
+}
+
+/// `col` with the `found` values put in; boxed when one does not fit the column's type.
+priv fn patched(move col: FastSortCol, found: Vec<(u64, seeker_core.JsonVal)>, count: u64) -> FastSortCol {
+    if found.is_empty() {
+        return col
+    }
+    if col is .Nums { has, vals, ints, is_int } {
+        let out = Numbers { has: has.clone(), vals: vals.clone(), ints: ints.clone() }
+        let fits = true
+        for f in found {
+            match f.1 {
+                .Int { val } if is_int => {
+                    out.has[f.0] = true
+                    out.vals[f.0] = val.to_f64()
+                    out.ints[f.0] = val
+                },
+                .Float { val } if !is_int => {
+                    out.has[f.0] = true
+                    out.vals[f.0] = val
+                },
+                _ => fits = false,
+            }
+        }
+        if fits {
+            return numbers_col(move out, is_int)
+        }
+    }
+    if col is .Ords { has, ords, dict } {
+        let present = has.clone()
+        let picked = ords.clone()
+        let fits = true
+        for f in found {
+            let at: Option<u64> = if f.1 is .Str { val } { ordinal_of(dict, val) } else { .None }
+            if at is .Some(i) {
+                present[f.0] = true
+                picked[f.0] = i.to_u32()
+            } else {
+                fits = false
+            }
+        }
+        if fits {
+            return .Ords { has: move present, ords: move picked, dict: dict.clone() }
+        }
+    }
+    let out: Vec<Option<seeker_core.JsonVal>> = []
+    for n in 0..count {
+        out.push(sort_cell(col, n))
+    }
+    for f in found {
+        out[f.0] = .Some(f.1.clone())
+    }
+    .Boxed { vals: move out }
 }

@@ -10,7 +10,11 @@ priv struct Hit {
 /// Evaluation state: the request clock, the shard mapping and the `_name`s each document matched.
 priv struct Ctx {
     now_ms: i64
-    mapping: seeker_core.IndexMapping
+    /// Mappings of the fields this search has asked about, filled on demand.
+    fields: Map<str, Option<seeker_core.FieldMapping>>
+    /// The whole mapping; only wildcard expansion needs it.
+    full_mapping: Option<seeker_core.IndexMapping>
+    source_unfiltered: bool
     names: Vec<(str, Vec<u64>)>
     /// Records already loaded by this search, so `_source` is parsed once.
     records: Map<u32, seeker_core.DocRecord>
@@ -20,8 +24,8 @@ priv struct Ctx {
 }
 
 priv fn new_ctx<R: ?Discard + seeker_core.ShardReader>(r: R, now_ms: i64) -> Ctx {
-    let settings = r.settings()
-    Ctx { now_ms, mapping: r.mapping(), names: [], records: Map.new(), k1: settings.bm25_k1, b: settings.bm25_b }
+    let (k1, b) = r.bm25_params()
+    Ctx { now_ms, fields: Map.new(), full_mapping: .None, source_unfiltered: r.source_unfiltered(), names: [], records: Map.new(), k1, b }
 }
 
 priv fn scores_of(hits: Vec<Hit>) -> Map<u32, f64> {
@@ -75,8 +79,8 @@ priv struct Norms {
 }
 
 /// Keyword fields have no length norms.
-priv fn norms<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, ctx: Ctx) -> Norms {
-    let flat = field_type(ctx.mapping, field) is .Some(t) && t == .Keyword
+priv fn norms<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, mut ctx: Ctx) -> Norms {
+    let flat = field_type(r, field, mut ctx) is .Some(t) && t == .Keyword
     Norms { k1: ctx.k1, b: if flat { 0.0 } else { ctx.b }, avgdl: r.avg_field_length(field) }
 }
 
@@ -89,10 +93,10 @@ priv fn term_idf<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, term: 
     idf(r.doc_count(), stats.df)
 }
 
-priv fn term_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, term: str, boost: f64, ctx: Ctx) -> Vec<Hit> {
+priv fn term_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, term: str, boost: f64, mut ctx: Ctx) -> Vec<Hit> {
     let out: Vec<Hit> = []
     let weight = boost * term_idf(r, field, term)
-    let n = norms(r, field, ctx)
+    let n = norms(r, field, mut ctx)
     let posts = r.postings(field, term)
     for p in posts {
         if r.is_live(p.doc_id) {
@@ -152,9 +156,9 @@ priv fn combine(groups: Vec<Vec<Hit>>, need: u64, best: bool, tie: f64, boost: f
 }
 
 /// Live documents whose value of `field` passes the leaf test `q`.
-priv fn scan_values<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, field: str, ctx: Ctx, score: f64) -> Vec<Hit> {
+priv fn scan_values<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, field: str, mut ctx: Ctx, score: f64) -> Vec<Hit> {
     let out: Vec<Hit> = []
-    let ftype = field_type(ctx.mapping, field)
+    let ftype = field_type(r, field, mut ctx)
     let live = r.live_doc_ids()
     for d in live {
         let values = field_values(r, field, d)
@@ -205,8 +209,8 @@ priv fn leaf_test<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, field: 
 }
 
 /// The index form of a keyword term: its normalizer applied, when it has one.
-priv fn keyword_term<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str, ctx: Ctx) -> str {
-    let .Some(f) = ctx.mapping.lookup_field(field) else { return text.clone() }
+priv fn keyword_term<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str, mut ctx: Ctx) -> str {
+    let .Some(f) = field_of(r, field, mut ctx) else { return text.clone() }
     if f.normalizer.is_empty() {
         return text.clone()
     }
@@ -214,7 +218,7 @@ priv fn keyword_term<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, te
     if tokens.len() == 1 { tokens[0].term.clone() } else { text.clone() }
 }
 
-priv fn exact_term<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, field: str, value: seeker_core.JsonVal, boost: f64, ci: bool, ctx: Ctx) -> Vec<Hit> {
+priv fn exact_term<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, field: str, value: seeker_core.JsonVal, boost: f64, ci: bool, mut ctx: Ctx) -> Vec<Hit> {
     if field == "_id" {
         let out: Vec<Hit> = []
         if r.doc_id_for_external_id(scalar_text(value)) is .Some(d) {
@@ -222,8 +226,8 @@ priv fn exact_term<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, field:
         }
         return out
     }
-    if field_type(ctx.mapping, field) is .Some(t) && is_value_type(t) {
-        return scan_values(r, q, field, ctx, boost)
+    if field_type(r, field, mut ctx) is .Some(t) && is_value_type(t) {
+        return scan_values(r, q, field, mut ctx, boost)
     }
     let text = scalar_text(value)
     if ci {
@@ -237,7 +241,7 @@ priv fn exact_term<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, field:
         }
         return any_term(r, field, matching, boost)
     }
-    term_hits(r, field, keyword_term(r, field, text, ctx), boost, ctx)
+    term_hits(r, field, keyword_term(r, field, text, mut ctx), boost, mut ctx)
 }
 
 /// A clause whose scores the caller throws away; cacheable ones come from the filter cache.
@@ -252,15 +256,15 @@ priv fn eval_unscored<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut
 priv fn eval_leaf<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     match q {
         .Term { field, value, ci, .. } => {
-            let name = real_field(ctx.mapping, field)
-            let by_value = field_type(ctx.mapping, name) is .Some(t) && is_value_type(t)
+            let name = real_field(r, field, mut ctx)
+            let by_value = field_type(r, name, mut ctx) is .Some(t) && is_value_type(t)
             if !ci && !by_value && name != "_id" && !field.contains("*") {
-                return any_term(r, name, [keyword_term(r, name, scalar_text(value), ctx)], 0.0)
+                return any_term(r, name, [keyword_term(r, name, scalar_text(value), mut ctx)], 0.0)
             }
         },
         .Fuzzy { field, value, fuzziness, prefix_length, max_expansions, .. } => {
             if !field.contains("*") {
-                let name = real_field(ctx.mapping, field)
+                let name = real_field(r, field, mut ctx)
                 let terms: Vec<str> = []
                 let found = fuzzy_terms(r, name, value, fuzziness, prefix_length, max_expansions)
                 for f in found {
@@ -344,13 +348,13 @@ priv fn fuzzy_terms<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, val
     out
 }
 
-priv fn fuzzy_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, value: str, fuzziness: str, prefix_length: u64, max_expansions: u64, boost: f64, ctx: Ctx) -> Vec<Hit> {
+priv fn fuzzy_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, value: str, fuzziness: str, prefix_length: u64, max_expansions: u64, boost: f64, mut ctx: Ctx) -> Vec<Hit> {
     let terms = fuzzy_terms(r, field, value, fuzziness, prefix_length, max_expansions)
     let length = std.num.max(chars_of(value).len(), 1).to_f64()
     let groups: Vec<Vec<Hit>> = []
     for t in terms {
         let closeness = std.f64.max(1.0 - t.1.to_f64() / length, 0.1)
-        groups.push(term_hits(r, field, t.0, boost * closeness, ctx))
+        groups.push(term_hits(r, field, t.0, boost * closeness, mut ctx))
     }
     combine(groups, 1, true, 0.0, 1.0)
 }
@@ -452,7 +456,7 @@ priv fn graph_segments(tokens: Vec<seeker_core.Token>) -> Vec<Vec<Vec<(u64, Vec<
 }
 
 /// Sloppy phrase over term groups: every group within `slop` moves of its place.
-priv fn phrase_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, groups: Vec<(u64, Vec<str>)>, slop: u64, boost: f64, ctx: Ctx) -> Vec<Hit> {
+priv fn phrase_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, groups: Vec<(u64, Vec<str>)>, slop: u64, boost: f64, mut ctx: Ctx) -> Vec<Hit> {
     let out: Vec<Hit> = []
     if groups.is_empty() {
         return out
@@ -469,7 +473,7 @@ priv fn phrase_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, gro
     for list in lists {
         indexes.push(index_of(list))
     }
-    let n = norms(r, field, ctx)
+    let n = norms(r, field, mut ctx)
     for first in lists[0] {
         let present: Vec<u64> = []
         for i in 0..lists.len() {
@@ -569,12 +573,12 @@ priv fn pattern_field(q: Query) -> Option<str> {
     if name.contains("*") { .Some(move name) } else { .None }
 }
 
-priv fn match_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, ctx: Ctx) -> Vec<Hit> {
+priv fn match_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> {
     let .Match { field, text, require_all, msm, fuzziness, prefix_length, max_expansions, analyzer, boost } = q else { return [] }
-    let name = real_field(ctx.mapping, field)
-    if field_type(ctx.mapping, name) is .Some(t) && is_value_type(t) {
+    let name = real_field(r, field, mut ctx)
+    if field_type(r, name, mut ctx) is .Some(t) && is_value_type(t) {
         let term: Query = .Term { field: name.clone(), value: seeker_core.json_str(text), boost, ci: false }
-        return scan_values(r, term, name, ctx, boost)
+        return scan_values(r, term, name, mut ctx, boost)
     }
     if analyzer != "keyword" && analyzer != "whitespace" {
         let analyzed = r.analyze_field(name, text, true)
@@ -590,11 +594,11 @@ priv fn match_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, ctx: C
                 let alternatives: Vec<Vec<Hit>> = []
                 for path in paths {
                     if path.len() != 1 {
-                        alternatives.push(phrase_hits(r, name, path, 0, 1.0, ctx))
+                        alternatives.push(phrase_hits(r, name, path, 0, 1.0, mut ctx))
                     } else if fuzziness.is_empty() {
-                        alternatives.push(term_hits(r, name, path[0].1[0], 1.0, ctx))
+                        alternatives.push(term_hits(r, name, path[0].1[0], 1.0, mut ctx))
                     } else {
-                        alternatives.push(fuzzy_hits(r, name, path[0].1[0], fuzziness, prefix_length, max_expansions, 1.0, ctx))
+                        alternatives.push(fuzzy_hits(r, name, path[0].1[0], fuzziness, prefix_length, max_expansions, 1.0, mut ctx))
                     }
                 }
                 clauses.push(combine(alternatives, 1, true, 0.0, 1.0))
@@ -608,9 +612,9 @@ priv fn match_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, ctx: C
         let alternatives: Vec<Vec<Hit>> = []
         for t in g.1 {
             if fuzziness.is_empty() {
-                alternatives.push(term_hits(r, name, t, 1.0, ctx))
+                alternatives.push(term_hits(r, name, t, 1.0, mut ctx))
             } else {
-                alternatives.push(fuzzy_hits(r, name, t, fuzziness, prefix_length, max_expansions, 1.0, ctx))
+                alternatives.push(fuzzy_hits(r, name, t, fuzziness, prefix_length, max_expansions, 1.0, mut ctx))
             }
         }
         groups.push(combine(alternatives, 1, true, 0.0, 1.0))
@@ -618,7 +622,7 @@ priv fn match_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, ctx: C
     combine(groups, msm_need(require_all, msm, tokens.len()), false, 0.0, boost)
 }
 
-priv fn bool_prefix_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str, require_all: bool, msm: str, boost: f64, ctx: Ctx) -> Vec<Hit> {
+priv fn bool_prefix_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str, require_all: bool, msm: str, boost: f64, mut ctx: Ctx) -> Vec<Hit> {
     let tokens = term_groups(r, field, text, "")
     let groups: Vec<Vec<Hit>> = []
     for i in 0..tokens.len() {
@@ -627,7 +631,7 @@ priv fn bool_prefix_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str
         } else {
             let alternatives: Vec<Vec<Hit>> = []
             for t in tokens[i].1 {
-                alternatives.push(term_hits(r, field, t, 1.0, ctx))
+                alternatives.push(term_hits(r, field, t, 1.0, mut ctx))
             }
             groups.push(combine(alternatives, 1, true, 0.0, 1.0))
         }
@@ -636,10 +640,10 @@ priv fn bool_prefix_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str
 }
 
 /// Expands field patterns, keeping each pattern's boost.
-priv fn multi_fields(m: seeker_core.IndexMapping, fields: Vec<(str, f64)>) -> Vec<(str, f64)> {
+priv fn multi_fields<R: ?Discard + seeker_core.ShardReader>(r: R, fields: Vec<(str, f64)>, mut ctx: Ctx) -> Vec<(str, f64)> {
     let out: Vec<(str, f64)> = []
     for f in fields {
-        let names = expand_fields(m, f.0)
+        let names = expand_fields(r, f.0, mut ctx)
         for n in names {
             out.push((n.clone(), f.1))
         }
@@ -649,7 +653,7 @@ priv fn multi_fields(m: seeker_core.IndexMapping, fields: Vec<(str, f64)>) -> Ve
 
 priv fn multi_match<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let .MultiMatch { fields, text, kind, require_all, msm, fuzziness, prefix_length, max_expansions, tie_breaker, slop, boost } = q else { return [] }
-    let targets = multi_fields(ctx.mapping, fields)
+    let targets = multi_fields(r, fields, mut ctx)
     if targets.is_empty() {
         return []
     }
@@ -660,7 +664,7 @@ priv fn multi_match<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut c
             let per_field: Vec<Vec<Hit>> = []
             for f in targets {
                 for t in g.1 {
-                    per_field.push(term_hits(r, f.0, t, f.1, ctx))
+                    per_field.push(term_hits(r, f.0, t, f.1, mut ctx))
                 }
             }
             groups.push(combine(per_field, 1, true, tie_breaker, 1.0))
@@ -686,27 +690,27 @@ priv fn multi_match<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut c
 }
 
 /// Spans of a span query, with the field they are on and their idf weight.
-priv fn spans_of<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, ctx: Ctx) -> (str, f64, Vec<DocSpans>) fails { seeker_core.SeekerError } {
+priv fn spans_of<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> (str, f64, Vec<DocSpans>) fails { seeker_core.SeekerError } {
     match q {
         .SpanTerm { field, value, .. } => {
-            let name = real_field(ctx.mapping, field)
+            let name = real_field(r, field, mut ctx)
             (name.clone(), term_idf(r, name, value), term_spans(r, name, [value.clone()]))
         },
         .SpanNear { clauses, slop, in_order, .. } => {
-            let (field, weight, lists) = span_children(r, clauses, false, ctx)?
+            let (field, weight, lists) = span_children(r, clauses, false, mut ctx)?
             (move field, weight, near_spans(lists, slop, in_order))
         },
         .SpanOr { clauses, .. } => {
-            let (field, weight, lists) = span_children(r, clauses, true, ctx)?
+            let (field, weight, lists) = span_children(r, clauses, true, mut ctx)?
             (move field, weight, or_spans(lists))
         },
         .SpanNot { include, exclude, pre, post, .. } => {
-            let (field, weight, base) = spans_of(r, include[0], ctx)?
-            let (_, _, other) = spans_of(r, exclude[0], ctx)?
+            let (field, weight, base) = spans_of(r, include[0], mut ctx)?
+            let (_, _, other) = spans_of(r, exclude[0], mut ctx)?
             (move field, weight, relate_spans(base, other, "not_overlapping", pre, post))
         },
         .SpanFirst { inner, end, .. } => {
-            let (field, weight, base) = spans_of(r, inner[0], ctx)?
+            let (field, weight, base) = spans_of(r, inner[0], mut ctx)?
             let out: Vec<DocSpans> = []
             for d in base {
                 let kept: Vec<Pos> = []
@@ -721,12 +725,12 @@ priv fn spans_of<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, ctx: Ctx
             }
             (move field, weight, move out)
         },
-        .Named { inner, .. } => spans_of(r, inner[0], ctx)?,
+        .Named { inner, .. } => spans_of(r, inner[0], mut ctx)?,
         _ => fail bad("span queries may only contain span queries"),
     }
 }
 
-priv fn span_children<R: ?Discard + seeker_core.ShardReader>(r: R, clauses: Vec<Query>, any: bool, ctx: Ctx) -> (str, f64, Vec<Vec<DocSpans>>) fails { seeker_core.SeekerError } {
+priv fn span_children<R: ?Discard + seeker_core.ShardReader>(r: R, clauses: Vec<Query>, any: bool, mut ctx: Ctx) -> (str, f64, Vec<Vec<DocSpans>>) fails { seeker_core.SeekerError } {
     if clauses.is_empty() {
         fail bad("span query requires [clauses]")
     }
@@ -734,7 +738,7 @@ priv fn span_children<R: ?Discard + seeker_core.ShardReader>(r: R, clauses: Vec<
     let weight: f64 = 0.0
     let lists: Vec<Vec<DocSpans>> = []
     for c in clauses {
-        let (f, w, spans) = spans_of(r, c, ctx)?
+        let (f, w, spans) = spans_of(r, c, mut ctx)?
         field = f
         weight = if any { std.f64.max(weight, w) } else { weight + w }
         lists.push(move spans)
@@ -742,9 +746,9 @@ priv fn span_children<R: ?Discard + seeker_core.ShardReader>(r: R, clauses: Vec<
     (move field, weight, move lists)
 }
 
-priv fn span_scores<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, weight: f64, spans: Vec<DocSpans>, boost: f64, ctx: Ctx) -> Vec<Hit> {
+priv fn span_scores<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, weight: f64, spans: Vec<DocSpans>, boost: f64, mut ctx: Ctx) -> Vec<Hit> {
     let out: Vec<Hit> = []
-    let n = norms(r, field, ctx)
+    let n = norms(r, field, mut ctx)
     for d in spans {
         if r.is_live(d.doc) {
             out.push(Hit { doc: d.doc, score: boost * weight * bm25(r, n, field, d.doc, d.spans.len().to_f64()) })
@@ -1042,11 +1046,11 @@ priv fn join_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx
     out
 }
 
-priv fn like_this<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, ctx: Ctx) -> Vec<Hit> {
+priv fn like_this<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> {
     let .MoreLikeThis { fields, texts, ids, min_tf, min_df, max_terms, msm, boost } = q else { return [] }
     let names: Vec<str> = []
     if fields.is_empty() {
-        names = expand_fields(ctx.mapping, "*")
+        names = expand_fields(r, "*", mut ctx)
     } else {
         for f in fields {
             names.push(f.clone())
@@ -1094,7 +1098,7 @@ priv fn like_this<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, ctx: Ct
     found.sort_by { a, b => if a.2 > b.2 { .Less } else if a.2 < b.2 { .Greater } else { .Equal } }
     let groups: Vec<Vec<Hit>> = []
     for i in 0..std.num.min(found.len(), max_terms) {
-        groups.push(term_hits(r, found[i].0, found[i].1, 1.0, ctx))
+        groups.push(term_hits(r, found[i].0, found[i].1, 1.0, mut ctx))
     }
     let out: Vec<Hit> = []
     let hits = combine(groups, std.num.max(min_match(msm, groups.len()), 1), false, 0.0, boost)
@@ -1118,7 +1122,7 @@ priv fn knn_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx:
         }
         allowed = .Some(move docs)
     }
-    let found = r.knn_search(real_field(ctx.mapping, field), vector, k, num_candidates, allowed)
+    let found = r.knn_search(real_field(r, field, mut ctx), vector, k, num_candidates, allowed)
     let out: Vec<Hit> = []
     for h in found {
         if out.len() >= k || !r.is_live(h.doc_id) {
@@ -1135,7 +1139,7 @@ priv fn knn_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx:
 /// Runs one query: live matching documents, ordered by doc id.
 priv fn eval<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     if pattern_field(q) is .Some(pattern) {
-        let names = expand_fields(ctx.mapping, pattern)
+        let names = expand_fields(r, pattern, mut ctx)
         let groups: Vec<Vec<Hit>> = []
         for n in names {
             groups.push(eval(r, with_field(q, n), mut ctx)?)
@@ -1147,10 +1151,10 @@ priv fn eval<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx
     let out: Vec<Hit> = match q {
         .MatchAll { boost } => constant_hits(r.live_doc_ids(), boost),
         .MatchNone => [],
-        .Term { field, value, boost, ci } => exact_term(r, q, real_field(ctx.mapping, field), value, boost, ci, ctx),
+        .Term { field, value, boost, ci } => exact_term(r, q, real_field(r, field, mut ctx), value, boost, ci, mut ctx),
         .Terms { field, values, boost } => {
-            let name = real_field(ctx.mapping, field)
-            let ftype = field_type(ctx.mapping, name)
+            let name = real_field(r, field, mut ctx)
+            let ftype = field_type(r, name, mut ctx)
             if name == "_id" {
                 let found: Vec<Hit> = []
                 let seen: Set<u32> = Set.new()
@@ -1161,21 +1165,21 @@ priv fn eval<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx
                 }
                 found
             } else if ftype is .Some(t) && is_value_type(t) {
-                scan_values(r, q, name, ctx, boost)
+                scan_values(r, q, name, mut ctx, boost)
             } else {
                 let terms: Vec<str> = []
                 for v in values {
-                    terms.push(keyword_term(r, name, scalar_text(v), ctx))
+                    terms.push(keyword_term(r, name, scalar_text(v), mut ctx))
                 }
                 any_term(r, name, terms, boost)
             }
         },
         .TermsSet { field, values, msm_field, msm_script, boost } => {
-            let name = real_field(ctx.mapping, field)
+            let name = real_field(r, field, mut ctx)
             let groups: Vec<Vec<Hit>> = []
             for v in values {
                 let term: Query = .Term { field: name.clone(), value: v.clone(), boost: 1.0, ci: false }
-                groups.push(exact_term(r, term, name, v, 1.0, false, ctx))
+                groups.push(exact_term(r, term, name, v, 1.0, false, mut ctx))
             }
             let found = combine(groups, 1, false, 0.0, 1.0)
             let counts: Map<u32, u64> = Map.new()
@@ -1218,7 +1222,7 @@ priv fn eval<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx
             if field.contains("*") {
                 let seen: Set<u32> = Set.new()
                 let found: Vec<Hit> = []
-                let names = expand_fields(ctx.mapping, field)
+                let names = expand_fields(r, field, mut ctx)
                 for n in names {
                     let docs = r.field_exists_docs(n)
                     for d in docs {
@@ -1229,40 +1233,40 @@ priv fn eval<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx
                 }
                 found
             } else {
-                constant_hits(r.field_exists_docs(real_field(ctx.mapping, field)), boost)
+                constant_hits(r.field_exists_docs(real_field(r, field, mut ctx)), boost)
             }
         },
         .Prefix { field, boost, .. } | .Wildcard { field, boost, .. } => {
-            let name = real_field(ctx.mapping, field)
+            let name = real_field(r, field, mut ctx)
             any_term(r, name, expand_terms(r, q, name)?, boost)
         },
         .Regexp { field, boost, .. } => {
-            let name = real_field(ctx.mapping, field)
+            let name = real_field(r, field, mut ctx)
             any_term(r, name, expand_terms(r, q, name)?, boost)
         },
-        .Fuzzy { field, value, fuzziness, prefix_length, max_expansions, boost } => fuzzy_hits(r, real_field(ctx.mapping, field), value, fuzziness, prefix_length, max_expansions, boost, ctx),
-        .Range { field, boost, .. } => scan_values(r, q, real_field(ctx.mapping, field), ctx, boost),
-        .Match { .. } => match_hits(r, q, ctx),
+        .Fuzzy { field, value, fuzziness, prefix_length, max_expansions, boost } => fuzzy_hits(r, real_field(r, field, mut ctx), value, fuzziness, prefix_length, max_expansions, boost, mut ctx),
+        .Range { field, boost, .. } => scan_values(r, q, real_field(r, field, mut ctx), mut ctx, boost),
+        .Match { .. } => match_hits(r, q, mut ctx),
         .MatchPhrase { field, text, slop, boost } => {
-            let name = real_field(ctx.mapping, field)
-            phrase_hits(r, name, term_groups(r, name, text, ""), slop, boost, ctx)
+            let name = real_field(r, field, mut ctx)
+            phrase_hits(r, name, term_groups(r, name, text, ""), slop, boost, mut ctx)
         },
         .MatchPhrasePrefix { field, text, slop, max_expansions, boost } => {
-            let name = real_field(ctx.mapping, field)
+            let name = real_field(r, field, mut ctx)
             let groups = term_groups(r, name, text, "")
             prefix_last(r, name, mut groups, max_expansions)
-            phrase_hits(r, name, groups, slop, boost, ctx)
+            phrase_hits(r, name, groups, slop, boost, mut ctx)
         },
-        .MatchBoolPrefix { field, text, require_all, msm, boost } => bool_prefix_hits(r, real_field(ctx.mapping, field), text, require_all, msm, boost, ctx),
+        .MatchBoolPrefix { field, text, require_all, msm, boost } => bool_prefix_hits(r, real_field(r, field, mut ctx), text, require_all, msm, boost, mut ctx),
         .MultiMatch { .. } => multi_match(r, q, mut ctx)?,
         .QueryString { inner, boost } | .SimpleQueryString { inner, boost } => {
             let groups: Vec<Vec<Hit>> = [eval(r, inner[0], mut ctx)?]
             combine(groups, 1, false, 0.0, boost)
         },
         .Intervals { field, rule, boost } => {
-            let name = real_field(ctx.mapping, field)
+            let name = real_field(r, field, mut ctx)
             let spans = interval_spans(r, name, rule, 0)?
-            span_scores(r, name, 1.0, spans, boost, ctx)
+            span_scores(r, name, 1.0, spans, boost, mut ctx)
         },
         .Bool { .. } => bool_hits(r, q, .None, mut ctx)?,
         .Boosting { positive, negative, negative_boost, boost } => {
@@ -1321,22 +1325,22 @@ priv fn eval<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx
         .Nested { .. } => nested_hits(r, q, .None, mut ctx)?,
         .HasChild { .. } | .HasParent { .. } => join_hits(r, q, mut ctx)?,
         .ParentId { .. } => join_hits(r, q, mut ctx)?,
-        .GeoBoundingBox { field, boost, .. } | .GeoDistance { field, boost, .. } => scan_values(r, q, real_field(ctx.mapping, field), ctx, boost),
-        .GeoPolygon { field, boost, .. } => scan_values(r, q, real_field(ctx.mapping, field), ctx, boost),
-        .GeoShape { field, boost, .. } => scan_values(r, q, real_field(ctx.mapping, field), ctx, boost),
+        .GeoBoundingBox { field, boost, .. } | .GeoDistance { field, boost, .. } => scan_values(r, q, real_field(r, field, mut ctx), mut ctx, boost),
+        .GeoPolygon { field, boost, .. } => scan_values(r, q, real_field(r, field, mut ctx), mut ctx, boost),
+        .GeoShape { field, boost, .. } => scan_values(r, q, real_field(r, field, mut ctx), mut ctx, boost),
         .SpanTerm { boost, .. } | .SpanNear { boost, .. } => {
-            let (field, weight, spans) = spans_of(r, q, ctx)?
-            span_scores(r, field, weight, spans, boost, ctx)
+            let (field, weight, spans) = spans_of(r, q, mut ctx)?
+            span_scores(r, field, weight, spans, boost, mut ctx)
         },
         .SpanOr { boost, .. } | .SpanNot { boost, .. } => {
-            let (field, weight, spans) = spans_of(r, q, ctx)?
-            span_scores(r, field, weight, spans, boost, ctx)
+            let (field, weight, spans) = spans_of(r, q, mut ctx)?
+            span_scores(r, field, weight, spans, boost, mut ctx)
         },
         .SpanFirst { boost, .. } => {
-            let (field, weight, spans) = spans_of(r, q, ctx)?
-            span_scores(r, field, weight, spans, boost, ctx)
+            let (field, weight, spans) = spans_of(r, q, mut ctx)?
+            span_scores(r, field, weight, spans, boost, mut ctx)
         },
-        .MoreLikeThis { .. } => like_this(r, q, ctx),
+        .MoreLikeThis { .. } => like_this(r, q, mut ctx),
         .RankFeature { field, function, pivot, exponent, scaling, boost } => {
             let found: Vec<Hit> = []
             let live = r.live_doc_ids()
