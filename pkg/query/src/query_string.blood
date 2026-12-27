@@ -1,0 +1,489 @@
+namespace seeker_query
+
+/// One lexed piece of a Lucene query. `kind` is `w` word, `q` phrase, `/` regex, `r` range or
+/// the operator character itself.
+priv struct Lex {
+    kind: str
+    text: str
+}
+
+priv fn is_break(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '(' || c == ')' || c == ':' || c == '^' || c == '~' || c == '"' || c == '[' || c == ']' || c == '{' || c == '}'
+}
+
+/// Position of the unescaped `close` at or after `from`, or the length.
+priv fn closing(s: str, from: u64, close: u8, other: u8) -> u64 {
+    let i = from
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == close || c == other {
+            return i
+        }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn lex_lucene(s: str) -> Vec<Lex> fails { seeker_core.SeekerError } {
+    let out: Vec<Lex> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1
+        } else if c == '"' || c == '/' {
+            let end = closing(s, i + 1, c, c)
+            if end >= s.len() {
+                fail bad("unterminated quote in query string")
+            }
+            out.push(Lex { kind: if c == '"' { "q" } else { "/" }, text: s[i + 1..end].clone() })
+            i = end + 1
+        } else if c == '[' || c == '{' {
+            let end = closing(s, i + 1, ']', '}')
+            if end >= s.len() {
+                fail bad("unterminated range in query string")
+            }
+            out.push(Lex { kind: "r", text: s[i..end + 1].clone() })
+            i = end + 1
+        } else if c == '(' || c == ')' || c == ':' || c == '^' || c == '~' {
+            out.push(Lex { kind: s[i..i + 1].clone(), text: "" })
+            i += 1
+        } else if (c == '+' || c == '-' || c == '!') {
+            out.push(Lex { kind: s[i..i + 1].clone(), text: "" })
+            i += 1
+        } else if c == ']' || c == '}' {
+            fail bad("unbalanced bracket in query string")
+        } else if c == '&' && i + 1 < s.len() && s.byte(i + 1) == '&' {
+            out.push(Lex { kind: "AND", text: "" })
+            i += 2
+        } else if c == '|' && i + 1 < s.len() && s.byte(i + 1) == '|' {
+            out.push(Lex { kind: "OR", text: "" })
+            i += 2
+        } else {
+            let end = i
+            while end < s.len() && !is_break(s.byte(end)) {
+                if s.byte(end) == '\\' && end + 1 < s.len() {
+                    end = next_boundary(s, end + 1)
+                } else {
+                    end = next_boundary(s, end)
+                }
+            }
+            let word: str = s[i..end].clone()
+            if word == "AND" || word == "OR" || word == "NOT" {
+                out.push(Lex { kind: word.clone(), text: "" })
+            } else {
+                out.push(Lex { kind: "w", text: move word })
+            }
+            i = end
+        }
+    }
+    out
+}
+
+priv fn kind_at(toks: Vec<Lex>, at: u64) -> str {
+    if at < toks.len() { toks[at].kind.clone() } else { "" }
+}
+
+/// Removes backslash escapes.
+priv fn unescape(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\\' && i + 1 < s.len() {
+            i += 1
+        }
+        let end = next_boundary(s, i)
+        out.push(s[i..end])
+        i = end
+    }
+    out
+}
+
+/// True when `s` has an unescaped `*` or `?`.
+priv fn has_wildcard(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '*' || c == '?' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Spreads a leaf over the searched fields.
+priv fn over_fields(mut parts: Vec<Query>) -> Query {
+    if parts.len() == 1 {
+        return parts[0].clone()
+    }
+    .DisMax { queries: parts.clone(), tie_breaker: 0.0, boost: 1.0 }
+}
+
+priv fn range_of(field: str, text: str) -> Query fails { seeker_core.SeekerError } {
+    let inner: str = text[1..text.len() - 1].clone()
+    let words: Vec<str> = []
+    let pieces = inner.split(" ")
+    for p in pieces {
+        if !p.is_empty() {
+            words.push(p.clone())
+        }
+    }
+    if words.len() != 3 || words[1] != "TO" {
+        fail bad("range must be [a TO b]")
+    }
+    let gt: Option<seeker_core.JsonVal> = .None
+    let gte: Option<seeker_core.JsonVal> = .None
+    let lt: Option<seeker_core.JsonVal> = .None
+    let lte: Option<seeker_core.JsonVal> = .None
+    if words[0] != "*" {
+        let low = seeker_core.json_str(unescape(words[0].replace("\"", "")))
+        if text.starts_with("[") {
+            gte = .Some(move low)
+        } else {
+            gt = .Some(move low)
+        }
+    }
+    if words[2] != "*" {
+        let high = seeker_core.json_str(unescape(words[2].replace("\"", "")))
+        if text.ends_with("]") {
+            lte = .Some(move high)
+        } else {
+            lt = .Some(move high)
+        }
+    }
+    .Range { field: field.clone(), gt: move gt, gte: move gte, lt: move lt, lte: move lte, boost: 1.0 }
+}
+
+/// `>10`, `>=10`, `<10`, `<=10`.
+priv fn comparison(field: str, word: str) -> Query {
+    let inclusive = word.len() > 1 && word.byte(1) == '='
+    let from: u64 = if inclusive { 2 } else { 1 }
+    let value = seeker_core.json_str(word[from..word.len()].clone())
+    let gt: Option<seeker_core.JsonVal> = .None
+    let gte: Option<seeker_core.JsonVal> = .None
+    let lt: Option<seeker_core.JsonVal> = .None
+    let lte: Option<seeker_core.JsonVal> = .None
+    if word.starts_with(">") {
+        if inclusive {
+            gte = .Some(move value)
+        } else {
+            gt = .Some(move value)
+        }
+    } else if inclusive {
+        lte = .Some(move value)
+    } else {
+        lt = .Some(move value)
+    }
+    .Range { field: field.clone(), gt: move gt, gte: move gte, lt: move lt, lte: move lte, boost: 1.0 }
+}
+
+priv fn number_after(toks: Vec<Lex>, mut at: u64) -> Option<f64> {
+    if kind_at(toks, at) != "w" {
+        return .None
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(toks[at].text)
+    if parsed is .Some(_) {
+        at += 1
+    }
+    parsed
+}
+
+priv fn lucene_primary(toks: Vec<Lex>, mut at: u64, fields: Vec<(str, f64)>, all: bool, depth: u64) -> Query fails { seeker_core.SeekerError } {
+    if depth > MAX_QUERY_DEPTH {
+        fail bad("query string is nested too deeply")
+    }
+    let scoped: Vec<(str, f64)> = fields.clone()
+    if kind_at(toks, at) == "w" && kind_at(toks, at + 1) == ":" {
+        scoped = [(unescape(toks[at].text), 1.0)]
+        at += 2
+    }
+    let kind = kind_at(toks, at)
+    let parts: Vec<Query> = []
+    if kind == "(" {
+        at += 1
+        let inner = lucene_or(toks, mut at, scoped, all, depth + 1)?
+        if kind_at(toks, at) != ")" {
+            fail bad("missing ) in query string")
+        }
+        at += 1
+        parts.push(move inner)
+    } else if kind == "w" || kind == "q" || kind == "/" || kind == "r" {
+        let text = toks[at].text.clone()
+        at += 1
+        let tilde: Option<f64> = .None
+        let has_tilde = false
+        if kind_at(toks, at) == "~" {
+            at += 1
+            has_tilde = true
+            tilde = number_after(toks, mut at)
+        }
+        if kind == "w" && !scoped.is_empty() && scoped[0].0 == "_exists_" {
+            parts.push(.Exists { field: unescape(text), boost: 1.0 })
+        } else {
+            for f in scoped {
+                let field = f.0.clone()
+                let leaf: Query = if kind == "q" {
+                    .MatchPhrase { field, text: unescape(text), slop: (tilde ?? 0.0).to_u64(), boost: f.1 }
+                } else if kind == "r" {
+                    with_boost(range_of(field, text)?, f.1)
+                } else if kind == "/" {
+                    .Regexp { field, value: text.clone(), boost: f.1, ci: false }
+                } else if has_tilde {
+                    let edits: str = match tilde {
+                        .Some(n) => if n >= 2.0 { "2" } else if n >= 1.0 { "1" } else { "0" },
+                        .None => "AUTO",
+                    }
+                    .Fuzzy { field, value: std.text.lower(unescape(text)), fuzziness: edits, prefix_length: 0, max_expansions: 50, boost: f.1 }
+                } else if text == "*" {
+                    if field == "*" { .MatchAll { boost: f.1 } } else { .Exists { field, boost: f.1 } }
+                } else if has_wildcard(text) {
+                    .Wildcard { field, value: text.clone(), boost: f.1, ci: true }
+                } else if text.starts_with(">") || text.starts_with("<") {
+                    with_boost(comparison(field, text), f.1)
+                } else {
+                    .Match { field, text: unescape(text), require_all: all, msm: "", fuzziness: "", prefix_length: 0, max_expansions: 50, analyzer: "", boost: f.1 }
+                }
+                parts.push(move leaf)
+            }
+        }
+    } else {
+        fail bad("unexpected token in query string")
+    }
+    let node = over_fields(mut parts)
+    if kind_at(toks, at) == "^" {
+        at += 1
+        let .Some(b) = number_after(toks, mut at) else { fail bad("^ must be followed by a number") }
+        return .Bool { must: [move node], filter: [], should: [], must_not: [], msm: "", boost: b }
+    }
+    node
+}
+
+/// Multiplies the boost of a freshly built range leaf.
+priv fn with_boost(move q: Query, b: f64) -> Query {
+    if b == 1.0 {
+        return q
+    }
+    .Bool { must: [move q], filter: [], should: [], must_not: [], msm: "", boost: b }
+}
+
+/// A run of clauses joined by juxtaposition, `AND` or `OR`, with `+`, `-` and `NOT` prefixes.
+priv fn lucene_or(toks: Vec<Lex>, mut at: u64, fields: Vec<(str, f64)>, all: bool, depth: u64) -> Query fails { seeker_core.SeekerError } {
+    let nodes: Vec<Query> = []
+    let occurs: Vec<u8> = []
+    while at < toks.len() && kind_at(toks, at) != ")" {
+        let kind = kind_at(toks, at)
+        if kind == "AND" || kind == "OR" {
+            if nodes.is_empty() {
+                fail bad("query string cannot start with an operator")
+            }
+            at += 1
+            let last = occurs.len() - 1
+            if kind == "AND" && occurs[last] == 's' {
+                occurs[last] = 'm'
+            }
+            if kind == "OR" && occurs[last] == 'm' && all {
+                occurs[last] = 's'
+            }
+        }
+        let occur: u8 = if kind == "AND" { 'm' } else if kind == "OR" { 's' } else if all { 'm' } else { 's' }
+        while at < toks.len() {
+            let prefix = kind_at(toks, at)
+            if prefix == "+" {
+                occur = 'm'
+            } else if prefix == "-" || prefix == "!" || prefix == "NOT" {
+                occur = 'n'
+            } else {
+                break
+            }
+            at += 1
+        }
+        nodes.push(lucene_primary(toks, mut at, fields, all, depth)?)
+        occurs.push(occur)
+    }
+    if nodes.is_empty() {
+        return .MatchNone
+    }
+    if nodes.len() == 1 && occurs[0] != 'n' {
+        return nodes[0].clone()
+    }
+    let must: Vec<Query> = []
+    let should: Vec<Query> = []
+    let must_not: Vec<Query> = []
+    for i in 0..nodes.len() {
+        if occurs[i] == 'm' {
+            must.push(nodes[i].clone())
+        } else if occurs[i] == 'n' {
+            must_not.push(nodes[i].clone())
+        } else {
+            should.push(nodes[i].clone())
+        }
+    }
+    if must.is_empty() && should.is_empty() {
+        must.push(.MatchAll { boost: 1.0 })
+    }
+    .Bool { must: move must, filter: [], should: move should, must_not: move must_not, msm: "", boost: 1.0 }
+}
+
+priv fn parse_lucene(qs: str, fields: Vec<(str, f64)>, default_op: str) -> Query fails { seeker_core.SeekerError } {
+    let toks = lex_lucene(qs)?
+    let at: u64 = 0
+    let all = default_op == "and" || default_op == "AND"
+    let q = lucene_or(toks, mut at, fields, all, 0)?
+    if at < toks.len() {
+        fail bad("unbalanced ) in query string")
+    }
+    q
+}
+
+pub fn parse_query_string(qs: str, default_field: str, default_op: str) -> Query fails { seeker_core.SeekerError } {
+    let field: str = if default_field.is_empty() { "*" } else { default_field.clone() }
+    parse_lucene(qs, [(move field, 1.0)], default_op)?
+}
+
+/// `simple_query_string`: `+` and, `|` or, `-` not, quotes, `*` prefix, `~n`, parentheses.
+/// Never fails; stray syntax is ignored.
+priv fn parse_simple(qs: str, fields: Vec<(str, f64)>, default_op: str) -> Query {
+    let at: u64 = 0
+    let all = default_op == "and" || default_op == "AND"
+    let groups: Vec<Query> = []
+    while at < qs.len() {
+        groups.push(simple_group(qs, mut at, fields, all, 0))
+    }
+    if groups.len() == 1 {
+        return groups[0].clone()
+    }
+    .Bool { must: [], filter: [], should: move groups, must_not: [], msm: "1", boost: 1.0 }
+}
+
+priv fn simple_group(s: str, mut at: u64, fields: Vec<(str, f64)>, all: bool, depth: u64) -> Query {
+    let alternatives: Vec<Query> = []
+    let must: Vec<Query> = []
+    let should: Vec<Query> = []
+    let must_not: Vec<Query> = []
+    let negate = false
+    let joined = false
+    while at < s.len() {
+        let c = s.byte(at)
+        if c == ' ' || c == '\t' || c == '\n' {
+            at += 1
+            continue
+        }
+        if c == ')' {
+            at += 1
+            break
+        }
+        if c == '+' {
+            at += 1
+            joined = true
+            if should.len() > 0 {
+                must.push(should[should.len() - 1].clone())
+                should = should.slice(0, should.len() - 1)
+            }
+            continue
+        }
+        if c == '|' {
+            at += 1
+            alternatives.push(clause_set(mut must, mut should, mut must_not))
+            continue
+        }
+        if c == '-' {
+            at += 1
+            negate = true
+            continue
+        }
+        let node: Query = .MatchNone
+        if c == '(' {
+            at += 1
+            node = if depth < MAX_QUERY_DEPTH { simple_group(s, mut at, fields, all, depth + 1) } else { .MatchNone }
+        } else {
+            node = simple_leaf(s, mut at, fields, all)
+        }
+        if negate {
+            must_not.push(move node)
+        } else if joined || all {
+            must.push(move node)
+        } else {
+            should.push(move node)
+        }
+        negate = false
+        joined = false
+    }
+    let last = clause_set(mut must, mut should, mut must_not)
+    if alternatives.is_empty() {
+        return last
+    }
+    alternatives.push(move last)
+    .Bool { must: [], filter: [], should: move alternatives, must_not: [], msm: "1", boost: 1.0 }
+}
+
+/// Drains the collected clauses into one node.
+priv fn clause_set(mut must: Vec<Query>, mut should: Vec<Query>, mut must_not: Vec<Query>) -> Query {
+    let m = must.clone()
+    let s = should.clone()
+    let n = must_not.clone()
+    must.clear()
+    should.clear()
+    must_not.clear()
+    if m.is_empty() && s.is_empty() && n.is_empty() {
+        return .MatchNone
+    }
+    if m.is_empty() && s.is_empty() {
+        m.push(.MatchAll { boost: 1.0 })
+    }
+    .Bool { must: move m, filter: [], should: move s, must_not: move n, msm: "", boost: 1.0 }
+}
+
+priv fn simple_leaf(s: str, mut at: u64, fields: Vec<(str, f64)>, all: bool) -> Query {
+    let quoted = s.byte(at) == '"'
+    let text: str = ""
+    if quoted {
+        let end = closing(s, at + 1, '"', '"')
+        text = s[at + 1..end].clone()
+        at = if end < s.len() { end + 1 } else { end }
+    } else {
+        let end = next_boundary(s, at)
+        while end < s.len() {
+            let c = s.byte(end)
+            if c == ' ' || c == '+' || c == '|' || c == '(' || c == ')' || c == '"' || c == '~' {
+                break
+            }
+            end = next_boundary(s, end)
+        }
+        text = s[at..end].clone()
+        at = end
+    }
+    let tilde: Option<u64> = .None
+    if at < s.len() && s.byte(at) == '~' {
+        at += 1
+        let n: u64 = 0
+        while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' {
+            n = std.num.min(n * 10 + (s.byte(at) - '0').to_u64(), 1000)
+            at += 1
+        }
+        tilde = .Some(n)
+    }
+    let parts: Vec<Query> = []
+    for f in fields {
+        let field = f.0.clone()
+        let leaf: Query = if quoted {
+            .MatchPhrase { field, text: unescape(text), slop: tilde ?? 0, boost: f.1 }
+        } else if text.len() > 1 && text.ends_with("*") {
+            .Prefix { field, value: std.text.lower(unescape(text[0..text.len() - 1])), boost: f.1, ci: true }
+        } else if tilde is .Some(n) {
+            .Fuzzy { field, value: std.text.lower(unescape(text)), fuzziness: "$n", prefix_length: 0, max_expansions: 50, boost: f.1 }
+        } else {
+            .Match { field, text: unescape(text), require_all: all, msm: "", fuzziness: "", prefix_length: 0, max_expansions: 50, analyzer: "", boost: f.1 }
+        }
+        parts.push(move leaf)
+    }
+    over_fields(mut parts)
+}

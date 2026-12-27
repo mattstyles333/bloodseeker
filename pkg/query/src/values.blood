@@ -1,0 +1,341 @@
+namespace seeker_query
+
+priv fn field_type(m: seeker_core.IndexMapping, field: str) -> Option<seeker_core.FieldType> {
+    let .Some(f) = m.lookup_field(field) else { return .None }
+    .Some(f.field_type)
+}
+
+/// Follows a field alias.
+priv fn real_field(m: seeker_core.IndexMapping, field: str) -> str {
+    if m.lookup_field(field) is .Some(f) && f.field_type == .Alias && !f.alias_path.is_empty() {
+        return f.alias_path.clone()
+    }
+    field.clone()
+}
+
+priv fn is_number_type(t: seeker_core.FieldType) -> bool {
+    t == .Long || t == .Integer || t == .Short || t == .Byte || t == .Double || t == .Float || t == .RankFeature
+}
+
+/// Types compared by value rather than looked up in postings.
+priv fn is_value_type(t: seeker_core.FieldType) -> bool {
+    is_number_type(t) || t == .Date || t == .Boolean || t == .Ip
+}
+
+priv fn collect_fields(fields: Vec<seeker_core.FieldMapping>, prefix: str, pattern: str, mut out: Vec<str>) {
+    for f in fields {
+        let path = if prefix.is_empty() { f.name.clone() } else { "$prefix.${f.name}" }
+        let searchable = f.field_type == .Text || f.field_type == .Keyword
+        let wanted = if pattern == "*" { searchable } else { glob_match(pattern, path) && f.field_type != .Object }
+        if wanted {
+            out.push(path.clone())
+        }
+        collect_fields(f.properties, path, pattern, mut out)
+        collect_fields(f.sub_fields, path, pattern, mut out)
+    }
+}
+
+/// The mapped fields a name or wildcard pattern stands for.
+priv fn expand_fields(m: seeker_core.IndexMapping, pattern: str) -> Vec<str> {
+    if !pattern.contains("*") {
+        return [real_field(m, pattern)]
+    }
+    let out: Vec<str> = []
+    collect_fields(m.properties, "", pattern, mut out)
+    out
+}
+
+priv fn dv_json(v: seeker_core.DocValue) -> Option<seeker_core.JsonVal> {
+    match v {
+        .Int { val } => .Some(seeker_core.json_int(val)),
+        .Float { val } => .Some(seeker_core.json_float(val)),
+        .Str { val } => .Some(seeker_core.json_str(val)),
+        .Bool { val } => .Some(seeker_core.json_bool(val)),
+        .Geo { pt } => .Some(seeker_core.json_obj([("lat", seeker_core.json_float(pt.lat)), ("lon", seeker_core.json_float(pt.lon))])),
+        _ => .None,
+    }
+}
+
+priv fn source_of<R: seeker_core.ShardReader>(r: R, doc: u32) -> seeker_core.JsonVal {
+    let .Some(record) = r.doc_by_id(doc) else { return seeker_core.json_obj([]) }
+    record.source.clone()
+}
+
+/// The source values of a field, falling back to the parent of a multi-field.
+priv fn source_values(source: seeker_core.JsonVal, field: str) -> Vec<seeker_core.JsonVal> {
+    let found = values_at(source, field)
+    if !found.is_empty() {
+        return found
+    }
+    let parts = field.split(".")
+    if parts.len() < 2 {
+        return found
+    }
+    values_at(source, field[0..field.len() - parts[parts.len() - 1].len() - 1])
+}
+
+/// A document's values: doc values, or the source when there are none (and for IPs).
+priv fn field_values<R: seeker_core.ShardReader>(r: R, field: str, doc: u32) -> Vec<seeker_core.JsonVal> {
+    let out: Vec<seeker_core.JsonVal> = []
+    let raw = r.doc_values(field, doc)
+    for v in raw {
+        if dv_json(v) is .Some(j) {
+            out.push(j.clone())
+        }
+    }
+    if out.is_empty() {
+        return source_values(source_of(r, doc), field)
+    }
+    out
+}
+
+priv fn date_ms(v: seeker_core.JsonVal, now_ms: i64, round_up: bool) -> Option<i64> {
+    if v.as_i64() is .Some(n) {
+        return .Some(n)
+    }
+    let .Str { val } = v else { return .None }
+    let parsed: Result<i64, seeker_core.SeekerError> = try seeker_core.eval_date_math(val, now_ms, round_up)
+    match parsed {
+        .Ok(n) => .Some(n),
+        .Err(_) => .None,
+    }
+}
+
+/// `value` against a query `bound` under the field's type; `.None` when not comparable.
+priv fn order_of(ftype: Option<seeker_core.FieldType>, value: seeker_core.JsonVal, bound: seeker_core.JsonVal, now_ms: i64, round_up: bool) -> Option<i64> {
+    let kind: seeker_core.FieldType = ftype ?? .Keyword
+    if kind == .Date {
+        let .Some(a) = date_ms(value, now_ms, false) else { return .None }
+        let .Some(b) = date_ms(bound, now_ms, round_up) else { return .None }
+        return .Some(if a < b { -1 } else if a > b { 1 } else { 0 })
+    }
+    if is_number_type(kind) {
+        let .Some(a) = num_of(value) else { return .None }
+        let .Some(b) = num_of(bound) else { return .None }
+        return .Some(if a < b { -1 } else if a > b { 1 } else { 0 })
+    }
+    if ftype is .None && value.as_f64() is .Some(a) && num_of(bound) is .Some(b) {
+        return .Some(if a < b { -1 } else if a > b { 1 } else { 0 })
+    }
+    .Some(compare_values(value, bound))
+}
+
+priv fn ip_in(value: str, spec: str) -> bool {
+    let net: Result<trie.IpNet, trie.Error> = try trie.IpNet.parse(spec)
+    let ip: Result<std.sys.IpAddr, std.Malformed> = try std.sys.IpAddr.parse(value)
+    let .Ok(n) = net else { return value == spec }
+    let .Ok(a) = ip else { return false }
+    n.contains(a)
+}
+
+/// Term equality for value-typed fields.
+priv fn value_equals(ftype: Option<seeker_core.FieldType>, value: seeker_core.JsonVal, wanted: seeker_core.JsonVal, now_ms: i64) -> bool {
+    let kind: seeker_core.FieldType = ftype ?? .Keyword
+    if kind == .Ip {
+        return ip_in(scalar_text(value), scalar_text(wanted))
+    }
+    if kind == .Boolean {
+        return scalar_text(value) == scalar_text(wanted)
+    }
+    if order_of(ftype, value, wanted, now_ms, false) is .Some(order) {
+        return order == 0
+    }
+    false
+}
+
+priv fn ip_order(a: str, b: str) -> Option<i64> {
+    let x: Result<std.sys.IpAddr, std.Malformed> = try std.sys.IpAddr.parse(a)
+    let y: Result<std.sys.IpAddr, std.Malformed> = try std.sys.IpAddr.parse(b)
+    let .Ok(p) = x else { return .None }
+    let .Ok(q) = y else { return .None }
+    .Some(compare_values(seeker_core.json_str(ip_key(p.text())), seeker_core.json_str(ip_key(q.text()))))
+}
+
+/// A fixed-width, sortable spelling of an address in canonical text form.
+priv fn ip_key(text: str) -> str {
+    if !text.contains(":") {
+        let out: str = "4"
+        let parts = text.split(".")
+        for p in parts {
+            for i in p.len()..3 {
+                out.push("0")
+            }
+            out.push(p)
+        }
+        return out
+    }
+    let groups = text.split(":")
+    let present: u64 = 0
+    for g in groups {
+        if !g.is_empty() {
+            present += 1
+        }
+    }
+    let out: str = "6"
+    let filled = false
+    for g in groups {
+        if g.is_empty() {
+            if !filled {
+                for i in present..8 {
+                    out.push("0000")
+                }
+                filled = true
+            }
+        } else {
+            for i in g.len()..4 {
+                out.push("0")
+            }
+            out.push(g)
+        }
+    }
+    out
+}
+
+priv fn in_range(ftype: Option<seeker_core.FieldType>, value: seeker_core.JsonVal, gt: Option<seeker_core.JsonVal>, gte: Option<seeker_core.JsonVal>, lt: Option<seeker_core.JsonVal>, lte: Option<seeker_core.JsonVal>, now_ms: i64) -> bool {
+    let is_ip = ftype is .Some(t) && t == .Ip
+    let bounds: Vec<(Option<seeker_core.JsonVal>, u8)> = [(gt.clone(), 0), (gte.clone(), 1), (lt.clone(), 2), (lte.clone(), 3)]
+    for b in bounds {
+        let .Some(bound) = b.0 else { continue }
+        let kind = b.1
+        let order = if is_ip {
+            ip_order(scalar_text(value), scalar_text(bound))
+        } else {
+            order_of(ftype, value, bound, now_ms, kind == 0 || kind == 3)
+        }
+        let .Some(o) = order else { return false }
+        let ok = if kind == 0 { o > 0 } else if kind == 1 { o >= 0 } else if kind == 2 { o < 0 } else { o <= 0 }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn as_point(v: seeker_core.JsonVal) -> Option<seeker_core.GeoPoint> {
+    let parsed: Result<seeker_core.GeoPoint, seeker_core.SeekerError> = try seeker_core.parse_geo_point(v)
+    match parsed {
+        .Ok(p) => .Some(p),
+        .Err(_) => .None,
+    }
+}
+
+/// A `[lon, lat]` pair.
+priv fn lon_lat(v: seeker_core.JsonVal) -> Option<seeker_core.GeoPoint> {
+    let items = v.as_array() ?? []
+    if items.len() < 2 {
+        return .None
+    }
+    let .Some(lon) = num_of(items[0]) else { return .None }
+    let .Some(lat) = num_of(items[1]) else { return .None }
+    .Some(seeker_core.GeoPoint { lat, lon })
+}
+
+/// The outline of a GeoJSON-style shape; empty for a circle or an unknown type.
+priv fn outline(shape: seeker_core.JsonVal) -> Vec<seeker_core.GeoPoint> {
+    let out: Vec<seeker_core.GeoPoint> = []
+    let kind = std.text.lower(opt_str(shape, "type", ""))
+    let coords = shape.get("coordinates") ?? seeker_core.json_null()
+    if kind == "point" {
+        if lon_lat(coords) is .Some(p) {
+            out.push(p)
+        }
+    } else if kind == "envelope" {
+        let corners = coords.as_array() ?? []
+        if corners.len() == 2 && lon_lat(corners[0]) is .Some(a) {
+            if lon_lat(corners[1]) is .Some(b) {
+                out.push(a)
+                out.push(seeker_core.GeoPoint { lat: a.lat, lon: b.lon })
+                out.push(b)
+                out.push(seeker_core.GeoPoint { lat: b.lat, lon: a.lon })
+            }
+        }
+    } else if kind == "polygon" || kind == "linestring" || kind == "multipoint" {
+        let ring = coords.as_array() ?? []
+        if kind == "polygon" && !ring.is_empty() {
+            let first = ring[0].as_array() ?? []
+            ring = move first
+        }
+        for item in ring {
+            if lon_lat(item) is .Some(p) {
+                out.push(p)
+            }
+        }
+    }
+    out
+}
+
+priv fn covers(shape: seeker_core.JsonVal, ring: Vec<seeker_core.GeoPoint>, p: seeker_core.GeoPoint) -> bool {
+    let kind = std.text.lower(opt_str(shape, "type", ""))
+    if kind == "circle" {
+        let .Some(center) = lon_lat(shape.get("coordinates") ?? seeker_core.json_null()) else { return false }
+        let radius: Result<f64, seeker_core.SeekerError> = try seeker_core.parse_distance_meters(opt_str(shape, "radius", "0"))
+        let .Ok(meters) = radius else { return false }
+        return seeker_core.haversine_meters(center, p) <= meters
+    }
+    if kind == "point" || kind == "multipoint" || kind == "linestring" {
+        for q in ring {
+            if q.lat == p.lat && q.lon == p.lon {
+                return true
+            }
+        }
+        return false
+    }
+    ring.len() >= 3 && seeker_core.point_in_polygon(p, ring)
+}
+
+priv fn turn(a: seeker_core.GeoPoint, b: seeker_core.GeoPoint, c: seeker_core.GeoPoint) -> f64 {
+    (b.lon - a.lon) * (c.lat - a.lat) - (b.lat - a.lat) * (c.lon - a.lon)
+}
+
+priv fn edges_cross(a: Vec<seeker_core.GeoPoint>, b: Vec<seeker_core.GeoPoint>) -> bool {
+    if a.len() < 2 || b.len() < 2 {
+        return false
+    }
+    for i in 0..a.len() {
+        let p = a[i]
+        let q = a[(i + 1) % a.len()]
+        for j in 0..b.len() {
+            let u = b[j]
+            let v = b[(j + 1) % b.len()]
+            if turn(p, q, u) * turn(p, q, v) < 0.0 && turn(u, v, p) * turn(u, v, q) < 0.0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Relates a document's point or shape to the query shape.
+priv fn shape_matches(value: seeker_core.JsonVal, shape: seeker_core.JsonVal, relation: str) -> bool {
+    let ring = outline(shape)
+    let doc_ring: Vec<seeker_core.GeoPoint> = []
+    let doc_shape = seeker_core.json_null()
+    if value.get("coordinates") is .Some(_) {
+        doc_shape = value.clone()
+        doc_ring = outline(value)
+    } else if as_point(value) is .Some(p) {
+        doc_ring.push(p)
+    } else {
+        return false
+    }
+    let inside: u64 = 0
+    for p in doc_ring {
+        if covers(shape, ring, p) {
+            inside += 1
+        }
+    }
+    let within = !doc_ring.is_empty() && inside == doc_ring.len()
+    let reverse = false
+    for p in ring {
+        if covers(doc_shape, doc_ring, p) {
+            reverse = true
+        }
+    }
+    let touching = inside > 0 || reverse || edges_cross(doc_ring, ring)
+    match relation {
+        "within" => within,
+        "disjoint" => !touching,
+        "contains" => !ring.is_empty() && reverse,
+        _ => touching,
+    }
+}

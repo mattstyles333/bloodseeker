@@ -1,0 +1,198 @@
+namespace seeker_query
+
+/// Positions `[start, end)` of one occurrence.
+@derive(Copy)
+priv struct Pos {
+    start: u64
+    end: u64
+}
+
+/// The occurrences in one document.
+priv struct DocSpans {
+    doc: u32
+    spans: Vec<Pos>
+}
+
+priv fn spans_add(mut out: Vec<DocSpans>, mut index: Map<u32, u64>, doc: u32, p: Pos) {
+    if index.lookup(doc) is .Some(at) {
+        for have in out[at].spans {
+            if have.start == p.start && have.end == p.end {
+                return
+            }
+        }
+        out[at].spans.push(p)
+    } else {
+        index.insert(doc, out.len())
+        out.push(DocSpans { doc, spans: [p] })
+    }
+}
+
+/// The union of the postings of `terms`, one position wide each.
+priv fn term_spans<R: seeker_core.ShardReader>(r: R, field: str, terms: Vec<str>) -> Vec<DocSpans> {
+    let out: Vec<DocSpans> = []
+    let index: Map<u32, u64> = Map.new()
+    for t in terms {
+        let posts = r.postings(field, t)
+        for p in posts {
+            if !r.is_live(p.doc_id) {
+                continue
+            }
+            for at in p.positions {
+                spans_add(mut out, mut index, p.doc_id, Pos { start: at.to_u64(), end: at.to_u64() + 1 })
+            }
+        }
+    }
+    out
+}
+
+priv fn or_spans(lists: Vec<Vec<DocSpans>>) -> Vec<DocSpans> {
+    let out: Vec<DocSpans> = []
+    let index: Map<u32, u64> = Map.new()
+    for list in lists {
+        for d in list {
+            for p in d.spans {
+                spans_add(mut out, mut index, d.doc, p)
+            }
+        }
+    }
+    out
+}
+
+priv fn index_of(list: Vec<DocSpans>) -> Map<u32, u64> {
+    let index: Map<u32, u64> = Map.new()
+    for i in 0..list.len() {
+        index.insert(list[i].doc, i)
+    }
+    index
+}
+
+priv fn overlaps(a: Pos, b: Pos) -> bool { a.start < b.end && b.start < a.end }
+
+/// Chains one span per clause from `anchor`, allowing at most `slop` uncovered positions.
+priv fn chain(clauses: Vec<Vec<Pos>>, first: u64, anchor: Pos, slop: u64, in_order: bool) -> Option<Pos> {
+    let used: Vec<Pos> = [anchor]
+    let lo = anchor.start
+    let hi = anchor.end
+    let width = anchor.end - anchor.start
+    for c in 0..clauses.len() {
+        if c == first {
+            continue
+        }
+        let best: Option<Pos> = .None
+        for p in clauses[c] {
+            let fits = if in_order { p.start >= hi } else { p.start >= anchor.start }
+            if !fits {
+                continue
+            }
+            let clash = false
+            for u in used {
+                if overlaps(u, p) {
+                    clash = true
+                }
+            }
+            if clash {
+                continue
+            }
+            let better = match best {
+                .Some(b) => p.start < b.start,
+                .None => true,
+            }
+            if better {
+                best = .Some(p)
+            }
+        }
+        let .Some(p) = best else { return .None }
+        used.push(p)
+        lo = std.num.min(lo, p.start)
+        hi = std.num.max(hi, p.end)
+        width += p.end - p.start
+    }
+    if hi - lo - std.num.min(width, hi - lo) > slop {
+        return .None
+    }
+    .Some(Pos { start: lo, end: hi })
+}
+
+/// Documents where every clause occurs within `slop` positions of the others.
+priv fn near_spans(lists: Vec<Vec<DocSpans>>, slop: u64, in_order: bool) -> Vec<DocSpans> {
+    let out: Vec<DocSpans> = []
+    if lists.is_empty() {
+        return out
+    }
+    let indexes: Vec<Map<u32, u64>> = []
+    for list in lists {
+        indexes.push(index_of(list))
+    }
+    for d in lists[0] {
+        let clauses: Vec<Vec<Pos>> = []
+        for i in 0..lists.len() {
+            if indexes[i].lookup(d.doc) is .Some(at) {
+                clauses.push(lists[i][at].spans.clone())
+            }
+        }
+        if clauses.len() != lists.len() {
+            continue
+        }
+        let found: Vec<Pos> = []
+        let anchors: u64 = if in_order { 1 } else { clauses.len() }
+        for first in 0..anchors {
+            for anchor in clauses[first] {
+                if chain(clauses, first, anchor, slop, in_order) is .Some(p) {
+                    let seen = false
+                    for have in found {
+                        if have.start == p.start && have.end == p.end {
+                            seen = true
+                        }
+                    }
+                    if !seen {
+                        found.push(p)
+                    }
+                }
+            }
+        }
+        if !found.is_empty() {
+            out.push(DocSpans { doc: d.doc, spans: move found })
+        }
+    }
+    out
+}
+
+/// Keeps the spans of `base` that relate to some span of `other` as `relation` says;
+/// `not_` relations keep the rest.
+priv fn relate_spans(base: Vec<DocSpans>, other: Vec<DocSpans>, relation: str, pre: u64, post: u64) -> Vec<DocSpans> {
+    let negate = relation.starts_with("not_")
+    let kind: str = if negate { relation[4..relation.len()].clone() } else { relation.clone() }
+    let index = index_of(other)
+    let out: Vec<DocSpans> = []
+    for d in base {
+        let kept: Vec<Pos> = []
+        for p in d.spans {
+            let hit = false
+            if index.lookup(d.doc) is .Some(at) {
+                for o in other[at].spans {
+                    let yes = if kind == "before" {
+                        p.end <= o.start
+                    } else if kind == "after" {
+                        p.start >= o.end
+                    } else if kind == "containing" {
+                        p.start <= o.start && p.end >= o.end
+                    } else if kind == "contained_by" {
+                        o.start <= p.start && o.end >= p.end
+                    } else {
+                        p.start < o.end + post && o.start < p.end + pre
+                    }
+                    if yes {
+                        hit = true
+                    }
+                }
+            }
+            if hit != negate {
+                kept.push(p)
+            }
+        }
+        if !kept.is_empty() {
+            out.push(DocSpans { doc: d.doc, spans: move kept })
+        }
+    }
+    out
+}

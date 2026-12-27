@@ -1,0 +1,274 @@
+namespace seeker_query
+
+/// Analyzed tokens of every value of `field` in a loose object, with positions.
+priv fn object_tokens<R: seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, field: str, ctx: Ctx) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let values = source_values(obj, field)
+    let exact = field_type(ctx.mapping, field) is .Some(t) && t != .Text
+    let base: u64 = 0
+    for v in values {
+        let text = scalar_text(v)
+        if exact {
+            out.push((text, base))
+            base += 100
+            continue
+        }
+        let tokens = r.analyze_field(field, text, false)
+        let last: u64 = 0
+        for t in tokens {
+            out.push((t.term.clone(), base + t.position))
+            last = t.position
+        }
+        base += last + 100
+    }
+    out
+}
+
+/// BM25 over one object's tokens with the index's term statistics.
+priv fn object_score<R: seeker_core.ShardReader>(r: R, field: str, term: str, tokens: Vec<(str, u64)>) -> f64 {
+    let tf: u64 = 0
+    for t in tokens {
+        if t.0 == term {
+            tf += 1
+        }
+    }
+    let settings = r.settings()
+    term_idf(r, field, term) * tf_norm(tf.to_f64(), settings.bm25_k1, settings.bm25_b, tokens.len().to_f64(), r.avg_field_length(field))
+}
+
+priv fn object_match_text<R: seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, field: str, text: str, require_all: bool, msm: str, fuzziness: str, boost: f64, prefix_last_term: bool, ctx: Ctx) -> Option<f64> {
+    let tokens = object_tokens(r, obj, field, ctx)
+    let groups = term_groups(r, field, text, "")
+    let matched: u64 = 0
+    let score: f64 = 0.0
+    for i in 0..groups.len() {
+        let found: Option<str> = .None
+        for wanted in groups[i].1 {
+            for t in tokens {
+                let ok = t.0 == wanted || (prefix_last_term && i + 1 == groups.len() && t.0.starts_with(wanted)) || (!fuzziness.is_empty() && edit_distance(wanted, t.0) <= max_edits(fuzziness, wanted))
+                if ok && found is .None {
+                    found = .Some(t.0.clone())
+                }
+            }
+        }
+        if found is .Some(term) {
+            matched += 1
+            score += object_score(r, field, term, tokens)
+        }
+    }
+    if groups.is_empty() || matched < msm_need(require_all, msm, groups.len()) {
+        return .None
+    }
+    .Some(score * boost)
+}
+
+priv fn object_phrase<R: seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, field: str, text: str, slop: u64, boost: f64, prefix: bool, ctx: Ctx) -> Option<f64> {
+    let tokens = object_tokens(r, obj, field, ctx)
+    let groups = term_groups(r, field, text, "")
+    if groups.is_empty() {
+        return .None
+    }
+    let lists: Vec<Vec<DocSpans>> = []
+    for i in 0..groups.len() {
+        let spans: Vec<Pos> = []
+        for t in tokens {
+            let ok = !groups[i].1.is_empty() && (t.0 == groups[i].1[0] || (prefix && i + 1 == groups.len() && t.0.starts_with(groups[i].1[0])))
+            if ok {
+                spans.push(Pos { start: t.1, end: t.1 + 1 })
+            }
+        }
+        if spans.is_empty() {
+            return .None
+        }
+        lists.push([DocSpans { doc: 0, spans: move spans }])
+    }
+    if near_spans(lists, slop, true).is_empty() {
+        return .None
+    }
+    .Some(boost)
+}
+
+/// Whether a term-level predicate holds for any analyzed token.
+priv fn any_token<R: seeker_core.ShardReader>(r: R, q: Query, obj: seeker_core.JsonVal, field: str, ctx: Ctx) -> bool fails { seeker_core.SeekerError } {
+    let tokens = object_tokens(r, obj, field, ctx)
+    for t in tokens {
+        let hit = match q {
+            .Term { value, ci, .. } => if ci { std.text.lower(t.0) == std.text.lower(scalar_text(value)) } else { t.0 == scalar_text(value) },
+            .Terms { values, .. } => {
+                let found = false
+                for v in values {
+                    if scalar_text(v) == t.0 {
+                        found = true
+                    }
+                }
+                found
+            },
+            .Prefix { value, ci, .. } => if ci { std.text.lower(t.0).starts_with(std.text.lower(value)) } else { t.0.starts_with(value) },
+            .Wildcard { value, ci, .. } => if ci { glob_match(std.text.lower(value), std.text.lower(t.0)) } else { glob_match(value, t.0) },
+            .Regexp { value, ci, .. } => compile_regexp(value, ci)?.matches(t.0),
+            .Fuzzy { value, fuzziness, .. } => edit_distance(value, t.0) <= max_edits(fuzziness, value),
+            _ => false,
+        }
+        if hit {
+            return true
+        }
+    }
+    false
+}
+
+priv fn object_values<R: seeker_core.ShardReader>(r: R, q: Query, obj: seeker_core.JsonVal, field: str, boost: f64, ctx: Ctx) -> Option<f64> {
+    let ftype = field_type(ctx.mapping, field)
+    let values = source_values(obj, field)
+    for v in values {
+        if leaf_test(r, q, field, ftype, v, ctx.now_ms) {
+            return .Some(boost)
+        }
+    }
+    .None
+}
+
+/// The elements at `path` of one object, each re-rooted under `path` so that field names
+/// still resolve: `(offset, element, wrapped)`.
+priv fn nested_elements(obj: seeker_core.JsonVal, path: str) -> Vec<(u64, seeker_core.JsonVal, seeker_core.JsonVal)> {
+    let out: Vec<(u64, seeker_core.JsonVal, seeker_core.JsonVal)> = []
+    let children = values_at(obj, path)
+    for i in 0..children.len() {
+        let wrapped = seeker_core.json_obj([])
+        wrapped.set_path(path, children[i].clone())
+        out.push((i, children[i].clone(), move wrapped))
+    }
+    out
+}
+
+/// The elements at `path` that satisfy `q` on their own, with their scores.
+priv fn nested_matches<R: seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, path: str, q: Query, mut ctx: Ctx) -> Vec<(u64, seeker_core.JsonVal, f64)> fails { seeker_core.SeekerError } {
+    let out: Vec<(u64, seeker_core.JsonVal, f64)> = []
+    let elements = nested_elements(obj, path)
+    for e in elements {
+        if object_match(r, q, e.2, mut ctx)? is .Some(s) {
+            out.push((e.0, e.1.clone(), s))
+        }
+    }
+    out
+}
+
+priv fn nested_score(mode: str, matches: Vec<(u64, seeker_core.JsonVal, f64)>) -> f64 {
+    if mode == "none" {
+        return 0.0
+    }
+    let scores: Vec<f64> = []
+    for m in matches {
+        scores.push(m.2)
+    }
+    fold_scores(mode, scores)
+}
+
+/// Runs a query against one loose object (a nested element or a percolated document);
+/// `.Some(score)` when it matches.
+priv fn object_match<R: seeker_core.ShardReader>(r: R, q: Query, obj: seeker_core.JsonVal, mut ctx: Ctx) -> Option<f64> fails { seeker_core.SeekerError } {
+    match q {
+        .MatchAll { boost } => .Some(boost),
+        .MatchNone => .None,
+        .Term { field, boost, .. } | .Terms { field, boost, .. } => {
+            if field_type(ctx.mapping, field) is .Some(t) && is_value_type(t) {
+                object_values(r, q, obj, field, boost, ctx)
+            } else if any_token(r, q, obj, field, ctx)? {
+                .Some(boost)
+            } else {
+                .None
+            }
+        },
+        .Prefix { field, boost, .. } | .Wildcard { field, boost, .. } => if any_token(r, q, obj, field, ctx)? { .Some(boost) } else { .None },
+        .Regexp { field, boost, .. } => if any_token(r, q, obj, field, ctx)? { .Some(boost) } else { .None },
+        .Fuzzy { field, boost, .. } => if any_token(r, q, obj, field, ctx)? { .Some(boost) } else { .None },
+        .Exists { field, boost } => if source_values(obj, field).is_empty() { .None } else { .Some(boost) },
+        .Range { field, boost, .. } => object_values(r, q, obj, field, boost, ctx),
+        .GeoBoundingBox { field, boost, .. } | .GeoDistance { field, boost, .. } => object_values(r, q, obj, field, boost, ctx),
+        .GeoPolygon { field, boost, .. } => object_values(r, q, obj, field, boost, ctx),
+        .GeoShape { field, boost, .. } => object_values(r, q, obj, field, boost, ctx),
+        .Match { field, text, require_all, msm, fuzziness, boost, .. } => object_match_text(r, obj, field, text, require_all, msm, fuzziness, boost, false, ctx),
+        .MatchBoolPrefix { field, text, require_all, msm, boost } => object_match_text(r, obj, field, text, require_all, msm, "", boost, true, ctx),
+        .MatchPhrase { field, text, slop, boost } => object_phrase(r, obj, field, text, slop, boost, false, ctx),
+        .MatchPhrasePrefix { field, text, slop, boost, .. } => object_phrase(r, obj, field, text, slop, boost, true, ctx),
+        .MultiMatch { fields, text, require_all, msm, fuzziness, boost, .. } => {
+            let best: Option<f64> = .None
+            let targets = multi_fields(ctx.mapping, fields)
+            for f in targets {
+                if object_match_text(r, obj, f.0, text, require_all, msm, fuzziness, f.1 * boost, false, ctx) is .Some(s) {
+                    best = .Some(std.f64.max(best ?? 0.0, s))
+                }
+            }
+            best
+        },
+        .Bool { must, filter, should, must_not, msm, boost } => {
+            let score: f64 = 0.0
+            for c in must {
+                let .Some(s) = object_match(r, c, obj, mut ctx)? else { return .None }
+                score += s
+            }
+            for c in filter {
+                if object_match(r, c, obj, mut ctx)? is .None {
+                    return .None
+                }
+            }
+            for c in must_not {
+                if object_match(r, c, obj, mut ctx)? is .Some(_) {
+                    return .None
+                }
+            }
+            let matched: u64 = 0
+            for c in should {
+                if object_match(r, c, obj, mut ctx)? is .Some(s) {
+                    matched += 1
+                    score += s
+                }
+            }
+            let need: u64 = if !msm.is_empty() {
+                min_match(msm, should.len())
+            } else if must.is_empty() && filter.is_empty() && !should.is_empty() {
+                1
+            } else {
+                0
+            }
+            if matched < need { .None } else { .Some(score * boost) }
+        },
+        .ConstantScore { filter, boost } => if object_match(r, filter[0], obj, mut ctx)? is .Some(_) { .Some(boost) } else { .None },
+        .DisMax { queries, tie_breaker, boost } => {
+            let sum: f64 = 0.0
+            let top: f64 = 0.0
+            let any = false
+            for c in queries {
+                if object_match(r, c, obj, mut ctx)? is .Some(s) {
+                    any = true
+                    sum += s
+                    top = std.f64.max(top, s)
+                }
+            }
+            if any { .Some((top + tie_breaker * (sum - top)) * boost) } else { .None }
+        },
+        .Boosting { positive, negative, negative_boost, boost } => {
+            let .Some(s) = object_match(r, positive[0], obj, mut ctx)? else { return .None }
+            let factor = if object_match(r, negative[0], obj, mut ctx)? is .Some(_) { negative_boost } else { 1.0 }
+            .Some(s * factor * boost)
+        },
+        .QueryString { inner, boost } | .SimpleQueryString { inner, boost } => {
+            let .Some(s) = object_match(r, inner[0], obj, mut ctx)? else { return .None }
+            .Some(s * boost)
+        },
+        .Wrapper { inner } => object_match(r, inner[0], obj, mut ctx)?,
+        .Named { inner, .. } => object_match(r, inner[0], obj, mut ctx)?,
+        .FunctionScore { query, boost, .. } | .ScriptScore { query, boost, .. } => {
+            let .Some(s) = object_match(r, query[0], obj, mut ctx)? else { return .None }
+            .Some(s * boost)
+        },
+        .Script { source, params, boost } => {
+            let (result, _) = eval_painless(source, obj, params, 0.0)?
+            if truth(result) { .Some(boost) } else { .None }
+        },
+        .Nested { path, query, score_mode, boost, .. } => {
+            let matches = nested_matches(r, obj, path, query[0], mut ctx)?
+            if matches.is_empty() { .None } else { .Some(nested_score(score_mode, matches) * boost) }
+        },
+        _ => fail bad("this query type is not supported inside nested or percolate"),
+    }
+}

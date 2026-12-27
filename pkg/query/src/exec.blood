@@ -1,0 +1,1225 @@
+namespace seeker_query
+
+/// One matching document.
+@derive(Copy)
+priv struct Hit {
+    doc: u32
+    score: f64
+}
+
+/// Evaluation state: the request clock, the shard mapping and the `_name`s each document matched.
+priv struct Ctx {
+    now_ms: i64
+    mapping: seeker_core.IndexMapping
+    names: Vec<(u32, str)>
+}
+
+priv fn new_ctx<R: seeker_core.ShardReader>(r: R, now_ms: i64) -> Ctx { Ctx { now_ms, mapping: r.mapping(), names: [] } }
+
+priv fn scores_of(hits: Vec<Hit>) -> Map<u32, f64> {
+    let out: Map<u32, f64> = Map.new()
+    for h in hits {
+        out.insert(h.doc, h.score)
+    }
+    out
+}
+
+priv fn constant_hits(docs: Vec<u32>, score: f64) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    for d in docs {
+        out.push(Hit { doc: d, score })
+    }
+    out
+}
+
+/// The same documents, all scored `score`.
+priv fn rescored(hits: Vec<Hit>, score: f64) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    for h in hits {
+        out.push(Hit { doc: h.doc, score })
+    }
+    out
+}
+
+priv fn by_doc(mut hits: Vec<Hit>) {
+    hits.sort_by { a, b => a.doc.cmp(b.doc) }
+}
+
+priv fn idf(total: u64, df: u64) -> f64 {
+    let d = std.num.min(df, total)
+    std.f64.ln(1.0 + ((total - d).to_f64() + 0.5) / (d.to_f64() + 0.5))
+}
+
+/// Lucene's saturated, length-normalised term frequency; length is ignored when `b` is zero
+/// or the field has no average length.
+priv fn tf_norm(tf: f64, k1: f64, b: f64, dl: f64, avgdl: f64) -> f64 {
+    let ratio = if avgdl > 0.0 { dl / avgdl } else { 1.0 }
+    let denominator = tf + k1 * (1.0 - b + b * ratio)
+    if denominator > 0.0 { tf * (k1 + 1.0) / denominator } else { 0.0 }
+}
+
+/// The per-field BM25 constants.
+@derive(Copy)
+priv struct Norms {
+    k1: f64
+    b: f64
+    avgdl: f64
+}
+
+/// Keyword fields have no length norms.
+priv fn norms<R: seeker_core.ShardReader>(r: R, field: str, ctx: Ctx) -> Norms {
+    let settings = r.settings()
+    let flat = field_type(ctx.mapping, field) is .Some(t) && t == .Keyword
+    Norms { k1: settings.bm25_k1, b: if flat { 0.0 } else { settings.bm25_b }, avgdl: r.avg_field_length(field) }
+}
+
+priv fn bm25<R: seeker_core.ShardReader>(r: R, n: Norms, field: str, doc: u32, tf: f64) -> f64 {
+    tf_norm(tf, n.k1, n.b, r.field_length(field, doc).to_f64(), n.avgdl)
+}
+
+priv fn term_idf<R: seeker_core.ShardReader>(r: R, field: str, term: str) -> f64 {
+    let stats = r.term_stats(field, term)
+    idf(r.doc_count(), stats.df)
+}
+
+priv fn term_hits<R: seeker_core.ShardReader>(r: R, field: str, term: str, boost: f64, ctx: Ctx) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let weight = boost * term_idf(r, field, term)
+    let n = norms(r, field, ctx)
+    let posts = r.postings(field, term)
+    for p in posts {
+        if r.is_live(p.doc_id) {
+            out.push(Hit { doc: p.doc_id, score: weight * bm25(r, n, field, p.doc_id, p.tf.to_f64()) })
+        }
+    }
+    out
+}
+
+/// The union of several terms' documents at a constant score.
+priv fn any_term<R: seeker_core.ShardReader>(r: R, field: str, terms: Vec<str>, score: f64) -> Vec<Hit> {
+    let seen: Set<u32> = Set.new()
+    let out: Vec<Hit> = []
+    for t in terms {
+        let posts = r.postings(field, t)
+        for p in posts {
+            if r.is_live(p.doc_id) && seen.insert(p.doc_id) {
+                out.push(Hit { doc: p.doc_id, score })
+            }
+        }
+    }
+    out
+}
+
+/// Sums one score list per clause and requires `need` of them per document; `best` keeps the
+/// highest clause score plus `tie` times the rest instead.
+priv fn combine(groups: Vec<Vec<Hit>>, need: u64, best: bool, tie: f64, boost: f64) -> Vec<Hit> {
+    let index: Map<u32, u64> = Map.new()
+    let docs: Vec<u32> = []
+    let sums: Vec<f64> = []
+    let tops: Vec<f64> = []
+    let counts: Vec<u64> = []
+    for group in groups {
+        for h in group {
+            if index.lookup(h.doc) is .Some(at) {
+                sums[at] += h.score
+                tops[at] = std.f64.max(tops[at], h.score)
+                counts[at] += 1
+            } else {
+                index.insert(h.doc, docs.len())
+                docs.push(h.doc)
+                sums.push(h.score)
+                tops.push(h.score)
+                counts.push(1)
+            }
+        }
+    }
+    let out: Vec<Hit> = []
+    for i in 0..docs.len() {
+        if counts[i] >= need {
+            let score = if best { tops[i] + tie * (sums[i] - tops[i]) } else { sums[i] }
+            out.push(Hit { doc: docs[i], score: score * boost })
+        }
+    }
+    out
+}
+
+/// Live documents whose value of `field` passes the leaf test `q`.
+priv fn scan_values<R: seeker_core.ShardReader>(r: R, q: Query, field: str, ctx: Ctx, score: f64) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let ftype = field_type(ctx.mapping, field)
+    let live = r.live_doc_ids()
+    for d in live {
+        let values = field_values(r, field, d)
+        for v in values {
+            if leaf_test(r, q, field, ftype, v, ctx.now_ms) {
+                out.push(Hit { doc: d, score })
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Whether one value satisfies a value leaf.
+priv fn leaf_test<R: seeker_core.ShardReader>(r: R, q: Query, field: str, ftype: Option<seeker_core.FieldType>, value: seeker_core.JsonVal, now_ms: i64) -> bool {
+    match q {
+        .Term { value: wanted, ci, .. } => {
+            if ci {
+                std.text.lower(scalar_text(value)) == std.text.lower(scalar_text(wanted))
+            } else {
+                value_equals(ftype, value, wanted, now_ms)
+            }
+        },
+        .Terms { values, .. } => {
+            for wanted in values {
+                if value_equals(ftype, value, wanted, now_ms) {
+                    return true
+                }
+            }
+            false
+        },
+        .Range { gt, gte, lt, lte, .. } => in_range(ftype, value, gt, gte, lt, lte, now_ms),
+        .GeoBoundingBox { top_left, bottom_right, .. } => {
+            let .Some(p) = as_point(value) else { return false }
+            seeker_core.point_in_bbox(p, top_left, bottom_right)
+        },
+        .GeoDistance { center, meters, .. } => {
+            let .Some(p) = as_point(value) else { return false }
+            seeker_core.haversine_meters(center, p) <= meters
+        },
+        .GeoPolygon { points, .. } => {
+            let .Some(p) = as_point(value) else { return false }
+            seeker_core.point_in_polygon(p, points)
+        },
+        .GeoShape { shape, relation, .. } => shape_matches(value, shape, relation),
+        _ => false,
+    }
+}
+
+/// The index form of a keyword term: its normalizer applied, when it has one.
+priv fn keyword_term<R: seeker_core.ShardReader>(r: R, field: str, text: str, ctx: Ctx) -> str {
+    let .Some(f) = ctx.mapping.lookup_field(field) else { return text.clone() }
+    if f.normalizer.is_empty() {
+        return text.clone()
+    }
+    let tokens = r.analyze_field(field, text, true)
+    if tokens.len() == 1 { tokens[0].term.clone() } else { text.clone() }
+}
+
+priv fn exact_term<R: seeker_core.ShardReader>(r: R, q: Query, field: str, value: seeker_core.JsonVal, boost: f64, ci: bool, ctx: Ctx) -> Vec<Hit> {
+    if field == "_id" {
+        let out: Vec<Hit> = []
+        if r.doc_id_for_external_id(scalar_text(value)) is .Some(d) {
+            out.push(Hit { doc: d, score: boost })
+        }
+        return out
+    }
+    if field_type(ctx.mapping, field) is .Some(t) && is_value_type(t) {
+        return scan_values(r, q, field, ctx, boost)
+    }
+    let text = scalar_text(value)
+    if ci {
+        let wanted = std.text.lower(text)
+        let matching: Vec<str> = []
+        let terms = r.all_terms(field)
+        for t in terms {
+            if std.text.lower(t) == wanted {
+                matching.push(t.clone())
+            }
+        }
+        return any_term(r, field, matching, boost)
+    }
+    term_hits(r, field, keyword_term(r, field, text, ctx), boost, ctx)
+}
+
+priv fn compile_regexp(value: str, ci: bool) -> regex.Matcher fails { seeker_core.SeekerError } {
+    let flag: str = if ci { "(?i)" } else { "" }
+    let compiled: Result<regex.Matcher, regex.Refused> = try regex.Matcher.compile("$flag^(?:$value)$$", regex.CompileOptions {})
+    let .Ok(matcher) = compiled else { fail bad("invalid regexp [$value]") }
+    matcher
+}
+
+/// Terms of `field` a multi-term leaf expands to.
+priv fn expand_terms<R: seeker_core.ShardReader>(r: R, q: Query, field: str) -> Vec<str> fails { seeker_core.SeekerError } {
+    let out: Vec<str> = []
+    match q {
+        .Prefix { value, ci, .. } => {
+            if ci {
+                let wanted = std.text.lower(value)
+                let terms = r.all_terms(field)
+                for t in terms {
+                    if std.text.lower(t).starts_with(wanted) {
+                        out.push(t.clone())
+                    }
+                }
+            } else {
+                out = r.terms_with_prefix(field, value)
+            }
+        },
+        .Wildcard { value, ci, .. } => {
+            let pattern: str = if ci { std.text.lower(value) } else { value.clone() }
+            let terms = r.all_terms(field)
+            for t in terms {
+                let subject: str = if ci { std.text.lower(t) } else { t.clone() }
+                if glob_match(pattern, subject) {
+                    out.push(t.clone())
+                }
+            }
+        },
+        .Regexp { value, ci, .. } => {
+            let matcher = compile_regexp(value, ci)?
+            let terms = r.all_terms(field)
+            for t in terms {
+                if matcher.matches(t) {
+                    out.push(t.clone())
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// Terms within the fuzziness of `value`, nearest first, with their distances.
+priv fn fuzzy_terms<R: seeker_core.ShardReader>(r: R, field: str, value: str, fuzziness: str, prefix_length: u64, max_expansions: u64) -> Vec<(str, u64)> {
+    let edits = max_edits(fuzziness, value)
+    let prefix: str = value[0..prefix_bytes(value, prefix_length)].clone()
+    let candidates = if prefix.is_empty() { r.all_terms(field) } else { r.terms_with_prefix(field, prefix) }
+    let found: Vec<(str, u64)> = []
+    for t in candidates {
+        let d = edit_distance(value, t)
+        if d <= edits {
+            found.push((t.clone(), d))
+        }
+    }
+    found.sort_by { a, b => a.1.cmp(b.1) }
+    let out: Vec<(str, u64)> = []
+    for i in 0..std.num.min(found.len(), max_expansions) {
+        out.push((found[i].0.clone(), found[i].1))
+    }
+    out
+}
+
+priv fn fuzzy_hits<R: seeker_core.ShardReader>(r: R, field: str, value: str, fuzziness: str, prefix_length: u64, max_expansions: u64, boost: f64, ctx: Ctx) -> Vec<Hit> {
+    let terms = fuzzy_terms(r, field, value, fuzziness, prefix_length, max_expansions)
+    let length = std.num.max(chars_of(value).len(), 1).to_f64()
+    let groups: Vec<Vec<Hit>> = []
+    for t in terms {
+        let closeness = std.f64.max(1.0 - t.1.to_f64() / length, 0.1)
+        groups.push(term_hits(r, field, t.0, boost * closeness, ctx))
+    }
+    combine(groups, 1, true, 0.0, 1.0)
+}
+
+/// Analyzed terms grouped by position, so synonyms share a group.
+priv fn term_groups<R: seeker_core.ShardReader>(r: R, field: str, text: str, analyzer: str) -> Vec<(u64, Vec<str>)> {
+    let out: Vec<(u64, Vec<str>)> = []
+    if analyzer == "keyword" {
+        out.push((0, [text.clone()]))
+        return out
+    }
+    if analyzer == "whitespace" {
+        let words = text.split(" ")
+        for w in words {
+            if !w.is_empty() {
+                out.push((out.len(), [w.clone()]))
+            }
+        }
+        return out
+    }
+    let tokens = r.analyze_field(field, text, true)
+    for t in tokens {
+        if !out.is_empty() && out[out.len() - 1].0 == t.position {
+            out[out.len() - 1].1.push(t.term.clone())
+        } else {
+            out.push((t.position, [t.term.clone()]))
+        }
+    }
+    out
+}
+
+/// Sloppy phrase over term groups: every group within `slop` moves of its place.
+priv fn phrase_hits<R: seeker_core.ShardReader>(r: R, field: str, groups: Vec<(u64, Vec<str>)>, slop: u64, boost: f64, ctx: Ctx) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    if groups.is_empty() {
+        return out
+    }
+    let lists: Vec<Vec<DocSpans>> = []
+    let weight: f64 = 0.0
+    for g in groups {
+        lists.push(term_spans(r, field, g.1))
+        if !g.1.is_empty() {
+            weight += term_idf(r, field, g.1[0])
+        }
+    }
+    let indexes: Vec<Map<u32, u64>> = []
+    for list in lists {
+        indexes.push(index_of(list))
+    }
+    let n = norms(r, field, ctx)
+    for first in lists[0] {
+        let present: Vec<u64> = []
+        for i in 0..lists.len() {
+            if indexes[i].lookup(first.doc) is .Some(at) {
+                present.push(at)
+            }
+        }
+        if present.len() != lists.len() {
+            continue
+        }
+        let freq: f64 = 0.0
+        for start in first.spans {
+            let base = start.start.to_i64() - groups[0].0.to_i64()
+            let low = base
+            let high = base
+            let used: Vec<u64> = [start.start]
+            for i in 1..lists.len() {
+                let best: Option<u64> = .None
+                let best_gap: i64 = std.i64.MAX
+                for p in lists[i][present[i]].spans {
+                    let shift = p.start.to_i64() - groups[i].0.to_i64()
+                    let gap = if shift > base { shift - base } else { base - shift }
+                    if gap < best_gap && !used.contains(p.start) {
+                        best_gap = gap
+                        best = .Some(p.start)
+                    }
+                }
+                let .Some(at) = best else { break }
+                used.push(at)
+                let shift = at.to_i64() - groups[i].0.to_i64()
+                low = std.num.min(low, shift)
+                high = std.num.max(high, shift)
+            }
+            if used.len() == lists.len() && (high - low).to_u64() <= slop {
+                freq += 1.0 / (1.0 + (high - low).to_f64())
+            }
+        }
+        if freq > 0.0 {
+            out.push(Hit { doc: first.doc, score: boost * weight * bm25(r, n, field, first.doc, freq) })
+        }
+    }
+    out
+}
+
+/// Replaces the final term group with every term it prefixes.
+priv fn prefix_last<R: seeker_core.ShardReader>(r: R, field: str, mut groups: Vec<(u64, Vec<str>)>, max_expansions: u64) {
+    if groups.is_empty() {
+        return
+    }
+    let last = groups.len() - 1
+    if groups[last].1.is_empty() {
+        return
+    }
+    let terms = r.terms_with_prefix(field, groups[last].1[0])
+    let kept: Vec<str> = []
+    for i in 0..std.num.min(terms.len(), max_expansions) {
+        kept.push(terms[i].clone())
+    }
+    groups[last].1 = move kept
+}
+
+priv fn msm_need(require_all: bool, msm: str, total: u64) -> u64 {
+    if require_all {
+        total
+    } else {
+        std.num.max(min_match(msm, total), 1)
+    }
+}
+
+/// The per-field form of a leaf whose field is a wildcard pattern.
+priv fn with_field(q: Query, field: str) -> Query {
+    match q {
+        .Match { text, require_all, msm, fuzziness, prefix_length, max_expansions, analyzer, boost, .. } => .Match { field: field.clone(), text: text.clone(), require_all, msm: msm.clone(), fuzziness: fuzziness.clone(), prefix_length, max_expansions, analyzer: analyzer.clone(), boost },
+        .MatchPhrase { text, slop, boost, .. } => .MatchPhrase { field: field.clone(), text: text.clone(), slop, boost },
+        .MatchPhrasePrefix { text, slop, max_expansions, boost, .. } => .MatchPhrasePrefix { field: field.clone(), text: text.clone(), slop, max_expansions, boost },
+        .MatchBoolPrefix { text, require_all, msm, boost, .. } => .MatchBoolPrefix { field: field.clone(), text: text.clone(), require_all, msm: msm.clone(), boost },
+        .Prefix { value, boost, ci, .. } => .Prefix { field: field.clone(), value: value.clone(), boost, ci },
+        .Wildcard { value, boost, ci, .. } => .Wildcard { field: field.clone(), value: value.clone(), boost, ci },
+        .Regexp { value, boost, ci, .. } => .Regexp { field: field.clone(), value: value.clone(), boost, ci },
+        .Fuzzy { value, fuzziness, prefix_length, max_expansions, boost, .. } => .Fuzzy { field: field.clone(), value: value.clone(), fuzziness: fuzziness.clone(), prefix_length, max_expansions, boost },
+        _ => q.clone(),
+    }
+}
+
+/// The wildcard field a leaf names, if it names one.
+priv fn pattern_field(q: Query) -> Option<str> {
+    let name: str = match q {
+        .Match { field, .. } | .MatchPhrase { field, .. } => field.clone(),
+        .MatchPhrasePrefix { field, .. } => field.clone(),
+        .MatchBoolPrefix { field, .. } => field.clone(),
+        .Prefix { field, .. } => field.clone(),
+        .Wildcard { field, .. } => field.clone(),
+        .Regexp { field, .. } => field.clone(),
+        .Fuzzy { field, .. } => field.clone(),
+        _ => "",
+    }
+    if name.contains("*") { .Some(move name) } else { .None }
+}
+
+priv fn match_hits<R: seeker_core.ShardReader>(r: R, q: Query, ctx: Ctx) -> Vec<Hit> {
+    let .Match { field, text, require_all, msm, fuzziness, prefix_length, max_expansions, analyzer, boost } = q else { return [] }
+    let name = real_field(ctx.mapping, field)
+    if field_type(ctx.mapping, name) is .Some(t) && is_value_type(t) {
+        let term: Query = .Term { field: name.clone(), value: seeker_core.json_str(text), boost, ci: false }
+        return scan_values(r, term, name, ctx, boost)
+    }
+    let tokens = term_groups(r, name, text, analyzer)
+    let groups: Vec<Vec<Hit>> = []
+    for g in tokens {
+        let alternatives: Vec<Vec<Hit>> = []
+        for t in g.1 {
+            if fuzziness.is_empty() {
+                alternatives.push(term_hits(r, name, t, 1.0, ctx))
+            } else {
+                alternatives.push(fuzzy_hits(r, name, t, fuzziness, prefix_length, max_expansions, 1.0, ctx))
+            }
+        }
+        groups.push(combine(alternatives, 1, true, 0.0, 1.0))
+    }
+    combine(groups, msm_need(require_all, msm, tokens.len()), false, 0.0, boost)
+}
+
+priv fn bool_prefix_hits<R: seeker_core.ShardReader>(r: R, field: str, text: str, require_all: bool, msm: str, boost: f64, ctx: Ctx) -> Vec<Hit> {
+    let tokens = term_groups(r, field, text, "")
+    let groups: Vec<Vec<Hit>> = []
+    for i in 0..tokens.len() {
+        if i + 1 == tokens.len() && !tokens[i].1.is_empty() {
+            groups.push(any_term(r, field, r.terms_with_prefix(field, tokens[i].1[0]), 1.0))
+        } else {
+            let alternatives: Vec<Vec<Hit>> = []
+            for t in tokens[i].1 {
+                alternatives.push(term_hits(r, field, t, 1.0, ctx))
+            }
+            groups.push(combine(alternatives, 1, true, 0.0, 1.0))
+        }
+    }
+    combine(groups, msm_need(require_all, msm, tokens.len()), false, 0.0, boost)
+}
+
+/// Expands field patterns, keeping each pattern's boost.
+priv fn multi_fields(m: seeker_core.IndexMapping, fields: Vec<(str, f64)>) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    for f in fields {
+        let names = expand_fields(m, f.0)
+        for n in names {
+            out.push((n.clone(), f.1))
+        }
+    }
+    out
+}
+
+priv fn multi_match<R: seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let .MultiMatch { fields, text, kind, require_all, msm, fuzziness, prefix_length, max_expansions, tie_breaker, slop, boost } = q else { return [] }
+    let targets = multi_fields(ctx.mapping, fields)
+    if targets.is_empty() {
+        return []
+    }
+    if kind == "cross_fields" {
+        let tokens = term_groups(r, targets[0].0, text, "")
+        let groups: Vec<Vec<Hit>> = []
+        for g in tokens {
+            let per_field: Vec<Vec<Hit>> = []
+            for f in targets {
+                for t in g.1 {
+                    per_field.push(term_hits(r, f.0, t, f.1, ctx))
+                }
+            }
+            groups.push(combine(per_field, 1, true, tie_breaker, 1.0))
+        }
+        return combine(groups, msm_need(require_all, msm, tokens.len()), false, 0.0, boost)
+    }
+    let per_field: Vec<Vec<Hit>> = []
+    for f in targets {
+        let field = f.0.clone()
+        let leaf: Query = if kind == "phrase" {
+            .MatchPhrase { field, text: text.clone(), slop, boost: f.1 }
+        } else if kind == "phrase_prefix" {
+            .MatchPhrasePrefix { field, text: text.clone(), slop, max_expansions, boost: f.1 }
+        } else if kind == "bool_prefix" {
+            .MatchBoolPrefix { field, text: text.clone(), require_all, msm: msm.clone(), boost: f.1 }
+        } else {
+            .Match { field, text: text.clone(), require_all, msm: msm.clone(), fuzziness: fuzziness.clone(), prefix_length, max_expansions, analyzer: "", boost: f.1 }
+        }
+        per_field.push(eval(r, leaf, mut ctx)?)
+    }
+    let best = kind != "most_fields" && kind != "bool_prefix"
+    combine(per_field, 1, best, tie_breaker, boost)
+}
+
+/// Spans of a span query, with the field they are on and their idf weight.
+priv fn spans_of<R: seeker_core.ShardReader>(r: R, q: Query, ctx: Ctx) -> (str, f64, Vec<DocSpans>) fails { seeker_core.SeekerError } {
+    match q {
+        .SpanTerm { field, value, .. } => {
+            let name = real_field(ctx.mapping, field)
+            (name.clone(), term_idf(r, name, value), term_spans(r, name, [value.clone()]))
+        },
+        .SpanNear { clauses, slop, in_order, .. } => {
+            let (field, weight, lists) = span_children(r, clauses, false, ctx)?
+            (move field, weight, near_spans(lists, slop, in_order))
+        },
+        .SpanOr { clauses, .. } => {
+            let (field, weight, lists) = span_children(r, clauses, true, ctx)?
+            (move field, weight, or_spans(lists))
+        },
+        .SpanNot { include, exclude, pre, post, .. } => {
+            let (field, weight, base) = spans_of(r, include[0], ctx)?
+            let (_, _, other) = spans_of(r, exclude[0], ctx)?
+            (move field, weight, relate_spans(base, other, "not_overlapping", pre, post))
+        },
+        .SpanFirst { inner, end, .. } => {
+            let (field, weight, base) = spans_of(r, inner[0], ctx)?
+            let out: Vec<DocSpans> = []
+            for d in base {
+                let kept: Vec<Pos> = []
+                for p in d.spans {
+                    if p.end <= end {
+                        kept.push(p)
+                    }
+                }
+                if !kept.is_empty() {
+                    out.push(DocSpans { doc: d.doc, spans: move kept })
+                }
+            }
+            (move field, weight, move out)
+        },
+        .Named { inner, .. } => spans_of(r, inner[0], ctx)?,
+        _ => fail bad("span queries may only contain span queries"),
+    }
+}
+
+priv fn span_children<R: seeker_core.ShardReader>(r: R, clauses: Vec<Query>, any: bool, ctx: Ctx) -> (str, f64, Vec<Vec<DocSpans>>) fails { seeker_core.SeekerError } {
+    if clauses.is_empty() {
+        fail bad("span query requires [clauses]")
+    }
+    let field: str = ""
+    let weight: f64 = 0.0
+    let lists: Vec<Vec<DocSpans>> = []
+    for c in clauses {
+        let (f, w, spans) = spans_of(r, c, ctx)?
+        field = f
+        weight = if any { std.f64.max(weight, w) } else { weight + w }
+        lists.push(move spans)
+    }
+    (move field, weight, move lists)
+}
+
+priv fn span_scores<R: seeker_core.ShardReader>(r: R, field: str, weight: f64, spans: Vec<DocSpans>, boost: f64, ctx: Ctx) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let n = norms(r, field, ctx)
+    for d in spans {
+        if r.is_live(d.doc) {
+            out.push(Hit { doc: d.doc, score: boost * weight * bm25(r, n, field, d.doc, d.spans.len().to_f64()) })
+        }
+    }
+    out
+}
+
+/// The spans one `intervals` rule matches.
+priv fn interval_spans<R: seeker_core.ShardReader>(r: R, field: str, rule: seeker_core.JsonVal, depth: u64) -> Vec<DocSpans> fails { seeker_core.SeekerError } {
+    if depth > 16 {
+        fail bad("intervals rule is nested too deeply")
+    }
+    let entries = rule.as_object() ?? []
+    let kind: str = ""
+    let body = seeker_core.json_null()
+    for e in entries {
+        if e.0 != "boost" && e.0 != "_name" {
+            kind = e.0.clone()
+            body = e.1.clone()
+        }
+    }
+    let gaps = opt_num(body, "max_gaps", -1.0)
+    let slop: u64 = if gaps < 0.0 { std.u32.MAX.to_u64() } else { gaps.to_u64() }
+    let ordered = opt_bool(body, "ordered", false)
+    let spans: Vec<DocSpans> = []
+    if kind == "match" {
+        let tokens = term_groups(r, field, opt_str(body, "query", ""), "")
+        let lists: Vec<Vec<DocSpans>> = []
+        for g in tokens {
+            lists.push(term_spans(r, field, g.1))
+        }
+        spans = near_spans(lists, slop, ordered)
+    } else if kind == "all_of" || kind == "any_of" {
+        let lists: Vec<Vec<DocSpans>> = []
+        let items = list_of(body.get("intervals"))
+        for item in items {
+            lists.push(interval_spans(r, field, item, depth + 1)?)
+        }
+        spans = if kind == "any_of" { or_spans(lists) } else { near_spans(lists, slop, ordered) }
+    } else if kind == "prefix" {
+        spans = term_spans(r, field, r.terms_with_prefix(field, opt_str(body, "prefix", "")))
+    } else if kind == "wildcard" {
+        let wild: Query = .Wildcard { field: field.clone(), value: opt_str(body, "pattern", ""), boost: 1.0, ci: false }
+        spans = term_spans(r, field, expand_terms(r, wild, field)?)
+    } else if kind == "fuzzy" {
+        let found = fuzzy_terms(r, field, opt_str(body, "term", ""), opt_str(body, "fuzziness", "AUTO"), opt_count(body, "prefix_length", 0), 128)
+        let terms: Vec<str> = []
+        for f in found {
+            terms.push(f.0.clone())
+        }
+        spans = term_spans(r, field, terms)
+    } else {
+        fail bad("unknown intervals rule [$kind]")
+    }
+    if body.get("filter") is .Some(filter) {
+        let parts = filter.as_object() ?? []
+        for p in parts {
+            let relation = p.0.clone()
+            let known = relation == "before" || relation == "after" || relation == "containing" || relation == "contained_by" || relation == "overlapping" || relation == "not_containing" || relation == "not_contained_by" || relation == "not_overlapping"
+            if !known {
+                fail bad("unsupported intervals filter [$relation]")
+            }
+            let other = interval_spans(r, field, p.1, depth + 1)?
+            spans = relate_spans(spans, other, relation, 0, 0)
+        }
+    }
+    spans
+}
+
+priv fn bool_hits<R: seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let .Bool { must, filter, should, must_not, msm, boost } = q else { return [] }
+    let required: Vec<Vec<Hit>> = []
+    for c in must {
+        required.push(eval(r, c, mut ctx)?)
+    }
+    for c in filter {
+        required.push(rescored(eval(r, c, mut ctx)?, 0.0))
+    }
+    let optional: Vec<Vec<Hit>> = []
+    for c in should {
+        optional.push(eval(r, c, mut ctx)?)
+    }
+    let excluded: Set<u32> = Set.new()
+    for c in must_not {
+        let named = ctx.names.len()
+        let hits = eval(r, c, mut ctx)?
+        while ctx.names.len() > named {
+            ctx.names.pop() ?? (0, "")
+        }
+        for h in hits {
+            let _ = excluded.insert(h.doc)
+        }
+    }
+    let need: u64 = if !msm.is_empty() {
+        min_match(msm, should.len())
+    } else if required.is_empty() && !should.is_empty() {
+        1
+    } else {
+        0
+    }
+    let matched: Map<u32, u64> = Map.new()
+    let extra: Map<u32, f64> = Map.new()
+    for group in optional {
+        for h in group {
+            matched.insert(h.doc, (matched.lookup(h.doc) ?? 0) + 1)
+            extra.insert(h.doc, (extra.lookup(h.doc) ?? 0.0) + h.score)
+        }
+    }
+    let base: Vec<Hit> = []
+    if !required.is_empty() {
+        base = combine(required, required.len(), false, 0.0, 1.0)
+    } else if need > 0 {
+        base = rescored(combine(optional, 1, false, 0.0, 1.0), 0.0)
+    } else {
+        base = constant_hits(r.live_doc_ids(), 0.0)
+    }
+    let out: Vec<Hit> = []
+    for h in base {
+        if excluded.contains(h.doc) || (matched.lookup(h.doc) ?? 0) < need {
+            continue
+        }
+        out.push(Hit { doc: h.doc, score: (h.score + (extra.lookup(h.doc) ?? 0.0)) * boost })
+    }
+    out
+}
+
+/// The documents of one join relation: `(doc, parent id)` for every document of type `kind`.
+priv fn join_docs<R: seeker_core.ShardReader>(r: R, kind: str) -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = []
+    let live = r.live_doc_ids()
+    for d in live {
+        let entries = source_of(r, d).as_object() ?? []
+        for e in entries {
+            let value = e.1.clone()
+            if value is .Str { .. } && scalar_text(value) == kind {
+                out.push((d, ""))
+                break
+            }
+            if value is .Object { .. } && opt_str(value, "name", "") == kind {
+                out.push((d, opt_str(value, "parent", "")))
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Folds several scores into one.
+priv fn fold_scores(mode: str, scores: Vec<f64>) -> f64 {
+    if scores.is_empty() {
+        return 0.0
+    }
+    let sum: f64 = 0.0
+    let low = scores[0]
+    let high = scores[0]
+    for s in scores {
+        sum += s
+        low = std.f64.min(low, s)
+        high = std.f64.max(high, s)
+    }
+    match mode {
+        "avg" => sum / scores.len().to_f64(),
+        "sum" => sum,
+        "max" => high,
+        "min" => low,
+        _ => 1.0,
+    }
+}
+
+priv fn join_hits<R: seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let out: Vec<Hit> = []
+    match q {
+        .HasChild { kind, query, score_mode, min_children, max_children, boost } => {
+            let scores = scores_of(eval(r, query[0], mut ctx)?)
+            let parents: Vec<str> = []
+            let index: Map<str, u64> = Map.new()
+            let grouped: Vec<Vec<f64>> = []
+            let children = join_docs(r, kind)
+            for c in children {
+                let .Some(score) = scores.lookup(c.0) else { continue }
+                if index.lookup(c.1) is .Some(at) {
+                    grouped[at].push(score)
+                } else {
+                    index.insert(c.1.clone(), parents.len())
+                    parents.push(c.1.clone())
+                    grouped.push([score])
+                }
+            }
+            for i in 0..parents.len() {
+                let n = grouped[i].len()
+                if n < min_children || n > max_children {
+                    continue
+                }
+                if r.doc_id_for_external_id(parents[i]) is .Some(d) && r.is_live(d) {
+                    out.push(Hit { doc: d, score: boost * fold_scores(score_mode, grouped[i]) })
+                }
+            }
+        },
+        .HasParent { kind, query, score, boost } => {
+            let scores = scores_of(eval(r, query[0], mut ctx)?)
+            let wanted: Map<str, f64> = Map.new()
+            let parents = join_docs(r, kind)
+            for p in parents {
+                if scores.lookup(p.0) is .Some(s) && r.doc_by_id(p.0) is .Some(record) {
+                    wanted.insert(record.id.clone(), s)
+                }
+            }
+            let live = r.live_doc_ids()
+            for d in live {
+                let entries = source_of(r, d).as_object() ?? []
+                for e in entries {
+                    let parent = opt_str(e.1, "parent", "")
+                    if parent.is_empty() || e.1.get("name") is .None {
+                        continue
+                    }
+                    if wanted.lookup(parent) is .Some(s) {
+                        out.push(Hit { doc: d, score: boost * (if score { s } else { 1.0 }) })
+                        break
+                    }
+                }
+            }
+        },
+        .ParentId { kind, id, boost } => {
+            let children = join_docs(r, kind)
+            for c in children {
+                if c.1 == id {
+                    out.push(Hit { doc: c.0, score: boost })
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn like_this<R: seeker_core.ShardReader>(r: R, q: Query, ctx: Ctx) -> Vec<Hit> {
+    let .MoreLikeThis { fields, texts, ids, min_tf, min_df, max_terms, msm, boost } = q else { return [] }
+    let names: Vec<str> = []
+    if fields.is_empty() {
+        names = expand_fields(ctx.mapping, "*")
+    } else {
+        for f in fields {
+            names.push(f.clone())
+        }
+    }
+    let liked: Set<u32> = Set.new()
+    let sources: Vec<seeker_core.JsonVal> = []
+    for id in ids {
+        if r.doc_id_for_external_id(id) is .Some(d) {
+            let _ = liked.insert(d)
+            sources.push(source_of(r, d))
+        }
+    }
+    let found: Vec<(str, str, f64)> = []
+    for field in names {
+        let inputs: Vec<str> = []
+        for t in texts {
+            inputs.push(t.clone())
+        }
+        for s in sources {
+            let values = source_values(s, field)
+            for v in values {
+                inputs.push(scalar_text(v))
+            }
+        }
+        let terms: Vec<str> = []
+        let counts: Map<str, u64> = Map.new()
+        for text in inputs {
+            let tokens = r.analyze_field(field, text, true)
+            for t in tokens {
+                if !counts.contains(t.term) {
+                    terms.push(t.term.clone())
+                }
+                counts.insert(t.term.clone(), (counts.lookup(t.term) ?? 0) + 1)
+            }
+        }
+        for term in terms {
+            let tf = counts.lookup(term) ?? 0
+            let stats = r.term_stats(field, term)
+            if tf >= min_tf && stats.df >= min_df {
+                found.push((field.clone(), term.clone(), tf.to_f64() * idf(r.doc_count(), stats.df)))
+            }
+        }
+    }
+    found.sort_by { a, b => if a.2 > b.2 { .Less } else if a.2 < b.2 { .Greater } else { .Equal } }
+    let groups: Vec<Vec<Hit>> = []
+    for i in 0..std.num.min(found.len(), max_terms) {
+        groups.push(term_hits(r, found[i].0, found[i].1, 1.0, ctx))
+    }
+    let out: Vec<Hit> = []
+    let hits = combine(groups, std.num.max(min_match(msm, groups.len()), 1), false, 0.0, boost)
+    for h in hits {
+        if !liked.contains(h.doc) {
+            out.push(h)
+        }
+    }
+    out
+}
+
+priv fn knn_hits<R: seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let .Knn { field, vector, k, num_candidates, filter, similarity, boost } = q else { return [] }
+    let allowed: Option<Vec<u32>> = .None
+    if !filter.is_empty() {
+        let both: Query = .Bool { must: [], filter: filter.clone(), should: [], must_not: [], msm: "", boost: 1.0 }
+        let hits = eval(r, both, mut ctx)?
+        let docs: Vec<u32> = []
+        for h in hits {
+            docs.push(h.doc)
+        }
+        allowed = .Some(move docs)
+    }
+    let found = r.knn_search(real_field(ctx.mapping, field), vector, k, num_candidates, allowed)
+    let out: Vec<Hit> = []
+    for h in found {
+        if out.len() >= k || !r.is_live(h.doc_id) {
+            continue
+        }
+        if similarity is .Some(floor) && h.score < floor {
+            continue
+        }
+        out.push(Hit { doc: h.doc_id, score: h.score * boost })
+    }
+    out
+}
+
+/// Runs one query: live matching documents, ordered by doc id.
+priv fn eval<R: seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    if pattern_field(q) is .Some(pattern) {
+        let names = expand_fields(ctx.mapping, pattern)
+        let groups: Vec<Vec<Hit>> = []
+        for n in names {
+            groups.push(eval(r, with_field(q, n), mut ctx)?)
+        }
+        let merged = combine(groups, 1, true, 0.0, 1.0)
+        by_doc(mut merged)
+        return merged
+    }
+    let out: Vec<Hit> = match q {
+        .MatchAll { boost } => constant_hits(r.live_doc_ids(), boost),
+        .MatchNone => [],
+        .Term { field, value, boost, ci } => exact_term(r, q, real_field(ctx.mapping, field), value, boost, ci, ctx),
+        .Terms { field, values, boost } => {
+            let name = real_field(ctx.mapping, field)
+            let ftype = field_type(ctx.mapping, name)
+            if name == "_id" {
+                let found: Vec<Hit> = []
+                for v in values {
+                    if r.doc_id_for_external_id(scalar_text(v)) is .Some(d) {
+                        found.push(Hit { doc: d, score: boost })
+                    }
+                }
+                found
+            } else if ftype is .Some(t) && is_value_type(t) {
+                scan_values(r, q, name, ctx, boost)
+            } else {
+                let terms: Vec<str> = []
+                for v in values {
+                    terms.push(keyword_term(r, name, scalar_text(v), ctx))
+                }
+                any_term(r, name, terms, boost)
+            }
+        },
+        .TermsSet { field, values, msm_field, msm_script, boost } => {
+            let name = real_field(ctx.mapping, field)
+            let groups: Vec<Vec<Hit>> = []
+            for v in values {
+                let term: Query = .Term { field: name.clone(), value: v.clone(), boost: 1.0, ci: false }
+                groups.push(exact_term(r, term, name, v, 1.0, false, ctx))
+            }
+            let found = combine(groups, 1, false, 0.0, 1.0)
+            let counts: Map<u32, u64> = Map.new()
+            for g in groups {
+                for h in g {
+                    counts.insert(h.doc, (counts.lookup(h.doc) ?? 0) + 1)
+                }
+            }
+            let kept: Vec<Hit> = []
+            for h in found {
+                let need: f64 = 1.0
+                if !msm_field.is_empty() {
+                    let wanted = field_values(r, msm_field, h.doc)
+                    if wanted.is_empty() {
+                        continue
+                    }
+                    need = num_of(wanted[0]) ?? 1.0
+                } else if !msm_script.is_empty() {
+                    let params = seeker_core.json_obj([("num_terms", seeker_core.json_int(values.len().to_i64()))])
+                    let (result, _) = eval_painless(msm_script, source_of(r, h.doc), params, 0.0)?
+                    need = result.as_f64() ?? 1.0
+                }
+                if (counts.lookup(h.doc) ?? 0).to_f64() >= need {
+                    kept.push(Hit { doc: h.doc, score: h.score * boost })
+                }
+            }
+            kept
+        },
+        .Ids { values, boost } => {
+            let found: Vec<Hit> = []
+            let seen: Set<u32> = Set.new()
+            for v in values {
+                if r.doc_id_for_external_id(v) is .Some(d) && seen.insert(d) {
+                    found.push(Hit { doc: d, score: boost })
+                }
+            }
+            found
+        },
+        .Exists { field, boost } => {
+            if field.contains("*") {
+                let seen: Set<u32> = Set.new()
+                let found: Vec<Hit> = []
+                let names = expand_fields(ctx.mapping, field)
+                for n in names {
+                    let docs = r.field_exists_docs(n)
+                    for d in docs {
+                        if seen.insert(d) {
+                            found.push(Hit { doc: d, score: boost })
+                        }
+                    }
+                }
+                found
+            } else {
+                constant_hits(r.field_exists_docs(real_field(ctx.mapping, field)), boost)
+            }
+        },
+        .Prefix { field, boost, .. } | .Wildcard { field, boost, .. } => {
+            let name = real_field(ctx.mapping, field)
+            any_term(r, name, expand_terms(r, q, name)?, boost)
+        },
+        .Regexp { field, boost, .. } => {
+            let name = real_field(ctx.mapping, field)
+            any_term(r, name, expand_terms(r, q, name)?, boost)
+        },
+        .Fuzzy { field, value, fuzziness, prefix_length, max_expansions, boost } => fuzzy_hits(r, real_field(ctx.mapping, field), value, fuzziness, prefix_length, max_expansions, boost, ctx),
+        .Range { field, boost, .. } => scan_values(r, q, real_field(ctx.mapping, field), ctx, boost),
+        .Match { .. } => match_hits(r, q, ctx),
+        .MatchPhrase { field, text, slop, boost } => {
+            let name = real_field(ctx.mapping, field)
+            phrase_hits(r, name, term_groups(r, name, text, ""), slop, boost, ctx)
+        },
+        .MatchPhrasePrefix { field, text, slop, max_expansions, boost } => {
+            let name = real_field(ctx.mapping, field)
+            let groups = term_groups(r, name, text, "")
+            prefix_last(r, name, mut groups, max_expansions)
+            phrase_hits(r, name, groups, slop, boost, ctx)
+        },
+        .MatchBoolPrefix { field, text, require_all, msm, boost } => bool_prefix_hits(r, real_field(ctx.mapping, field), text, require_all, msm, boost, ctx),
+        .MultiMatch { .. } => multi_match(r, q, mut ctx)?,
+        .QueryString { inner, boost } | .SimpleQueryString { inner, boost } => {
+            let groups: Vec<Vec<Hit>> = [eval(r, inner[0], mut ctx)?]
+            combine(groups, 1, false, 0.0, boost)
+        },
+        .Intervals { field, rule, boost } => {
+            let name = real_field(ctx.mapping, field)
+            let spans = interval_spans(r, name, rule, 0)?
+            span_scores(r, name, 1.0, spans, boost, ctx)
+        },
+        .Bool { .. } => bool_hits(r, q, mut ctx)?,
+        .Boosting { positive, negative, negative_boost, boost } => {
+            let base = eval(r, positive[0], mut ctx)?
+            let demoted = scores_of(eval(r, negative[0], mut ctx)?)
+            let found: Vec<Hit> = []
+            for h in base {
+                let factor = if demoted.contains(h.doc) { negative_boost } else { 1.0 }
+                found.push(Hit { doc: h.doc, score: h.score * factor * boost })
+            }
+            found
+        },
+        .ConstantScore { filter, boost } => rescored(eval(r, filter[0], mut ctx)?, boost),
+        .DisMax { queries, tie_breaker, boost } => {
+            let groups: Vec<Vec<Hit>> = []
+            for c in queries {
+                groups.push(eval(r, c, mut ctx)?)
+            }
+            combine(groups, 1, true, tie_breaker, boost)
+        },
+        .FunctionScore { .. } => function_score(r, q, mut ctx)?,
+        .ScriptScore { query, source, params, min_score, boost } => {
+            let base = eval(r, query[0], mut ctx)?
+            let program = parse_script(source)?
+            let found: Vec<Hit> = []
+            for h in base {
+                let (result, _) = run_script(program, source_of(r, h.doc), params, h.score)?
+                let score = number(result)?
+                if !(score >= 0.0) {
+                    fail script_error("script_score must produce a non-negative score")
+                }
+                if min_score is .Some(floor) && score < floor {
+                    continue
+                }
+                found.push(Hit { doc: h.doc, score: score * boost })
+            }
+            found
+        },
+        .Script { source, params, boost } => {
+            let program = parse_script(source)?
+            let found: Vec<Hit> = []
+            let live = r.live_doc_ids()
+            for d in live {
+                let (result, _) = run_script(program, source_of(r, d), params, 0.0)?
+                if truth(result) {
+                    found.push(Hit { doc: d, score: boost })
+                }
+            }
+            found
+        },
+        .Pinned { ids, organic } => {
+            let base = eval(r, organic[0], mut ctx)?
+            let found: Vec<Hit> = []
+            let pinned: Set<u32> = Set.new()
+            for i in 0..ids.len() {
+                if r.doc_id_for_external_id(ids[i]) is .Some(d) && r.is_live(d) && pinned.insert(d) {
+                    found.push(Hit { doc: d, score: 1.0e30 - i.to_f64() * 1.0e20 })
+                }
+            }
+            for h in base {
+                if !pinned.contains(h.doc) {
+                    found.push(h)
+                }
+            }
+            found
+        },
+        .Nested { path, query, score_mode, boost, .. } => {
+            let found: Vec<Hit> = []
+            let live = r.live_doc_ids()
+            for d in live {
+                let matches = nested_matches(r, source_of(r, d), path, query[0], mut ctx)?
+                if !matches.is_empty() {
+                    found.push(Hit { doc: d, score: nested_score(score_mode, matches) * boost })
+                }
+            }
+            found
+        },
+        .HasChild { .. } | .HasParent { .. } => join_hits(r, q, mut ctx)?,
+        .ParentId { .. } => join_hits(r, q, mut ctx)?,
+        .GeoBoundingBox { field, boost, .. } | .GeoDistance { field, boost, .. } => scan_values(r, q, real_field(ctx.mapping, field), ctx, boost),
+        .GeoPolygon { field, boost, .. } => scan_values(r, q, real_field(ctx.mapping, field), ctx, boost),
+        .GeoShape { field, boost, .. } => scan_values(r, q, real_field(ctx.mapping, field), ctx, boost),
+        .SpanTerm { boost, .. } | .SpanNear { boost, .. } => {
+            let (field, weight, spans) = spans_of(r, q, ctx)?
+            span_scores(r, field, weight, spans, boost, ctx)
+        },
+        .SpanOr { boost, .. } | .SpanNot { boost, .. } => {
+            let (field, weight, spans) = spans_of(r, q, ctx)?
+            span_scores(r, field, weight, spans, boost, ctx)
+        },
+        .SpanFirst { boost, .. } => {
+            let (field, weight, spans) = spans_of(r, q, ctx)?
+            span_scores(r, field, weight, spans, boost, ctx)
+        },
+        .MoreLikeThis { .. } => like_this(r, q, ctx),
+        .RankFeature { field, function, pivot, exponent, scaling, boost } => {
+            let found: Vec<Hit> = []
+            let live = r.live_doc_ids()
+            for d in live {
+                let values = field_values(r, field, d)
+                if values.is_empty() {
+                    continue
+                }
+                let .Some(x) = num_of(values[0]) else { continue }
+                if x <= 0.0 {
+                    continue
+                }
+                let score = if function == "log" {
+                    std.f64.ln(scaling + x)
+                } else if function == "sigmoid" {
+                    let top = std.f64.pow(x, exponent)
+                    top / (top + std.f64.pow(pivot, exponent))
+                } else if function == "linear" {
+                    x
+                } else {
+                    x / (x + pivot)
+                }
+                found.push(Hit { doc: d, score: score * boost })
+            }
+            found
+        },
+        .Wrapper { inner } => eval(r, inner[0], mut ctx)?,
+        .Knn { .. } => knn_hits(r, q, mut ctx)?,
+        .Percolate { field, documents } => {
+            let found: Vec<Hit> = []
+            let live = r.live_doc_ids()
+            for d in live {
+                let stored = source_values(source_of(r, d), field)
+                if stored.is_empty() {
+                    continue
+                }
+                let query = parse_query(stored[0])?
+                let best: Option<f64> = .None
+                for doc in documents {
+                    if object_match(r, query, doc, mut ctx)? is .Some(s) {
+                        best = .Some(std.f64.max(best ?? 0.0, s))
+                    }
+                }
+                if best is .Some(s) {
+                    found.push(Hit { doc: d, score: s })
+                }
+            }
+            found
+        },
+        .Named { name, inner } => {
+            let found = eval(r, inner[0], mut ctx)?
+            for h in found {
+                ctx.names.push((h.doc, name.clone()))
+            }
+            found
+        },
+    }
+    let live: Vec<Hit> = []
+    for h in out {
+        if r.is_live(h.doc) {
+            live.push(h)
+        }
+    }
+    by_doc(mut live)
+    live
+}
