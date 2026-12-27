@@ -85,6 +85,19 @@ priv fn fast_name(v: View, c: Call, body: [u8]) -> str {
     resolved ?? ""
 }
 
+/// The index a request's cell may serve, as `v` resolves it; empty when the engine is needed.
+priv fn fast_target(v: View, r: Inbound, body: [u8]) -> str {
+    let name = if r.unpacked is .Some(bytes) { fast_name(v, r.call, bytes.view_of()) } else { fast_name(v, r.call, body) }
+    if name.is_empty() {
+        return ""
+    }
+    let .Some(i) = v.find(name) else { return "" }
+    // A default pipeline runs only in the global engine.
+    let piped = false
+    std.sync.Shared.with(v.indices[i], { x => piped = x.piped })
+    if piped && !is_point_read(r.call) { "" } else { move name }
+}
+
 /// A handle on the cell of the index a request writes, if it may skip the global engine.
 fn fast_cell(view: std.sync.Shared<View>, r: Inbound, body: [u8]) -> Option<std.sync.Shared<std.sync.Mutex<Cell>>> {
     if r.early is .Some(_) {
@@ -92,21 +105,29 @@ fn fast_cell(view: std.sync.Shared<View>, r: Inbound, body: [u8]) -> Option<std.
     }
     let out: Option<std.sync.Shared<std.sync.Mutex<Cell>>> = .None
     std.sync.Shared.with(view, { v =>
-        let name = if r.unpacked is .Some(bytes) { fast_name(v, r.call, bytes.view_of()) } else { fast_name(v, r.call, body) }
-        if !name.is_empty() {
-            if v.find(name) is .Some(i) {
-                std.sync.Shared.with(v.indices[i], { x =>
-                    // A default pipeline runs only in the global engine.
-                    if !x.piped || is_point_read(r.call) {
-                        if x.cell is .Some(cell) {
-                            drop_cell(std.mem.replace(mut out, .Some(std.sync.Shared.share(cell))))
-                        }
-                    }
-                })
-            }
+        let name = fast_target(v, r, body)
+        if v.find(name) is .Some(i) {
+            std.sync.Shared.with(v.indices[i], { x =>
+                if x.cell is .Some(cell) {
+                    drop_cell(std.mem.replace(mut out, .Some(std.sync.Shared.share(cell))))
+                }
+            })
         }
     })
     out
+}
+
+/// Whether the request still means the writer's index. An alias, a rollover or a pipeline may
+/// have changed while the cell was waited for; none can while it is held.
+priv fn still_targets(hub: std.sync.Shared<std.sync.Mutex<Hub>>, writer: BloodseekerEngine, r: Inbound, body: [u8]) -> bool {
+    if writer.indices.len() != 1 {
+        return false
+    }
+    let .Some(view) = hub_view(hub) else { return false }
+    let same = false
+    std.sync.Shared.with(view, { v => same = fast_target(v, r, body) == writer.indices[0].name })
+    release_view(move view)
+    same
 }
 
 fn drop_cell(move slot: Option<std.sync.Shared<std.sync.Mutex<Cell>>>) {
@@ -116,15 +137,20 @@ fn drop_cell(move slot: Option<std.sync.Shared<std.sync.Mutex<Cell>>>) {
     }
 }
 
-/// Runs a single-index write in its cell. `None` when the index went meanwhile.
-fn fast_write(move cell: std.sync.Shared<std.sync.Mutex<Cell>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, hub: std.sync.Shared<std.sync.Mutex<Hub>>, r: Inbound, body: [u8], move ahead: Vec<Option<Ready>>) -> Option<HttpResponseData> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+/// Runs a single-index request in its cell. `None`, leaving `ahead`, when the engine is needed.
+fn fast_write(move cell: std.sync.Shared<std.sync.Mutex<Cell>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, hub: std.sync.Shared<std.sync.Mutex<Hub>>, r: Inbound, body: [u8], mut ahead: Vec<Option<Ready>>) -> Option<HttpResponseData> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     // Searches wait out a read rather than serve an older snapshot.
     let claim: Claim = if is_point_read(r.call) { .Brief } else { .Writer }
     let .Some(writer) = cell_checkout(cell, claim) else {
         cell_release(move cell)
         return .None
     }
-    writer.ahead = move ahead
+    if !still_targets(hub, writer, r, body) {
+        cell_checkin(cell, move writer)
+        cell_release(move cell)
+        return .None
+    }
+    writer.ahead = std.mem.replace(mut ahead, [])
     let out = writer.execute(r, body)
     writer.ahead = []
     std.sync.Shared.with_mutex(aux, { mut a =>

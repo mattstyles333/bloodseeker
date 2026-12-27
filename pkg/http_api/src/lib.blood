@@ -30,6 +30,9 @@ pub struct BloodseekerEngine {
     ahead: Vec<Option<Ready>>,
     /// The server moved each index into its own writer cell; `dispatch` alone never does.
     split: bool,
+    /// A writer cell's engine, which holds one index and must never create one: it cannot see
+    /// the others, so creating would wipe a live directory.
+    solo: bool,
 }
 
 pub struct HttpResponseData {
@@ -41,7 +44,7 @@ pub struct HttpResponseData {
 
 /// Releases the engine and every shard it holds.
 pub fn BloodseekerEngine.close(move e: BloodseekerEngine) {
-    let BloodseekerEngine { config: _, cm: _, indices, pipes: _, snaps: _, sec: _, tasks: _, outbox: _, replicate: _, id_counter: _, request_total: _, indexed_total: _, batching: _, search_total: _, bulk_total: _, alias_gen: _, req_cache: _, cache_hits: _, cache_misses: _, latency: _, ahead: _, split: _ } = move e
+    let BloodseekerEngine { config: _, cm: _, indices, pipes: _, snaps: _, sec: _, tasks: _, outbox: _, replicate: _, id_counter: _, request_total: _, indexed_total: _, batching: _, search_total: _, bulk_total: _, alias_gen: _, req_cache: _, cache_hits: _, cache_misses: _, latency: _, ahead: _, split: _, solo: _ } = move e
     std.Vec.drain_with(move indices, { move i => IndexState.close(move i) })
 }
 
@@ -90,6 +93,7 @@ pub fn BloodseekerEngine.open(config: seeker_core.NodeConfig) -> BloodseekerEngi
         latency: Latency.new(),
         ahead: [],
         split: false,
+        solo: false,
     }
     errdefer BloodseekerEngine.close(move e)
     let names = e.cm.cluster.indices.clone()

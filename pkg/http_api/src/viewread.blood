@@ -186,25 +186,28 @@ priv fn point_route(v: View, c: Call, body: [u8]) -> Option<HttpResponseData> fa
 }
 
 /// Whether the indices can be read from their snapshots: none closed to this read, and none
-/// with unrefreshed writes that the engine is free to refresh now.
+/// with unrefreshed writes that are free to be refreshed now.
 priv fn readable(v: View, names: Vec<str>, ctx: ReadContext) -> bool fails { seeker_core.SeekerError } {
+    let all_ok = true
     for name in names {
         let i = v.need(name)?
-        let ok_now = true
         std.sync.Shared.with(v.indices[i], { x =>
             if x.dirty && !x.closed {
-                if ctx.busy {
+                let busy = ctx.busy
+                if x.cell is .Some(cell) {
+                    busy = cell_busy(cell) || busy
+                }
+                // A split server refreshes a free index through its cell, not the engine.
+                if busy || v.split {
                     std.sync.Shared.with(x.wanted, { w => w.store(true, std.sync.Ordering.Release) })
-                } else {
-                    ok_now = false
+                }
+                if !busy {
+                    all_ok = false
                 }
             }
         })
-        if !ok_now {
-            return false
-        }
     }
-    true
+    all_ok
 }
 
 priv fn view_shard(v: View, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> ShardOut fails { seeker_core.SeekerError } {
