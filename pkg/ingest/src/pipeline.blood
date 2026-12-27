@@ -40,6 +40,9 @@ priv fn check_processors(list: Vec<seeker_core.JsonVal>, depth: u64) fails { see
             fail seeker_core.SeekerError.parse_error("processor [$kind] must be an object")
         }
         if cfg.get("on_failure") is .Some(handlers) {
+            if !(handlers is .Array { .. }) {
+                fail seeker_core.SeekerError.parse_error("[on_failure] must be a list")
+            }
             check_processors(handlers.as_array() ?? [], depth + 1)?
         }
         if kind == "foreach" {
@@ -163,7 +166,12 @@ priv fn note(mut run: Run, kind: str, tag: str, status: str, doc: seeker_core.Js
 
 /// Runs `on_failure` with `_ingest.on_failure_*` set; false when the document was dropped.
 priv fn recover(reg: PipelineRegistry, mut run: Run, handlers: Vec<seeker_core.JsonVal>, mut doc: seeker_core.JsonVal, message: str, pipeline: str) -> bool fails { seeker_core.SeekerError } {
-    let before = read(doc, "_ingest") ?? seeker_core.json_obj([])
+    // Only the failure metadata is scoped to the handlers; their other `_ingest` edits stay.
+    let keys: Vec<str> = ["_ingest.on_failure_message", "_ingest.on_failure_processor_type", "_ingest.on_failure_processor_tag", "_ingest.on_failure_pipeline"]
+    let before: Vec<Option<seeker_core.JsonVal>> = []
+    for key in keys {
+        before.push(read(doc, key))
+    }
     write(mut doc, "_ingest.on_failure_message", seeker_core.json_str(message))?
     write(mut doc, "_ingest.on_failure_processor_type", seeker_core.json_str(run.failed_type))?
     write(mut doc, "_ingest.on_failure_processor_tag", seeker_core.json_str(run.failed_tag))?
@@ -171,7 +179,13 @@ priv fn recover(reg: PipelineRegistry, mut run: Run, handlers: Vec<seeker_core.J
     run.failed_type = ""
     run.failed_tag = ""
     let kept = run_list(reg, mut run, handlers, mut doc)?
-    doc.set_field("_ingest", move before)
+    for i in 0..keys.len() {
+        if before[i] is .Some(old) {
+            write(mut doc, keys[i], old.clone())?
+        } else {
+            let _ = drop_path(mut doc, keys[i])
+        }
+    }
     kept
 }
 
@@ -206,7 +220,7 @@ priv fn run_one(reg: PipelineRegistry, mut run: Run, processor: seeker_core.Json
                 run.failed_type = kind.clone()
                 run.failed_tag = tag.clone()
             }
-            if flag(cfg, "ignore_failure", false) {
+            if flag(cfg, "ignore_failure", false) && run.steps <= MAX_PROCESSOR_STEPS {
                 note(mut run, kind, tag, "error_ignored", doc, e.reason)
                 run.failed_type = ""
                 run.failed_tag = ""

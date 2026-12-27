@@ -74,12 +74,94 @@ priv fn read(doc: seeker_core.JsonVal, path: str) -> Option<seeker_core.JsonVal>
     doc.get_path(normal_path(path))
 }
 
+priv const MAX_DOC_BYTES: u64 = 16777216
+priv const MAX_DOC_DEPTH: u64 = 64
+
+/// Approximate size of a value placed `depth` levels down; refuses oversized or too deep values.
+priv fn weigh(v: seeker_core.JsonVal, depth: u64) -> u64 fails { seeker_core.SeekerError } {
+    if depth > MAX_DOC_DEPTH {
+        fail bad("document is nested too deeply")
+    }
+    let total: u64 = 8
+    match v {
+        .Str { val } => { total += val.len() },
+        .Array { items } => {
+            for item in items {
+                total += weigh(item, depth + 1)?
+                check_size(total)?
+            }
+        },
+        .Object { fields } => {
+            for f in fields {
+                total += f.0.len() + weigh(f.1, depth + 1)?
+                check_size(total)?
+            }
+        },
+        _ => {},
+    }
+    check_size(total)?
+    total
+}
+
+priv fn check_size(bytes: u64) fails { seeker_core.SeekerError } {
+    if bytes > MAX_DOC_BYTES {
+        fail bad("document is larger than $MAX_DOC_BYTES bytes")
+    }
+}
+
+/// Sets a segmented path, creating missing objects. Arrays take an existing index; scalars are never overwritten by a parent.
+priv fn put_path(mut v: seeker_core.JsonVal, path: Vec<str>, i: u64, move val: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let key = path[i].clone()
+    let last = i + 1 == path.len()
+    if v is .Object { .. } {
+        if last {
+            v.set_field(key, move val)
+        } else {
+            let child = v.get(key) ?? seeker_core.json_null()
+            if child.is_null() {
+                child = seeker_core.json_obj([])
+            }
+            put_path(mut child, path, i + 1, move val)?
+            v.set_field(key, move child)
+        }
+        return
+    }
+    let .Some(found) = v.as_array() else { fail bad("cannot set [$key] on a value that is not an object or list") }
+    let items: Vec<seeker_core.JsonVal> = found.clone()
+    let at = parse_int(key) ?? -1
+    if at < 0 || at.to_u64() >= items.len() {
+        fail bad("[$key] is not an index of the list")
+    }
+    let n = at.to_u64()
+    if last {
+        items[n] = val
+    } else {
+        let child = items[n].clone()
+        put_path(mut child, path, i + 1, move val)?
+        items[n] = child
+    }
+    v = seeker_core.json_arr(move items)
+}
+
+/// Checks the size and depth bounds, then sets the path. `doc` is unchanged on failure.
+priv fn put_checked(mut doc: seeker_core.JsonVal, path: Vec<str>, move val: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    if path.is_empty() || path.len() > 32 {
+        fail bad("invalid field path")
+    }
+    check_size(weigh(doc, 0)? + weigh(val, path.len())?)?
+    put_path(mut doc, path, 0, move val)?
+}
+
 priv fn write(mut doc: seeker_core.JsonVal, path: str, move val: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
     let p = normal_path(path)
-    if p.is_empty() || p.split(".").len() > 32 {
+    if p.is_empty() {
         fail bad("invalid field path [$path]")
     }
-    doc.set_path(p, move val)
+    let segments: Vec<str> = []
+    for part in p.split(".") {
+        segments.push(part.clone())
+    }
+    put_checked(mut doc, segments, move val)?
 }
 
 priv fn drop_path(mut doc: seeker_core.JsonVal, path: str) -> bool {
@@ -94,7 +176,7 @@ priv fn render(template: str, doc: seeker_core.JsonVal) -> str {
     let out = std.bytes.Bytes.new()
     let n = template.len()
     let i: u64 = 0
-    while i < n {
+    while i < n && out.len() <= MAX_DOC_BYTES {
         if i + 1 < n && template.byte(i) == '{' && template.byte(i + 1) == '{' {
             let open: u64 = 2
             if i + 2 < n && template.byte(i + 2) == '{' {
@@ -118,20 +200,30 @@ priv fn render(template: str, doc: seeker_core.JsonVal) -> str {
 }
 
 /// Renders every string inside a configured value.
-priv fn render_value(v: seeker_core.JsonVal, doc: seeker_core.JsonVal) -> seeker_core.JsonVal {
+priv fn render_value(v: seeker_core.JsonVal, doc: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let used: u64 = 0
+    render_part(v, doc, mut used)?
+}
+
+priv fn render_part(v: seeker_core.JsonVal, doc: seeker_core.JsonVal, mut used: u64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     match v {
-        .Str { val } => seeker_core.json_str(render(val, doc)),
+        .Str { val } => {
+            let out = render(val, doc)
+            used += out.len()
+            check_size(used)?
+            seeker_core.json_str(out)
+        },
         .Array { items } => {
             let out: Vec<seeker_core.JsonVal> = []
             for item in items {
-                out.push(render_value(item, doc))
+                out.push(render_part(item, doc, mut used)?)
             }
             seeker_core.json_arr(move out)
         },
         .Object { fields } => {
             let out: Vec<(str, seeker_core.JsonVal)> = []
             for f in fields {
-                out.push((render(f.0, doc), render_value(f.1, doc)))
+                out.push((render(f.0, doc), render_part(f.1, doc, mut used)?))
             }
             seeker_core.json_obj(move out)
         },

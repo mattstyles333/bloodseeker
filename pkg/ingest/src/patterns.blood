@@ -40,6 +40,26 @@ priv fn split_regex(s: str, pattern: str) -> Vec<str> fails { seeker_core.Seeker
     out
 }
 
+/// The text either side of the first non-empty match.
+priv fn split_first(s: str, pattern: str) -> Option<(str, str)> fails { seeker_core.SeekerError } {
+    let p = compile(pattern)?
+    let w = p.work()
+    let data = std.bytes.of_str(s)
+    let from: u64 = 0
+    while from <= s.len() {
+        let .Some(c) = regex.captures_bytes(p, mut w, data, from) else { break }
+        let .Some(m) = c.group(0) else { break }
+        if m.1 > m.0 {
+            if !s.is_char_boundary(m.0) || !s.is_char_boundary(m.1) {
+                fail bad("separator splits a character")
+            }
+            return .Some((s[0..m.0].clone(), s[m.1..s.len()].clone()))
+        }
+        from = m.0 + 1
+    }
+    .None
+}
+
 /// Replaces every match; `$1` inserts a group and `\x` is a literal `x`.
 priv fn replace_regex(s: str, pattern: str, replacement: str) -> str fails { seeker_core.SeekerError } {
     let p = compile(pattern)?
@@ -54,6 +74,9 @@ priv fn replace_regex(s: str, pattern: str, replacement: str) -> str fails { see
         out.push_bytes(data.slice(copied, m.0))
         let i: u64 = 0
         while i < replacement.len() {
+            if out.len() > 4194304 {
+                fail bad("gsub result is too large")
+            }
             let b = replacement.byte(i)
             if b == '\\' && i + 1 < replacement.len() {
                 out.push_byte(replacement.byte(i + 1))

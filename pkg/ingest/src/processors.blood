@@ -147,16 +147,9 @@ priv fn kv_processor(cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal) fai
         if pair.is_empty() {
             continue
         }
-        let parts = split_regex(pair, value_split)?
-        if parts.len() < 2 {
-            fail bad("field [$field] does not contain value_split [$value_split]")
-        }
-        let key = trimmed(parts[0], str_or(cfg, "trim_key", ""))
-        let value = parts[1].clone()
-        for i in 2..parts.len() {
-            value = "$value$value_split${parts[i]}"
-        }
-        value = trimmed(value, str_or(cfg, "trim_value", ""))
+        let .Some(parts) = split_first(pair, value_split)? else { fail bad("field [$field] does not contain value_split [$value_split]") }
+        let key = trimmed(parts.0, str_or(cfg, "trim_key", ""))
+        let value = trimmed(parts.1, str_or(cfg, "trim_value", ""))
         if (!include.is_empty() && !include.contains(key)) || exclude.contains(key) {
             continue
         }
@@ -269,7 +262,11 @@ priv fn expand_dots(mut obj: seeker_core.JsonVal, key: str, override_existing: b
                 }
             }
         }
-        obj.set_path(f.0, move merged)
+        let segments: Vec<str> = []
+        for part in f.0.split(".") {
+            segments.push(part.clone())
+        }
+        put_checked(mut obj, segments, move merged)?
     }
 }
 
@@ -286,7 +283,7 @@ priv fn apply(kind: str, cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal,
             value = read(doc, text(from)) ?? seeker_core.json_null()
         } else {
             let .Some(raw) = cfg.get("value") else { fail bad("[value] required property is missing") }
-            value = render_value(raw, doc)
+            value = render_value(raw, doc)?
         }
         if flag(cfg, "ignore_empty_value", false) && text(value).is_empty() {
             return
@@ -314,14 +311,19 @@ priv fn apply(kind: str, cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal,
         if read(doc, target).is_some() && !overwrite {
             fail bad("field [$target] already exists")
         }
+        let before = doc.clone()
         if kind == "rename" {
             let _ = drop_path(mut doc, field)
         }
-        write(mut doc, target, move value)?
+        let written: Result<(), seeker_core.SeekerError> = try write(mut doc, target, move value)
+        if written is .Err(e) {
+            doc = before
+            fail e.clone()
+        }
     } else if kind == "append" {
         let field = render(need_str(cfg, "field")?, doc)
         let .Some(raw) = cfg.get("value") else { fail bad("[value] required property is missing") }
-        let added = render_value(raw, doc)
+        let added = render_value(raw, doc)?
         let current = read(doc, field) ?? seeker_core.json_null()
         let items: Vec<seeker_core.JsonVal> = current.as_array() ?? []
         if !current.is_null() && !(current is .Array { .. }) {
@@ -348,7 +350,9 @@ priv fn apply(kind: str, cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal,
         for item in items {
             parts.push(text(item))
         }
-        let joined = std.text.join(parts, need_str(cfg, "separator")?)
+        let separator = need_str(cfg, "separator")?
+        check_size(parts.len() * separator.len())?
+        let joined = std.text.join(parts, separator)
         write(mut doc, render(str_or(cfg, "target_field", field), doc), seeker_core.json_str(joined))?
     } else if kind == "convert" {
         let field = render(need_str(cfg, "field")?, doc)
@@ -418,6 +422,7 @@ priv fn apply(kind: str, cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal,
                         value = seeker_core.JsonVal.deep_merge(old, m.1)
                     }
                 }
+                check_size(weigh(doc, 0)? + weigh(value, 1)?)?
                 doc.set_field(m.0, move value)
             }
         } else {

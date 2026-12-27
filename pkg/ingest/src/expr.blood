@@ -272,8 +272,12 @@ priv fn Script.args(mut s: Script, live: bool) -> Vec<seeker_core.JsonVal> fails
     if s.eat(")") {
         return out
     }
+    let used: u64 = 0
     loop {
-        out.push(s.expr(live)?)
+        let item = s.expr(live)?
+        used += weigh(item, 1)?
+        check_size(used)?
+        out.push(item)
         if !s.eat(",") {
             break
         }
@@ -301,8 +305,12 @@ priv fn Script.primary(mut s: Script, live: bool) -> seeker_core.JsonVal fails {
     }
     if t.text == "[" {
         let items: Vec<seeker_core.JsonVal> = []
+        let used: u64 = 0
         while !s.eat("]") {
-            items.push(s.expr(live)?)
+            let item = s.expr(live)?
+            used += weigh(item, 1)?
+            check_size(used)?
+            items.push(item)
             if !s.eat(",") {
                 s.expect("]")?
                 break
@@ -455,6 +463,7 @@ priv fn Script.statement(mut s: Script, live: bool) fails { seeker_core.SeekerEr
         s.expect("=")?
         let v = s.expr(live)?
         if live {
+            check_size(weigh(s.locals, 0)? + weigh(v, 1)?)?
             s.locals.set_field(name.text, move v)
         }
         let _ = s.eat(";")
@@ -513,7 +522,7 @@ priv fn Script.assignment(mut s: Script, live: bool) fails { seeker_core.SeekerE
         let old = value_at(target, path) ?? seeker_core.json_null()
         v = arith(old, v, if op == "+=" { "+" } else { "-" })?
     }
-    put_at(mut target, path, 0, move v)
+    put_checked(mut target, path, move v)?
     if in_ctx {
         s.ctx = target
     } else {
@@ -528,16 +537,6 @@ priv fn value_at(root: seeker_core.JsonVal, path: Vec<str>) -> Option<seeker_cor
         cur = next.clone()
     }
     .Some(cur)
-}
-
-priv fn put_at(mut v: seeker_core.JsonVal, path: Vec<str>, i: u64, move val: seeker_core.JsonVal) {
-    if i + 1 == path.len() {
-        v.set_field(path[i], move val)
-    } else {
-        let child = v.get(path[i]) ?? seeker_core.json_obj([])
-        put_at(mut child, path, i + 1, move val)
-        v.set_field(path[i], move child)
-    }
 }
 
 priv fn mutate(mut root: seeker_core.JsonVal, path: Vec<str>, name: str, args: Vec<seeker_core.JsonVal>) fails { seeker_core.SeekerError } {
@@ -555,10 +554,11 @@ priv fn mutate(mut root: seeker_core.JsonVal, path: Vec<str>, name: str, args: V
     } else {
         fail bad("unsupported script method [$name]")
     }
+    let _ = weigh(target, path.len())?
     if path.is_empty() {
         root = target
     } else {
-        put_at(mut root, path, 0, move target)
+        put_checked(mut root, path, move target)?
     }
 }
 
