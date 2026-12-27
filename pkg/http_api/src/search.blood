@@ -63,11 +63,9 @@ fn alias_filter(e: BloodseekerEngine, expr: str, index: str) -> Option<seeker_co
     if filters.is_empty() { .None } else { .Some(jo([("bool", jo([("should", ja(move filters)), ("minimum_should_match", ji(1))]))])) }
 }
 
-/// Runs one search over every shard behind `expr` and reduces hits and aggregations.
-pub fn BloodseekerEngine.search(mut e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let started = std.sys.Clock.now()
+/// The indices behind `expr`, once each accepts the requested window.
+fn BloodseekerEngine.search_names(e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest) -> Vec<str> fails { seeker_core.SeekerError } {
     let names = e.resolve(expr)?
-    let now = now_ms()
     for name in names {
         let i = e.need(name)?
         let window = e.indices[i].settings.max_result_window
@@ -75,18 +73,18 @@ pub fn BloodseekerEngine.search(mut e: BloodseekerEngine, expr: str, req: seeker
             fail bad("Result window is too large, from + size must be less than or equal to: [$window]")
         }
     }
-    let has_aggs = !fields_of(req.aggs).is_empty()
-    let specs = seeker_agg.parse_aggs(req.aggs)?
-    let states: Vec<seeker_agg.ShardAggState> = []
-    let responses: Vec<seeker_core.SearchResponse> = []
-    let suggest: Option<seeker_core.JsonVal> = .None
-    let shard_count: u32 = 0
+    names
+}
+
+/// One request per open index, and every `(request, index, shard)` it has to search.
+fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest, names: Vec<str>) -> (Vec<seeker_core.SearchRequest>, Vec<(u64, u64, u64)>) fails { seeker_core.SeekerError } {
+    let locals: Vec<seeker_core.SearchRequest> = []
+    let targets: Vec<(u64, u64, u64)> = []
     for name in names {
         let i = e.need(name)?
         if e.indices[i].closed {
             continue
         }
-        e.prepare(i)?
         let local = req.clone()
         local.indices = [name.clone()]
         local.from = 0
@@ -96,28 +94,53 @@ pub fn BloodseekerEngine.search(mut e: BloodseekerEngine, expr: str, req: seeker
             local.query = jo([("bool", jo([("must", ja([local.query.clone()])), ("filter", ja([f.clone()]))]))])
         }
         for s in 0..e.indices[i].shards.len() {
-            let out = seeker_query.execute_search(e.indices[i].shards[s], local, now)?
-            shard_count += 1
-            if has_aggs {
-                let matched: Vec<(u32, f64)> = []
-                for d in out.matched_docs {
-                    matched.push((d.doc_id, d.score))
-                }
-                states.push(seeker_agg.accumulate_shard(e.indices[i].shards[s], specs, matched.view_of(), now)?)
-            }
-            let resp = seeker_core.SearchResponse.new(1)
-            resp.total_hits = out.total_hits
-            resp.total_relation = out.total_relation.clone()
-            resp.max_score = out.max_score
-            resp.hits = std.mem.replace(mut out.hits, [])
-            if suggest is .None {
-                suggest = out.suggest.clone()
-            }
-            responses.push(move resp)
+            targets.push((locals.len(), i, s))
         }
+        locals.push(move local)
     }
+    (move locals, move targets)
+}
+
+/// What one shard contributes to a search.
+struct ShardOut {
+    pub response: seeker_core.SearchResponse,
+    pub aggs: Vec<seeker_agg.ShardAggState>,
+    pub suggest: Option<seeker_core.JsonVal>,
+}
+
+fn BloodseekerEngine.search_shard(e: BloodseekerEngine, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> ShardOut fails { seeker_core.SeekerError } {
+    let out = seeker_query.execute_search(e.indices[t.1].shards[t.2], local, now)?
+    let aggs: Vec<seeker_agg.ShardAggState> = []
+    if has_aggs {
+        let matched: Vec<(u32, f64)> = []
+        for d in out.matched_docs {
+            matched.push((d.doc_id, d.score))
+        }
+        aggs.push(seeker_agg.accumulate_shard(e.indices[t.1].shards[t.2], specs, matched.view_of(), now)?)
+    }
+    let resp = seeker_core.SearchResponse.new(1)
+    resp.total_hits = out.total_hits
+    resp.total_relation = out.total_relation.clone()
+    resp.max_score = out.max_score
+    resp.hits = std.mem.replace(mut out.hits, [])
+    ShardOut { response: move resp, aggs: move aggs, suggest: out.suggest.clone() }
+}
+
+/// Reduces the shards' hits and aggregations, in shard order.
+fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, move outs: Vec<ShardOut>) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
+    let states: Vec<seeker_agg.ShardAggState> = []
+    let responses: Vec<seeker_core.SearchResponse> = []
+    let suggest: Option<seeker_core.JsonVal> = .None
+    for k in 0..outs.len() {
+        states.append_move(std.mem.replace(mut outs[k].aggs, []))
+        if suggest is .None {
+            suggest = outs[k].suggest.clone()
+        }
+        responses.push(std.mem.replace(mut outs[k].response, seeker_core.SearchResponse.new(1)))
+    }
+    let shard_count = responses.len().to_u32()
     // One shard of one index from the top is already merged, sorted and cut to size.
-    let direct = names.len() == 1 && responses.len() == 1 && req.from == 0
+    let direct = index_count == 1 && responses.len() == 1 && req.from == 0
     let merged = if direct {
         std.mem.replace(mut responses[0], seeker_core.SearchResponse.new(1))
     } else {
@@ -128,6 +151,28 @@ pub fn BloodseekerEngine.search(mut e: BloodseekerEngine, expr: str, req: seeker
     if has_aggs {
         merged.aggregations = .Some(seeker_agg.reduce_aggs(specs, states)?)
     }
+    merged
+}
+
+/// Runs one search over every shard behind `expr` and reduces hits and aggregations.
+pub fn BloodseekerEngine.search(mut e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let started = std.sys.Clock.now()
+    let now = now_ms()
+    let names = e.search_names(expr, req)?
+    let has_aggs = !fields_of(req.aggs).is_empty()
+    let specs = seeker_agg.parse_aggs(req.aggs)?
+    for name in names {
+        let i = e.need(name)?
+        if !e.indices[i].closed {
+            e.prepare(i)?
+        }
+    }
+    let (locals, targets) = e.search_targets(expr, req, names)?
+    let outs: Vec<ShardOut> = []
+    for t in targets {
+        outs.push(e.search_shard(t, locals[t.0], specs, has_aggs, now)?)
+    }
+    let merged = finish_search(req, names.len(), specs, has_aggs, move outs)?
     merged.took_ms = (std.sys.Clock.now() - started) / 1_000_000
     e.search_total += 1
     merged
@@ -180,40 +225,13 @@ priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: 
     }
     let resp = seeker_core.SearchResponse.new(0)
     if req.rank is .Some(rank) {
-        // Reciprocal rank fusion of the lexical query and every knn clause.
-        let rrf = rank.get("rrf") ?? jobj0()
+        let plan = rrf_plan(body, req, rank)
         let lists: Vec<Vec<seeker_core.SearchHit>> = []
-        let window = (rrf.get("rank_window_size") ?? (rrf.get("window_size") ?? ju(100))).as_i64() ?? 100
-        let constant = (rrf.get("rank_constant") ?? ji(60)).as_i64() ?? 60
-        if body.get("query") is .Some(_) {
-            let lexical = req.clone()
-            lexical.knn = .None
-            lexical.rank = .None
-            lexical.from = 0
-            lexical.size = window.to_u64()
-            let first = e.search(target, lexical)?
-            lists.push(first.hits.clone())
+        for one in plan.requests {
+            let found = e.search(target, one)?
+            lists.push(found.hits.clone())
         }
-        if req.knn is .Some(knn) {
-            let clauses: Vec<seeker_core.JsonVal> = knn.as_array() ?? [knn.clone()]
-            for clause in clauses {
-                let vector = req.clone()
-                vector.query = jo([("match_all", jobj0())])
-                vector.knn = .Some(clause.clone())
-                vector.rank = .None
-                vector.from = 0
-                vector.size = window.to_u64()
-                let found = e.search(target, vector)?
-                lists.push(found.hits.clone())
-            }
-        }
-        let fused = seeker_vector.rrf_fuse(lists, constant.to_u64(), window.to_u64())
-        resp.total_hits = fused.len()
-        for k in 0..fused.len() {
-            if k >= req.from && resp.hits.len() < req.size {
-                resp.hits.push(fused[k].clone())
-            }
-        }
+        resp = rrf_reply(req, plan, lists)
     } else if num_or_scroll(q) is .Some(ttl) {
         let keep = seeker_core.parse_interval_ms(ttl)?
         let full = req.clone()
@@ -231,15 +249,69 @@ priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: 
     resp
 }
 
+/// The searches behind a hybrid request: the lexical query and every knn clause.
+struct RrfPlan {
+    pub requests: Vec<seeker_core.SearchRequest>,
+    pub window: u64,
+    pub constant: u64,
+}
+
+fn rrf_plan(body: seeker_core.JsonVal, req: seeker_core.SearchRequest, rank: seeker_core.JsonVal) -> RrfPlan {
+    let rrf = rank.get("rrf") ?? jobj0()
+    let requests: Vec<seeker_core.SearchRequest> = []
+    let window = (rrf.get("rank_window_size") ?? (rrf.get("window_size") ?? ju(100))).as_i64() ?? 100
+    let constant = (rrf.get("rank_constant") ?? ji(60)).as_i64() ?? 60
+    if body.get("query") is .Some(_) {
+        let lexical = req.clone()
+        lexical.knn = .None
+        lexical.rank = .None
+        lexical.from = 0
+        lexical.size = window.to_u64()
+        requests.push(move lexical)
+    }
+    if req.knn is .Some(knn) {
+        let clauses: Vec<seeker_core.JsonVal> = knn.as_array() ?? [knn.clone()]
+        for clause in clauses {
+            let vector = req.clone()
+            vector.query = jo([("match_all", jobj0())])
+            vector.knn = .Some(clause.clone())
+            vector.rank = .None
+            vector.from = 0
+            vector.size = window.to_u64()
+            requests.push(move vector)
+        }
+    }
+    RrfPlan { requests: move requests, window: window.to_u64(), constant: constant.to_u64() }
+}
+
+/// Reciprocal rank fusion of the plan's result lists.
+fn rrf_reply(req: seeker_core.SearchRequest, plan: RrfPlan, lists: Vec<Vec<seeker_core.SearchHit>>) -> seeker_core.SearchResponse {
+    let resp = seeker_core.SearchResponse.new(0)
+    let fused = seeker_vector.rrf_fuse(lists, plan.constant, plan.window)
+    resp.total_hits = fused.len()
+    for k in 0..fused.len() {
+        if k >= req.from && resp.hits.len() < req.size {
+            resp.hits.push(fused[k].clone())
+        }
+    }
+    resp
+}
+
 priv fn num_or_scroll(q: Vec<(str, str)>) -> Option<str> { param(q, "scroll") }
 
 pub fn BloodseekerEngine.count(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (u64, u32) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let req = count_request(body, q)?
+    let resp = e.search(expr, req)?
+    (resp.total_hits, resp.shards.total)
+}
+
+/// A `_count` body as a search that only counts.
+fn count_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
     let req = search_request(body, q)?
     req.size = 0
     req.track_total_hits = std.i64.MAX
     req.aggs = jobj0()
-    let resp = e.search(expr, req)?
-    (resp.total_hits, resp.shards.total)
+    req
 }
 
 /// Every matching hit as `(index, id, source)`, for reindex and the by-query APIs.

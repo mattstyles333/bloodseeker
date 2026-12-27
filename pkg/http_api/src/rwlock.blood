@@ -1,0 +1,180 @@
+namespace seeker_http
+
+/// Reader-writer gate over the engine: readers borrow it in place through `Shared`, a writer
+/// takes it out whole. A waiting writer stops new readers; each finished write then admits the
+/// readers that were already waiting, so neither side starves.
+linear struct GateState {
+    pub engine: Option<std.sync.Shared<BloodseekerEngine>>,
+    pub active_readers: u64,
+    pub waiting_readers: u64,
+    /// Readers still to be admitted before the next writer may take the engine.
+    pub read_turn: u64,
+    /// Writers waiting for or holding the engine.
+    pub writers: u64,
+    /// Signalled when the engine comes back or the read turn ends; made by whoever waits.
+    pub write_done: Option<std.sync.Shared<std.sync.WaitFlag>>,
+    /// Signalled when the last reader leaves.
+    pub readers_done: Option<std.sync.Shared<std.sync.WaitFlag>>,
+}
+
+/// The longest wait before the state is looked at again.
+const GATE_RECHECK_NS: u64 = 1000000
+
+fn gate_new(move engine: BloodseekerEngine) -> std.sync.Shared<std.sync.Mutex<GateState>> {
+    std.sync.Shared.new_mutex(GateState { engine: .Some(std.sync.Shared.new(move engine)), active_readers: 0, waiting_readers: 0, read_turn: 0, writers: 0, write_done: .None, readers_done: .None })
+}
+
+priv fn drop_engine(move slot: Option<std.sync.Shared<BloodseekerEngine>>) {
+    match move slot {
+        .Some(s) => std.sync.Shared.release(move s),
+        .None => {},
+    }
+}
+
+/// Wakes every waiter on the flag, if anyone made one, and releases this handle.
+priv fn signal(move slot: Option<std.sync.Shared<std.sync.WaitFlag>>) {
+    match move slot {
+        .Some(flag) => {
+            std.sync.Shared.with(flag, { f => f.notify_all() })
+            std.sync.Shared.release(move flag)
+        },
+        .None => {},
+    }
+}
+
+/// A handle on the flag in `slot`, made on first use.
+priv fn waiter(mut slot: Option<std.sync.Shared<std.sync.WaitFlag>>) -> std.sync.Shared<std.sync.WaitFlag> {
+    let flag = match move std.mem.replace(mut slot, .None) {
+        .Some(f) => move f,
+        .None => std.sync.Shared.new(std.sync.WaitFlag.new()),
+    }
+    let mine = std.sync.Shared.share(flag)
+    signal(std.mem.replace(mut slot, .Some(move flag)))
+    move mine
+}
+
+priv fn wait_on(move flag: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.with(flag, { f =>
+        let _ = f.wait_timeout(GATE_RECHECK_NS)
+    })
+    std.sync.Shared.release(move flag)
+}
+
+fn gate_release(move gate: std.sync.Shared<std.sync.Mutex<GateState>>) {
+    std.sync.Shared.release_mutex_with(move gate, { move st =>
+        let GateState { engine, active_readers: _, waiting_readers: _, read_turn: _, writers: _, write_done, readers_done } = move st
+        drop_engine(move engine)
+        signal(move write_done)
+        signal(move readers_done)
+    })
+}
+
+/// A read handle on the engine; give it back with `gate_release_read`.
+fn gate_acquire_read(gate: std.sync.Shared<std.sync.Mutex<GateState>>) -> std.sync.Shared<BloodseekerEngine> {
+    let queued = false
+    loop {
+        let tried: Result<std.sync.Shared<BloodseekerEngine>, std.sync.Shared<std.sync.WaitFlag>> = std.sync.Shared.with_mutex(gate, { mut st =>
+            if st.writers == 0 || st.read_turn > 0 {
+                if st.engine is .Some(s) {
+                    st.active_readers += 1
+                    if queued {
+                        st.waiting_readers -= 1
+                    }
+                    if st.read_turn > 0 {
+                        st.read_turn -= 1
+                        if st.read_turn == 0 {
+                            signal(std.mem.replace(mut st.write_done, .None))
+                        }
+                    }
+                    return .Ok(std.sync.Shared.share(s))
+                }
+            }
+            if !queued {
+                queued = true
+                st.waiting_readers += 1
+            }
+            .Err(waiter(mut st.write_done))
+        })
+        match move tried {
+            .Ok(snap) => return move snap,
+            .Err(flag) => wait_on(move flag),
+        }
+    }
+}
+
+fn gate_release_read(gate: std.sync.Shared<std.sync.Mutex<GateState>>, move snap: std.sync.Shared<BloodseekerEngine>) {
+    // The handle goes first, so that a writer seeing no readers can unwrap the engine.
+    std.sync.Shared.release(move snap)
+    std.sync.Shared.with_mutex(gate, { mut st =>
+        st.active_readers -= 1
+        if st.active_readers == 0 {
+            signal(std.mem.replace(mut st.readers_done, .None))
+        }
+    })
+}
+
+priv fn put_back(gate: std.sync.Shared<std.sync.Mutex<GateState>>, move s: std.sync.Shared<BloodseekerEngine>) {
+    std.sync.Shared.with_mutex(gate, { mut st =>
+        drop_engine(std.mem.replace(mut st.engine, .Some(move s)))
+    })
+}
+
+/// The engine itself, alone. It must go back through `gate_release_write`.
+fn gate_acquire_write(gate: std.sync.Shared<std.sync.Mutex<GateState>>) -> BloodseekerEngine {
+    std.sync.Shared.with_mutex(gate, { mut st => st.writers += 1 })
+    loop {
+        let tried: Result<std.sync.Shared<BloodseekerEngine>, std.sync.Shared<std.sync.WaitFlag>> = std.sync.Shared.with_mutex(gate, { mut st =>
+            // Only take the engine once no reader holds it.
+            if st.read_turn == 0 && st.engine is .Some(_) {
+                if st.active_readers > 0 {
+                    return .Err(waiter(mut st.readers_done))
+                }
+                if std.mem.replace(mut st.engine, .None) is .Some(s) {
+                    return .Ok(move s)
+                }
+            }
+            .Err(waiter(mut st.write_done))
+        })
+        match move tried {
+            .Ok(s) => {
+                match std.sync.Shared.try_unwrap(move s) {
+                    .Ok(engine) => return move engine,
+                    .Err(still) => {
+                        put_back(gate, move still)
+                    },
+                }
+            },
+            .Err(flag) => wait_on(move flag),
+        }
+    }
+}
+
+fn gate_release_write(gate: std.sync.Shared<std.sync.Mutex<GateState>>, move engine: BloodseekerEngine) {
+    let s = std.sync.Shared.new(move engine)
+    std.sync.Shared.with_mutex(gate, { mut st =>
+        drop_engine(std.mem.replace(mut st.engine, .Some(move s)))
+        st.writers -= 1
+        st.read_turn = st.waiting_readers
+        signal(std.mem.replace(mut st.write_done, .None))
+    })
+}
+
+/// The request cache and search counters. Readers update them here; a writer swaps them into
+/// the engine for its request, when no reader is running.
+struct AuxState {
+    pub req_cache: cache.Cache<str, Vec<u8>>,
+    pub latency: Latency,
+    pub request_total: u64,
+    pub search_total: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+}
+
+fn AuxState.swap(mut a: AuxState, mut e: BloodseekerEngine) {
+    std.mem.swap(mut a.req_cache, mut e.req_cache)
+    std.mem.swap(mut a.latency, mut e.latency)
+    std.mem.swap(mut a.request_total, mut e.request_total)
+    std.mem.swap(mut a.search_total, mut e.search_total)
+    std.mem.swap(mut a.cache_hits, mut e.cache_hits)
+    std.mem.swap(mut a.cache_misses, mut e.cache_misses)
+}
