@@ -73,14 +73,19 @@ fn HnswIndex.raw_to(h: HnswIndex, query: [f32], query_norm: f64, slot: u32) -> f
     raw_similarity(h.config.similarity, query, query_norm, h.data.view_of()[start..start + dims], h.norms[slot.to_u64()])
 }
 
+/// Exact ordering key between two stored vectors, without copying either.
+fn HnswIndex.raw_between(h: HnswIndex, base: u32, slot: u32) -> f64 {
+    let dims = h.config.dims.to_u64()
+    let start = base.to_u64() * dims
+    h.raw_to(h.data.view_of()[start..start + dims], h.norms[base.to_u64()], slot)
+}
+
 /// Ordering key used while traversing: from the SQ8 codes when `quantized`.
 fn HnswIndex.probe(h: HnswIndex, query: [f32], query_norm: f64, slot: u32, quantized: bool, mut scratch: Vec<f32>) -> f64 {
     if !quantized {
         return h.raw_to(query, query_norm, slot)
     }
-    h.sq8.decode_into(slot.to_u64(), h.config.dims.to_u64(), mut scratch)
-    let norm = if h.config.similarity == .Cosine { norm_of(scratch.view_of()) } else { 0.0 }
-    raw_similarity(h.config.similarity, query, query_norm, scratch.view_of(), norm)
+    h.sq8.raw_quantized(h.config.similarity, query, query_norm, slot.to_u64(), mut scratch)
 }
 
 /// Greedy walk towards `query` on one upper layer.
@@ -108,10 +113,13 @@ fn HnswIndex.descend(h: HnswIndex, query: [f32], query_norm: f64, from: Cand, le
 /// Beam search on one layer, closest first. With a filter, every node is traversed but only
 /// slots in `allowed` are collected.
 fn HnswIndex.search_layer(h: HnswIndex, query: [f32], query_norm: f64, start: Cand, level: u32, ef: u64, allowed: Option<bitmap.Dense>, quantized: bool, mut scratch: Vec<f32>) -> Vec<Cand> {
-    let visited = bitmap.Dense.new()
+    let visited: Vec<u64> = Vec.with_capacity((h.nodes.len() + 63) / 64)
+    for _ in 0..(h.nodes.len() + 63) / 64 {
+        visited.push(0)
+    }
     let frontier = Heap.new(true)
     let found = Heap.new(false)
-    let _ = visited.insert(start.slot.to_u64())
+    let _ = mark(mut visited, start.slot)
     frontier.push(start)
     if admits(allowed, start.slot) {
         found.push(start)
@@ -122,9 +130,10 @@ fn HnswIndex.search_layer(h: HnswIndex, query: [f32], query_norm: f64, start: Ca
             break
         }
         let at = current.slot.to_u64()
-        for i in 0..h.nodes[at].links[layer].len() {
-            let slot = h.nodes[at].links[layer][i]
-            if !visited.insert(slot.to_u64()) {
+        let neighbors = h.nodes[at].links[layer].view_of()
+        for i in 0..neighbors.len() {
+            let slot = neighbors[i]
+            if !mark(mut visited, slot) {
                 continue
             }
             let c = Cand { raw: h.probe(query, query_norm, slot, quantized, mut scratch), slot }
@@ -140,6 +149,16 @@ fn HnswIndex.search_layer(h: HnswIndex, query: [f32], query_norm: f64, start: Ca
         }
     }
     found.into_closest_first()
+}
+
+/// Sets the slot's bit; false if it was already set. `bits` covers every node.
+@inline
+fn mark(mut bits: Vec<u64>, slot: u32) -> bool {
+    let word = slot.to_u64() / 64
+    let bit: u64 = 1 << (slot.to_u64() % 64)
+    let old = bits[word]
+    bits[word] = old | bit
+    old & bit == 0
 }
 
 fn admits(allowed: Option<bitmap.Dense>, slot: u32) -> bool {
@@ -158,10 +177,8 @@ fn HnswIndex.select_neighbors(h: HnswIndex, candidates: Vec<Cand>, limit: u64) -
         if chosen.len() >= limit {
             break
         }
-        let base = h.vector_at(c.slot)
-        let norm = h.norms[c.slot.to_u64()]
         let diverse = for s in chosen {
-            if h.raw_to(base.view_of(), norm, s) >= c.raw {
+            if h.raw_between(c.slot, s) >= c.raw {
                 break false
             }
         } else {
@@ -191,12 +208,10 @@ fn HnswIndex.link_back(mut h: HnswIndex, from: u32, to: u32, level: u32) {
     if h.nodes[at].links[layer].len() <= limit {
         return
     }
-    let base = h.vector_at(from)
-    let norm = h.norms[at]
     let ranked = Heap.new(false)
     for i in 0..h.nodes[at].links[layer].len() {
         let slot = h.nodes[at].links[layer][i]
-        ranked.push(Cand { raw: h.raw_to(base.view_of(), norm, slot), slot })
+        ranked.push(Cand { raw: h.raw_between(from, slot), slot })
     }
     let kept = h.select_neighbors(ranked.into_closest_first(), limit)
     h.nodes[at].links[layer] = kept

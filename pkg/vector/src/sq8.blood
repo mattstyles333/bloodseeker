@@ -5,10 +5,12 @@ pub struct Sq8 {
     pub mins: Vec<f32>,
     pub steps: Vec<f32>,
     pub codes: Vec<u8>,
+    /// Euclidean norm of each decoded vector, so cosine probes need only a dot product.
+    pub norms: Vec<f64>,
 }
 
 pub fn Sq8.new() -> Sq8 {
-    Sq8 { mins: [], steps: [], codes: [] }
+    Sq8 { mins: [], steps: [], codes: [], norms: [] }
 }
 
 fn code_of(x: f32, min: f32, step: f32) -> u8 {
@@ -60,35 +62,140 @@ pub fn Sq8.append(mut q: Sq8, data: [f32], dims: u64) {
         q.codes.push(code_of(data[i], q.mins[d], q.steps[d]))
         i += 1
     }
+    if widened {
+        q.norms.clear()
+    }
+    q.add_norms(dims)
+}
+
+/// Fills in the norms of the encoded vectors that do not have one yet.
+pub fn Sq8.add_norms(mut q: Sq8, dims: u64) {
+    let scratch: Vec<f32> = Vec.with_capacity(dims)
+    let slot = q.norms.len()
+    while (slot + 1) * dims <= q.codes.len() {
+        q.decode_into(slot, dims, mut scratch)
+        q.norms.push(norm_of(scratch.view_of()))
+        slot += 1
+    }
+}
+
+/// Eight codes from `at`, widened to `f32`.
+@inline(always)
+fn lanes_of(codes: [u8]) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([
+        codes[0].to_f32(),
+        codes[1].to_f32(),
+        codes[2].to_f32(),
+        codes[3].to_f32(),
+        codes[4].to_f32(),
+        codes[5].to_f32(),
+        codes[6].to_f32(),
+        codes[7].to_f32(),
+    ])
+}
+
+/// Dimensions `d..d + 8` of a decoded vector.
+@inline(always)
+fn values_at(codes: [u8], mins: [f32], steps: [f32], d: u64) -> simd<f32, 8> {
+    std.simd.f32x8.fma(lanes_of(codes[d..d + 8]), std.simd.f32x8.load_slice(steps, d), std.simd.f32x8.load_slice(mins, d))
 }
 
 /// Reconstructs the vector at `slot` into `out` (length `dims`), eight lanes at a time.
 pub fn Sq8.decode_into(q: Sq8, slot: u64, dims: u64, mut out: Vec<f32>) {
     out.clear()
     let base = slot * dims
+    let codes = q.codes.view_of()[base..base + dims]
+    let mins = q.mins.view_of()
+    let steps = q.steps.view_of()
     let d: u64 = 0
     while d + 8 <= dims {
-        let at = base + d
-        let codes = std.simd.f32x8.from_array([
-            q.codes[at].to_f32(),
-            q.codes[at + 1].to_f32(),
-            q.codes[at + 2].to_f32(),
-            q.codes[at + 3].to_f32(),
-            q.codes[at + 4].to_f32(),
-            q.codes[at + 5].to_f32(),
-            q.codes[at + 6].to_f32(),
-            q.codes[at + 7].to_f32(),
-        ])
-        let mins = std.simd.f32x8.load_slice(q.mins.view_of(), d)
-        let steps = std.simd.f32x8.load_slice(q.steps.view_of(), d)
-        let values = std.simd.f32x8.fma(codes, steps, mins)
+        let values = values_at(codes, mins, steps, d)
         for lane in 0..8u64 {
             out.push(std.simd.f32x8.lane(values, lane))
         }
         d += 8
     }
     while d < dims {
-        out.push(q.mins[d] + q.codes[base + d].to_f32() * q.steps[d])
+        out.push(mins[d] + codes[d].to_f32() * steps[d])
         d += 1
+    }
+}
+
+/// Dot product of `query` with the decoded vector at `slot`, without materializing it.
+/// Returns an untrusted `f32` accumulation; see `raw_quantized`.
+fn Sq8.dot(q: Sq8, query: [f32], slot: u64) -> f64 {
+    let dims = query.len()
+    let base = slot * dims
+    let codes = q.codes.view_of()[base..base + dims]
+    let mins = q.mins.view_of()
+    let steps = q.steps.view_of()
+    let acc0 = std.simd.f32x8.splat(0.0)
+    let acc1 = std.simd.f32x8.splat(0.0)
+    let d: u64 = 0
+    while d + 16 <= dims {
+        acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(query, d), values_at(codes, mins, steps, d), acc0)
+        acc1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(query, d + 8), values_at(codes, mins, steps, d + 8), acc1)
+        d += 16
+    }
+    if d + 8 <= dims {
+        acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(query, d), values_at(codes, mins, steps, d), acc0)
+        d += 8
+    }
+    let sum: f32 = std.simd.f32x8.reduce_add(std.simd.f32x8.add(acc0, acc1))
+    while d < dims {
+        sum += query[d] * (mins[d] + codes[d].to_f32() * steps[d])
+        d += 1
+    }
+    sum.to_f64()
+}
+
+/// Squared Euclidean distance from `query` to the decoded vector at `slot`.
+fn Sq8.l2(q: Sq8, query: [f32], slot: u64) -> f64 {
+    let dims = query.len()
+    let base = slot * dims
+    let codes = q.codes.view_of()[base..base + dims]
+    let mins = q.mins.view_of()
+    let steps = q.steps.view_of()
+    let acc0 = std.simd.f32x8.splat(0.0)
+    let acc1 = std.simd.f32x8.splat(0.0)
+    let d: u64 = 0
+    while d + 16 <= dims {
+        let x = std.simd.f32x8.sub(std.simd.f32x8.load_slice(query, d), values_at(codes, mins, steps, d))
+        let y = std.simd.f32x8.sub(std.simd.f32x8.load_slice(query, d + 8), values_at(codes, mins, steps, d + 8))
+        acc0 = std.simd.f32x8.fma(x, x, acc0)
+        acc1 = std.simd.f32x8.fma(y, y, acc1)
+        d += 16
+    }
+    if d + 8 <= dims {
+        let x = std.simd.f32x8.sub(std.simd.f32x8.load_slice(query, d), values_at(codes, mins, steps, d))
+        acc0 = std.simd.f32x8.fma(x, x, acc0)
+        d += 8
+    }
+    let sum: f32 = std.simd.f32x8.reduce_add(std.simd.f32x8.add(acc0, acc1))
+    while d < dims {
+        let x = query[d] - (mins[d] + codes[d].to_f32() * steps[d])
+        sum += x * x
+        d += 1
+    }
+    sum.to_f64()
+}
+
+/// `raw_similarity` of `query` against the decoded vector at `slot`. An accumulation that
+/// cannot be trusted is redone on the materialized vector.
+pub fn Sq8.raw_quantized(q: Sq8, sim: seeker_core.VectorSimilarity, query: [f32], query_norm: f64, slot: u64, mut scratch: Vec<f32>) -> f64 {
+    let norm = q.norms[slot]
+    if sim == .Cosine && (query_norm <= 0.0 || norm <= 0.0) {
+        return -1.0
+    }
+    let r = if sim == .L2Norm { q.l2(query, slot) } else { q.dot(query, slot) }
+    if !trusted(r) {
+        q.decode_into(slot, query.len(), mut scratch)
+        return raw_similarity(sim, query, query_norm, scratch.view_of(), norm)
+    }
+    match sim {
+        .Cosine => std.f64.clamp(r / query_norm / norm, -1.0, 1.0),
+        .L2Norm => 0.0 - r,
+        .DotProduct => r,
+        .MaxInnerProduct => r,
     }
 }
