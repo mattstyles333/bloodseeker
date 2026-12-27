@@ -1,11 +1,11 @@
 namespace seeker_http
 
-priv struct Table {
+struct Table {
     pub columns: Vec<str>,
     pub rows: Vec<Vec<str>>,
 }
 
-priv fn table(columns: str) -> Table {
+fn table(columns: str) -> Table {
     let names: Vec<str> = []
     for c in columns.split(" ") {
         names.push(c.clone())
@@ -21,7 +21,7 @@ priv fn pad(s: str, width: u64) -> str {
     out
 }
 
-priv fn render(t: Table, q: Vec<(str, str)>) -> HttpResponseData {
+fn render(t: Table, q: Vec<(str, str)>) -> HttpResponseData {
     let picked: Vec<u64> = []
     if param(q, "h") is .Some(spec) {
         for want in spec.split(",") {
@@ -96,6 +96,14 @@ priv fn render(t: Table, q: Vec<(str, str)>) -> HttpResponseData {
     reply(200, "text/plain; charset=UTF-8", text)
 }
 
+fn cat_indices_table() -> Table { table("health status index uuid pri rep docs.count docs.deleted store.size pri.store.size") }
+
+/// One `_cat/indices` row; `t` is `(docs, deleted, bytes, segments)`.
+fn cat_indices_row(health: str, closed: bool, name: str, uuid: str, settings: seeker_core.IndexSettings, t: (u64, u64, u64, u64)) -> Vec<str> {
+    let state: str = if closed { "close" } else { "open" }
+    [health.clone(), move state, name.clone(), uuid.clone(), "${settings.number_of_shards}", "${settings.number_of_replicas}", "${t.0}", "${t.1}", "${t.2}b", "${t.2}b"]
+}
+
 pub fn BloodseekerEngine.cat(e: BloodseekerEngine, c: Call) -> HttpResponseData needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let what: str = if c.segs.len() > 1 { c.segs[1].clone() } else { "" }
     let filter: str = if c.segs.len() > 2 { c.segs[2].clone() } else { "" }
@@ -108,12 +116,10 @@ pub fn BloodseekerEngine.cat(e: BloodseekerEngine, c: Call) -> HttpResponseData 
             out.rows.push([e.config.cluster_name.clone(), sget(h, "status"), sget(h, "number_of_nodes"), sget(h, "number_of_data_nodes"), sget(h, "active_shards"), sget(h, "active_primary_shards"), sget(h, "relocating_shards"), sget(h, "initializing_shards"), sget(h, "unassigned_shards"), sget(h, "active_shards_percent_as_number")])
         },
         "indices" => {
-            out = table("health status index uuid pri rep docs.count docs.deleted store.size pri.store.size")
+            out = cat_indices_table()
             for name in e.resolve(filter)? {
                 let i = e.need(name)?
-                let t = e.totals(i)
-                let state: str = if e.indices[i].closed { "close" } else { "open" }
-                out.rows.push([e.cm.health_status(.Some(name.clone())), move state, name.clone(), e.indices[i].uuid.clone(), "${e.indices[i].settings.number_of_shards}", "${e.indices[i].settings.number_of_replicas}", "${t.0}", "${t.1}", "${t.2}b", "${t.2}b"])
+                out.rows.push(cat_indices_row(e.cm.health_status(.Some(name.clone())), e.indices[i].closed, name, e.indices[i].uuid, e.indices[i].settings, e.totals(i)))
             }
         },
         "shards" => {

@@ -1,0 +1,235 @@
+namespace seeker_http
+
+/// One index's writer when the server runs split: a private engine holding only that index, so
+/// that a write to it runs the ordinary routes without the global gate.
+///
+/// Lock order: gate, cell, hub, aux. Only the gate's holder ever holds more than one cell, and
+/// nobody takes the gate while holding a cell, so cells cannot deadlock.
+linear struct Cell {
+    /// The writer while nobody holds it.
+    pub home: Option<BloodseekerEngine>,
+    /// The emptied writer while the global engine holds its index.
+    pub spare: Option<BloodseekerEngine>,
+    /// The index was deleted.
+    pub dead: bool,
+    /// The global engine is waiting; other writers queue behind it.
+    pub engine_waiting: bool,
+    /// The holder only reads or refreshes, so searches wait for it instead of reading stale.
+    pub brief: bool,
+    pub done: Option<std.sync.Shared<std.sync.WaitFlag>>,
+}
+
+/// Who is asking for a cell.
+@derive(Copy)
+enum Claim {
+    Engine,
+    Writer,
+    /// A read or refresh of a few microseconds to milliseconds.
+    Brief,
+    /// `Brief`, but gives up when a writer holds the cell.
+    Refresh,
+}
+
+priv enum Claimed {
+    Got { writer: BloodseekerEngine },
+    Gone,
+    Wait { flag: std.sync.Shared<std.sync.WaitFlag> },
+}
+
+priv fn close_writer(move slot: Option<BloodseekerEngine>) {
+    match move slot {
+        .Some(e) => BloodseekerEngine.close(move e),
+        .None => {},
+    }
+}
+
+fn cell_release(move cell: std.sync.Shared<std.sync.Mutex<Cell>>) {
+    std.sync.Shared.release_mutex_with(move cell, { move c =>
+        let Cell { home, spare, dead: _, engine_waiting: _, brief: _, done } = move c
+        close_writer(move home)
+        close_writer(move spare)
+        signal(move done)
+    })
+}
+
+/// Turns away everyone waiting for a deleted index and drops this handle.
+fn cell_kill(move cell: std.sync.Shared<std.sync.Mutex<Cell>>) {
+    std.sync.Shared.with_mutex(cell, { mut c =>
+        c.dead = true
+        signal(std.mem.replace(mut c.done, .None))
+    })
+    cell_release(move cell)
+}
+
+/// The index's writer, to be given back with `cell_checkin`. `None` when the index is gone, or
+/// for `Refresh` when a writer has it.
+fn cell_checkout(cell: std.sync.Shared<std.sync.Mutex<Cell>>, claim: Claim) -> Option<BloodseekerEngine> {
+    loop {
+        let tried: Claimed = std.sync.Shared.with_mutex(cell, { mut c =>
+            if c.dead {
+                return .Gone
+            }
+            let queued = c.engine_waiting && !(claim is .Engine)
+            if !queued && c.home is .Some(_) {
+                if std.mem.replace(mut c.home, .None) is .Some(writer) {
+                    c.brief = claim is .Brief || claim is .Refresh
+                    if claim is .Engine {
+                        c.engine_waiting = false
+                    }
+                    return .Got { writer: move writer }
+                }
+            }
+            if claim is .Refresh && !c.brief {
+                return .Gone
+            }
+            if claim is .Engine {
+                c.engine_waiting = true
+            }
+            .Wait { flag: waiter(mut c.done) }
+        })
+        match move tried {
+            .Got { writer } => return .Some(move writer),
+            .Gone => return .None,
+            .Wait { flag } => wait_on(move flag),
+        }
+    }
+}
+
+fn cell_checkin(cell: std.sync.Shared<std.sync.Mutex<Cell>>, move writer: BloodseekerEngine) {
+    std.sync.Shared.with_mutex(cell, { mut c =>
+        close_writer(std.mem.replace(mut c.home, .Some(move writer)))
+        c.brief = false
+        signal(std.mem.replace(mut c.done, .None))
+    })
+}
+
+/// Whether a writer or the global engine has the index, so readers take its last snapshot.
+fn cell_busy(cell: std.sync.Shared<std.sync.Mutex<Cell>>) -> bool {
+    std.sync.Shared.with_mutex(cell, { mut c => c.home is .None && !c.brief && !c.dead })
+}
+
+/// An engine with no index, for one cell. It never replicates, runs no pipeline and takes no
+/// DDL; only its cluster state is ever refreshed.
+priv fn writer_new(e: BloodseekerEngine) -> Option<BloodseekerEngine> {
+    let made = try cache.Cache.new<str, Vec<u8>>(cache.Config { max_entries: 1, max_weight: 1024 })
+    let req_cache = match move made {
+        .Ok(c) => move c,
+        .Err(_) => return .None,
+    }
+    let cm = seeker_cluster.ClusterManager {
+        config: e.config.clone(),
+        cluster: e.cm.cluster.clone(),
+        raft: seeker_cluster.RaftNode.new(e.config.node_id, []),
+        scrolls: seeker_cluster.ScrollStore.new(),
+        pits: seeker_cluster.PitStore.new(),
+    }
+    .Some(BloodseekerEngine {
+        config: e.config.clone(),
+        cm: move cm,
+        indices: Vec.new_linear(),
+        pipes: seeker_ingest.PipelineRegistry.load_from_defs(e.cm.cluster.pipelines),
+        snaps: seeker_cluster.SnapshotManager.new(e.config.data_dir),
+        sec: seeker_cluster.SecurityStore.new(false),
+        tasks: seeker_cluster.TaskManager.new(),
+        outbox: [],
+        replicate: false,
+        // Generated ids must not repeat those of the global engine or of another writer.
+        id_counter: std.sync.next_unique_id() * 4294967296,
+        request_total: 0,
+        indexed_total: 0,
+        batching: false,
+        search_total: 0,
+        bulk_total: 0,
+        alias_gen: e.alias_gen,
+        req_cache: move req_cache,
+        cache_hits: 0,
+        cache_misses: 0,
+        latency: Latency.new(),
+        ahead: [],
+        split: false,
+    })
+}
+
+/// What stays in the global engine while a cell holds the index: its identity, and no shard.
+priv fn stub_of(i: IndexState, move cell: Option<std.sync.Shared<std.sync.Mutex<Cell>>>) -> IndexState {
+    IndexState {
+        name: i.name.clone(),
+        uuid: i.uuid.clone(),
+        created_ms: i.created_ms,
+        settings: i.settings.clone(),
+        mapping: i.mapping.clone(),
+        analyzer: i.analyzer.clone(),
+        shards: Vec.new_linear(),
+        closed: i.closed,
+        vec_fields: [],
+        gen: i.gen,
+        schema: i.schema,
+        cell: move cell,
+    }
+}
+
+/// Puts `next` at position `i` and returns what was there.
+priv fn replace_index(mut e: BloodseekerEngine, i: u64, move next: IndexState) -> IndexState {
+    let held = next
+    std.mem.swap(mut e.indices[i], mut held)
+    move held
+}
+
+/// Takes every index out of its cell, waiting for its writer. Only the gate's holder may call.
+fn BloodseekerEngine.attach(mut e: BloodseekerEngine) {
+    if !e.split {
+        return
+    }
+    for i in 0..e.indices.len() {
+        let .Some(cell) = std.mem.replace(mut e.indices[i].cell, .None) else { continue }
+        match cell_checkout(cell, .Engine) {
+            .Some(writer) => {
+                if writer.indices.try_remove(0) is .Some(real) {
+                    drop_cell(std.mem.replace(mut real.cell, .Some(std.sync.Shared.share(cell))))
+                    IndexState.close(replace_index(mut e, i, move real))
+                }
+                std.sync.Shared.with_mutex(cell, { mut c => close_writer(std.mem.replace(mut c.spare, .Some(move writer))) })
+                cell_release(move cell)
+            },
+            // Only this engine deletes indices, and a deleted one leaves no stub.
+            .None => cell_release(move cell),
+        }
+    }
+}
+
+/// Gives a cell to every index that has none, such as one this request created. It stays
+/// taken until `detach`.
+fn BloodseekerEngine.ensure_cells(mut e: BloodseekerEngine) {
+    if !e.split {
+        return
+    }
+    for i in 0..e.indices.len() {
+        if e.indices[i].cell is .None {
+            let .Some(writer) = writer_new(e) else { continue }
+            drop_cell(std.mem.replace(mut e.indices[i].cell, .Some(std.sync.Shared.new_mutex(Cell { home: .None, spare: .Some(move writer), dead: false, engine_waiting: false, brief: false, done: .None }))))
+        }
+    }
+}
+
+/// Returns every index to its cell, with the cluster state its writer resolves names against.
+fn BloodseekerEngine.detach(mut e: BloodseekerEngine) {
+    if !e.split {
+        return
+    }
+    for i in 0..e.indices.len() {
+        let .Some(cell) = std.mem.replace(mut e.indices[i].cell, .None) else { continue }
+        let spare: Option<BloodseekerEngine> = std.sync.Shared.with_mutex(cell, { mut c => std.mem.replace(mut c.spare, .None) })
+        match move spare {
+            .Some(writer) => {
+                writer.cm.cluster = e.cm.cluster.clone()
+                writer.alias_gen = e.alias_gen
+                let stub = stub_of(e.indices[i], .Some(std.sync.Shared.share(cell)))
+                writer.indices.push_linear(replace_index(mut e, i, move stub))
+                cell_checkin(cell, move writer)
+                cell_release(move cell)
+            },
+            // Never checked out: the index is already where it belongs.
+            .None => drop_cell(std.mem.replace(mut e.indices[i].cell, .Some(move cell))),
+        }
+    }
+}

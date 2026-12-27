@@ -25,31 +25,40 @@ pub fn BloodseekerEngine.mapping_json(e: BloodseekerEngine, expr: str) -> seeker
 }
 
 pub fn BloodseekerEngine.settings_of(e: BloodseekerEngine, i: u64) -> seeker_core.JsonVal {
-    let out = seeker_core.IndexSettings.to_json(e.indices[i].settings)
-    out.set_path("index.uuid", js(e.indices[i].uuid))
-    out.set_path("index.creation_date", js("${e.indices[i].created_ms}"))
-    out.set_path("index.provided_name", js(e.indices[i].name))
+    settings_body(e.indices[i].settings, e.indices[i].uuid, e.indices[i].created_ms, e.indices[i].name)
+}
+
+fn settings_body(settings: seeker_core.IndexSettings, uuid: str, created_ms: i64, name: str) -> seeker_core.JsonVal {
+    let out = seeker_core.IndexSettings.to_json(settings)
+    out.set_path("index.uuid", js(uuid))
+    out.set_path("index.creation_date", js("$created_ms"))
+    out.set_path("index.provided_name", js(name))
     out.set_path("index.version.created", js("136408127"))
     out
+}
+
+/// One index's entry of a `_settings` reply, reduced to the setting names asked for.
+fn settings_entry(full: seeker_core.JsonVal, pattern: str) -> seeker_core.JsonVal {
+    let settings = full.clone()
+    if !pattern.is_empty() && pattern != "_all" && pattern != "*" {
+        let kept = jobj0()
+        for leaf in settings.flatten_leaves("") {
+            for p in pattern.split(",") {
+                if seeker_query.glob_match(p, leaf.0) {
+                    kept.set_path(leaf.0, leaf.1.clone())
+                }
+            }
+        }
+        settings = kept
+    }
+    jo([("settings", move settings)])
 }
 
 pub fn BloodseekerEngine.settings_json(e: BloodseekerEngine, expr: str, pattern: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let out: Vec<(str, seeker_core.JsonVal)> = []
     for name in e.resolve(expr)? {
         let i = e.need(name)?
-        let settings = e.settings_of(i)
-        if !pattern.is_empty() && pattern != "_all" && pattern != "*" {
-            let kept = jobj0()
-            for leaf in settings.flatten_leaves("") {
-                for p in pattern.split(",") {
-                    if seeker_query.glob_match(p, leaf.0) {
-                        kept.set_path(leaf.0, leaf.1.clone())
-                    }
-                }
-            }
-            settings = kept
-        }
-        out.push((name.clone(), jo([("settings", move settings)])))
+        out.push((name.clone(), settings_entry(e.settings_of(i), pattern)))
     }
     jo(move out)
 }
@@ -132,18 +141,35 @@ pub fn BloodseekerEngine.maintain(mut e: BloodseekerEngine, expr: str, op: str, 
 }
 
 pub fn BloodseekerEngine.stats_json(e: BloodseekerEngine, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let rows: Vec<IndexFigures> = []
+    for name in e.resolve(expr)? {
+        let i = e.need(name)?
+        rows.push(IndexFigures { name: name.clone(), uuid: e.indices[i].uuid.clone(), shards: e.indices[i].shards.len(), totals: e.totals(i) })
+    }
+    stats_body(rows)
+}
+
+/// What `_stats` reports about one index.
+struct IndexFigures {
+    pub name: str,
+    pub uuid: str,
+    pub shards: u64,
+    /// `(docs, deleted, bytes, segments)`.
+    pub totals: (u64, u64, u64, u64),
+}
+
+fn stats_body(rows: Vec<IndexFigures>) -> seeker_core.JsonVal {
     let indices: Vec<(str, seeker_core.JsonVal)> = []
     let all_docs: u64 = 0
     let all_bytes: u64 = 0
     let shards: u64 = 0
-    for name in e.resolve(expr)? {
-        let i = e.need(name)?
-        let (docs, deleted, bytes, segments) = e.totals(i)
-        shards += e.indices[i].shards.len()
+    for row in rows {
+        let (docs, deleted, bytes, segments) = row.totals
+        shards += row.shards
         all_docs += docs
         all_bytes += bytes
         let block = jo([("docs", jo([("count", ju(docs)), ("deleted", ju(deleted))])), ("store", jo([("size_in_bytes", ju(bytes))])), ("segments", jo([("count", ju(segments))]))])
-        indices.push((name.clone(), jo([("uuid", js(e.indices[i].uuid)), ("primaries", block.clone()), ("total", block.clone())])))
+        indices.push((row.name.clone(), jo([("uuid", js(row.uuid)), ("primaries", block.clone()), ("total", block.clone())])))
     }
     let block = jo([("docs", jo([("count", ju(all_docs)), ("deleted", ji(0))])), ("store", jo([("size_in_bytes", ju(all_bytes))]))])
     jo([("_shards", shards_ok(shards)), ("_all", jo([("primaries", block.clone()), ("total", block.clone())])), ("indices", jo(move indices))])

@@ -17,7 +17,8 @@ struct PublishedIndex {
     pub closed: bool,
     /// Taken with every write refreshed; only such a snapshot may stand for its generation.
     pub clean: bool,
-    pub settings: seeker_core.IndexSettings,
+    pub created_ms: i64,
+    pub settings: std.sync.Shared<seeker_core.IndexSettings>,
     pub mapping: seeker_core.IndexMapping,
     pub analyzer: std.sync.Shared<seeker_analysis.AnalyzerRegistry>,
     pub shards: Vec<PublishedShard>,
@@ -39,11 +40,23 @@ struct ViewIndex {
     pub shard_mappings: Vec<seeker_core.IndexMapping>,
     /// Set by a reader that was served older data than the writes.
     pub wanted: std.sync.Shared<std.sync.Atomic<bool>>,
+    /// Has a default ingest pipeline.
+    pub piped: bool,
+    pub health: str,
+    /// `(docs, deleted, bytes, segments)` as of the last publish.
+    pub totals: (u64, u64, u64, u64),
+    /// Current settings, which a dirty index's snapshot may be behind.
+    pub settings: std.sync.Shared<seeker_core.IndexSettings>,
+    pub cell: Option<std.sync.Shared<std.sync.Mutex<Cell>>>,
     pub published: std.sync.Shared<PublishedIndex>,
 }
 
 /// The catalog as of the last publish.
 struct View {
+    /// Raised by every swap, so that two writers cannot drop each other's entry.
+    pub seq: u64,
+    /// Indices live in writer cells.
+    pub split: bool,
     pub cluster: seeker_core.ClusterState,
     pub alias_gen: u64,
     pub indices: Vec<std.sync.Shared<ViewIndex>>,
@@ -62,19 +75,22 @@ priv fn PublishedShard.close(move s: PublishedShard) {
 }
 
 priv fn PublishedIndex.close(move p: PublishedIndex) {
-    let PublishedIndex { uuid: _, gen: _, schema: _, closed: _, clean: _, settings: _, mapping: _, analyzer, shards } = move p
+    let PublishedIndex { uuid: _, gen: _, schema: _, closed: _, clean: _, created_ms: _, settings, mapping: _, analyzer, shards } = move p
+    std.sync.Shared.release(move settings)
     std.sync.Shared.release(move analyzer)
     std.Vec.drain_with(move shards, { move s => PublishedShard.close(move s) })
 }
 
 priv fn ViewIndex.close(move x: ViewIndex) {
-    let ViewIndex { name: _, uuid: _, gen: _, schema: _, closed: _, dirty: _, plain: _, window: _, shard_mappings: _, wanted, published } = move x
+    let ViewIndex { name: _, uuid: _, gen: _, schema: _, closed: _, dirty: _, plain: _, window: _, shard_mappings: _, wanted, piped: _, health: _, totals: _, settings, cell, published } = move x
+    std.sync.Shared.release(move settings)
     std.sync.Shared.release_atomic(move wanted)
+    drop_cell(move cell)
     std.sync.Shared.release_with(move published, { move p => PublishedIndex.close(move p) })
 }
 
 priv fn View.close(move v: View) {
-    let View { cluster: _, alias_gen: _, indices } = move v
+    let View { seq: _, split: _, cluster: _, alias_gen: _, indices } = move v
     std.Vec.drain_with(move indices, { move x => std.sync.Shared.release_with(move x, { move i => ViewIndex.close(move i) }) })
 }
 
@@ -154,7 +170,7 @@ priv fn index_dirty(e: BloodseekerEngine, i: u64) -> bool {
     false
 }
 
-priv fn published_of(e: BloodseekerEngine, i: u64, move analyzer: std.sync.Shared<seeker_analysis.AnalyzerRegistry>, clean: bool) -> PublishedIndex {
+priv fn published_of(e: BloodseekerEngine, i: u64, move analyzer: std.sync.Shared<seeker_analysis.AnalyzerRegistry>, move settings: std.sync.Shared<seeker_core.IndexSettings>, clean: bool) -> PublishedIndex {
     let shards: Vec<PublishedShard> = Vec.new_linear()
     for s in 0..e.indices[i].shards.len() {
         shards.push_linear(PublishedShard {
@@ -170,7 +186,8 @@ priv fn published_of(e: BloodseekerEngine, i: u64, move analyzer: std.sync.Share
         schema: e.indices[i].schema,
         closed: e.indices[i].closed,
         clean,
-        settings: e.indices[i].settings.clone(),
+        created_ms: e.indices[i].created_ms,
+        settings: move settings,
         mapping: e.merged_mapping(i),
         analyzer: move analyzer,
         shards: move shards,
@@ -205,24 +222,37 @@ priv fn unused_flag(move slot: Option<std.sync.Shared<std.sync.Atomic<bool>>>) {
     }
 }
 
+priv fn unused_settings(move slot: Option<std.sync.Shared<seeker_core.IndexSettings>>) {
+    match move slot {
+        .Some(h) => std.sync.Shared.release(move h),
+        .None => {},
+    }
+}
+
 /// The entry for index `i`, sharing everything unchanged since `old`.
-priv fn entry_of(e: BloodseekerEngine, i: u64, v: View) -> std.sync.Shared<ViewIndex> {
+priv fn entry_of(e: BloodseekerEngine, i: u64, v: View, move cell: Option<std.sync.Shared<std.sync.Mutex<Cell>>>) -> std.sync.Shared<ViewIndex> {
+    let health = e.cm.health_status(.Some(e.indices[i].name.clone()))
     let dirty = index_dirty(e, i)
     let gen = e.indices[i].gen
     let uuid = e.indices[i].uuid.clone()
     let schema = e.indices[i].schema
     let closed = e.indices[i].closed
+    let totals = e.totals(i)
     let kept: Option<std.sync.Shared<ViewIndex>> = .None
     let published: Option<std.sync.Shared<PublishedIndex>> = .None
     let analyzer: Option<std.sync.Shared<seeker_analysis.AnalyzerRegistry>> = .None
     let wanted: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    let settings: Option<std.sync.Shared<seeker_core.IndexSettings>> = .None
     if v.find(e.indices[i].name) is .Some(at) {
         std.sync.Shared.with(v.indices[at], { x =>
             if x.uuid == uuid {
-                if x.gen == gen && x.dirty == dirty && x.closed == closed && x.schema == schema {
+                if x.gen == gen && x.dirty == dirty && x.closed == closed && x.schema == schema && x.health == health && x.totals.0 == totals.0 && x.totals.2 == totals.2 && x.totals.3 == totals.3 {
                     unused_view(std.mem.replace(mut kept, .Some(std.sync.Shared.share(v.indices[at]))))
                 } else {
                     unused_flag(std.mem.replace(mut wanted, .Some(std.sync.Shared.share(x.wanted))))
+                    if x.schema == schema {
+                        unused_settings(std.mem.replace(mut settings, .Some(std.sync.Shared.share(x.settings))))
+                    }
                     std.sync.Shared.with(x.published, { p =>
                         // A dirty index keeps serving its last snapshot.
                         if dirty || (p.clean && p.gen == gen && p.closed == closed) {
@@ -240,9 +270,15 @@ priv fn entry_of(e: BloodseekerEngine, i: u64, v: View) -> std.sync.Shared<ViewI
             unused_published(move published)
             unused_analyzer(move analyzer)
             unused_flag(move wanted)
+            unused_settings(move settings)
+            drop_cell(move cell)
             return move same
         },
         .None => {},
+    }
+    let current = match move settings {
+        .Some(s) => move s,
+        .None => std.sync.Shared.new(e.indices[i].settings.clone()),
     }
     let snapshot = match move published {
         .Some(p) => {
@@ -254,7 +290,7 @@ priv fn entry_of(e: BloodseekerEngine, i: u64, v: View) -> std.sync.Shared<ViewI
                 .Some(a) => move a,
                 .None => std.sync.Shared.new(e.indices[i].analyzer.clone()),
             }
-            std.sync.Shared.new(published_of(e, i, move shared, !dirty))
+            std.sync.Shared.new(published_of(e, i, move shared, std.sync.Shared.share(current), !dirty))
         },
     }
     let flag = match move wanted {
@@ -281,6 +317,11 @@ priv fn entry_of(e: BloodseekerEngine, i: u64, v: View) -> std.sync.Shared<ViewI
         window: e.indices[i].settings.max_result_window,
         shard_mappings: move mappings,
         wanted: move flag,
+        piped: !fallback.is_empty() && fallback != "_none",
+        health: move health,
+        totals,
+        settings: move current,
+        cell: move cell,
         published: move snapshot,
     })
 }
@@ -295,7 +336,7 @@ fn BloodseekerEngine.publish(mut e: BloodseekerEngine, hub: std.sync.Shared<std.
     // The first publish compares against an empty view.
     let old = match move hub_view(hub) {
         .Some(v) => move v,
-        .None => std.sync.Shared.new(View { cluster: e.cm.cluster.clone(), alias_gen: e.alias_gen, indices: Vec.new_linear() }),
+        .None => std.sync.Shared.new(View { seq: 0, split: e.split, cluster: e.cm.cluster.clone(), alias_gen: e.alias_gen, indices: Vec.new_linear() }),
     }
     // An index a reader found stale is refreshed now, which bounds how stale it gets under load.
     std.sync.Shared.with(old, { v =>
@@ -320,12 +361,78 @@ fn BloodseekerEngine.publish(mut e: BloodseekerEngine, hub: std.sync.Shared<std.
     })
     let indices: Vec<std.sync.Shared<ViewIndex>> = Vec.new_linear()
     for i in 0..e.indices.len() {
-        std.sync.Shared.with(old, { v => indices.push_linear(entry_of(e, i, v)) })
+        let cell: Option<std.sync.Shared<std.sync.Mutex<Cell>>> = if e.indices[i].cell is .Some(c) { Option.Some(std.sync.Shared.share(c)) } else { Option.None }
+        std.sync.Shared.with(old, { v => indices.push_linear(entry_of(e, i, v, std.mem.replace(mut cell, Option.None))) })
+        drop_cell(move cell)
     }
-    let next = std.sync.Shared.new(View { cluster: e.cm.cluster.clone(), alias_gen: e.alias_gen, indices: move indices })
+    let seq: u64 = 0
+    std.sync.Shared.with(old, { v => seq = v.seq + 1 })
+    let next = std.sync.Shared.new(View { seq, split: e.split, cluster: e.cm.cluster.clone(), alias_gen: e.alias_gen, indices: move indices })
     let gone = std.sync.Shared.with_mutex(hub, { mut h => std.mem.replace(mut h.view, .Some(move next)) })
     drop_view(move gone)
     release_view(move old)
+}
+
+/// Publishes a writer cell's one index, leaving every other entry as it is.
+fn BloodseekerEngine.publish_one(mut e: BloodseekerEngine, hub: std.sync.Shared<std.sync.Mutex<Hub>>, cell: std.sync.Shared<std.sync.Mutex<Cell>>) needs { std.sys.Fs } {
+    if e.indices.len() != 1 {
+        return
+    }
+    let .Some(old) = hub_view(hub) else { return }
+    let name = e.indices[0].name.clone()
+    let asked = false
+    std.sync.Shared.with(old, { v =>
+        if v.find(name) is .Some(at) {
+            std.sync.Shared.with(v.indices[at], { x =>
+                std.sync.Shared.with(x.wanted, { w => asked = w.load(std.sync.Ordering.Acquire) })
+            })
+        }
+    })
+    if asked && !e.indices[0].closed {
+        // A failed refresh leaves it dirty, and the next search reports the fault.
+        if try { e.prepare(0)? } is .Err(_) {
+            asked = false
+        }
+    }
+    let made: Vec<std.sync.Shared<ViewIndex>> = Vec.new_linear()
+    std.sync.Shared.with(old, { v => made.push_linear(entry_of(e, 0, v, .Some(std.sync.Shared.share(cell)))) })
+    release_view(move old)
+    // Another writer may swap the view meanwhile; then the new one is rebuilt on theirs.
+    let done = false
+    while !done {
+        let .Some(base) = hub_view(hub) else { break }
+        let seq: u64 = 0
+        let built: Option<std.sync.Shared<View>> = .None
+        std.sync.Shared.with(base, { v =>
+            seq = v.seq
+            let at = v.find(name) ?? v.indices.len()
+            let indices: Vec<std.sync.Shared<ViewIndex>> = Vec.new_linear()
+            for k in 0..v.indices.len() {
+                if at == k {
+                    indices.push_linear(std.sync.Shared.share(made[0]))
+                } else {
+                    indices.push_linear(std.sync.Shared.share(v.indices[k]))
+                }
+            }
+            drop_view(std.mem.replace(mut built, Option.Some(std.sync.Shared.new(View { seq: v.seq + 1, split: true, cluster: v.cluster.clone(), alias_gen: v.alias_gen, indices: move indices }))))
+        })
+        release_view(move base)
+        let .Some(next) = move built else { break }
+        let gone = std.sync.Shared.with_mutex(hub, { mut h =>
+            let same = false
+            if h.view is .Some(current) {
+                std.sync.Shared.with(current, { v => same = v.seq == seq })
+            }
+            if same {
+                done = true
+                std.mem.replace(mut h.view, Option.Some(move next))
+            } else {
+                Option.Some(move next)
+            }
+        })
+        drop_view(move gone)
+    }
+    std.Vec.drain_with(move made, { move x => std.sync.Shared.release_with(move x, { move i => ViewIndex.close(move i) }) })
 }
 
 /// Prepares a bulk body's documents before the engine is taken, so other writers and this

@@ -25,6 +25,166 @@ fn is_view_read(c: Call) -> bool {
     }
 }
 
+/// Document reads by id and index statistics, which the view of a split server answers.
+fn is_point_read(c: Call) -> bool {
+    let n = c.segs.len()
+    if n == 0 || n > 3 {
+        return false
+    }
+    let index = !c.segs[0].starts_with("_")
+    if n == 3 && index && (c.segs[1] == "_doc" || c.segs[1] == "_source") {
+        return c.method == "GET" || c.method == "HEAD"
+    }
+    if c.segs[n - 1] == "_mget" && n <= 2 {
+        return c.method == "GET" || c.method == "POST"
+    }
+    if c.method != "GET" {
+        return false
+    }
+    if c.segs[0] == "_cat" {
+        return n > 1 && c.segs[1] == "indices"
+    }
+    if c.segs[0] == "_settings" {
+        return n <= 2
+    }
+    if n > 1 && index && c.segs[1] == "_settings" {
+        return true
+    }
+    (n == 1 && c.segs[0] == "_stats") || (n == 2 && index && c.segs[1] == "_stats")
+}
+
+/// The record with `_id`, as `BloodseekerEngine.get_record` finds it. `None` when the index
+/// has writes its snapshot lacks, or is closed, so only its writer can tell.
+priv fn view_record(v: View, i: u64, id: str, routing: str) -> Option<Option<seeker_core.DocRecord>> {
+    let out: Option<Option<seeker_core.DocRecord>> = .None
+    std.sync.Shared.with(v.indices[i], { x =>
+        if !x.dirty && !x.closed {
+            std.sync.Shared.with(x.published, { p =>
+                let count = p.shards.len()
+                let first = shard_at(count, id, routing)
+                let found = snapshot_record(p, first, id)
+                if found is .None && routing.is_empty() {
+                    for s in 0..count {
+                        if found is .None && s != first {
+                            found = snapshot_record(p, s, id)
+                        }
+                    }
+                }
+                out = Option.Some(move found)
+            })
+        }
+    })
+    out
+}
+
+priv fn snapshot_record(p: PublishedIndex, s: u64, id: str) -> Option<seeker_core.DocRecord> {
+    let .Some(doc) = p.shards[s].doc_id_for_external_id(id) else { return .None }
+    p.shards[s].doc_by_id(doc)
+}
+
+priv fn view_doc(v: View, c: Call) -> Option<HttpResponseData> fails { seeker_core.SeekerError } {
+    let target = c.segs[0].clone()
+    let id = c.segs[2].clone()
+    let i = v.single(target)?
+    let filter = search_request(jobj0(), c.q)?.source_filter
+    let .Some(found) = view_record(v, i, id, param(c.q, "routing") ?? "") else { return .None }
+    if c.method == "HEAD" {
+        return .Some(exists(found is .Some(_)))
+    }
+    if c.segs[1] == "_source" {
+        let .Some(d) = found else { fail seeker_core.SeekerError.doc_missing(target, id) }
+        return .Some(ok(d.source))
+    }
+    let name = ""
+    std.sync.Shared.with(v.indices[i], { x => name = x.name.clone() })
+    let (out, status) = doc_reply(name, id, found, filter)
+    .Some(coded(status, out))
+}
+
+priv fn view_mget(v: View, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> Option<HttpResponseData> fails { seeker_core.SeekerError } {
+    let wanted = mget_specs(body)?
+    let base = search_request(jobj0(), q)?.source_filter
+    let docs: Vec<seeker_core.JsonVal> = []
+    for w in wanted {
+        let index = meta_text(w, "_index", default_index)
+        let id = sget(w, "_id")
+        let found: Result<u64, seeker_core.SeekerError> = try v.single(index)
+        match found {
+            .Ok(i) => {
+                let .Some(record) = view_record(v, i, id, sget(w, "routing")) else { return .None }
+                let name = ""
+                std.sync.Shared.with(v.indices[i], { x => name = x.name.clone() })
+                let (doc, _) = doc_reply(name, id, record, w.get("_source") ?? base)
+                docs.push(doc)
+            },
+            .Err(err) => docs.push(mget_error(index, id, err)),
+        }
+    }
+    .Some(ok(jo([("docs", ja(move docs))])))
+}
+
+priv fn view_cat_indices(v: View, c: Call) -> HttpResponseData fails { seeker_core.SeekerError } {
+    let out = cat_indices_table()
+    let filter: str = if c.segs.len() > 2 { c.segs[2].clone() } else { "" }
+    for name in v.resolve(filter)? {
+        let i = v.need(name)?
+        std.sync.Shared.with(v.indices[i], { x =>
+            std.sync.Shared.with(x.settings, { s =>
+                out.rows.push(cat_indices_row(x.health, x.closed, name, x.uuid, s, x.totals))
+            })
+        })
+    }
+    render(out, c.q)
+}
+
+priv fn view_stats(v: View, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let rows: Vec<IndexFigures> = []
+    for name in v.resolve(expr)? {
+        let i = v.need(name)?
+        std.sync.Shared.with(v.indices[i], { x =>
+            rows.push(IndexFigures { name: name.clone(), uuid: x.uuid.clone(), shards: x.shard_mappings.len(), totals: x.totals })
+        })
+    }
+    stats_body(rows)
+}
+
+priv fn view_settings(v: View, expr: str, pattern: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for name in v.resolve(expr)? {
+        let i = v.need(name)?
+        std.sync.Shared.with(v.indices[i], { x =>
+            std.sync.Shared.with(x.published, { p =>
+                std.sync.Shared.with(x.settings, { s =>
+                    out.push((name.clone(), settings_entry(settings_body(s, x.uuid, p.created_ms, name), pattern)))
+                })
+            })
+        })
+    }
+    jo(move out)
+}
+
+priv fn point_route(v: View, c: Call, body: [u8]) -> Option<HttpResponseData> fails { seeker_core.SeekerError } {
+    let n = c.segs.len()
+    let index: str = if c.segs[0].starts_with("_") { "" } else { c.segs[0].clone() }
+    if c.segs[n - 1] == "_mget" && n <= 2 {
+        return view_mget(v, index, parse_body(body)?, c.q)?
+    }
+    if c.segs[0] == "_cat" {
+        return .Some(view_cat_indices(v, c)?)
+    }
+    if c.segs[0] == "_settings" {
+        return .Some(ok(view_settings(v, "", if n > 1 { c.segs[1].clone() } else { "" })?))
+    }
+    if n == 1 {
+        return .Some(ok(view_stats(v, "")?))
+    }
+    match c.segs[1] {
+        "_stats" => .Some(ok(view_stats(v, index)?)),
+        "_settings" => .Some(ok(view_settings(v, index, if n > 2 { c.segs[2].clone() } else { "" })?)),
+        _ => view_doc(v, c)?,
+    }
+}
+
 /// Whether the indices can be read from their snapshots: none closed to this read, and none
 /// with unrefreshed writes that the engine is free to refresh now.
 priv fn readable(v: View, names: Vec<str>, ctx: ReadContext) -> bool fails { seeker_core.SeekerError } {
@@ -155,9 +315,11 @@ priv fn view_cache_key(v: View, endpoint: str, expr: str, body: [u8], q: Vec<(st
                 if !p.clean {
                     cacheable = false
                 }
-                if p.settings.extra.get_path("requests.cache.enable") is .Some(on) {
-                    cacheable = cacheable && (on.as_str() ?? on.to_json()) != "false"
-                }
+                std.sync.Shared.with(p.settings, { s =>
+                    if s.extra.get_path("requests.cache.enable") is .Some(on) {
+                        cacheable = cacheable && (on.as_str() ?? on.to_json()) != "false"
+                    }
+                })
                 cache_part(mut key, name)
                 key.push("@${p.gen}/${x.closed}")
             })
@@ -363,19 +525,23 @@ priv fn view_route(v: View, ctx: ReadContext, c: Call, body: [u8]) -> Option<Htt
 
 /// Answers a read from the published view. `None` sends the request to the engine.
 fn answer_from_view(view: std.sync.Shared<View>, ctx: ReadContext, r: Inbound, body: [u8]) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } {
-    if r.early is .Some(_) || !is_view_read(r.call) {
+    let point = is_point_read(r.call)
+    if r.early is .Some(_) || (!point && !is_view_read(r.call)) {
         return .None
     }
     let out: Option<HttpResponseData> = .None
     std.sync.Shared.with(view, { v =>
-        let result: Result<Option<HttpResponseData>, seeker_core.SeekerError> = if r.unpacked is .Some(bytes) {
-            try view_route(v, ctx, r.call, bytes.view_of())
-        } else {
-            try view_route(v, ctx, r.call, body)
-        }
-        out = match move result {
-            .Ok(found) => found,
-            .Err(err) => Option.Some(error_reply(err)),
+        // Outside a split server these stay with the engine, which authorizes and replicates.
+        if !point || v.split {
+            let result: Result<Option<HttpResponseData>, seeker_core.SeekerError> = if point {
+                if r.unpacked is .Some(bytes) { try point_route(v, r.call, bytes.view_of()) } else { try point_route(v, r.call, body) }
+            } else {
+                if r.unpacked is .Some(bytes) { try view_route(v, ctx, r.call, bytes.view_of()) } else { try view_route(v, ctx, r.call, body) }
+            }
+            out = match move result {
+                .Ok(found) => found,
+                .Err(err) => Option.Some(error_reply(err)),
+            }
         }
     })
     if out is .Some(_) {

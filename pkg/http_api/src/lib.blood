@@ -28,6 +28,8 @@ pub struct BloodseekerEngine {
     pub latency: Latency,
     /// Bulk documents the server prepared before handing over the current request.
     ahead: Vec<Option<Ready>>,
+    /// The server moved each index into its own writer cell; `dispatch` alone never does.
+    split: bool,
 }
 
 pub struct HttpResponseData {
@@ -39,7 +41,7 @@ pub struct HttpResponseData {
 
 /// Releases the engine and every shard it holds.
 pub fn BloodseekerEngine.close(move e: BloodseekerEngine) {
-    let BloodseekerEngine { config: _, cm: _, indices, pipes: _, snaps: _, sec: _, tasks: _, outbox: _, replicate: _, id_counter: _, request_total: _, indexed_total: _, batching: _, search_total: _, bulk_total: _, alias_gen: _, req_cache: _, cache_hits: _, cache_misses: _, latency: _, ahead: _ } = move e
+    let BloodseekerEngine { config: _, cm: _, indices, pipes: _, snaps: _, sec: _, tasks: _, outbox: _, replicate: _, id_counter: _, request_total: _, indexed_total: _, batching: _, search_total: _, bulk_total: _, alias_gen: _, req_cache: _, cache_hits: _, cache_misses: _, latency: _, ahead: _, split: _ } = move e
     std.Vec.drain_with(move indices, { move i => IndexState.close(move i) })
 }
 
@@ -87,6 +89,7 @@ pub fn BloodseekerEngine.open(config: seeker_core.NodeConfig) -> BloodseekerEngi
         cache_misses: 0,
         latency: Latency.new(),
         ahead: [],
+        split: false,
     }
     errdefer BloodseekerEngine.close(move e)
     let names = e.cm.cluster.indices.clone()

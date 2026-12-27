@@ -24,6 +24,9 @@ pub struct IndexState {
     /// Bumped when the mapping or settings are changed by request, which outdates documents
     /// analyzed ahead of the write.
     pub schema: u64,
+    /// The index's writer in a split server, which holds the rest of this state while the
+    /// global engine does not.
+    cell: Option<std.sync.Shared<std.sync.Mutex<Cell>>>,
 }
 
 pub fn ShardSlot.close(move s: ShardSlot) {
@@ -36,8 +39,13 @@ priv fn close_slots(move slots: Vec<ShardSlot>) {
 }
 
 pub fn IndexState.close(move i: IndexState) {
-    let IndexState { name: _, uuid: _, created_ms: _, settings: _, mapping: _, analyzer: _, shards, closed: _, vec_fields: _, gen: _, schema: _ } = move i
+    let IndexState { name: _, uuid: _, created_ms: _, settings: _, mapping: _, analyzer: _, shards, closed: _, vec_fields: _, gen: _, schema: _, cell } = move i
     close_slots(move shards)
+    // Only a deleted index, or the node closing, drops the state that carries a cell.
+    match move cell {
+        .Some(c) => cell_kill(move c),
+        .None => {},
+    }
 }
 
 /// The arguments of one document write.
@@ -334,6 +342,7 @@ pub fn BloodseekerEngine.load_index(mut e: BloodseekerEngine, name: str) -> bool
         vec_fields: [],
         gen: 0,
         schema: 0,
+        cell: .None,
     })
     e.alias_gen += 1
     e.rebuild_graphs(e.indices.len() - 1, true)?
@@ -408,7 +417,7 @@ pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body:
     let replicas = settings.number_of_replicas
     let vec_fields: Vec<(str, seeker_core.FieldMapping)> = []
     vector_fields(mapping.properties, "", mut vec_fields)
-    e.indices.push_linear(IndexState { name: name.clone(), uuid, created_ms: now, settings: move settings, mapping: move mapping, analyzer: move analyzer, shards: move shards, closed: false, vec_fields: move vec_fields, gen: 0, schema: 0 })
+    e.indices.push_linear(IndexState { name: name.clone(), uuid, created_ms: now, settings: move settings, mapping: move mapping, analyzer: move analyzer, shards: move shards, closed: false, vec_fields: move vec_fields, gen: 0, schema: 0, cell: .None })
     e.alias_gen += 1
     e.cm.allocate_index_shards(name, num_shards, replicas)
     let aliases = fields_of(body.get("aliases") ?? jobj0())
@@ -736,8 +745,12 @@ pub fn script_parts(script: seeker_core.JsonVal) -> (str, seeker_core.JsonVal) {
 }
 
 pub fn BloodseekerEngine.doc_json(e: BloodseekerEngine, i: u64, id: str, routing: str, source_filter: seeker_core.JsonVal) -> (seeker_core.JsonVal, u16) {
-    let name = e.indices[i].name.clone()
-    let .Some(d) = e.get_record(i, id, routing) else {
+    doc_reply(e.indices[i].name, id, e.get_record(i, id, routing), source_filter)
+}
+
+/// The `_doc` GET body and status for what was found.
+fn doc_reply(name: str, id: str, found: Option<seeker_core.DocRecord>, source_filter: seeker_core.JsonVal) -> (seeker_core.JsonVal, u16) {
+    let .Some(d) = found else {
         return (jo([("_index", js(name)), ("_id", js(id)), ("found", jb(false))]), 404)
     }
     let out = jo([("_index", js(name)), ("_id", js(d.id)), ("_version", ju(d.version)), ("_seq_no", ju(d.seq_no)), ("_primary_term", ju(d.primary_term)), ("found", jb(true))])
