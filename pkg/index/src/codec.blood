@@ -103,74 +103,6 @@ fn get_ids(src: [u8], mut pos: u64) -> Vec<u32> fails { seeker_core.SeekerError 
     seeker_core.decode_delta_u32(src, n, mut pos)?
 }
 
-fn put_field(mut b: std.bytes.Bytes, f: FieldIndex) {
-    seeker_core.put_str(mut b, f.name)
-    put_ids(mut b, f.exists)
-    put_n(mut b, f.term_count())
-    for t in 0..f.term_count() {
-        seeker_core.put_bytes(mut b, f.term_bytes[f.term_off[t].to_u64()..f.term_off[t + 1].to_u64()])
-        put_n(mut b, f.term_df[t].to_u64())
-        put_n(mut b, f.term_end(t) - f.term_start[t].to_u64())
-    }
-    seeker_core.put_bytes(mut b, f.posts.view_of())
-    put_ids(mut b, f.len_doc_id)
-    for n in f.len_val {
-        put_n(mut b, n.to_u64())
-    }
-    put_ids(mut b, f.dv_doc_id)
-    for n in f.dv_len {
-        put_n(mut b, n.to_u64())
-    }
-    put_col(mut b, f.dv)
-    // BKD leaf blocks: each carries its minimum and maximum ahead of the sorted points.
-    put_n(mut b, f.ints.len())
-    for i in 0..f.ints.len() {
-        if i % BKD_BLOCK == 0 {
-            let last = std.num.min(i + BKD_BLOCK, f.ints.len()) - 1
-            seeker_core.put_svarint(mut b, f.ints[i].0)
-            seeker_core.put_svarint(mut b, f.ints[last].0)
-        }
-        seeker_core.put_svarint(mut b, f.ints[i].0)
-        put_n(mut b, f.ints[i].1.to_u64())
-    }
-    put_n(mut b, f.floats.len())
-    for i in 0..f.floats.len() {
-        if i % BKD_BLOCK == 0 {
-            let last = std.num.min(i + BKD_BLOCK, f.floats.len()) - 1
-            seeker_core.put_f64_le(mut b, f.floats[i].0)
-            seeker_core.put_f64_le(mut b, f.floats[last].0)
-        }
-        seeker_core.put_f64_le(mut b, f.floats[i].0)
-        put_n(mut b, f.floats[i].1.to_u64())
-    }
-    put_ids(mut b, f.vector_docs)
-    for v in f.vectors {
-        put_n(mut b, v.len())
-        for x in v {
-            seeker_core.put_u32_le(mut b, std.f32.to_bits(x))
-        }
-    }
-}
-
-/// A column: `6`, its dictionary and ordinals, or `0` and every value.
-fn put_col(mut b: std.bytes.Bytes, c: ColData) {
-    if c.kind == COL_ORDS {
-        b.push_byte(COL_ORDS)
-        put_n(mut b, c.dict.len())
-        for s in c.dict {
-            seeker_core.put_str(mut b, s)
-        }
-        for o in c.ords {
-            put_n(mut b, o.to_u64())
-        }
-        return
-    }
-    b.push_byte(0)
-    for i in 0..c.len() {
-        put_value(mut b, c.get(i))
-    }
-}
-
 /// Reads `items` values; `v4` columns carry the leading form byte of `put_col`.
 fn get_col(src: [u8], mut pos: u64, mut c: ColData, items: u64, v4: bool) fails { seeker_core.SeekerError } {
     let form = if v4 { get_n(src, mut pos)? } else { 0 }
@@ -256,23 +188,6 @@ fn get_field(src: [u8], mut pos: u64, v4: bool) -> FieldIndex fails { seeker_cor
         f.vectors.push(v)
     }
     f
-}
-
-fn put_table(mut b: std.bytes.Bytes, t: NestedTable) {
-    seeker_core.put_str(mut b, t.path)
-    put_ids(mut b, t.doc_ids)
-    for n in t.elem_count {
-        put_n(mut b, n.to_u64())
-    }
-    put_n(mut b, t.cols.len())
-    for c in t.cols {
-        seeker_core.put_str(mut b, c.field)
-        put_n(mut b, c.val_len.len())
-        for n in c.val_len {
-            put_n(mut b, n.to_u64())
-        }
-        put_col(mut b, c.data)
-    }
 }
 
 fn get_table(src: [u8], mut pos: u64, v4: bool) -> NestedTable fails { seeker_core.SeekerError } {

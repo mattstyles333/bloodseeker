@@ -1,0 +1,79 @@
+namespace seeker_index
+
+/// One LZ4-compressed field or nested table of a `BSK4` file.
+@derive(Copy)
+struct SectionRef {
+    pub off: u64,
+    pub len: u64,
+    pub crc: u32,
+}
+
+fn get_sections(src: [u8], mut pos: u64, limit: u64) -> Vec<SectionRef> fails { seeker_core.SeekerError } {
+    let out: Vec<SectionRef> = []
+    let count = get_n(src, mut pos)?
+    for _ in 0..count {
+        let _ = seeker_core.get_str(src, mut pos)?
+        let off = get_n(src, mut pos)?
+        let len = get_n(src, mut pos)?
+        let crc = get_doc_id(src, mut pos)?
+        if off > limit || len > limit - off {
+            fail corrupt("segment section")
+        }
+        out.push(SectionRef { off, len, crc })
+    }
+    out
+}
+
+fn section_body(src: [u8], r: SectionRef) -> Vec<u8> fails { seeker_core.SeekerError } {
+    let packed = src[r.off..r.off + r.len]
+    if seeker_core.crc32c(packed) != r.crc {
+        fail corrupt("segment section")
+    }
+    let out: Option<Vec<u8>> = try lz4.decompress_frame(packed, std.u64.MAX >> 1)
+    let .Some(body) = out else { fail corrupt("segment section") }
+    body
+}
+
+/// Rewrites the `BSK4` image `src` of `path` as `BSK5`, one section in memory at a time.
+fn upgrade_bsk4(dir: str, path: str, src: [u8]) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let w = SegWriter.create(path)?
+    let filled: Result<(), seeker_core.SeekerError> = try { fill_upgraded(mut w, src)? }
+    if filled is .Err(e) {
+        SegWriter.discard(move w)
+        fail e.clone()
+    }
+    SegWriter.publish(move w, dir, path)?
+}
+
+fn fill_upgraded(mut w: SegWriter, src: [u8]) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let toc_off = toc_start(src)?
+    let toc = src[toc_off..src.len() - FOOTER]
+    let at: u64 = 0
+    let seg_id = get_n(toc, mut at)?
+    let doc_ids = get_ids(toc, mut at)?
+    let bloom = get_bloom(toc, mut at)?
+    let records_off = get_n(toc, mut at)?
+    let sorted_off = get_n(toc, mut at)?
+    let old_fields = get_sections(toc, mut at, toc_off)?
+    let old_tables = get_sections(toc, mut at, toc_off)?
+    check_doc_sections(doc_ids.len(), records_off, sorted_off, toc_off)?
+    let table = DocTable.new()
+    for slot in 0..doc_ids.len() {
+        let .Some(d) = record_at(src, records_off + slot * RECORD) else { fail corrupt("segment document") }
+        w.doc(mut table, d)?
+    }
+    let index = w.doc_index(mut table)?
+    let fields: Vec<FieldRef> = []
+    for r in old_fields {
+        let body = section_body(src, r)?
+        let pos: u64 = 0
+        fields.push(w.field(get_field(body.view_of(), mut pos, true)?)?)
+    }
+    let tables: Vec<TableRef> = []
+    for r in old_tables {
+        let body = section_body(src, r)?
+        let pos: u64 = 0
+        tables.push(w.table(get_table(body.view_of(), mut pos, true)?)?)
+    }
+    w.toc(Toc { seg_id, doc_ids: std.mem.take(mut table.ids), bloom: bloom.clone(), records_off: index.0, sorted_off: index.1, fields, tables })?
+}

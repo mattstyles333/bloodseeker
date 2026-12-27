@@ -237,24 +237,6 @@ fn ColData.append(mut c: ColData, src: ColData, from: u64, to: u64) {
     }
 }
 
-/// `append`, keeping ordinals when everything taken so far comes from one ordinal column.
-fn ColData.take(mut c: ColData, src: ColData, from: u64, to: u64) {
-    if src.kind != COL_ORDS || (c.kind != COL_ORDS && c.len() > 0) {
-        c.append(src, from, to)
-        return
-    }
-    if from >= to {
-        return
-    }
-    if c.kind != COL_ORDS {
-        c.kind = COL_ORDS
-        c.dict = src.dict.clone()
-    }
-    for i in from..to {
-        c.ords.push(src.ords[i])
-    }
-}
-
 /// The values one segment contributes to a batch: row `r` has `lens[r]` of them.
 struct Fragment {
     pub data: ColData,
@@ -355,81 +337,3 @@ fn ColData.into_typed(move c: ColData, move off: Vec<u32>) -> seeker_core.TypedC
     }
 }
 
-/// The batch column of one segment's stored values: row `r` is `data[spans[r].0..spans[r].1]`,
-/// `total` values in all. The kind is switched on once, so each loop only copies primitives.
-fn gather(data: ColData, spans: Vec<(u32, u32)>, total: u64) -> seeker_core.TypedCol {
-    if total == 0 {
-        return .Empty
-    }
-    let off: Vec<u32> = Vec.with_capacity(spans.len() + 1)
-    off.push(0)
-    let n: u32 = 0
-    match data.kind {
-        1 => {
-            let vals: Vec<i64> = Vec.with_capacity(total)
-            for span in spans {
-                for i in span.0.to_u64()..span.1.to_u64() {
-                    vals.push(data.ints[i])
-                }
-                n += span.1 - span.0
-                off.push(n)
-            }
-            .Ints { off, vals }
-        },
-        2 => {
-            let vals: Vec<f64> = Vec.with_capacity(total)
-            for span in spans {
-                for i in span.0.to_u64()..span.1.to_u64() {
-                    vals.push(data.floats[i])
-                }
-                n += span.1 - span.0
-                off.push(n)
-            }
-            .Floats { off, vals }
-        },
-        3 => {
-            let vals: Vec<str> = Vec.with_capacity(total)
-            for span in spans {
-                for i in span.0.to_u64()..span.1.to_u64() {
-                    vals.push(data.str_at(i))
-                }
-                n += span.1 - span.0
-                off.push(n)
-            }
-            .Strs { off, vals }
-        },
-        4 => {
-            let vals: Vec<bool> = Vec.with_capacity(total)
-            for span in spans {
-                for i in span.0.to_u64()..span.1.to_u64() {
-                    vals.push(data.bools[i])
-                }
-                n += span.1 - span.0
-                off.push(n)
-            }
-            .Bools { off, vals }
-        },
-        6 => {
-            let ords: Vec<u32> = Vec.with_capacity(total)
-            for span in spans {
-                for i in span.0.to_u64()..span.1.to_u64() {
-                    ords.push(data.ords[i])
-                }
-                n += span.1 - span.0
-                off.push(n)
-            }
-            .Ords { off, ords, dict: data.dict.clone() }
-        },
-        _ => {
-            let vals: Vec<seeker_core.DocValue> = Vec.with_capacity(total)
-            for span in spans {
-                for i in span.0.to_u64()..span.1.to_u64() {
-                    vals.push(data.mixed[i].clone())
-                }
-                n += span.1 - span.0
-                off.push(n)
-            }
-            .Mixed { off, vals }
-        },
-    }
-}

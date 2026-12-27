@@ -154,7 +154,6 @@ fn MemSegment.seal(mut s: MemSegment) {
     for i in 0..building.len() {
         building[i].term_at = Map.new()
         let terms = std.mem.take(mut building[i].terms)
-        // A merge wrote its dictionary directly; leave it alone.
         if terms.is_empty() {
             continue
         }
@@ -184,27 +183,32 @@ fn MemSegment.seal(mut s: MemSegment) {
         building[i].last = []
     }
     for i in 0..s.fields.len() {
-        s.fields[i].exists.sort()
-        // A merge appends vectors source by source; keep them ascending by document.
-        let by_doc: Vec<(u32, u64)> = []
-        for j in 0..s.fields[i].vector_docs.len() {
-            by_doc.push((s.fields[i].vector_docs[j], j))
-        }
-        by_doc.sort()
-        let vector_docs: Vec<u32> = []
-        let vectors: Vec<Vec<f32>> = []
-        for x in by_doc {
-            vector_docs.push(x.0)
-            vectors.push(std.mem.take(mut s.fields[i].vectors[x.1]))
-        }
-        s.fields[i].vector_docs = vector_docs
-        s.fields[i].vectors = vectors
-        s.fields[i].ints.sort()
-        s.fields[i].floats.sort_by { a, b =>
-            if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { .Less } else if a.0 == b.0 && a.1 == b.1 { .Equal } else { .Greater }
-        }
+        s.fields[i].order()
     }
     s.compact_columns()
+}
+
+/// Sorts the arrays a field is searched by.
+fn FieldIndex.order(mut f: FieldIndex) {
+    f.exists.sort()
+    // A merge appends vectors source by source; keep them ascending by document.
+    let by_doc: Vec<(u32, u64)> = []
+    for j in 0..f.vector_docs.len() {
+        by_doc.push((f.vector_docs[j], j))
+    }
+    by_doc.sort()
+    let vector_docs: Vec<u32> = []
+    let vectors: Vec<Vec<f32>> = []
+    for x in by_doc {
+        vector_docs.push(x.0)
+        vectors.push(std.mem.take(mut f.vectors[x.1]))
+    }
+    f.vector_docs = vector_docs
+    f.vectors = vectors
+    f.ints.sort()
+    f.floats.sort_by { a, b =>
+        if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { .Less } else if a.0 == b.0 && a.1 == b.1 { .Equal } else { .Greater }
+    }
 }
 
 /// Dictionary-encodes the repetitive string columns.
