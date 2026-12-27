@@ -24,43 +24,78 @@ priv fn accumulate_metric<R: seeker_core.ShardReader>(r: R, cache: Cache, spec: 
     }
 }
 
-priv fn accumulate_stats<R: seeker_core.ShardReader>(r: R, spec: AggSpec, f: Field, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    let count: u64 = 0
-    let n: u64 = 0
-    let sum: Vec<f64> = []
-    let squares: Vec<f64> = []
-    let lo: Option<f64> = .None
-    let hi: Option<f64> = .None
-    if spec.kind == "rate" && f.name.is_empty() {
-        count = docs.len()
-        add_exact(mut sum, count.to_f64())
-    } else {
-        for d in docs {
-            let found: Vec<f64> = []
-            if scores(spec) {
-                found.push(d.score)
-                count += 1
-            } else {
-                found = numbers(r, d, f)?
-                count += values(r, d, f)?.len()
-            }
-            for x in found {
-                n += 1
-                add_exact(mut sum, x)
-                add_product(mut squares, x, x)
-                lo = .Some(std.f64.min(lo ?? x, x))
-                hi = .Some(std.f64.max(hi ?? x, x))
+/// The running state of one shard's `stats`-family metric.
+priv struct Acc {
+    count: u64,
+    n: u64,
+    sum: Vec<f64>,
+    squares: Vec<f64>,
+    lo: Option<f64>,
+    hi: Option<f64>,
+}
+
+priv fn new_acc() -> Acc {
+    Acc { count: 0, n: 0, sum: [], squares: [], lo: .None, hi: .None }
+}
+
+priv fn add_number(mut a: Acc, x: f64) {
+    a.n += 1
+    add_exact(mut a.sum, x)
+    add_product(mut a.squares, x, x)
+    a.lo = .Some(std.f64.min(a.lo ?? x, x))
+    a.hi = .Some(std.f64.max(a.hi ?? x, x))
+}
+
+/// Folds the values of `items` of one column into the metric.
+priv fn add_column(mut a: Acc, f: Field, col: seeker_core.TypedCol, coerce: bool, items: [u32]) fails { seeker_core.SeekerError } {
+    let buf: Vec<seeker_core.DocValue> = []
+    for i in items {
+        cell(col, i.to_u64(), f, coerce, mut buf)?
+        a.count += buf.len()
+        for v in buf {
+            if as_number(f, v) is .Some(x) && std.f64.is_finite(x) {
+                add_number(mut a, x)
             }
         }
     }
-    let out: Vec<(str, seeker_core.JsonVal)> = [("c", jint(count)), ("n", jint(n)), ("s", floats_json(sum)), ("q", floats_json(squares)), ("d", seeker_core.json_bool(is_date(f)))]
-    if lo is .Some(x) {
+}
+
+priv fn acc_state(a: Acc, f: Field) -> seeker_core.JsonVal {
+    let out: Vec<(str, seeker_core.JsonVal)> = [("c", jint(a.count)), ("n", jint(a.n)), ("s", floats_json(a.sum)), ("q", floats_json(a.squares)), ("d", seeker_core.json_bool(is_date(f)))]
+    if a.lo is .Some(x) {
         out.push(("lo", jf(x)))
     }
-    if hi is .Some(x) {
+    if a.hi is .Some(x) {
         out.push(("hi", jf(x)))
     }
     seeker_core.json_obj(move out)
+}
+
+priv fn accumulate_stats<R: seeker_core.ShardReader>(r: R, spec: AggSpec, f: Field, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let a = new_acc()
+    if spec.kind == "rate" && f.name.is_empty() {
+        a.count = docs.len()
+        add_exact(mut a.sum, a.count.to_f64())
+    } else if scores(spec) {
+        for d in docs {
+            a.count += 1
+            add_number(mut a, d.score)
+        }
+    } else if are_roots(docs) {
+        let ids = root_ids(docs)
+        let col = r.doc_values_batch(f.name, ids.view_of())
+        let items = index_items(docs.len())
+        add_column(mut a, f, col, false, items.view_of())?
+    } else {
+        for d in docs {
+            let found = numbers(r, d, f)?
+            a.count += values(r, d, f)?.len()
+            for x in found {
+                add_number(mut a, x)
+            }
+        }
+    }
+    acc_state(a, f)
 }
 
 priv fn accumulate_weighted<R: seeker_core.ShardReader>(r: R, cache: Cache, spec: AggSpec, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {

@@ -1,0 +1,539 @@
+namespace seeker_agg
+
+// Batch columnar accumulation. An "item" is a row of a `TypedCol`: a root document, or one
+// element of a nested batch. Values and keys follow `values` / `column_values` / `key_of`.
+
+/// Marks a key that `include` / `exclude` rejected.
+priv const REJECTED: u64 = 18446744073709551615
+
+/// Bucket keys by type, so finding one never renders it as JSON.
+priv struct Tally {
+    keys: Vec<seeker_core.JsonVal>,
+    counts: Vec<u64>,
+    /// The last item stamp counted per bucket: a key counts once per item.
+    last: Vec<u64>,
+    ints: Map<i64, u64>,
+    floats: Map<u64, u64>,
+    strs: Map<str, u64>,
+    nulls: Option<u64>,
+}
+
+priv fn new_tally() -> Tally {
+    Tally { keys: [], counts: [], last: [], ints: Map.new(), floats: Map.new(), strs: Map.new(), nulls: .None }
+}
+
+priv fn find_key(t: Tally, key: seeker_core.JsonVal) -> Option<u64> {
+    let out: Option<u64> = match key {
+        .Int { val } => t.ints.lookup(val),
+        .Float { val } => t.floats.lookup(std.f64.to_bits(val)),
+        .Str { val } => t.strs.lookup(val),
+        _ => t.nulls,
+    }
+    out
+}
+
+/// The bucket of a new key, opening it unless `params` rejects the key.
+priv fn open_key(mut t: Tally, params: Option<seeker_core.JsonVal>, key: seeker_core.JsonVal) -> u64 fails { seeker_core.SeekerError } {
+    let allowed = if params is .Some(p) { term_allowed(p, key)? } else { true }
+    let at = if allowed { t.keys.len() } else { REJECTED }
+    if allowed {
+        if at >= MAX_BUCKETS {
+            fail seeker_core.SeekerError.new(400, "too_many_buckets_exception", "too many buckets, must be at most $MAX_BUCKETS")
+        }
+        t.keys.push(key.clone())
+        t.counts.push(0)
+        t.last.push(0)
+    }
+    match key {
+        .Int { val } => t.ints.insert(val, at),
+        .Float { val } => t.floats.insert(std.f64.to_bits(val), at),
+        .Str { val } => t.strs.insert(val.clone(), at),
+        _ => {
+            t.nulls = .Some(at)
+        },
+    }
+    at
+}
+
+priv fn slot_of(mut t: Tally, params: Option<seeker_core.JsonVal>, key: seeker_core.JsonVal) -> u64 fails { seeker_core.SeekerError } {
+    if find_key(t, key) is .Some(at) {
+        return at
+    }
+    open_key(mut t, params, key)?
+}
+
+/// Whether nested values of `f` coerce strings to the mapped type.
+priv fn coerces(f: Field) -> bool {
+    f.ftype is .Some(t) && !(t == .Keyword || t == .Text)
+}
+
+priv fn push_str_value(f: Field, coerce: bool, val: str, mut out: Vec<seeker_core.DocValue>) fails { seeker_core.SeekerError } {
+    if !coerce {
+        out.push(.Str { val: val.clone() })
+    } else if convert(f.ftype, seeker_core.json_str(val))? is .Some(c) {
+        out.push(c.clone())
+    }
+}
+
+/// Replaces `out` with the values of item `i`, or the `missing` substitute.
+priv fn cell(col: seeker_core.TypedCol, i: u64, f: Field, coerce: bool, mut out: Vec<seeker_core.DocValue>) fails { seeker_core.SeekerError } {
+    out.clear()
+    match col {
+        .Empty => {},
+        .Ints { off, vals } => {
+            for j in off[i].to_u64()..off[i + 1].to_u64() {
+                out.push(.Int { val: vals[j] })
+            }
+        },
+        .Floats { off, vals } => {
+            for j in off[i].to_u64()..off[i + 1].to_u64() {
+                out.push(.Float { val: vals[j] })
+            }
+        },
+        .Bools { off, vals } => {
+            for j in off[i].to_u64()..off[i + 1].to_u64() {
+                out.push(.Bool { val: vals[j] })
+            }
+        },
+        .Strs { off, vals } => {
+            for j in off[i].to_u64()..off[i + 1].to_u64() {
+                push_str_value(f, coerce, vals[j], mut out)?
+            }
+        },
+        .Mixed { off, vals } => {
+            for j in off[i].to_u64()..off[i + 1].to_u64() {
+                match vals[j] {
+                    .Missing => {},
+                    .Str { val } => push_str_value(f, coerce, val, mut out)?,
+                    _ => out.push(vals[j].clone()),
+                }
+            }
+        },
+    }
+    if out.is_empty() && f.missing is .Some(m) {
+        out.push(m.clone())
+    }
+}
+
+/// Counts every item's distinct keys; `members` collects each bucket's items when `grouped`.
+priv fn tally_col(mut t: Tally, params: seeker_core.JsonVal, f: Field, col: seeker_core.TypedCol, coerce: bool, items: [u32], grouped: bool, mut members: Vec<Vec<u32>>) fails { seeker_core.SeekerError } {
+    let filter: Option<seeker_core.JsonVal> = .Some(params.clone())
+    let buf: Vec<seeker_core.DocValue> = []
+    let plain_strings = !is_date(f)
+    for n in 0..items.len() {
+        cell(col, items[n].to_u64(), f, coerce, mut buf)?
+        for v in buf {
+            let at = match v {
+                .Str { val } if plain_strings => {
+                    if t.strs.lookup(val) is .Some(found) { found } else { open_key(mut t, filter, seeker_core.json_str(val))? }
+                },
+                _ => slot_of(mut t, filter, key_of(f, v))?,
+            }
+            if at == REJECTED || t.last[at] == n + 1 {
+                continue
+            }
+            t.last[at] = n + 1
+            t.counts[at] += 1
+            if grouped {
+                if members.len() <= at {
+                    members.reserve(at + 1 - members.len())
+                    for _ in members.len()..at + 1 {
+                        members.push([])
+                    }
+                }
+                members[at].push(items[n])
+            }
+        }
+    }
+}
+
+/// `min_doc_count: 0` adds every indexed term as a bucket.
+priv fn add_zero_terms<R: seeker_core.ShardReader>(r: R, mut t: Tally, spec: AggSpec, f: Field) fails { seeker_core.SeekerError } {
+    if spec.kind == "terms" && p_u64(spec.params, "min_doc_count", 1) == 0 && !is_date(f) {
+        let filter: Option<seeker_core.JsonVal> = .Some(spec.params.clone())
+        for term in r.all_terms(f.name) {
+            let _ = slot_of(mut t, filter, seeker_core.json_str(term))?
+        }
+    }
+}
+
+priv fn leaf_bucket(key: seeker_core.JsonVal, n: u64) -> seeker_core.JsonVal {
+    let none: Vec<(str, seeker_core.JsonVal)> = []
+    seeker_core.json_obj([("k", key.clone()), ("n", jint(n)), ("s", seeker_core.json_obj(move none))])
+}
+
+priv fn root_ids(docs: [Doc]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(docs.len())
+    for d in docs {
+        out.push(d.id)
+    }
+    out
+}
+
+priv fn index_items(n: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(i.to_u32())
+    }
+    out
+}
+
+priv fn are_roots(docs: [Doc]) -> bool {
+    docs.is_empty() || docs[0].path.is_empty()
+}
+
+/// `terms` over root documents from one column read.
+priv fn root_terms<R: seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, f: Field, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let ids = root_ids(docs)
+    let col = r.doc_values_batch(f.name, ids.view_of())
+    let items = index_items(docs.len())
+    let grouped = !spec.subs.is_empty()
+    let t = new_tally()
+    let members: Vec<Vec<u32>> = []
+    tally_col(mut t, spec.params, f, col, false, items.view_of(), grouped, mut members)?
+    add_zero_terms(r, mut t, spec, f)?
+    let buckets: Vec<seeker_core.JsonVal> = []
+    for i in 0..t.keys.len() {
+        if !grouped {
+            buckets.push(leaf_bucket(t.keys[i], t.counts[i]))
+            continue
+        }
+        let group: Vec<Doc> = []
+        if i < members.len() {
+            for m in members[i] {
+                group.push(docs[m.to_u64()].clone())
+            }
+        }
+        buckets.push(bucket_state(r, mut cache, spec, t.keys[i], group, now_ms)?)
+    }
+    multi_state(move buckets, [("t", seeker_core.json_str(key_kind(f)))])
+}
+
+/// The nested elements of one `nested` aggregation, read once.
+priv struct Nest {
+    path: str,
+    batch: seeker_core.NestedBatch,
+    /// Column of each field in `batch`.
+    field_map: Map<str, u64>,
+    /// The index into the root documents of each element.
+    elem_to_root: Vec<u32>,
+}
+
+/// Records a field the subtree reads; `false` when the batch cannot serve it.
+priv fn want_field(path: str, name: str, mut fields: Vec<str>, mut field_map: Map<str, u64>) -> bool {
+    let prefix = "$path."
+    // Root fields and multi-fields, which fall back to a parent column, stay on the per-element path.
+    if !name.starts_with(prefix) || name[prefix.len()..name.len()].contains(".") {
+        return false
+    }
+    if !field_map.contains(name) {
+        field_map.insert(name.clone(), fields.len())
+        fields.push(name.clone())
+    }
+    true
+}
+
+priv fn single_field(body: seeker_core.JsonVal) -> Option<(str, seeker_core.JsonVal)> {
+    let found: Vec<(str, seeker_core.JsonVal)> = []
+    for e in p_obj(body) {
+        if e.0 != "boost" && e.0 != "_name" {
+            found.push((e.0.clone(), e.1.clone()))
+        }
+    }
+    if found.len() != 1 {
+        return .None
+    }
+    .Some((found[0].0.clone(), found[0].1.clone()))
+}
+
+priv fn plan_filter(path: str, query: seeker_core.JsonVal, mut fields: Vec<str>, mut field_map: Map<str, u64>) -> bool {
+    let entries = p_obj(query)
+    if entries.len() != 1 {
+        return false
+    }
+    let kind = entries[0].0.clone()
+    let body = entries[0].1.clone()
+    match kind {
+        "match_all" | "match_none" => true,
+        "constant_score" => plan_filter(path, get_or_null(body, "filter"), mut fields, mut field_map),
+        "exists" => want_field(path, p_str(body, "field", ""), mut fields, mut field_map),
+        "term" | "terms" | "range" => {
+            let .Some(one) = single_field(body) else { return false }
+            want_field(path, one.0, mut fields, mut field_map)
+        },
+        "bool" => {
+            for key in ["must", "filter", "must_not", "should"] {
+                for c in clauses(body, key) {
+                    if !plan_filter(path, c, mut fields, mut field_map) {
+                        return false
+                    }
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Whether every aggregation below a `nested` can run on one batch, collecting its fields.
+priv fn plan_nested(path: str, specs: [AggSpec], mut fields: Vec<str>, mut field_map: Map<str, u64>) -> bool {
+    for spec in specs {
+        let .Some(family) = family_of(spec.kind) else { continue }
+        if family is .Pipeline {
+            continue
+        }
+        let ok = match spec.kind {
+            "reverse_nested" => p_str(spec.params, "path", "").is_empty(),
+            "filter" => plan_filter(path, spec.params, mut fields, mut field_map) && plan_nested(path, spec.subs, mut fields, mut field_map),
+            "terms" | "rare_terms" | "missing" => want_field(path, p_str(spec.params, "field", ""), mut fields, mut field_map) && plan_nested(path, spec.subs, mut fields, mut field_map),
+            "stats" | "extended_stats" | "min" | "max" | "sum" | "avg" | "value_count" => !scores(spec) && want_field(path, p_str(spec.params, "field", ""), mut fields, mut field_map),
+            _ => false,
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// The `nested` bucket state from one `nested_batch`, or `.None` to take the per-element path.
+priv fn batch_nested<R: seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let path = p_str(spec.params, "path", "")
+    if !are_roots(docs) || !r.has_nested_columns(path) {
+        return .None
+    }
+    let fields: Vec<str> = []
+    let field_map: Map<str, u64> = Map.new()
+    if !plan_nested(path, spec.subs, mut fields, mut field_map) {
+        return .None
+    }
+    let ids = root_ids(docs)
+    let batch = r.nested_batch(path, fields.view_of(), ids.view_of())
+    let elem_to_root: Vec<u32> = []
+    for d in 0..docs.len() {
+        for _ in batch.doc_elem_off[d]..batch.doc_elem_off[d + 1] {
+            elem_to_root.push(d.to_u32())
+        }
+    }
+    let items = index_items(elem_to_root.len())
+    let nest = Nest { path, batch: move batch, field_map: move field_map, elem_to_root: move elem_to_root }
+    .Some(elem_bucket(r, mut cache, nest, spec, seeker_core.json_null(), docs, items.view_of(), now_ms)?)
+}
+
+priv fn elem_bucket<R: seeker_core.ShardReader>(r: R, mut cache: Cache, nest: Nest, spec: AggSpec, key: seeker_core.JsonVal, docs: [Doc], items: [u32], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    seeker_core.json_obj([("k", key.clone()), ("n", jint(items.len())), ("s", elem_level(r, mut cache, nest, spec.subs, docs, items, now_ms)?)])
+}
+
+priv fn column_of(nest: Nest, f: Field) -> u64 fails { seeker_core.SeekerError } {
+    let .Some(c) = nest.field_map.lookup(f.name) else { fail seeker_core.SeekerError.internal("nested column [${f.name}] was not planned") }
+    c
+}
+
+priv fn elem_level<R: seeker_core.ShardReader>(r: R, mut cache: Cache, nest: Nest, specs: [AggSpec], docs: [Doc], items: [u32], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for spec in specs {
+        let .Some(family) = family_of(spec.kind) else { continue }
+        if family is .Pipeline {
+            continue
+        }
+        let state = match spec.kind {
+            "reverse_nested" => {
+                let seen: Vec<bool> = Vec.with_capacity(docs.len())
+                for _ in 0..docs.len() {
+                    seen.push(false)
+                }
+                let parents: Vec<Doc> = []
+                for e in items {
+                    let at = nest.elem_to_root[e.to_u64()].to_u64()
+                    if !seen[at] {
+                        seen[at] = true
+                        parents.push(root_doc(docs[at].id, docs[at].score))
+                    }
+                }
+                bucket_state(r, mut cache, spec, seeker_core.json_null(), parents, now_ms)?
+            },
+            "filter" => {
+                let kept = elem_filter(cache, nest, spec.params, items, now_ms)?
+                elem_bucket(r, mut cache, nest, spec, seeker_core.json_null(), docs, kept.view_of(), now_ms)?
+            },
+            "missing" => {
+                let f = field_of(cache, spec.params)?
+                let c = column_of(nest, f)?
+                let buf: Vec<seeker_core.DocValue> = []
+                let kept: Vec<u32> = []
+                for e in items {
+                    cell(nest.batch.cols[c], e.to_u64(), f, coerces(f), mut buf)?
+                    if buf.is_empty() {
+                        kept.push(e)
+                    }
+                }
+                elem_bucket(r, mut cache, nest, spec, seeker_core.json_null(), docs, kept.view_of(), now_ms)?
+            },
+            "terms" | "rare_terms" => elem_terms(r, mut cache, nest, spec, docs, items, now_ms)?,
+            _ => {
+                let f = field_of(cache, spec.params)?
+                let c = column_of(nest, f)?
+                let acc = new_acc()
+                add_column(mut acc, f, nest.batch.cols[c], coerces(f), items)?
+                acc_state(acc, f)
+            },
+        }
+        out.push((spec.name.clone(), state.clone()))
+    }
+    seeker_core.json_obj(move out)
+}
+
+priv fn elem_terms<R: seeker_core.ShardReader>(r: R, mut cache: Cache, nest: Nest, spec: AggSpec, docs: [Doc], items: [u32], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let f = field_of(cache, spec.params)?
+    let c = column_of(nest, f)?
+    let grouped = !spec.subs.is_empty()
+    let t = new_tally()
+    let members: Vec<Vec<u32>> = []
+    tally_col(mut t, spec.params, f, nest.batch.cols[c], coerces(f), items, grouped, mut members)?
+    add_zero_terms(r, mut t, spec, f)?
+    let buckets: Vec<seeker_core.JsonVal> = []
+    let none: Vec<u32> = []
+    for i in 0..t.keys.len() {
+        if !grouped {
+            buckets.push(leaf_bucket(t.keys[i], t.counts[i]))
+        } else if i < members.len() {
+            buckets.push(elem_bucket(r, mut cache, nest, spec, t.keys[i], docs, members[i].view_of(), now_ms)?)
+        } else {
+            buckets.push(elem_bucket(r, mut cache, nest, spec, t.keys[i], docs, none.view_of(), now_ms)?)
+        }
+    }
+    multi_state(move buckets, [("t", seeker_core.json_str(key_kind(f)))])
+}
+
+priv fn copy_items(items: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(items.len())
+    for e in items {
+        out.push(e)
+    }
+    out
+}
+
+priv fn elem_flags(nest: Nest) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(nest.elem_to_root.len())
+    for _ in 0..nest.elem_to_root.len() {
+        out.push(0)
+    }
+    out
+}
+
+/// The elements matching a filter that `plan_filter` accepted, as `filter_docs` would.
+priv fn elem_filter(cache: Cache, nest: Nest, query: seeker_core.JsonVal, items: [u32], now_ms: i64) -> Vec<u32> fails { seeker_core.SeekerError } {
+    let entries = p_obj(query)
+    let kind = entries[0].0.clone()
+    let body = entries[0].1.clone()
+    match kind {
+        "match_all" => copy_items(items),
+        "match_none" => [],
+        "constant_score" => elem_filter(cache, nest, get_or_null(body, "filter"), items, now_ms)?,
+        "bool" => elem_bool(cache, nest, body, items, now_ms)?,
+        "exists" => {
+            let f = field_of(cache, body)?
+            let c = column_of(nest, f)?
+            let buf: Vec<seeker_core.DocValue> = []
+            let out: Vec<u32> = []
+            for e in items {
+                cell(nest.batch.cols[c], e.to_u64(), f, coerces(f), mut buf)?
+                if !buf.is_empty() {
+                    out.push(e)
+                }
+            }
+            out
+        },
+        _ => elem_match(cache, nest, kind, body, items, now_ms)?,
+    }
+}
+
+/// `term`, `terms` and `range` over one column.
+priv fn elem_match(cache: Cache, nest: Nest, kind: str, body: seeker_core.JsonVal, items: [u32], now_ms: i64) -> Vec<u32> fails { seeker_core.SeekerError } {
+    let .Some(one) = single_field(body) else { fail parse_fail("[$kind] filter needs exactly one field") }
+    let f = named_field(cache, one.0)?
+    let c = column_of(nest, f)?
+    let arg = one.1.clone()
+    let range = kind == "range"
+    let lo: Option<Bound> = .None
+    let hi: Option<Bound> = .None
+    let targets = new_tally()
+    if range {
+        lo = bound_of(f, arg, "gt", "gte", false, now_ms)?
+        hi = bound_of(f, arg, "lt", "lte", true, now_ms)?
+    } else {
+        let wanted: Vec<seeker_core.JsonVal> = []
+        if kind == "terms" {
+            wanted = arg.as_array() ?? []
+        } else if arg.get("value") is .Some(v) {
+            wanted.push(v.clone())
+        } else {
+            wanted.push(arg.clone())
+        }
+        for w in wanted {
+            if convert(f.ftype, w)? is .Some(v) {
+                let _ = slot_of(mut targets, .None, key_of(f, v))?
+            }
+        }
+    }
+    let buf: Vec<seeker_core.DocValue> = []
+    let out: Vec<u32> = []
+    for e in items {
+        cell(nest.batch.cols[c], e.to_u64(), f, coerces(f), mut buf)?
+        for v in buf {
+            let hit = if range {
+                let k = key_of(f, v)
+                within(k, lo, .Greater) && within(k, hi, .Less)
+            } else {
+                find_key(targets, key_of(f, v)) is .Some(_)
+            }
+            if hit {
+                out.push(e)
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn elem_bool(cache: Cache, nest: Nest, body: seeker_core.JsonVal, items: [u32], now_ms: i64) -> Vec<u32> fails { seeker_core.SeekerError } {
+    let out = copy_items(items)
+    let required = clauses(body, "must")
+    for c in clauses(body, "filter") {
+        required.push(c.clone())
+    }
+    for c in required {
+        out = elem_filter(cache, nest, c, out.view_of(), now_ms)?
+    }
+    for c in clauses(body, "must_not") {
+        let flags = elem_flags(nest)
+        for e in elem_filter(cache, nest, c, out.view_of(), now_ms)? {
+            flags[e.to_u64()] = 1
+        }
+        let kept: Vec<u32> = []
+        for e in out {
+            if flags[e.to_u64()] == 0 {
+                kept.push(e)
+            }
+        }
+        out = kept
+    }
+    let should = clauses(body, "should")
+    let minimum = p_u64(body, "minimum_should_match", if required.is_empty() && !should.is_empty() { 1 } else { 0 })
+    if minimum > 0 {
+        let hits = elem_flags(nest)
+        for c in should {
+            for e in elem_filter(cache, nest, c, out.view_of(), now_ms)? {
+                hits[e.to_u64()] += 1
+            }
+        }
+        let kept: Vec<u32> = []
+        for e in out {
+            if hits[e.to_u64()] >= minimum {
+                kept.push(e)
+            }
+        }
+        out = kept
+    }
+    out
+}
