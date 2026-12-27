@@ -1,0 +1,730 @@
+namespace seeker_index
+
+/// Random access into the raw little-endian arrays of a `BSK5` mapping. Spans are checked
+/// against the file when the table of contents is read; every offset taken from the data
+/// itself is clamped here, so a damaged file never reads out of bounds.
+@derive(Copy)
+struct Span {
+    pub off: u64,
+    pub len: u64,
+}
+
+/// A raw typed column; which spans are used depends on `kind`.
+struct ColRef {
+    pub kind: u8,
+    pub count: u64,
+    pub dict_count: u64,
+    /// `ints`, `floats`, `bools` or `ords`.
+    pub vals: Span,
+    /// `count + 1` string or value offsets, or `dict_count + 1` dictionary offsets.
+    pub offs: Span,
+    pub bytes: Span,
+}
+
+/// Where the parts of one field lie in the file.
+struct FieldRef {
+    pub name: str,
+    /// The whole field, verified against `crc` before a merge copies it.
+    pub blob: Span,
+    pub crc: u32,
+    pub total_len: u64,
+    pub term_bytes: Span,
+    pub term_off: Span,
+    pub term_df: Span,
+    pub term_start: Span,
+    pub posts: Span,
+    pub exists: Span,
+    pub len_doc: Span,
+    pub len_val: Span,
+    pub ints: Span,
+    pub floats: Span,
+    pub dv_doc: Span,
+    pub dv_start: Span,
+    pub dv_len: Span,
+    pub dv: ColRef,
+    pub vec_docs: Span,
+    pub vec_data: Span,
+}
+
+struct NestedColRef {
+    pub field: str,
+    pub val_start: Span,
+    pub val_len: Span,
+    pub col: ColRef,
+}
+
+struct TableRef {
+    pub path: str,
+    pub blob: Span,
+    pub crc: u32,
+    pub doc_ids: Span,
+    pub elem_start: Span,
+    pub elem_count: Span,
+    pub cols: Vec<NestedColRef>,
+    pub col_at: Map<str, u64>,
+}
+
+fn le32(src: [u8], at: u64) -> u32 {
+    src[at].to_u32() | (src[at + 1].to_u32() << 8) | (src[at + 2].to_u32() << 16) | (src[at + 3].to_u32() << 24)
+}
+
+fn le64(src: [u8], at: u64) -> u64 {
+    le32(src, at).to_u64() | (le32(src, at + 4).to_u64() << 32)
+}
+
+/// Entry `i` of a `u32` array; zero past its end.
+fn u32_at(src: [u8], s: Span, i: u64) -> u32 {
+    if i >= s.len / 4 { 0 } else { le32(src, s.off + i * 4) }
+}
+
+fn u32_count(s: Span) -> u64 {
+    s.len / 4
+}
+
+fn u32s(src: [u8], s: Span) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(u32_count(s))
+    for i in 0..u32_count(s) {
+        out.push(le32(src, s.off + i * 4))
+    }
+    out
+}
+
+/// Bytes `from..to` of a span, clamped to it.
+fn span_range(s: Span, from: u64, to: u64) -> Span {
+    let end = std.num.min(to, s.len)
+    let start = std.num.min(from, end)
+    Span { off: s.off + start, len: end - start }
+}
+
+fn bytes_of_span(src: [u8], s: Span) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len)
+    out.push_bytes(src[s.off..s.off + s.len])
+    out
+}
+
+/// The first index of an ascending `u32` array from `a` to `b` not below `x`.
+fn lower_u32(src: [u8], s: Span, x: u32, from: u64, to: u64) -> u64 {
+    let a = from
+    let b = to
+    while a < b {
+        let mid = a + (b - a) / 2
+        if le32(src, s.off + mid * 4) < x {
+            a = mid + 1
+        } else {
+            b = mid
+        }
+    }
+    a
+}
+
+fn find_raw(src: [u8], s: Span, x: u32) -> Option<u64> {
+    let n = u32_count(s)
+    let a = lower_u32(src, s, x, 0, n)
+    if a < n && le32(src, s.off + a * 4) == x { .Some(a) } else { .None }
+}
+
+/// `find_raw` starting at `cursor`: ascending lookups merge-scan, any other order falls
+/// back to a binary search.
+fn seek_raw(src: [u8], s: Span, x: u32, mut cursor: u64) -> Option<u64> {
+    let n = u32_count(s)
+    let a: u64 = 0
+    let b: u64 = n
+    if cursor < n && u32_at(src, s, cursor) <= x {
+        a = cursor
+        let probe = cursor
+        let step: u64 = 1
+        while probe < n && u32_at(src, s, probe) < x {
+            a = probe + 1
+            probe += step
+            step *= 2
+        }
+        b = std.num.min(probe, n)
+    }
+    let found = lower_u32(src, s, x, a, b)
+    cursor = found
+    if found < n && u32_at(src, s, found) == x { .Some(found) } else { .None }
+}
+
+/// Entry `i` of an offset array, as a range of `bytes`.
+fn slice_at(src: [u8], offs: Span, bytes: Span, i: u64) -> Span {
+    span_range(bytes, u32_at(src, offs, i).to_u64(), u32_at(src, offs, i + 1).to_u64())
+}
+
+fn text_at(src: [u8], s: Span) -> str {
+    std.text.from_utf8_lossy(src[s.off..s.off + s.len])
+}
+
+fn ColRef.empty() -> ColRef {
+    let none = Span { off: 0, len: 0 }
+    ColRef { kind: 0, count: 0, dict_count: 0, vals: none, offs: none, bytes: none }
+}
+
+fn ColRef.int_at(c: ColRef, src: [u8], i: u64) -> i64 {
+    std.u64.cast_signed(le64(src, c.vals.off + i * 8))
+}
+
+fn ColRef.float_at(c: ColRef, src: [u8], i: u64) -> f64 {
+    std.f64.from_bits(le64(src, c.vals.off + i * 8))
+}
+
+fn ColRef.ord_at(c: ColRef, src: [u8], i: u64) -> u32 {
+    let o = le32(src, c.vals.off + i * 4)
+    if o.to_u64() < c.dict_count { o } else { 0 }
+}
+
+fn ColRef.word(c: ColRef, src: [u8], w: u64) -> str {
+    text_at(src, slice_at(src, c.offs, c.bytes, w))
+}
+
+fn ColRef.dictionary(c: ColRef, src: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(c.dict_count)
+    for w in 0..c.dict_count {
+        out.push(c.word(src, w))
+    }
+    out
+}
+
+fn ColRef.mixed_at(c: ColRef, src: [u8], i: u64) -> seeker_core.DocValue {
+    let s = slice_at(src, c.offs, c.bytes, i)
+    let pos: u64 = 0
+    let v: Option<seeker_core.DocValue> = try get_value(src[s.off..s.off + s.len], mut pos)
+    v ?? .Missing
+}
+
+/// Value `i`; `.Missing` past the end.
+fn ColRef.get(c: ColRef, src: [u8], i: u64) -> seeker_core.DocValue {
+    if i >= c.count {
+        return .Missing
+    }
+    match c.kind {
+        1 => .Int { val: c.int_at(src, i) },
+        2 => .Float { val: c.float_at(src, i) },
+        3 => .Str { val: c.word(src, i) },
+        4 => .Bool { val: src[c.vals.off + i] != 0 },
+        6 => .Str { val: c.word(src, c.ord_at(src, i).to_u64()) },
+        _ => c.mixed_at(src, i),
+    }
+}
+
+/// Appends values `from..to` to `out`, keeping ordinals while everything taken so far comes
+/// from one ordinal column.
+fn ColRef.take_into(c: ColRef, src: [u8], mut out: ColData, from: u64, to: u64) {
+    if from >= to {
+        return
+    }
+    if c.kind == COL_ORDS && (out.kind == COL_ORDS || out.len() == 0) && to <= c.count {
+        if out.kind != COL_ORDS {
+            out.kind = COL_ORDS
+            out.dict = c.dictionary(src)
+        }
+        for i in from..to {
+            out.ords.push(c.ord_at(src, i))
+        }
+        return
+    }
+    for i in from..to {
+        out.push(c.get(src, i))
+    }
+}
+
+/// The batch column of stored values: row `r` is values `spans[r].0..spans[r].1`, `total`
+/// values in all. Only the requested values are read; the kind is switched on once.
+fn ColRef.gather(c: ColRef, src: [u8], spans: Vec<(u32, u32)>, total: u64) -> seeker_core.TypedCol {
+    if total == 0 || c.kind == 0 {
+        return .Empty
+    }
+    let off: Vec<u32> = Vec.with_capacity(spans.len() + 1)
+    off.push(0)
+    let n: u32 = 0
+    let end = c.count.to_u32()
+    match c.kind {
+        1 => {
+            let vals: Vec<i64> = Vec.with_capacity(total)
+            for span in spans {
+                for i in span.0.to_u64()..std.num.min(span.1, end).to_u64() {
+                    vals.push(c.int_at(src, i))
+                    n += 1
+                }
+                off.push(n)
+            }
+            .Ints { off, vals }
+        },
+        2 => {
+            let vals: Vec<f64> = Vec.with_capacity(total)
+            for span in spans {
+                for i in span.0.to_u64()..std.num.min(span.1, end).to_u64() {
+                    vals.push(c.float_at(src, i))
+                    n += 1
+                }
+                off.push(n)
+            }
+            .Floats { off, vals }
+        },
+        3 => {
+            let vals: Vec<str> = Vec.with_capacity(total)
+            for span in spans {
+                for i in span.0.to_u64()..std.num.min(span.1, end).to_u64() {
+                    vals.push(c.word(src, i))
+                    n += 1
+                }
+                off.push(n)
+            }
+            .Strs { off, vals }
+        },
+        4 => {
+            let vals: Vec<bool> = Vec.with_capacity(total)
+            for span in spans {
+                for i in span.0.to_u64()..std.num.min(span.1, end).to_u64() {
+                    vals.push(src[c.vals.off + i] != 0)
+                    n += 1
+                }
+                off.push(n)
+            }
+            .Bools { off, vals }
+        },
+        6 => {
+            let ords: Vec<u32> = Vec.with_capacity(total)
+            for span in spans {
+                for i in span.0.to_u64()..std.num.min(span.1, end).to_u64() {
+                    ords.push(c.ord_at(src, i))
+                    n += 1
+                }
+                off.push(n)
+            }
+            .Ords { off, ords, dict: c.dictionary(src) }
+        },
+        _ => {
+            let vals: Vec<seeker_core.DocValue> = Vec.with_capacity(total)
+            for span in spans {
+                for i in span.0.to_u64()..std.num.min(span.1, end).to_u64() {
+                    vals.push(c.mixed_at(src, i))
+                    n += 1
+                }
+                off.push(n)
+            }
+            .Mixed { off, vals }
+        },
+    }
+}
+
+/// The whole column in memory, for a merge.
+fn ColRef.decode(c: ColRef, src: [u8]) -> ColData {
+    let out = ColData.new()
+    if c.kind == COL_ORDS {
+        out.kind = COL_ORDS
+        out.dict = c.dictionary(src)
+        for i in 0..c.count {
+            out.ords.push(c.ord_at(src, i))
+        }
+        return out
+    }
+    for i in 0..c.count {
+        out.push(c.get(src, i))
+    }
+    out
+}
+
+fn FieldRef.term_count(f: FieldRef) -> u64 {
+    u32_count(f.term_df)
+}
+
+fn FieldRef.term_span(f: FieldRef, src: [u8], t: u64) -> Span {
+    slice_at(src, f.term_off, f.term_bytes, t)
+}
+
+fn FieldRef.term(f: FieldRef, src: [u8], t: u64) -> str {
+    text_at(src, f.term_span(src, t))
+}
+
+fn FieldRef.compare_term(f: FieldRef, src: [u8], t: u64, want: [u8]) -> i64 {
+    let s = f.term_span(src, t)
+    compare_bytes(src[s.off..s.off + s.len], want)
+}
+
+/// The first slot whose term is not below `want`.
+fn FieldRef.lower_bound(f: FieldRef, src: [u8], want: [u8]) -> u64 {
+    let a: u64 = 0
+    let b: u64 = f.term_count()
+    while a < b {
+        let mid = a + (b - a) / 2
+        if f.compare_term(src, mid, want) < 0 {
+            a = mid + 1
+        } else {
+            b = mid
+        }
+    }
+    a
+}
+
+fn FieldRef.find_term(f: FieldRef, src: [u8], term: str) -> Option<u64> {
+    let want = std.bytes.of_str(term)
+    let a = f.lower_bound(src, want.view_of())
+    if a < f.term_count() && f.compare_term(src, a, want.view_of()) == 0 { .Some(a) } else { .None }
+}
+
+/// Where the packed postings of term `t` lie.
+fn FieldRef.posting_span(f: FieldRef, src: [u8], t: u64) -> Span {
+    let end = if t + 1 < f.term_count() { u32_at(src, f.term_start, t + 1).to_u64() } else { f.posts.len }
+    span_range(f.posts, u32_at(src, f.term_start, t).to_u64(), end)
+}
+
+/// Every posting in one term's bytes as `(doc_id, payload start)`, deleted included.
+fn term_postings(posts: [u8]) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = []
+    let pos: u64 = 0
+    let doc: u32 = 0
+    while pos < posts.len() {
+        doc += read_n(posts, mut pos).to_u32()
+        out.push((doc, pos))
+        let _ = skip_payload(posts, mut pos)
+    }
+    out
+}
+
+/// The hits of term `t` for the documents `live` holds.
+fn FieldRef.live_hits(f: FieldRef, src: [u8], live: bitmap.Dense, term: str) -> Vec<seeker_core.PostingHit> {
+    let out: Vec<seeker_core.PostingHit> = []
+    let .Some(t) = f.find_term(src, term) else { return out }
+    let s = f.posting_span(src, t)
+    let posts = src[s.off..s.off + s.len]
+    let term_len = f.term_span(src, t).len
+    for d in term_postings(posts) {
+        if live.contains(d.0.to_u64()) {
+            let at = d.1
+            out.push(decode_payload_hit(posts, mut at, term_len, d.0))
+        }
+    }
+    out
+}
+
+fn FieldRef.live_docs(f: FieldRef, src: [u8], live: bitmap.Dense, term: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let .Some(t) = f.find_term(src, term) else { return out }
+    let s = f.posting_span(src, t)
+    let posts = src[s.off..s.off + s.len]
+    let pos: u64 = 0
+    let doc: u32 = 0
+    while pos < posts.len() {
+        doc += read_n(posts, mut pos).to_u32()
+        let _ = skip_payload(posts, mut pos)
+        if live.contains(doc.to_u64()) {
+            out.push(doc)
+        }
+    }
+    out
+}
+
+/// Document and total term frequency, without decoding positions.
+fn FieldRef.live_term_stats(f: FieldRef, src: [u8], live: bitmap.Dense, term: str) -> (u64, u64) {
+    let df: u64 = 0
+    let ttf: u64 = 0
+    let .Some(t) = f.find_term(src, term) else { return (df, ttf) }
+    let s = f.posting_span(src, t)
+    let posts = src[s.off..s.off + s.len]
+    let pos: u64 = 0
+    let doc: u32 = 0
+    while pos < posts.len() {
+        doc += read_n(posts, mut pos).to_u32()
+        let tf = skip_payload(posts, mut pos)
+        if live.contains(doc.to_u64()) {
+            df += 1
+            ttf += tf.to_u64()
+        }
+    }
+    (df, ttf)
+}
+
+/// Terms under `prefix` with at least one live document; `untouched` skips that check.
+fn FieldRef.live_prefixed(f: FieldRef, src: [u8], live: bitmap.Dense, untouched: bool, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let want = std.bytes.of_str(prefix)
+    for t in f.lower_bound(src, want.view_of())..f.term_count() {
+        let term = f.term(src, t)
+        if !term.starts_with(prefix) {
+            break
+        }
+        let alive = untouched || f.any_live(src, live, t)
+        if alive {
+            out.push(term)
+        }
+    }
+    out
+}
+
+fn FieldRef.any_live(f: FieldRef, src: [u8], live: bitmap.Dense, t: u64) -> bool {
+    let s = f.posting_span(src, t)
+    let posts = src[s.off..s.off + s.len]
+    let pos: u64 = 0
+    let doc: u32 = 0
+    while pos < posts.len() {
+        doc += read_n(posts, mut pos).to_u32()
+        if live.contains(doc.to_u64()) {
+            return true
+        }
+        let _ = skip_payload(posts, mut pos)
+    }
+    false
+}
+
+/// Point `j` of a `(value, doc_id)` array: the value's bits and the document.
+fn point_at(src: [u8], s: Span, j: u64) -> (u64, u32) {
+    let at = s.off + j * 12
+    (le64(src, at), le32(src, at + 8))
+}
+
+fn FieldRef.ints_within(f: FieldRef, src: [u8], live: bitmap.Dense, range: RangeI64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let count = f.ints.len / 12
+    // Binary search for the first point inside the lower bound.
+    let a: u64 = 0
+    let b: u64 = count
+    while a < b {
+        let mid = a + (b - a) / 2
+        if int_below(std.u64.cast_signed(point_at(src, f.ints, mid).0), range.lo, range.lo_inc) {
+            a = mid + 1
+        } else {
+            b = mid
+        }
+    }
+    for j in a..count {
+        let point = point_at(src, f.ints, j)
+        if int_above(std.u64.cast_signed(point.0), range.hi, range.hi_inc) {
+            break
+        }
+        if live.contains(point.1.to_u64()) {
+            out.push(point.1)
+        }
+    }
+    out
+}
+
+fn FieldRef.floats_within(f: FieldRef, src: [u8], live: bitmap.Dense, range: RangeF64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let count = f.floats.len / 12
+    let a: u64 = 0
+    let b: u64 = count
+    while a < b {
+        let mid = a + (b - a) / 2
+        if below(std.f64.from_bits(point_at(src, f.floats, mid).0), range.lo, range.lo_inc) {
+            a = mid + 1
+        } else {
+            b = mid
+        }
+    }
+    for j in a..count {
+        let point = point_at(src, f.floats, j)
+        if above(std.f64.from_bits(point.0), range.hi, range.hi_inc) {
+            break
+        }
+        if live.contains(point.1.to_u64()) {
+            out.push(point.1)
+        }
+    }
+    // Integer fields answer fractional bounds too.
+    for j in 0..f.ints.len / 12 {
+        let point = point_at(src, f.ints, j)
+        let x = std.u64.cast_signed(point.0).to_f64()
+        if !below(x, range.lo, range.lo_inc) && !above(x, range.hi, range.hi_inc) && live.contains(point.1.to_u64()) {
+            out.push(point.1)
+        }
+    }
+    out
+}
+
+fn FieldRef.length_of(f: FieldRef, src: [u8], doc_id: u32) -> u32 {
+    if find_raw(src, f.len_doc, doc_id) is .Some(i) { u32_at(src, f.len_val, i) } else { 0 }
+}
+
+/// Total length and document count of the live documents.
+fn FieldRef.live_lengths(f: FieldRef, src: [u8], live: bitmap.Dense, untouched: bool) -> (u64, u64) {
+    if untouched {
+        return (f.total_len, u32_count(f.len_doc))
+    }
+    let total: u64 = 0
+    let docs: u64 = 0
+    for j in 0..u32_count(f.len_doc) {
+        if live.contains(u32_at(src, f.len_doc, j).to_u64()) {
+            total += u32_at(src, f.len_val, j).to_u64()
+            docs += 1
+        }
+    }
+    (total, docs)
+}
+
+fn FieldRef.values_of(f: FieldRef, src: [u8], doc_id: u32) -> Vec<seeker_core.DocValue> {
+    let .Some(i) = find_raw(src, f.dv_doc, doc_id) else { return [] }
+    let start = u32_at(src, f.dv_start, i).to_u64()
+    let end = std.num.min(start + u32_at(src, f.dv_len, i).to_u64(), f.dv.count)
+    let out: Vec<seeker_core.DocValue> = []
+    for k in start..end {
+        out.push(f.dv.get(src, k))
+    }
+    out
+}
+
+/// `r_doc_values_batch` of a merged shard: no hashing, one pass of spans, one typed copy.
+fn FieldRef.values_batch(f: FieldRef, src: [u8], live: bitmap.Dense, doc_ids: [u32]) -> seeker_core.TypedCol {
+    let spans: Vec<(u32, u32)> = Vec.with_capacity(doc_ids.len())
+    let total: u64 = 0
+    let cursor: u64 = 0
+    for i in 0..doc_ids.len() {
+        let doc_id = doc_ids[i]
+        let start: u32 = 0
+        let len: u32 = 0
+        if live.contains(doc_id.to_u64()) {
+            if seek_raw(src, f.dv_doc, doc_id, mut cursor) is .Some(v) {
+                start = u32_at(src, f.dv_start, v)
+                len = u32_at(src, f.dv_len, v)
+            }
+        }
+        // Never more than the column holds, so a damaged length cannot overflow.
+        len = std.num.min(len.to_u64(), f.dv.count - std.num.min(start.to_u64(), f.dv.count)).to_u32()
+        total += len.to_u64()
+        spans.push((start, start + len))
+    }
+    f.dv.gather(src, spans, total)
+}
+
+/// The values of the rows that segment `g` holds.
+fn FieldRef.fragment(f: FieldRef, src: [u8], doc_ids: [u32], rows: Vec<u64>, g: u64) -> Fragment {
+    let out = Fragment.new()
+    let cursor: u64 = 0
+    for r in 0..rows.len() {
+        if rows[r] != g {
+            continue
+        }
+        let len: u32 = 0
+        if seek_raw(src, f.dv_doc, doc_ids[r], mut cursor) is .Some(v) {
+            let start = u32_at(src, f.dv_start, v).to_u64()
+            let end = std.num.min(start + u32_at(src, f.dv_len, v).to_u64(), f.dv.count)
+            if end > start {
+                len = (end - start).to_u32()
+                f.dv.take_into(src, mut out.data, start, end)
+            }
+        }
+        out.lens.push(len)
+    }
+    out
+}
+
+fn FieldRef.exists_docs(f: FieldRef, src: [u8]) -> Vec<u32> {
+    u32s(src, f.exists)
+}
+
+/// Every stored vector with its document, ascending.
+fn FieldRef.vectors(f: FieldRef, src: [u8]) -> Vec<(u32, Vec<f32>)> {
+    let out: Vec<(u32, Vec<f32>)> = []
+    let at = f.vec_data.off
+    let end = f.vec_data.off + f.vec_data.len
+    for j in 0..u32_count(f.vec_docs) {
+        if end - at < 4 {
+            break
+        }
+        let dims = le32(src, at).to_u64()
+        at += 4
+        if dims > (end - at) / 4 {
+            break
+        }
+        let v: Vec<f32> = Vec.with_capacity(dims)
+        for _ in 0..dims {
+            v.push(std.f32.from_bits(le32(src, at)))
+            at += 4
+        }
+        out.push((u32_at(src, f.vec_docs, j), v))
+    }
+    out
+}
+
+/// The whole field in memory, for a merge.
+fn FieldRef.decode(f: FieldRef, src: [u8]) -> FieldIndex {
+    let out = FieldIndex.new(f.name)
+    out.term_bytes = bytes_of_span(src, f.term_bytes)
+    out.term_off = u32s(src, f.term_off)
+    out.term_df = u32s(src, f.term_df)
+    out.term_start = u32s(src, f.term_start)
+    out.posts = bytes_of_span(src, f.posts)
+    out.exists = u32s(src, f.exists)
+    out.len_doc_id = u32s(src, f.len_doc)
+    out.len_val = u32s(src, f.len_val)
+    out.dv_doc_id = u32s(src, f.dv_doc)
+    out.dv_start = u32s(src, f.dv_start)
+    out.dv_len = u32s(src, f.dv_len)
+    out.dv = f.dv.decode(src)
+    for j in 0..f.ints.len / 12 {
+        let p = point_at(src, f.ints, j)
+        out.ints.push((std.u64.cast_signed(p.0), p.1))
+    }
+    for j in 0..f.floats.len / 12 {
+        let p = point_at(src, f.floats, j)
+        out.floats.push((std.f64.from_bits(p.0), p.1))
+    }
+    for entry in f.vectors(src) {
+        out.vector_docs.push(entry.0)
+        out.vectors.push(entry.1.clone())
+    }
+    out
+}
+
+fn TableRef.slot_of(t: TableRef, src: [u8], doc_id: u32) -> Option<u64> {
+    find_raw(src, t.doc_ids, doc_id)
+}
+
+fn TableRef.count(t: TableRef, src: [u8], doc_id: u32) -> u32 {
+    if t.slot_of(src, doc_id) is .Some(slot) { u32_at(src, t.elem_count, slot) } else { 0 }
+}
+
+/// The values of one element as `(first value, end value)` of column `c`.
+fn NestedColRef.element(c: NestedColRef, src: [u8], elem: u64) -> (u32, u32) {
+    let len = u32_at(src, c.val_len, elem)
+    if len == 0 {
+        return (0, 0)
+    }
+    let start = std.num.min(u32_at(src, c.val_start, elem).to_u64(), c.col.count)
+    let end = std.num.min(start + len.to_u64(), c.col.count)
+    (start.to_u32(), end.to_u32())
+}
+
+fn TableRef.values(t: TableRef, src: [u8], doc_id: u32, elem_idx: u32, c: u64) -> Vec<seeker_core.DocValue> {
+    let out: Vec<seeker_core.DocValue> = []
+    let .Some(slot) = t.slot_of(src, doc_id) else { return out }
+    if elem_idx >= u32_at(src, t.elem_count, slot) {
+        return out
+    }
+    let span = t.cols[c].element(src, u32_at(src, t.elem_start, slot).to_u64() + elem_idx.to_u64())
+    for k in span.0.to_u64()..span.1.to_u64() {
+        out.push(t.cols[c].col.get(src, k))
+    }
+    out
+}
+
+/// The values of the elements in `rows`, one batch row per element.
+fn NestedColRef.gather_elems(c: NestedColRef, src: [u8], rows: Vec<(u64, u64)>, elements: u64) -> seeker_core.TypedCol {
+    let spans: Vec<(u32, u32)> = Vec.with_capacity(elements)
+    let total: u64 = 0
+    for row in rows {
+        for elem in row.0..row.1 {
+            let span = c.element(src, elem)
+            total += (span.1 - span.0).to_u64()
+            spans.push(span)
+        }
+    }
+    c.col.gather(src, spans, total)
+}
+
+/// The whole table in memory, for a merge.
+fn TableRef.decode(t: TableRef, src: [u8]) -> NestedTable {
+    let out = NestedTable.new(t.path)
+    out.doc_ids = u32s(src, t.doc_ids)
+    out.elem_start = u32s(src, t.elem_start)
+    out.elem_count = u32s(src, t.elem_count)
+    for i in 0..t.cols.len() {
+        out.col_at.insert(t.cols[i].field.clone(), i)
+        out.cols.push(NestedCol {
+            field: t.cols[i].field.clone(),
+            val_start: u32s(src, t.cols[i].val_start),
+            val_len: u32s(src, t.cols[i].val_len),
+            data: t.cols[i].col.decode(src),
+        })
+    }
+    out
+}

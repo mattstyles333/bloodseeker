@@ -134,35 +134,6 @@ fn find_u32(v: Vec<u32>, x: u32) -> Option<u64> {
     if a < v.len() && v[a] == x { .Some(a) } else { .None }
 }
 
-/// The index of `x` in ascending `v`, starting at `cursor`: ascending lookups merge-scan,
-/// any other order falls back to a binary search.
-fn seek_u32(v: Vec<u32>, x: u32, mut cursor: u64) -> Option<u64> {
-    let n = v.len()
-    let a: u64 = 0
-    let b: u64 = n
-    if cursor < n && v[cursor] <= x {
-        a = cursor
-        let probe = cursor
-        let step: u64 = 1
-        while probe < n && v[probe] < x {
-            a = probe + 1
-            probe += step
-            step *= 2
-        }
-        b = std.num.min(probe, n)
-    }
-    while a < b {
-        let mid = a + (b - a) / 2
-        if v[mid] < x {
-            a = mid + 1
-        } else {
-            b = mid
-        }
-    }
-    cursor = a
-    if a < n && v[a] == x { .Some(a) } else { .None }
-}
-
 /// Byte order, which is `str` order: negative, zero or positive.
 fn compare_bytes(a: [u8], b: [u8]) -> i64 {
     let n = std.num.min(a.len(), b.len())
@@ -178,39 +149,8 @@ fn FieldIndex.term_count(f: FieldIndex) -> u64 {
     f.term_df.len()
 }
 
-fn FieldIndex.term_len(f: FieldIndex, t: u64) -> u64 {
-    (f.term_off[t + 1] - f.term_off[t]).to_u64()
-}
-
-/// Term `t` as an owned string.
-fn FieldIndex.term(f: FieldIndex, t: u64) -> str {
-    std.text.from_utf8_lossy(f.term_bytes[f.term_off[t].to_u64()..f.term_off[t + 1].to_u64()])
-}
-
 fn FieldIndex.compare_term(f: FieldIndex, t: u64, want: [u8]) -> i64 {
     compare_bytes(f.term_bytes[f.term_off[t].to_u64()..f.term_off[t + 1].to_u64()], want)
-}
-
-/// The first slot whose term is not below `want`.
-fn FieldIndex.lower_bound(f: FieldIndex, want: [u8]) -> u64 {
-    let a: u64 = 0
-    let b: u64 = f.term_count()
-    while a < b {
-        let mid = a + (b - a) / 2
-        if f.compare_term(mid, want) < 0 {
-            a = mid + 1
-        } else {
-            b = mid
-        }
-    }
-    a
-}
-
-/// The slot of `term` in the sorted dictionary.
-fn FieldIndex.find_term(f: FieldIndex, term: str) -> Option<u64> {
-    let want = std.bytes.of_str(term)
-    let a = f.lower_bound(want.view_of())
-    if a < f.term_count() && f.compare_term(a, want.view_of()) == 0 { .Some(a) } else { .None }
 }
 
 /// Where the posting bytes of term `t` end.
@@ -233,22 +173,8 @@ fn FieldIndex.term_docs(f: FieldIndex, t: u64) -> Vec<(u32, u64)> {
     out
 }
 
-fn FieldIndex.hit(f: FieldIndex, t: u64, doc_id: u32, at: u64) -> seeker_core.PostingHit {
-    let pos = at
-    decode_payload_hit(f.posts.view_of(), mut pos, f.term_len(t), doc_id)
-}
-
 fn FieldIndex.length_of(f: FieldIndex, doc_id: u32) -> u32 {
     if find_u32(f.len_doc_id, doc_id) is .Some(i) { f.len_val[i] } else { 0 }
-}
-
-fn FieldIndex.values_of(f: FieldIndex, doc_id: u32) -> Vec<seeker_core.DocValue> {
-    let .Some(i) = find_u32(f.dv_doc_id, doc_id) else { return [] }
-    let out: Vec<seeker_core.DocValue> = Vec.with_capacity(f.dv_len[i].to_u64())
-    for k in 0..f.dv_len[i].to_u64() {
-        out.push(f.dv.get(f.dv_start[i].to_u64() + k))
-    }
-    out
 }
 
 /// Documents must be appended in ascending `doc_id` order.
