@@ -1,0 +1,201 @@
+// A simulated three-node cluster of real `RaftNode`s over a lossy, reorderable network.
+namespace seeker_tear
+
+const NODES: u64 = 3
+
+enum Msg {
+    Vote { from: u64, to: u64, req: seeker_cluster.VoteReq },
+    Voted { from: u64, to: u64, resp: seeker_cluster.VoteResp },
+    Append { from: u64, to: u64, req: seeker_cluster.AppendReq },
+    Appended { from: u64, to: u64, resp: seeker_cluster.AppendResp },
+}
+
+pub struct Cluster {
+    nodes: Vec<seeker_cluster.RaftNode>
+    net: Vec<Msg>
+    /// The node cut off from the others; `NODES` when the network is whole.
+    isolated: u64
+    leaders: Map<u64, str>
+    committed: Map<u64, str>
+    proposals: u64
+    bug: str
+}
+
+fn node_name(i: u64) -> str { "n$i" }
+
+fn node_index(name: str) -> u64 {
+    if name == "n0" { 0 } else if name == "n1" { 1 } else { 2 }
+}
+
+fn new_node(i: u64) -> seeker_cluster.RaftNode {
+    seeker_cluster.RaftNode.new(node_name(i), ["n0", "n1", "n2"])
+}
+
+pub fn Cluster.new(bug: str) -> Cluster {
+    let nodes: Vec<seeker_cluster.RaftNode> = []
+    for i in 0..NODES {
+        nodes.push(new_node(i))
+    }
+    Cluster { nodes, net: [], isolated: NODES, leaders: Map.new(), committed: Map.new(), proposals: 0, bug: bug.clone() }
+}
+
+fn Cluster.send_appends(mut c: Cluster, from: u64, reqs: Vec<(str, seeker_cluster.AppendReq)>) {
+    for r in reqs {
+        c.net.push(.Append { from, to: node_index(r.0), req: r.1.clone() })
+    }
+}
+
+pub fn Cluster.elect(mut c: Cluster, i: u64) {
+    let n = i % NODES
+    for r in c.nodes[n].start_election() {
+        c.net.push(.Vote { from: n, to: node_index(r.0), req: r.1.clone() })
+    }
+}
+
+fn Cluster.take(mut c: Cluster, at: u64) -> Msg {
+    let picked = c.net[at].clone()
+    let rest: Vec<Msg> = []
+    for i in 0..c.net.len() {
+        if i != at {
+            rest.push(c.net[i].clone())
+        }
+    }
+    c.net = rest
+    picked
+}
+
+/// Drops the `at`th message in flight.
+pub fn Cluster.lose(mut c: Cluster, at: u64) {
+    if !c.net.is_empty() {
+        let _ = c.take(at % c.net.len())
+    }
+}
+
+/// The planted bug: a voter forgets who it voted for in this term.
+fn Cluster.forget_vote(mut c: Cluster, i: u64, term: u64) fails { Violation } {
+    // Only a follower: restoring a candidate would also end its own campaign.
+    if c.nodes[i].current_term() != term || c.nodes[i].role() != seeker_cluster.RaftRole.Follower {
+        return
+    }
+    let state = c.nodes[i].hard_state()
+    state.set_field("voted_for", seeker_core.json_str(""))
+    try {
+        c.nodes[i].restore_hard_state(state)?
+    } catch {
+        seeker_core.SeekerError { reason, .. } => fail engine_failed("harness", "restore", reason),
+    }
+}
+
+fn Cluster.cut(c: Cluster, from: u64, to: u64) -> bool {
+    from == c.isolated || to == c.isolated
+}
+
+pub fn Cluster.deliver(mut c: Cluster, at: u64) fails { Violation } {
+    if c.net.is_empty() {
+        return
+    }
+    match c.take(at % c.net.len()) {
+        .Vote { from, to, req } => {
+            if c.cut(from, to) {
+                return
+            }
+            if c.bug == "raft_double_vote" {
+                c.forget_vote(to, req.term)?
+            }
+            let resp = c.nodes[to].handle_vote(req)
+            c.net.push(.Voted { from: to, to: from, resp })
+        }
+        .Voted { from, to, resp } => {
+            if c.cut(from, to) {
+                return
+            }
+            if c.nodes[to].receive_vote(node_name(from), resp) {
+                let reqs = c.nodes[to].build_heartbeats()
+                c.send_appends(to, reqs)
+            }
+        }
+        .Append { from, to, req } => {
+            if c.cut(from, to) {
+                return
+            }
+            let resp = c.nodes[to].handle_append(req)
+            c.net.push(.Appended { from: to, to: from, resp })
+        }
+        .Appended { from, to, resp } => {
+            if c.cut(from, to) {
+                return
+            }
+            let _ = c.nodes[to].receive_append_resp(node_name(from), resp)
+        }
+    }
+}
+
+pub fn Cluster.propose(mut c: Cluster, i: u64) fails { Violation } {
+    let n = i % NODES
+    if !c.nodes[n].is_leader() {
+        return
+    }
+    c.proposals += 1
+    try {
+        let out = c.nodes[n].propose(seeker_core.json_int(c.proposals.to_i64()))?
+        c.send_appends(n, out.1)
+    } catch {
+        seeker_core.SeekerError { reason, .. } => fail engine_failed("raft-single-leader-per-term", "propose", reason),
+    }
+}
+
+pub fn Cluster.heartbeat(mut c: Cluster, i: u64) {
+    let n = i % NODES
+    let reqs = c.nodes[n].build_heartbeats()
+    c.send_appends(n, reqs)
+}
+
+/// Restarts a node from what it persisted.
+pub fn Cluster.restart(mut c: Cluster, i: u64) fails { Violation } {
+    let n = i % NODES
+    let state = c.nodes[n].hard_state()
+    let node = new_node(n)
+    try {
+        node.restore_hard_state(state)?
+    } catch {
+        seeker_core.SeekerError { reason, .. } => fail engine_failed("raft-single-leader-per-term", "restart", reason),
+    }
+    c.nodes[n] = node
+}
+
+pub fn Cluster.isolate(mut c: Cluster, i: u64) {
+    c.isolated = i % NODES
+}
+
+pub fn Cluster.heal(mut c: Cluster) {
+    c.isolated = NODES
+}
+
+pub fn Cluster.check(mut c: Cluster) fails { Violation } {
+    for i in 0..NODES {
+        let name = node_name(i)
+        if c.nodes[i].is_leader() {
+            let term = c.nodes[i].current_term()
+            if c.leaders.lookup(term) is .Some(first) {
+                if first != name {
+                    fail broken("raft-single-leader-per-term", "term $term has leaders $first and $name")
+                }
+            } else {
+                c.leaders.insert(term, name.clone())
+            }
+        }
+        for e in c.nodes[i].committed_entries_since(0) {
+            let term = e.term
+            let command = e.command.to_json()
+            let entry = "$term $command"
+            if c.committed.lookup(e.index) is .Some(first) {
+                if first != entry {
+                    let at = e.index
+                    fail broken("raft-single-leader-per-term", "$name committed [$entry] at $at, another node [$first]")
+                }
+            } else {
+                c.committed.insert(e.index, move entry)
+            }
+        }
+    }
+}

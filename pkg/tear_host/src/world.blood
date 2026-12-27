@@ -1,0 +1,151 @@
+// One trial: the actions Tear picks from, and the check that runs after each of them.
+namespace seeker_tear
+
+@derive(Copy)
+pub struct Rng {
+    state: u64
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    Rng { state: seed % 2147483646 + 1 }
+}
+
+/// Park-Miller; `n` must not be zero.
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 {
+    r.state = r.state * 48271 % 2147483647
+    r.state % n
+}
+
+pub struct Action {
+    pub op: str
+    pub a: u64
+    pub b: u64
+}
+
+/// Every operation with the range of its two arguments and its share of a random run.
+fn catalog() -> Vec<(str, u64, u64, u64)> {
+    [
+        ("write", 12, 4, 22),
+        ("create", 12, 4, 6),
+        ("cas", 12, 4, 6),
+        ("stale_seq", 12, 4, 4),
+        ("stale_term", 12, 4, 2),
+        ("delete", 12, 1, 12),
+        ("stale_delete", 12, 1, 3),
+        ("refresh", 1, 1, 7),
+        ("flush", 1, 1, 3),
+        ("crash", 4, 1, 4),
+        ("merge", 1, 1, 4),
+        ("elect", 3, 1, 4),
+        ("deliver", 6, 1, 20),
+        ("drop", 6, 1, 2),
+        ("isolate", 3, 1, 2),
+        ("heal", 1, 1, 2),
+        ("propose", 3, 1, 5),
+        ("heartbeat", 3, 1, 3),
+        ("restart", 3, 1, 1),
+    ]
+}
+
+fn action(op: str, a: u64, b: u64) -> Action {
+    Action { op: op.clone(), a, b }
+}
+
+fn random_action(mut rng: Rng) -> Action {
+    let ops = catalog()
+    let total: u64 = 0
+    for o in ops {
+        total += o.3
+    }
+    let at = rng.below(total)
+    for o in ops {
+        if at < o.3 {
+            return action(o.0, rng.below(o.1), rng.below(o.2))
+        }
+        at -= o.3
+    }
+    action("refresh", 0, 0)
+}
+
+/// Run before the random part of every self-check seed, so each invariant is always exercised.
+fn opening() -> Vec<Action> {
+    let out = [action("elect", 0, 0), action("elect", 1, 0)]
+    for _ in 0..8 {
+        out.push(action("deliver", 0, 0))
+    }
+    out.push(action("propose", 0, 0))
+    out.push(action("propose", 1, 0))
+    for _ in 0..6 {
+        out.push(action("deliver", 0, 0))
+    }
+    for k in 0..8 {
+        out.push(action("write", k, 1))
+    }
+    out.push(action("refresh", 0, 0))
+    out.push(action("write", 1, 2))
+    out.push(action("delete", 2, 0))
+    out.push(action("create", 3, 0))
+    out.push(action("stale_seq", 4, 3))
+    out.push(action("crash", 0, 0))
+    out.push(action("write", 9, 3))
+    out.push(action("refresh", 0, 0))
+    out.push(action("delete", 5, 0))
+    out.push(action("merge", 0, 0))
+    out.push(action("crash", 2, 0))
+    out
+}
+
+pub struct World {
+    store: Store
+    cluster: Cluster
+    rng: Rng
+}
+
+pub fn World.open(dir: str, seed: u64, bug: str) -> World needs { std.sys.Fs } fails { Violation } {
+    World { store: Store.open(dir, bug)?, cluster: Cluster.new(bug), rng: Rng.new(seed) }
+}
+
+pub fn World.apply(mut w: World, x: Action) needs { std.sys.Fs } fails { Violation } {
+    let k = x.a % 12
+    match x.op {
+        "write" => w.store.write(k, x.b, 0)?,
+        "create" => w.store.write(k, x.b, 1)?,
+        "cas" => w.store.write(k, x.b, 2)?,
+        "stale_seq" => w.store.write(k, x.b, 3)?,
+        "stale_term" => w.store.write(k, x.b, 4)?,
+        "delete" => w.store.delete(k, false)?,
+        "stale_delete" => w.store.delete(k, true)?,
+        "refresh" => w.store.refresh()?,
+        "flush" => w.store.flush()?,
+        "crash" => w.store.crash(x.a)?,
+        "merge" => w.store.merge()?,
+        "elect" => w.cluster.elect(x.a),
+        "deliver" => w.cluster.deliver(x.a)?,
+        "drop" => w.cluster.lose(x.a),
+        "isolate" => w.cluster.isolate(x.a),
+        "heal" => w.cluster.heal(),
+        "propose" => w.cluster.propose(x.a)?,
+        "heartbeat" => w.cluster.heartbeat(x.a),
+        "restart" => w.cluster.restart(x.a)?,
+        _ => fail broken("harness", "unknown action ${x.op}"),
+    }
+}
+
+/// All seven invariants. `merge` and `crash` also compare inside their own action.
+pub fn World.check(mut w: World) needs { std.sys.Fs } fails { Violation } {
+    w.cluster.check()?
+    w.store.check(mut w.rng)?
+}
+
+fn run_seed(dir: str, seed: u64, steps: u64, bug: str) needs { std.sys.Fs } fails { Violation } {
+    let world = World.open(dir, seed, bug)?
+    let picks = Rng.new(seed * 7919 + 17)
+    for x in opening() {
+        world.apply(x)?
+        world.check()?
+    }
+    for _ in 0..steps {
+        world.apply(random_action(mut picks))?
+        world.check()?
+    }
+}

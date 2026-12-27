@@ -1,0 +1,595 @@
+// The engine side of a trial: a real shard, three real partition shards and a real HNSW
+// index, judged against a reference model of what was acknowledged.
+namespace seeker_tear
+
+pub struct Violation {
+    pub name: str
+    pub message: str
+}
+
+const KEYS: u64 = 12
+const PARTS: u64 = 3
+const NOW_MS: i64 = 1700000000000
+const AGGS: str = "{\"tags\":{\"terms\":{\"field\":\"tag\",\"size\":50}},\"st\":{\"stats\":{\"field\":\"qty\"}},\"ext\":{\"extended_stats\":{\"field\":\"qty\"}},\"hist\":{\"histogram\":{\"field\":\"qty\",\"interval\":10}},\"items\":{\"nested\":{\"path\":\"items\"},\"aggs\":{\"colors\":{\"terms\":{\"field\":\"items.color\",\"size\":50},\"aggs\":{\"parents\":{\"reverse_nested\":{}}}},\"ns\":{\"stats\":{\"field\":\"items.n\"}}}}}"
+const MAPPING: str = "{\"properties\":{\"title\":{\"type\":\"text\"},\"tag\":{\"type\":\"keyword\"},\"qty\":{\"type\":\"integer\"},\"items\":{\"type\":\"nested\",\"properties\":{\"color\":{\"type\":\"keyword\"},\"n\":{\"type\":\"integer\"}}}}}"
+
+/// What the engine acknowledged for one live `_id`.
+@derive(Copy)
+struct Doc {
+    pub v: u64
+    pub version: u64
+    pub seq_no: u64
+    pub doc_id: u32
+}
+
+fn broken(name: str, message: str) -> Violation {
+    Violation { name: name.clone(), message: message.clone() }
+}
+
+fn engine_failed(name: str, what: str, e: str) -> Violation {
+    broken(name, "$what failed: $e")
+}
+
+fn word(i: u64) -> str {
+    let n = i % 3
+    if n == 0 { "red" } else if n == 1 { "green" } else { "blue" }
+}
+
+fn items_of(k: u64, v: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for i in 0..(k + v) % 3 {
+        out.push((word(k + i + v), i + v))
+    }
+    out
+}
+
+fn qty_of(k: u64, v: u64) -> u64 { v * 7 + k }
+
+fn source_of(k: u64, v: u64) -> seeker_core.JsonVal {
+    let items: Vec<seeker_core.JsonVal> = []
+    for it in items_of(k, v) {
+        items.push(seeker_core.json_obj([("color", seeker_core.json_str(it.0)), ("n", seeker_core.json_int(it.1.to_i64()))]))
+    }
+    let title = word(v)
+    title.push(" item")
+    seeker_core.json_obj([("title", seeker_core.json_str(title)), ("tag", seeker_core.json_str(word(k + v))), ("qty", seeker_core.json_int(qty_of(k, v).to_i64())), ("items", seeker_core.json_arr(move items))])
+}
+
+fn vector_of(k: u64, v: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    out.push((k % 5).to_f64().to_f32())
+    out.push(((k * 3 + v) % 7).to_f64().to_f32())
+    out.push((v + k / 5).to_f64().to_f32())
+    out
+}
+
+fn key_id(k: u64) -> str {
+    let n = k % KEYS
+    "d$n"
+}
+
+fn parse_json(text: str) -> seeker_core.JsonVal fails { Violation } {
+    try {
+        seeker_core.JsonVal.parse(text)?
+    } catch {
+        seeker_core.SeekerError { reason, .. } => fail engine_failed("harness", "parse", reason),
+    }
+}
+
+fn open_shard(dir: str, id: u32) -> seeker_index.Shard needs { std.sys.Fs } fails { Violation } {
+    let json = parse_json(MAPPING)?
+    try {
+        let mapping = seeker_core.IndexMapping.from_json(json)?
+        let shard = seeker_index.Shard.open(dir, "idx", id, mapping, seeker_core.IndexSettings.default())?
+        shard.replay_wal_with_analyzer(seeker_analysis.AnalyzerRegistry.new())?
+        shard
+    } catch {
+        seeker_core.SeekerError { reason, .. } => fail engine_failed("wal-crash-durability", "open shard", reason),
+    }
+}
+
+fn new_vectors() -> seeker_vector.HnswIndex {
+    seeker_vector.HnswIndex.new(seeker_vector.HnswConfig.default(3, .L2Norm))
+}
+
+/// One write with optional preconditions; `.Err` carries the HTTP status.
+fn put(mut s: seeker_index.Shard, k: u64, v: u64, op_type: str, if_seq: Option<u64>, if_term: Option<u64>) -> Result<seeker_index.WriteOutcome, u16> needs { std.sys.Fs } {
+    try {
+        let out = s.index_doc(seeker_analysis.AnalyzerRegistry.new(), key_id(k), "", source_of(k, v), op_type, if_seq, if_term, .None, "")?
+        .Ok(out)
+    } catch {
+        seeker_core.SeekerError { status, .. } => .Err(status),
+    }
+}
+
+fn remove(mut s: seeker_index.Shard, k: u64, if_seq: Option<u64>, if_term: Option<u64>) -> Result<seeker_index.WriteOutcome, u16> needs { std.sys.Fs } {
+    try {
+        let out = s.delete_doc(key_id(k), if_seq, if_term)?
+        .Ok(out)
+    } catch {
+        seeker_core.SeekerError { status, .. } => .Err(status),
+    }
+}
+
+fn refresh_shard(mut s: seeker_index.Shard) needs { std.sys.Fs } fails { Violation } {
+    try {
+        s.refresh(seeker_analysis.AnalyzerRegistry.new())?
+    } catch {
+        seeker_core.SeekerError { reason, .. } => fail engine_failed("merge-search-equivalence", "refresh", reason),
+    }
+}
+
+/// A search over the searchable view: one line per hit, ordered by `_id`.
+fn search_lines(s: seeker_index.Shard, query: str) -> Vec<str> fails { Violation } {
+    let json = parse_json(query)?
+    let view = s.view(seeker_analysis.AnalyzerRegistry.new())
+    let req = seeker_core.SearchRequest.new(["idx"])
+    req.query = json
+    req.size = 100
+    let lines: Vec<str> = []
+    try {
+        let out = seeker_query.execute_search(view, req, NOW_MS)?
+        for h in out.hits {
+            let id = h.id.clone()
+            let score = h.score ?? 0.0
+            let source = if h.source is .Some(src) { src.to_json() } else { "" }
+            lines.push("$id|$score|$source")
+        }
+    } catch {
+        seeker_core.SeekerError { reason, .. } => fail engine_failed("merge-search-equivalence", "search", reason),
+    }
+    lines.sort()
+    lines
+}
+
+/// The shard-level state of `AGGS` over every searchable document, and how many matched.
+fn accumulate(s: seeker_index.Shard) -> (seeker_agg.ShardAggState, u64) fails { Violation } {
+    let aggs = parse_json(AGGS)?
+    let all = parse_json("{\"match_all\":{}}")?
+    let view = s.view(seeker_analysis.AnalyzerRegistry.new())
+    try {
+        let matches = seeker_query.collect_matches(view, seeker_query.parse_query(all)?, NOW_MS)?
+        let counted = seeker_query.count_matches(view, seeker_query.parse_query(all)?, NOW_MS)?
+        let pairs: Vec<(u32, f64)> = []
+        for m in matches {
+            pairs.push((m.doc_id, m.score))
+        }
+        let specs = seeker_agg.parse_aggs(aggs)?
+        // `counted` comes from the counting path, which must agree with the match set.
+        (seeker_agg.accumulate_shard(view, specs.view_of(), pairs.view_of(), NOW_MS)?, if counted == pairs.len() { counted } else { std.u64.MAX })
+    } catch {
+        seeker_core.SeekerError { reason, .. } => fail engine_failed("agg-doc-count-exact", "accumulate", reason),
+    }
+}
+
+fn reduce(move states: Vec<seeker_agg.ShardAggState>) -> seeker_core.JsonVal fails { Violation } {
+    let aggs = parse_json(AGGS)?
+    try {
+        let specs = seeker_agg.parse_aggs(aggs)?
+        seeker_agg.reduce_aggs(specs.view_of(), states.view_of())?
+    } catch {
+        seeker_core.SeekerError { reason, .. } => fail engine_failed("agg-doc-count-exact", "reduce", reason),
+    }
+}
+
+fn int_at(v: seeker_core.JsonVal, path: str) -> i64 {
+    let .Some(x) = v.get_path(path) else { return -1 }
+    if x.as_i64() is .Some(n) { n } else { -1 }
+}
+
+/// `key -> doc_count` (or the `reverse_nested` parent count) of a terms aggregation.
+fn buckets(v: seeker_core.JsonVal, path: str, count: str) -> Map<str, i64> {
+    let out: Map<str, i64> = Map.new()
+    let .Some(list) = v.get_path(path) else { return out }
+    let .Some(items) = list.as_array() else { return out }
+    for b in items {
+        let .Some(key) = b.get("key") else { continue }
+        let .Some(name) = key.as_str() else { continue }
+        out.insert(name.clone(), int_at(b, count))
+    }
+    out
+}
+
+fn bump(mut m: Map<str, i64>, key: str) {
+    let n = m.lookup(key) ?? 0
+    m.insert(key.clone(), n + 1)
+}
+
+fn same_counts(got: Map<str, i64>, want: Map<str, i64>) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    for k in want.keys_view() {
+        if (got.lookup(k) ?? -1) != (want.lookup(k) ?? 0) {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks a reduced response against totals computed from the reference model alone.
+fn judge_aggs(got: seeker_core.JsonVal, live: Map<u64, Doc>) fails { Violation } {
+    let count: i64 = 0
+    let sum: i64 = 0
+    let lo: i64 = 1000000
+    let hi: i64 = -1
+    let nested: i64 = 0
+    let tags: Map<str, i64> = Map.new()
+    let colors: Map<str, i64> = Map.new()
+    let parents: Map<str, i64> = Map.new()
+    for k in 0..KEYS {
+        let .Some(d) = live.lookup(k) else { continue }
+        let q = qty_of(k, d.v).to_i64()
+        count += 1
+        sum += q
+        lo = std.num.min(lo, q)
+        hi = std.num.max(hi, q)
+        bump(mut tags, word(k + d.v))
+        let seen: Set<str> = Set.new()
+        for it in items_of(k, d.v) {
+            nested += 1
+            bump(mut colors, it.0)
+            if seen.insert(it.0.clone()) {
+                bump(mut parents, it.0)
+            }
+        }
+    }
+    let ok = int_at(got, "st.count") == count && int_at(got, "st.sum") == sum && int_at(got, "ext.count") == count && int_at(got, "items.doc_count") == nested
+    let bounds = count == 0 || (int_at(got, "st.min") == lo && int_at(got, "st.max") == hi)
+    if !ok || !bounds || !same_counts(buckets(got, "tags.buckets", "doc_count"), tags) || !same_counts(buckets(got, "items.colors.buckets", "doc_count"), colors) || !same_counts(buckets(got, "items.colors.buckets", "parents.doc_count"), parents) {
+        let text = got.to_json()
+        fail broken("agg-doc-count-exact", "want count=$count sum=$sum min=$lo max=$hi nested=$nested, got $text")
+    }
+}
+
+pub struct Store {
+    dir: str
+    main: seeker_index.Shard
+    parts: Vec<seeker_index.Shard>
+    vectors: seeker_vector.HnswIndex
+    live: Map<u64, Doc>
+    versions: Map<u64, u64>
+    next_seq: u64
+    next_doc: u32
+    /// Writes the searchable view has not seen yet.
+    dirty: bool
+    bug: str
+}
+
+pub fn Store.open(dir: str, bug: str) -> Store needs { std.sys.Fs } fails { Violation } {
+    let parts: Vec<seeker_index.Shard> = []
+    for i in 0..PARTS {
+        parts.push(open_shard("$dir/part-$i", i.to_u32())?)
+    }
+    Store { dir: dir.clone(), main: open_shard("$dir/main", 0)?, parts, vectors: new_vectors(), live: Map.new(), versions: Map.new(), next_seq: 0, next_doc: 0, dirty: false, bug: bug.clone() }
+}
+
+/// Records an acknowledged write and checks what the engine said about it.
+fn Store.acked(mut s: Store, k: u64, v: u64, out: seeker_index.WriteOutcome) fails { Violation } {
+    let version = (s.versions.lookup(k) ?? 0) + 1
+    if out.seq_no < s.next_seq || out.version != version {
+        let seq = out.seq_no
+        let got = out.version
+        fail broken("occ-version-monotonic", "write got _seq_no $seq _version $got, expected at least ${s.next_seq} and $version")
+    }
+    s.next_seq = out.seq_no + 1
+    s.versions.insert(k, version)
+    if s.live.lookup(k) is .Some(old) {
+        s.vectors.delete(old.doc_id)
+    }
+    s.live.insert(k, Doc { v, version, seq_no: out.seq_no, doc_id: out.doc_id })
+    s.next_doc = std.num.max(s.next_doc, out.doc_id + 1)
+    try {
+        s.vectors.insert(out.doc_id, vector_of(k, v).view_of())?
+    } catch {
+        seeker_core.SeekerError { reason, .. } => fail engine_failed("knn-filter-sound", "vector insert", reason),
+    }
+}
+
+/// `mode`: 0 index, 1 create, 2 matching `if_seq_no`, 3 stale `if_seq_no`, 4 stale term.
+pub fn Store.write(mut s: Store, k: u64, v: u64, mode: u64) needs { std.sys.Fs } fails { Violation } {
+    let current = s.live.lookup(k)
+    let op_type = if mode == 1 { "create" } else { "index" }
+    let seq = if current is .Some(c) { c.seq_no } else { s.next_seq }
+    let if_seq: Option<u64> = if mode == 2 || mode == 4 { .Some(seq) } else if mode == 3 { .Some(seq + 100) } else { .None }
+    let if_term: Option<u64> = if mode == 2 || mode == 3 { .Some(1) } else if mode == 4 { .Some(7) } else { .None }
+    let refused = (mode == 1 && current is .Some(_)) || mode >= 3 || (mode == 2 && current is .None)
+    if s.bug == "skip_occ" {
+        op_type = "index"
+        if_seq = .None
+        if_term = .None
+    }
+    match put(mut s.main, k, v, op_type, if_seq, if_term) {
+        .Ok(out) => {
+            if refused {
+                let id = key_id(k)
+                fail broken("occ-version-monotonic", "write $mode on $id must be refused with 409 but was accepted")
+            }
+            s.acked(k, v, out)?
+            s.dirty = true
+            if put(mut s.parts[k % PARTS], k, v, "index", .None, .None) is .Err(status) {
+                fail broken("agg-doc-count-exact", "partition write refused with $status")
+            }
+        }
+        .Err(status) => {
+            if !refused || status != 409 {
+                fail broken("occ-version-monotonic", "write $mode refused with $status")
+            }
+        }
+    }
+}
+
+/// `stale`: delete with an `if_seq_no` that does not match, which must be refused.
+pub fn Store.delete(mut s: Store, k: u64, stale: bool) needs { std.sys.Fs } fails { Violation } {
+    let current = s.live.lookup(k)
+    if stale {
+        let seq = if current is .Some(c) { c.seq_no } else { s.next_seq }
+        if remove(mut s.main, k, .Some(seq + 100), .Some(1)) is .Err(status) {
+            if status == 409 {
+                return
+            }
+        }
+        fail broken("occ-version-monotonic", "stale delete was not refused with 409")
+    }
+    let .Some(old) = current else {
+        match remove(mut s.main, k, .None, .None) {
+            .Ok(out) => {
+                if out.result != "not_found" {
+                    fail broken("delete-no-ghosts", "deleting a missing document did not report not_found")
+                }
+                return
+            }
+            .Err(status) => fail broken("delete-no-ghosts", "delete refused with $status"),
+        }
+    }
+    let _ = s.live.remove(k)
+    s.versions.insert(k, old.version + 1)
+    if s.bug == "ghost_delete" {
+        return
+    }
+    s.vectors.delete(old.doc_id)
+    match remove(mut s.main, k, .None, .None) {
+        .Ok(out) => {
+            if out.result != "deleted" || out.seq_no < s.next_seq || out.version != old.version + 1 {
+                fail broken("occ-version-monotonic", "delete did not advance _seq_no and _version")
+            }
+            s.next_seq = out.seq_no + 1
+        }
+        .Err(status) => fail broken("delete-no-ghosts", "delete refused with $status"),
+    }
+    if remove(mut s.parts[k % PARTS], k, .None, .None) is .Err(status) {
+        fail broken("agg-doc-count-exact", "partition delete refused with $status")
+    }
+}
+
+pub fn Store.refresh(mut s: Store) needs { std.sys.Fs } fails { Violation } {
+    refresh_shard(mut s.main)?
+    s.dirty = false
+}
+
+pub fn Store.flush(mut s: Store) needs { std.sys.Fs } fails { Violation } {
+    try {
+        s.main.flush(seeker_analysis.AnalyzerRegistry.new())?
+    } catch {
+        seeker_core.SeekerError { reason, .. } => fail engine_failed("wal-crash-durability", "flush", reason),
+    }
+    s.dirty = false
+}
+
+/// The newest translog of the main shard.
+fn Store.translog(s: Store) -> str needs { std.sys.Fs } fails { Violation } {
+    let best: u64 = 0
+    try {
+        for entry in std.sys.Fs.list("${s.dir}/main")? {
+            let name = entry.name.clone()
+            if !name.starts_with("translog-") || !name.ends_with(".wal") {
+                continue
+            }
+            let parts = name.split("-")
+            let digits = parts[1].replace(".wal", "")
+            let gen = std.num.parse_u64(digits) catch {
+                std.Malformed { .. } | std.Overflow { .. } => 0
+            }
+            best = std.num.max(best, gen)
+        }
+    } catch {
+        std.sys.IoError { .. } => fail broken("harness", "cannot list the shard directory"),
+    }
+    if best == 0 {
+        fail broken("wal-crash-durability", "the shard has no translog")
+    }
+    "${s.dir}/main/translog-$best.wal"
+}
+
+fn torn_tail(kind: u64) -> Vec<u8> {
+    // A length past the end; a short header; a complete frame with a bad CRC; zeros.
+    if kind == 0 {
+        return [244, 1, 0, 0, 9, 9, 9, 9, 1, 2, 3]
+    }
+    if kind == 1 {
+        return [42, 0, 0, 0, 7]
+    }
+    if kind == 2 {
+        return [4, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4]
+    }
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// Tears the translog's tail, drops the shard and recovers it from disk.
+pub fn Store.crash(mut s: Store, kind: u64) needs { std.sys.Fs } fails { Violation } {
+    let path = s.translog()?
+    try {
+        let data = std.sys.Fs.read(path)?
+        for b in torn_tail(kind % 4) {
+            data.push(b)
+        }
+        std.sys.Fs.write(path, data)?
+    } catch {
+        std.sys.IoError { .. } => fail broken("harness", "cannot tear the translog"),
+    }
+    s.main = open_shard("${s.dir}/main", 0)?
+    s.dirty = true
+    s.check_docs("wal-crash-durability")?
+}
+
+/// Everything a reader can see; `_forcemerge` must not change any of it.
+fn Store.snapshot(s: Store) -> Vec<str> fails { Violation } {
+    let out: Vec<str> = []
+    for k in 0..KEYS {
+        if s.main.get_doc(key_id(k)) is .Some(d) {
+            let id = d.id.clone()
+            let source = d.source.to_json()
+            out.push("get $id ${d.seq_no} ${d.version} $source")
+        }
+    }
+    for q in ["{\"match_all\":{}}", "{\"match\":{\"title\":\"red item\"}}", "{\"term\":{\"tag\":\"blue\"}}"] {
+        for line in search_lines(s.main, q)? {
+            out.push(line.clone())
+        }
+    }
+    let state = accumulate(s.main)?
+    out.push("count ${state.1}")
+    out.push(reduce([state.0.clone()])?.to_json())
+    out
+}
+
+pub fn Store.merge(mut s: Store) needs { std.sys.Fs } fails { Violation } {
+    s.refresh()?
+    let before = s.snapshot()?
+    try {
+        s.main.force_merge(seeker_analysis.AnalyzerRegistry.new(), 1)?
+    } catch {
+        seeker_core.SeekerError { reason, .. } => fail engine_failed("merge-search-equivalence", "force_merge", reason),
+    }
+    let after = s.snapshot()?
+    if before.len() != after.len() {
+        fail broken("merge-search-equivalence", "merge changed the number of results")
+    }
+    for i in 0..before.len() {
+        if before[i] != after[i] {
+            let a = before[i].clone()
+            let b = after[i].clone()
+            fail broken("merge-search-equivalence", "merge changed [$a] into [$b]")
+        }
+    }
+    if s.main.segments().len() > 1 {
+        fail broken("merge-search-equivalence", "force_merge(1) left several segments")
+    }
+}
+
+/// `get`/`exists` of every key; `name` is blamed when a live document is wrong.
+fn Store.check_docs(s: Store, name: str) fails { Violation } {
+    for k in 0..KEYS {
+        let id = key_id(k)
+        let got = s.main.get_doc(id)
+        let exists = s.main.exists_doc(id)
+        let .Some(want) = s.live.lookup(k) else {
+            if got is .Some(_) || exists {
+                fail broken("delete-no-ghosts", "$id is deleted or unwritten but still readable")
+            }
+            continue
+        }
+        let .Some(d) = got else { fail broken(name, "acknowledged document $id is missing") }
+        if !exists || d.seq_no != want.seq_no || d.version != want.version || d.primary_term != 1 || d.doc_id != want.doc_id || !d.source.equals(source_of(k, want.v)) {
+            let seq = d.seq_no
+            fail broken(name, "$id reads back wrong: _seq_no $seq, acknowledged ${want.seq_no}")
+        }
+    }
+    let max = s.main.stats().max_seq_no
+    if s.next_seq > 0 && max != s.next_seq - 1 {
+        fail broken(name, "max _seq_no is $max, expected ${s.next_seq - 1}")
+    }
+}
+
+/// Every hit is a live, acknowledged document with its latest source.
+fn Store.check_search(s: Store) fails { Violation } {
+    let searchable: u64 = 0
+    for q in ["{\"match_all\":{}}", "{\"match\":{\"title\":\"red\"}}"] {
+        let lines = search_lines(s.main, q)?
+        if q == "{\"match_all\":{}}" {
+            searchable = lines.len()
+        }
+        for line in lines {
+            let fields = line.split("|")
+            let found = false
+            for k in 0..KEYS {
+                if key_id(k) == fields[0] {
+                    if s.live.lookup(k) is .Some(d) {
+                        let want = source_of(k, d.v)
+                        found = parse_json(fields[2])?.equals(want)
+                    }
+                }
+            }
+            if !found {
+                fail broken("delete-no-ghosts", "search returned a deleted or stale document: $line")
+            }
+        }
+    }
+    let state = accumulate(s.main)?
+    if state.1 != searchable || (!s.dirty && state.1 != s.live.len()) {
+        let want = s.live.len()
+        fail broken("delete-no-ghosts", "count ${state.1}, search $searchable, live $want")
+    }
+}
+
+fn Store.check_aggs(mut s: Store) needs { std.sys.Fs } fails { Violation } {
+    let states: Vec<seeker_agg.ShardAggState> = []
+    for i in 0..PARTS {
+        refresh_shard(mut s.parts[i])?
+        states.push(accumulate(s.parts[i])?.0.clone())
+    }
+    let spread = reduce(move states)?
+    judge_aggs(spread, s.live)?
+    if !s.dirty {
+        let single = reduce([accumulate(s.main)?.0.clone()])?
+        if !spread.equals(single) {
+            let a = spread.to_json()
+            let b = single.to_json()
+            fail broken("agg-doc-count-exact", "three shards gave $a, one shard gave $b")
+        }
+    }
+}
+
+/// One filtered and one unfiltered k-NN search against the live vector set.
+fn Store.check_knn(s: Store, mut rng: Rng) fails { Violation } {
+    let allowed: Vec<u32> = []
+    for id in 0..s.next_doc {
+        if rng.below(2) == 0 {
+            allowed.push(id)
+        }
+    }
+    let query = vector_of(rng.below(KEYS), rng.below(4))
+    for filtered in [true, false] {
+        let filter: Option<Vec<u32>> = if filtered { .Some(allowed.clone()) } else { .None }
+        let hits = s.vectors.search(query.view_of(), 3, 3, filter)
+        let eligible: u64 = 0
+        let live: Set<u32> = Set.new()
+        for k in 0..KEYS {
+            let .Some(d) = s.live.lookup(k) else { continue }
+            let _ = live.insert(d.doc_id)
+            if !filtered || allowed.contains(d.doc_id) {
+                eligible += 1
+            }
+        }
+        if hits.len() != std.num.min(eligible, 3) {
+            let n = hits.len()
+            fail broken("knn-filter-sound", "k-NN returned $n hits with $eligible eligible")
+        }
+        for i in 0..hits.len() {
+            let id = hits[i].doc_id
+            if !live.contains(id) || (filtered && !allowed.contains(id)) {
+                fail broken("knn-filter-sound", "k-NN returned deleted or excluded doc $id")
+            }
+            if i > 0 && hits[i].score > hits[i - 1].score {
+                fail broken("knn-filter-sound", "k-NN scores are not non-increasing")
+            }
+        }
+    }
+}
+
+pub fn Store.check(mut s: Store, mut rng: Rng) needs { std.sys.Fs } fails { Violation } {
+    s.check_docs("occ-version-monotonic")?
+    s.check_search()?
+    s.check_aggs()?
+    s.check_knn(mut rng)?
+}
