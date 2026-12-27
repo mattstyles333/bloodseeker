@@ -14,6 +14,34 @@ fn field_table(mapping: seeker_core.IndexMapping) -> Map<str, seeker_core.FieldM
     out
 }
 
+/// A mapping with what is derived from it; immutable, so snapshots share it.
+struct MappingMeta {
+    pub mapping: seeker_core.IndexMapping,
+    /// `mapping` by dotted path.
+    pub field_table: Map<str, seeker_core.FieldMapping>,
+    /// Every `copy_to` target of any field.
+    pub copy_targets: Set<str>,
+    pub source_unfiltered: bool,
+}
+
+fn mapping_meta(move mapping: seeker_core.IndexMapping) -> std.sync.Shared<MappingMeta> {
+    let copy_targets: Set<str> = Set.new()
+    collect_copy_targets(mut copy_targets, mapping.properties)
+    let table = field_table(mapping)
+    let source_unfiltered = mapping.source_enabled && mapping.source_includes.is_empty() && mapping.source_excludes.is_empty()
+    std.sync.Shared.new(MappingMeta { mapping, field_table: move table, copy_targets: move copy_targets, source_unfiltered })
+}
+
+fn collect_copy_targets(mut out: Set<str>, fields: Vec<seeker_core.FieldMapping>) {
+    for f in fields {
+        for c in f.copy_to {
+            let _ = out.insert(c.clone())
+        }
+        collect_copy_targets(mut out, f.properties)
+        collect_copy_targets(mut out, f.sub_fields)
+    }
+}
+
 fn collect_fields(mut out: Map<str, seeker_core.FieldMapping>, prefix: str, fields: Vec<seeker_core.FieldMapping>) {
     for f in fields {
         let path = if prefix.is_empty() { f.name.clone() } else { "$prefix.${f.name}" }

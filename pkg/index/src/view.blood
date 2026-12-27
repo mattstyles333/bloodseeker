@@ -20,7 +20,7 @@ fn Shard.reader_copy(s: Shard) -> Shard {
         dir: s.dir.clone(),
         index_name: s.index_name.clone(),
         shard_id: s.shard_id,
-        mapping: s.mapping.clone(),
+        meta: std.sync.Shared.share(s.meta),
         settings: s.settings.clone(),
         primary_term: s.primary_term,
         next_seq_no: s.next_seq_no,
@@ -43,7 +43,6 @@ fn Shard.reader_copy(s: Shard) -> Shard {
         bulk_mode: false,
         wal_pending: std.bytes.Bytes.new(),
         wal_pending_ops: 0,
-        field_table: Map.new(),
         failed: true,
     }
 }
@@ -355,7 +354,17 @@ pub struct RangeF64 {
 
 pub fn Shard.r_index_name(s: Shard) -> str { s.index_name.clone() }
 
-pub fn Shard.r_mapping(s: Shard) -> seeker_core.IndexMapping { s.mapping.clone() }
+pub fn Shard.r_mapping(s: Shard) -> seeker_core.IndexMapping { s.current_mapping() }
+
+pub fn Shard.r_field_mapping(s: Shard, field: str) -> Option<seeker_core.FieldMapping> {
+    std.sync.Shared.with(s.meta, { m => m.field_table.lookup(field) })
+}
+
+pub fn Shard.r_bm25_params(s: Shard) -> (f64, f64) { (s.settings.bm25_k1, s.settings.bm25_b) }
+
+pub fn Shard.r_source_unfiltered(s: Shard) -> bool { std.sync.Shared.with(s.meta, { m => m.source_unfiltered }) }
+
+pub fn Shard.r_has_copy_to(s: Shard, target: str) -> bool { std.sync.Shared.with(s.meta, { m => m.copy_targets.contains(target) }) }
 
 pub fn Shard.r_settings(s: Shard) -> seeker_core.IndexSettings { s.settings.clone() }
 
@@ -400,7 +409,7 @@ pub fn Shard.r_doc_raw(s: Shard, doc_id: u32) -> Option<(seeker_core.DocMeta, Op
     let d = s.stored(at)
     let meta = seeker_core.DocMeta { doc_id: d.doc_id, index: s.index_name.clone(), id: d.id.clone(), routing: d.routing.clone(), version: d.version, seq_no: d.seq_no, primary_term: d.primary_term }
     let raw: Option<Vec<u8>> = .None
-    if s.mapping.source_enabled && s.mapping.source_includes.is_empty() && s.mapping.source_excludes.is_empty() {
+    if s.r_source_unfiltered() {
         // A corrupt frame stays `.None`, so the caller's `doc_by_id` fallback handles it.
         raw = try lz4.decompress_frame(d.source.view_of(), 0x40000000)
     }
@@ -554,7 +563,7 @@ pub fn Shard.r_doc_values_batch(s: Shard, field: str, doc_ids: [u32]) -> seeker_
 }
 
 pub fn Shard.r_has_nested_columns(s: Shard, path: str) -> bool {
-    s.mapping.lookup_field(path) is .Some(f) && f.field_type == .Nested
+    s.r_field_mapping(path) is .Some(f) && f.field_type == .Nested
 }
 
 pub fn Shard.r_nested_elem_count(s: Shard, path: str, doc_id: u32) -> u32 {
@@ -581,7 +590,7 @@ fn Shard.nested_col(s: Shard, t: NestedTable, field: str) -> Option<u64> {
     if t.col_at.lookup(field) is .Some(c) {
         return .Some(c)
     }
-    let .Some(parent) = echoed_parent(s.mapping, field) else { return .None }
+    let .Some(parent) = std.sync.Shared.with(s.meta, { m => echoed_parent(m.mapping, field) }) else { return .None }
     t.col_at.lookup(parent)
 }
 
@@ -768,7 +777,7 @@ pub fn Shard.r_knn_search(s: Shard, field: str, query_vec: [f32], k: u64, ef: u6
     // Exact scan, so `ef` has nothing to tune.
     let _ = ef
     let kind: seeker_core.VectorSimilarity = .Cosine
-    if s.mapping.lookup_field(field) is .Some(f) {
+    if s.r_field_mapping(field) is .Some(f) {
         kind = f.vector_similarity
     }
     let allowed: Option<Set<u32>> = .None
@@ -799,7 +808,7 @@ pub fn Shard.r_knn_search(s: Shard, field: str, query_vec: [f32], k: u64, ef: u6
 
 pub fn Shard.r_analyze_field<A: seeker_core.TextAnalyzer>(s: Shard, analyzer: A, field: str, text: str, for_search: bool) -> Vec<seeker_core.Token> {
     let name = "standard"
-    if s.mapping.lookup_field(field) is .Some(f) {
+    if s.r_field_mapping(field) is .Some(f) {
         if f.field_type != .Text {
             let term = if f.normalizer.is_empty() { text.clone() } else { analyzer.normalize(f.normalizer, text) }
             return [seeker_core.Token { term, start_offset: 0, end_offset: text.len(), position: 0, position_length: 1, token_type: "word" }]
@@ -817,6 +826,10 @@ impl<A: seeker_core.TextAnalyzer> seeker_core.ShardReader for ShardView<A> {
     fn index_name(r: ShardView<A>) -> str { r.shard.r_index_name() }
     fn mapping(r: ShardView<A>) -> seeker_core.IndexMapping { r.shard.r_mapping() }
     fn settings(r: ShardView<A>) -> seeker_core.IndexSettings { r.shard.r_settings() }
+    fn field_mapping(r: ShardView<A>, field: str) -> Option<seeker_core.FieldMapping> { r.shard.r_field_mapping(field) }
+    fn bm25_params(r: ShardView<A>) -> (f64, f64) { r.shard.r_bm25_params() }
+    fn source_unfiltered(r: ShardView<A>) -> bool { r.shard.r_source_unfiltered() }
+    fn has_copy_to(r: ShardView<A>, target: str) -> bool { r.shard.r_has_copy_to(target) }
     fn doc_count(r: ShardView<A>) -> u64 { r.shard.r_doc_count() }
     fn max_doc_id(r: ShardView<A>) -> u32 { r.shard.r_max_doc_id() }
     fn is_live(r: ShardView<A>, doc_id: u32) -> bool { r.shard.r_is_live(doc_id) }

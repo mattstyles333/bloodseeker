@@ -68,7 +68,8 @@ pub struct Shard {
     dir: str,
     index_name: str,
     shard_id: u32,
-    mapping: seeker_core.IndexMapping,
+    /// The mapping and its lookup tables; replaced by `set_mapping`, never edited.
+    meta: std.sync.Shared<MappingMeta>,
     settings: seeker_core.IndexSettings,
     primary_term: u64,
     next_seq_no: u64,
@@ -96,17 +97,16 @@ pub struct Shard {
     bulk_mode: bool,
     wal_pending: std.bytes.Bytes,
     wal_pending_ops: u64,
-    /// `mapping` by dotted path; rebuilt by `set_mapping`.
-    field_table: Map<str, seeker_core.FieldMapping>,
     /// Set when the disk state is unknown; writes stop until the shard is reopened.
     failed: bool,
 }
 
 /// Releases the shard. Unsynced bulk records are dropped; `flush_wal` first to keep them.
 pub fn Shard.close(move s: Shard) {
-    let Shard { dir: _, index_name: _, shard_id: _, mapping: _, settings: _, primary_term: _, next_seq_no: _, next_doc_id: _, next_seg_id: _, segments, seg_live: _, committed: _, pending_segments, pending_live: _, buffer_unparsed: _, buffer: _, buffer_at: _, tombstones: _, commit_gen: _, wal_gen: _, wal_bytes: _, wal_size: _, wal_ops: _, bulk_mode: _, wal_pending: _, wal_pending_ops: _, field_table: _, failed: _ } = move s
+    let Shard { dir: _, index_name: _, shard_id: _, meta, settings: _, primary_term: _, next_seq_no: _, next_doc_id: _, next_seg_id: _, segments, seg_live: _, committed: _, pending_segments, pending_live: _, buffer_unparsed: _, buffer: _, buffer_at: _, tombstones: _, commit_gen: _, wal_gen: _, wal_bytes: _, wal_size: _, wal_ops: _, bulk_mode: _, wal_pending: _, wal_pending_ops: _, failed: _ } = move s
     release_all(move segments)
     release_all(move pending_segments)
+    std.sync.Shared.release(move meta)
 }
 
 fn release_all(move segments: Vec<std.sync.Shared<Segment>>) {
@@ -120,7 +120,7 @@ pub fn Shard.open(dir: str, index_name: str, shard_id: u32, mapping: seeker_core
         dir: dir.clone(),
         index_name: index_name.clone(),
         shard_id,
-        mapping: mapping.clone(),
+        meta: mapping_meta(mapping.clone()),
         settings: settings.clone(),
         primary_term: 1,
         next_seq_no: 0,
@@ -143,7 +143,6 @@ pub fn Shard.open(dir: str, index_name: str, shard_id: u32, mapping: seeker_core
         bulk_mode: false,
         wal_pending: std.bytes.Bytes.new(),
         wal_pending_ops: 0,
-        field_table: field_table(mapping),
         failed: false,
     }
     errdefer Shard.close(move s)
@@ -218,6 +217,7 @@ fn Shard.load_commit(mut s: Shard, incoming: seeker_core.IndexMapping) needs { s
     s.set_mapping(move stored)
     let _ = seeker_core.get_str(src, mut pos)?
     let segments = get_n(src, mut pos)?
+    let mapping = s.current_mapping()
     for _ in 0..segments {
         let seg_id = get_n(src, mut pos)?
         let bits = seeker_core.get_bytes(src, mut pos)?
@@ -226,7 +226,7 @@ fn Shard.load_commit(mut s: Shard, incoming: seeker_core.IndexMapping) needs { s
         } catch {
             _ => fail corrupt("live docs"),
         }
-        let h = open_segment(s.dir, seg_id, s.mapping)?
+        let h = open_segment(s.dir, seg_id, mapping)?
         s.segments.push_linear(move h)
         s.seg_live.push(live)
         let _ = s.committed.insert(seg_id)
@@ -423,7 +423,7 @@ pub fn Shard.flush_wal(mut s: Shard) needs { std.sys.Fs } fails { seeker_core.Se
 pub fn Shard.index_doc<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A, id: str, routing: str, source: seeker_core.JsonVal, op_type: str, if_seq_no: Option<u64>, if_primary_term: Option<u64>, ext_version: Option<u64>, version_type: str) -> WriteOutcome needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let next = s.next_write(id, op_type, if_seq_no, if_primary_term, ext_version, version_type)?
     let added: Vec<seeker_core.IndexMapping> = []
-    let parsed = parse_document(s.mapping, s.field_table, mut added, analyzer, source)?
+    let parsed = std.sync.Shared.with(s.meta, { m => try parse_document(m.mapping, m.field_table, mut added, analyzer, source) })?
     s.write_parsed(id, routing, source, move parsed, move added, next.0, next.1)?
 }
 
@@ -548,11 +548,13 @@ fn stored_json(d: StoredDoc) -> seeker_core.JsonVal {
 }
 
 fn Shard.record(s: Shard, d: StoredDoc) -> seeker_core.DocRecord {
-    let source = if !s.mapping.source_enabled {
-        seeker_core.json_obj([])
-    } else {
-        filter_stored(stored_json(d), s.mapping.source_includes, s.mapping.source_excludes, "", false)
-    }
+    let source = std.sync.Shared.with(s.meta, { m =>
+        if !m.mapping.source_enabled {
+            seeker_core.json_obj([])
+        } else {
+            filter_stored(stored_json(d), m.mapping.source_includes, m.mapping.source_excludes, "", false)
+        }
+    })
     seeker_core.DocRecord { doc_id: d.doc_id, index: s.index_name.clone(), id: d.id.clone(), routing: d.routing.clone(), version: d.version, seq_no: d.seq_no, primary_term: d.primary_term, source, deleted: false }
 }
 
@@ -644,7 +646,7 @@ pub fn Shard.replay_wal_with_analyzer<A: seeker_core.TextAnalyzer>(mut s: Shard,
         let added: Vec<seeker_core.IndexMapping> = []
         let source = stored_json(s.buffer[i].doc)
         // An acknowledged write must survive even if the mapping now rejects its fields.
-        let parsed: Option<ParsedDoc> = try parse_document(s.mapping, s.field_table, mut added, analyzer, source)
+        let parsed: Option<ParsedDoc> = std.sync.Shared.with(s.meta, { m => try parse_document(m.mapping, m.field_table, mut added, analyzer, source) }).ok()
         if parsed is .Some(p) {
             s.adopt(move added)
             s.buffer[i].parsed = .Some(p.clone())
@@ -807,7 +809,7 @@ fn Shard.commit(mut s: Shard) needs { std.sys.Fs } fails { seeker_core.SeekerErr
     put_n(mut b, s.next_seq_no)
     put_n(mut b, s.next_seg_id)
     put_n(mut b, s.primary_term)
-    seeker_core.put_str(mut b, seeker_core.IndexMapping.to_json(s.mapping).to_json())
+    seeker_core.put_str(mut b, std.sync.Shared.with(s.meta, { m => seeker_core.IndexMapping.to_json(m.mapping).to_json() }))
     seeker_core.put_str(mut b, seeker_core.IndexSettings.to_json(s.settings).to_json())
     put_n(mut b, s.segments.len_linear())
     for i in 0..s.segments.len_linear() {
@@ -966,18 +968,19 @@ pub fn Shard.maybe_tiered_merge<A: seeker_core.TextAnalyzer>(mut s: Shard, analy
 
 /// A copy of the mapping, dynamic fields included.
 pub fn Shard.current_mapping(s: Shard) -> seeker_core.IndexMapping {
-    s.mapping.clone()
+    std.sync.Shared.with(s.meta, { m => m.mapping.clone() })
 }
 
 /// Adds fields; changing a field's type fails.
 pub fn Shard.update_mapping(mut s: Shard, incoming: seeker_core.IndexMapping) fails { seeker_core.SeekerError } {
-    s.mapping.merge(incoming)?
-    s.field_table = field_table(s.mapping)
+    let mapping = s.current_mapping()
+    mapping.merge(incoming)?
+    s.set_mapping(move mapping)
 }
 
 fn Shard.set_mapping(mut s: Shard, move mapping: seeker_core.IndexMapping) {
-    s.field_table = field_table(mapping)
-    s.mapping = mapping
+    let old = std.mem.replace(mut s.meta, mapping_meta(move mapping))
+    std.sync.Shared.release(move old)
 }
 
 /// Installs the mapping `parse_document` extended, if it did.
