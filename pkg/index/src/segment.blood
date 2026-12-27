@@ -45,20 +45,11 @@ struct FieldBuild {
     pub last: Vec<u32>,
 }
 
-/// An immutable set of documents; only `live` changes after it is built.
-struct Segment {
+/// A segment being built in memory; `write_segment` turns it into the searchable form.
+struct MemSegment {
     pub seg_id: u64,
-    pub committed: bool,
-    pub size_bytes: u64,
     pub docs: Vec<StoredDoc>,
-    /// `doc_id` to slot while building, and for sparse ids afterwards; see `index_slots`.
-    pub doc_at: Map<u32, u64>,
-    /// Dense ids of a sealed segment: the slot of `doc_base + i`, `std.u32.MAX` when absent.
-    pub doc_base: u32,
-    pub doc_slots: Vec<u32>,
-    pub id_at: Map<str, u64>,
     pub bloom: sketch.Bloom,
-    pub live: bitmap.Dense,
     pub fields: Vec<FieldIndex>,
     pub field_at: Map<str, u64>,
     pub nested_tables: Vec<NestedTable>,
@@ -71,16 +62,16 @@ fn FieldIndex.new(name: str) -> FieldIndex {
     FieldIndex { name: name.clone(), term_bytes: [], term_off: [0], term_df: [], term_start: [], posts: [], len_doc_id: [], len_val: [], dv_doc_id: [], dv_start: [], dv_len: [], dv: ColData.new(), ints: [], floats: [], exists: [], vector_docs: [], vectors: [] }
 }
 
-fn Segment.empty(seg_id: u64, expected: u64) -> Segment fails { seeker_core.SeekerError } {
+fn MemSegment.empty(seg_id: u64, expected: u64) -> MemSegment fails { seeker_core.SeekerError } {
     let bloom = try {
         sketch.Bloom.with_fpr(if expected == 0 { 1 } else { expected }, 0.01, 0x5EEC)?
     } catch {
         _ => fail seeker_core.SeekerError.internal("cannot size the _id bloom filter"),
     }
-    Segment { seg_id, committed: false, size_bytes: 0, docs: [], doc_at: Map.new(), doc_base: 0, doc_slots: [], id_at: Map.new(), bloom, live: bitmap.Dense.new(), fields: [], field_at: Map.new(), nested_tables: [], nested_at: Map.new(), building: [] }
+    MemSegment { seg_id, docs: [], bloom, fields: [], field_at: Map.new(), nested_tables: [], nested_at: Map.new(), building: [] }
 }
 
-fn Segment.field_slot(mut s: Segment, name: str) -> u64 {
+fn MemSegment.field_slot(mut s: MemSegment, name: str) -> u64 {
     if s.field_at.lookup(name) is .Some(i) {
         return i
     }
@@ -92,17 +83,13 @@ fn Segment.field_slot(mut s: Segment, name: str) -> u64 {
 }
 
 /// Documents must be added in ascending `doc_id` order.
-fn Segment.add_doc(mut s: Segment, move d: StoredDoc) {
-    let at = s.docs.len()
+fn MemSegment.add_doc(mut s: MemSegment, move d: StoredDoc) {
     s.bloom.insert_bytes(std.bytes.of_str(d.id).view_of())
-    s.doc_at.insert(d.doc_id, at)
-    s.id_at.insert(d.id.clone(), at)
-    let _ = s.live.insert(d.doc_id.to_u64())
     s.docs.push(d)
 }
 
 /// Documents must be added in ascending `doc_id` order.
-fn Segment.add_posting(mut s: Segment, field: u64, term: str, doc_id: u32, payload: [u8]) {
+fn MemSegment.add_posting(mut s: MemSegment, field: u64, term: str, doc_id: u32, payload: [u8]) {
     let at: u64 = s.building[field].terms.len()
     if s.building[field].term_at.lookup(term) is .Some(i) {
         at = i
@@ -120,7 +107,7 @@ fn Segment.add_posting(mut s: Segment, field: u64, term: str, doc_id: u32, paylo
     s.building[field].last[at] = doc_id
 }
 
-fn Segment.add_parsed(mut s: Segment, doc_id: u32, p: ParsedDoc) {
+fn MemSegment.add_parsed(mut s: MemSegment, doc_id: u32, p: ParsedDoc) {
     for f in p.fields {
         let at = s.field_slot(f.name)
         s.fields[at].exists.push(doc_id)
@@ -161,35 +148,8 @@ fn FieldIndex.add_term(mut f: FieldIndex, term: [u8], df: u32, data: [u8]) {
     f.posts.push_bytes(data)
 }
 
-/// Replaces the `doc_id` map of a complete segment with an array when its ids are dense.
-fn Segment.index_slots(mut s: Segment) {
-    let n = s.docs.len()
-    if n == 0 {
-        return
-    }
-    let first = s.docs[0].doc_id
-    let span = (s.docs[n - 1].doc_id - first).to_u64() + 1
-    if span > 4 * n {
-        return
-    }
-    // Contiguous ids need neither; see `slot_of`.
-    if span != n {
-        let slots: Vec<u32> = Vec.with_capacity(span)
-        for _ in 0..span {
-            slots.push(std.u32.MAX)
-        }
-        for i in 0..n {
-            slots[(s.docs[i].doc_id - first).to_u64()] = i.to_u32()
-        }
-        s.doc_base = first
-        s.doc_slots = slots
-    }
-    s.doc_at = Map.new()
-}
-
 /// Sorts the dictionary and the range arrays once all documents are in.
-fn Segment.seal(mut s: Segment) {
-    s.index_slots()
+fn MemSegment.seal(mut s: MemSegment) {
     let building = std.mem.take(mut s.building)
     for i in 0..building.len() {
         building[i].term_at = Map.new()
@@ -244,43 +204,17 @@ fn Segment.seal(mut s: Segment) {
             if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { .Less } else if a.0 == b.0 && a.1 == b.1 { .Equal } else { .Greater }
         }
     }
+    s.compact_columns()
 }
 
-fn Segment.live_count(s: Segment) -> u64 {
-    s.live.len()
+/// Dictionary-encodes the repetitive string columns.
+fn MemSegment.compact_columns(mut s: MemSegment) {
+    for i in 0..s.fields.len() {
+        s.fields[i].dv.compact_to_ords()
+    }
+    for t in 0..s.nested_tables.len() {
+        for c in 0..s.nested_tables[t].cols.len() {
+            s.nested_tables[t].cols[c].data.compact_to_ords()
+        }
+    }
 }
-
-/// The slot of `doc_id`, deleted or not.
-fn Segment.slot_of(s: Segment, doc_id: u32) -> Option<u64> {
-    let n = s.docs.len()
-    if n == 0 {
-        return .None
-    }
-    let first = s.docs[0].doc_id
-    let last = s.docs[n - 1].doc_id
-    if doc_id < first || doc_id > last {
-        return .None
-    }
-    // Contiguous ids, the usual case, need no hashing.
-    if (last - first).to_u64() + 1 == n {
-        return .Some((doc_id - first).to_u64())
-    }
-    if !s.doc_slots.is_empty() {
-        let slot = s.doc_slots[(doc_id - s.doc_base).to_u64()]
-        return if slot == std.u32.MAX { .None } else { .Some(slot.to_u64()) }
-    }
-    s.doc_at.lookup(doc_id)
-}
-
-/// The slot of the live document with external id `id`.
-fn Segment.find_live(s: Segment, id: str) -> Option<u64> {
-    if !s.bloom.contains_bytes(std.bytes.of_str(id).view_of()) {
-        return .None
-    }
-    let .Some(at) = s.id_at.lookup(id) else { return .None }
-    if !s.live.contains(s.docs[at].doc_id.to_u64()) {
-        return .None
-    }
-    .Some(at)
-}
-

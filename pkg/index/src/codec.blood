@@ -22,16 +22,6 @@ fn get_doc_id(src: [u8], mut pos: u64) -> u32 fails { seeker_core.SeekerError } 
     v.to_u32()
 }
 
-fn put_stored(mut b: std.bytes.Bytes, d: StoredDoc) {
-    put_n(mut b, d.doc_id.to_u64())
-    seeker_core.put_str(mut b, d.id)
-    seeker_core.put_str(mut b, d.routing)
-    put_n(mut b, d.version)
-    put_n(mut b, d.seq_no)
-    put_n(mut b, d.primary_term)
-    seeker_core.put_bytes(mut b, d.source.view_of())
-}
-
 fn get_stored(src: [u8], mut pos: u64) -> StoredDoc fails { seeker_core.SeekerError } {
     let doc_id = get_doc_id(src, mut pos)?
     let id = seeker_core.get_str(src, mut pos)?
@@ -131,9 +121,7 @@ fn put_field(mut b: std.bytes.Bytes, f: FieldIndex) {
     for n in f.dv_len {
         put_n(mut b, n.to_u64())
     }
-    for i in 0..f.dv.len() {
-        put_value(mut b, f.dv.get(i))
-    }
+    put_col(mut b, f.dv)
     // BKD leaf blocks: each carries its minimum and maximum ahead of the sorted points.
     put_n(mut b, f.ints.len())
     for i in 0..f.ints.len() {
@@ -164,7 +152,49 @@ fn put_field(mut b: std.bytes.Bytes, f: FieldIndex) {
     }
 }
 
-fn get_field(src: [u8], mut pos: u64) -> FieldIndex fails { seeker_core.SeekerError } {
+/// A column: `6`, its dictionary and ordinals, or `0` and every value.
+fn put_col(mut b: std.bytes.Bytes, c: ColData) {
+    if c.kind == COL_ORDS {
+        b.push_byte(COL_ORDS)
+        put_n(mut b, c.dict.len())
+        for s in c.dict {
+            seeker_core.put_str(mut b, s)
+        }
+        for o in c.ords {
+            put_n(mut b, o.to_u64())
+        }
+        return
+    }
+    b.push_byte(0)
+    for i in 0..c.len() {
+        put_value(mut b, c.get(i))
+    }
+}
+
+/// Reads `items` values; `v4` columns carry the leading form byte of `put_col`.
+fn get_col(src: [u8], mut pos: u64, mut c: ColData, items: u64, v4: bool) fails { seeker_core.SeekerError } {
+    let form = if v4 { get_n(src, mut pos)? } else { 0 }
+    if form == COL_ORDS.to_u64() {
+        c.kind = COL_ORDS
+        let words = get_n(src, mut pos)?
+        for _ in 0..words {
+            c.dict.push(seeker_core.get_str(src, mut pos)?)
+        }
+        for _ in 0..items {
+            let o = get_doc_id(src, mut pos)?
+            if o.to_u64() >= words {
+                fail corrupt("ordinal column")
+            }
+            c.ords.push(o)
+        }
+        return
+    }
+    for _ in 0..items {
+        c.push(get_value(src, mut pos)?)
+    }
+}
+
+fn get_field(src: [u8], mut pos: u64, v4: bool) -> FieldIndex fails { seeker_core.SeekerError } {
     let f = FieldIndex.new(seeker_core.get_str(src, mut pos)?)
     f.exists = get_ids(src, mut pos)?
     let terms = get_n(src, mut pos)?
@@ -197,9 +227,7 @@ fn get_field(src: [u8], mut pos: u64) -> FieldIndex fails { seeker_core.SeekerEr
         f.dv_len.push(n)
         items += n.to_u64()
     }
-    for _ in 0..items {
-        f.dv.push(get_value(src, mut pos)?)
-    }
+    get_col(src, mut pos, mut f.dv, items, v4)?
     let ints = get_n(src, mut pos)?
     for i in 0..ints {
         if i % BKD_BLOCK == 0 {
@@ -243,13 +271,11 @@ fn put_table(mut b: std.bytes.Bytes, t: NestedTable) {
         for n in c.val_len {
             put_n(mut b, n.to_u64())
         }
-        for i in 0..c.data.len() {
-            put_value(mut b, c.data.get(i))
-        }
+        put_col(mut b, c.data)
     }
 }
 
-fn get_table(src: [u8], mut pos: u64) -> NestedTable fails { seeker_core.SeekerError } {
+fn get_table(src: [u8], mut pos: u64, v4: bool) -> NestedTable fails { seeker_core.SeekerError } {
     let t = NestedTable.new(seeker_core.get_str(src, mut pos)?)
     let ids = get_ids(src, mut pos)?
     for id in ids {
@@ -269,9 +295,7 @@ fn get_table(src: [u8], mut pos: u64) -> NestedTable fails { seeker_core.SeekerE
             c.val_len.push(n)
             items += n.to_u64()
         }
-        for _ in 0..items {
-            c.data.push(get_value(src, mut pos)?)
-        }
+        get_col(src, mut pos, mut c.data, items, v4)?
         t.cols.push(c)
     }
     t
@@ -303,76 +327,39 @@ fn checked_body(data: [u8], magic: str, what: str) -> u64 fails { seeker_core.Se
     end
 }
 
-/// The `BSK3` file image: magic, the LZ4 frame of the body, CRC32C. Live docs are kept in
-/// the commit manifest, not here.
-fn encode_segment(s: Segment) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
-    b.push_str("BSK3")
-    b.push_bytes(lz4.compress_frame(segment_body(s).view_of()).view_of())
-    seal_bytes(move b)
-}
-
-fn segment_body(s: Segment) -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.new()
-    put_n(mut b, s.seg_id)
-    put_n(mut b, s.docs.len())
-    for d in s.docs {
-        put_stored(mut b, d)
-    }
-    seeker_core.put_bytes(mut b, s.bloom.to_bytes().view_of())
-    put_n(mut b, s.fields.len())
-    for f in s.fields {
-        put_field(mut b, f)
-    }
-    put_n(mut b, s.nested_tables.len())
-    for t in s.nested_tables {
-        put_table(mut b, t)
-    }
-    b
-}
-
-fn decode_segment(data: [u8]) -> Segment fails { seeker_core.SeekerError } {
-    // `BSK2` is the uncompressed format of earlier releases.
+/// Reads a `BSK3` file, or the uncompressed `BSK2` of earlier releases.
+fn decode_legacy(data: [u8]) -> MemSegment fails { seeker_core.SeekerError } {
     let packed = data.len() >= 4 && data[3] == '3'
     let end = checked_body(data, if packed { "BSK3" } else { "BSK2" }, "segment")?
-    let s: Segment = if packed {
+    if packed {
         let out: Option<Vec<u8>> = try lz4.decompress_frame(data[4..end], std.u64.MAX >> 1)
         let .Some(body) = out else { fail corrupt("segment") }
-        decode_body(body.view_of(), 0)?
-    } else {
-        decode_body(data[0..end], 4)?
+        return decode_body(body.view_of(), 0)?
     }
-    s.size_bytes = data.len()
-    s
+    decode_body(data[0..end], 4)?
 }
 
-fn decode_body(src: [u8], start: u64) -> Segment fails { seeker_core.SeekerError } {
+fn decode_body(src: [u8], start: u64) -> MemSegment fails { seeker_core.SeekerError } {
     let pos = start
     let seg_id = get_n(src, mut pos)?
     let count = get_n(src, mut pos)?
-    let s = Segment.empty(seg_id, count)?
+    let s = MemSegment.empty(seg_id, count)?
     for _ in 0..count {
         s.add_doc(get_stored(src, mut pos)?)
     }
-    let bloom = seeker_core.get_bytes(src, mut pos)?
-    s.bloom = try {
-        sketch.Bloom.from_bytes(bloom.view_of())?
-    } catch {
-        _ => fail corrupt("segment bloom filter"),
-    }
+    // `add_doc` rebuilt the bloom filter; the stored one is skipped.
+    let _ = seeker_core.get_bytes(src, mut pos)?
     let fields = get_n(src, mut pos)?
     for _ in 0..fields {
-        let f = get_field(src, mut pos)?
+        let f = get_field(src, mut pos, false)?
         s.field_at.insert(f.name.clone(), s.fields.len())
         s.fields.push(f)
     }
     let tables = get_n(src, mut pos)?
     for i in 0..tables {
-        let t = get_table(src, mut pos)?
+        let t = get_table(src, mut pos, false)?
         s.nested_at.insert(t.path.clone(), i)
         s.nested_tables.push(t)
     }
-    s.index_slots()
-    s.committed = true
     s
 }
