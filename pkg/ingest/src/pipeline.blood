@@ -2,6 +2,8 @@ namespace seeker_ingest
 
 priv const MAX_PIPELINE_DEPTH: u64 = 16
 priv const MAX_PROCESSOR_STEPS: u64 = 100000
+// Every element write re-weighs the document, so this also bounds that quadratic work.
+priv const MAX_FOREACH_ITEMS: u64 = 10000
 
 /// The stored ingest pipelines.
 pub struct PipelineRegistry {
@@ -16,6 +18,7 @@ priv struct Run {
     pub failed_tag: str,
     pub verbose: bool,
     pub trace: Vec<seeker_core.JsonVal>,
+    pub trace_bytes: u64,
 }
 
 pub fn PipelineRegistry.new() -> PipelineRegistry {
@@ -144,10 +147,25 @@ pub fn PipelineRegistry.all_defs(r: PipelineRegistry) -> Vec<seeker_core.Pipelin
     r.defs.clone()
 }
 
+/// The size of a value, or more than the limit when it is out of bounds.
+priv fn weight_or_over(v: seeker_core.JsonVal) -> u64 {
+    let weighed: Result<u64, seeker_core.SeekerError> = try weigh(v, 0)
+    match weighed {
+        .Ok(n) => n,
+        .Err(_) => MAX_DOC_BYTES + 1,
+    }
+}
+
 /// Records one verbose `_simulate` step.
 priv fn note(mut run: Run, kind: str, tag: str, status: str, doc: seeker_core.JsonVal, error: str) {
-    if !run.verbose || run.trace.len() >= 1000 {
+    if !run.verbose || run.trace.len() >= 1000 || run.trace_bytes > MAX_DOC_BYTES {
         return
+    }
+    if status == "success" || status == "error_ignored" {
+        run.trace_bytes += weight_or_over(doc)
+        if run.trace_bytes > MAX_DOC_BYTES {
+            return
+        }
     }
     let step: Vec<(str, seeker_core.JsonVal)> = [("processor_type", seeker_core.json_str(kind)), ("status", seeker_core.json_str(status))]
     if !tag.is_empty() {
@@ -295,6 +313,11 @@ priv fn foreach_processor(reg: PipelineRegistry, mut run: Run, cfg: seeker_core.
         },
         _ => fail bad("field [$field] is not a list or object"),
     }
+    if values.len() > MAX_FOREACH_ITEMS {
+        fail bad("[foreach] supports at most $MAX_FOREACH_ITEMS elements")
+    }
+    // Results are held outside the document until the loop ends, so total them here.
+    let collected: u64 = 0
     for i in 0..values.len() {
         write(mut doc, "_ingest._value", values[i].clone())?
         if is_object {
@@ -306,7 +329,10 @@ priv fn foreach_processor(reg: PipelineRegistry, mut run: Run, cfg: seeker_core.
         values[i] = read(doc, "_ingest._value") ?? seeker_core.json_null()
         if is_object {
             keys[i] = text(read(doc, "_ingest._key") ?? seeker_core.json_str(keys[i]))
+            collected += keys[i].len()
         }
+        collected += weigh(values[i], 1)?
+        check_size(collected)?
     }
     let _ = drop_path(mut doc, "_ingest._value")
     let _ = drop_path(mut doc, "_ingest._key")
@@ -356,7 +382,7 @@ priv fn run_def(reg: PipelineRegistry, mut run: Run, def: seeker_core.PipelineDe
 }
 
 priv fn new_run(now_ms: i64, verbose: bool) -> Run {
-    Run { now_ms, stack: [], steps: 0, failed_type: "", failed_tag: "", verbose, trace: [] }
+    Run { now_ms, stack: [], steps: 0, failed_type: "", failed_tag: "", verbose, trace: [], trace_bytes: 0 }
 }
 
 priv fn with_ingest(doc: seeker_core.JsonVal, now_ms: i64) -> seeker_core.JsonVal {
@@ -419,6 +445,7 @@ pub fn simulate_pipeline(reg: PipelineRegistry, id: Option<str>, body: seeker_co
     }
     let verbose = flag(body, "verbose", false)
     let results: Vec<seeker_core.JsonVal> = []
+    let response_bytes: u64 = 0
     for item in docs {
         let .Some(source) = item.get("_source") else { fail bad("[_source] required property is missing") }
         if !(source is .Object { .. }) {
@@ -432,6 +459,8 @@ pub fn simulate_pipeline(reg: PipelineRegistry, id: Option<str>, body: seeker_co
         }
         let run = new_run(now_ms, verbose)
         let outcome: Result<bool, seeker_core.SeekerError> = try run_def(reg, mut run, def, mut ctx)
+        response_bytes += if verbose { run.trace_bytes } else { weight_or_over(ctx) }
+        check_size(response_bytes)?
         if verbose {
             results.push(seeker_core.json_obj([("processor_results", seeker_core.json_arr(run.trace.clone()))]))
             continue
