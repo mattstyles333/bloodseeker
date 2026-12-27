@@ -276,8 +276,24 @@ priv fn columnar_sort<R: seeker_core.ShardReader>(r: R, k: SortKey, ctx: Ctx) ->
     r.has_nested_columns(path) && column_field(path, k.field, ctx) && all_columnar(path, k.scopes[0].filter, ctx)
 }
 
-/// A document's value for one sort key; `.None` when it has none. `columnar` is `columnar_sort`.
-priv fn sort_value<R: seeker_core.ShardReader>(r: R, k: SortKey, columnar: bool, doc: ScoredDoc, mut ctx: Ctx) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+/// A field's values under a sort mode, dates read as millis.
+priv fn reduce_field(mode: str, field: str, values: Vec<seeker_core.JsonVal>, ctx: Ctx) -> Option<seeker_core.JsonVal> {
+    let ftype = field_type(ctx.mapping, field)
+    if ftype is .Some(t) && t == .Date {
+        let millis: Vec<seeker_core.JsonVal> = []
+        for v in values {
+            if date_ms(v, ctx.now_ms, false) is .Some(ms) {
+                millis.push(seeker_core.json_int(ms))
+            }
+        }
+        return reduce_values(mode, millis)
+    }
+    reduce_values(mode, values)
+}
+
+/// A document's value for one sort key; `.None` when it has none. Keys `batch_keys`
+/// answers never get here.
+priv fn sort_value<R: seeker_core.ShardReader>(r: R, k: SortKey, doc: ScoredDoc, mut ctx: Ctx) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
     if k.kind == "score" {
         return .Some(seeker_core.json_float(doc.score))
     }
@@ -295,9 +311,7 @@ priv fn sort_value<R: seeker_core.ShardReader>(r: R, k: SortKey, columnar: bool,
         return .Some(move result)
     }
     let values: Vec<seeker_core.JsonVal> = []
-    if columnar {
-        values = column_sort_values(r, doc.doc_id, k.scopes[0].path, k.scopes[0].filter, k.field, mut ctx)?
-    } else if !k.scopes.is_empty() {
+    if !k.scopes.is_empty() {
         let elements: Vec<seeker_core.JsonVal> = []
         if take_record(r, doc.doc_id, mut ctx) is .Some(record) {
             scoped_elements(r, record.source, k.scopes, 0, mut ctx, mut elements)?
@@ -323,17 +337,18 @@ priv fn sort_value<R: seeker_core.ShardReader>(r: R, k: SortKey, columnar: bool,
         }
         return reduce_values(k.mode, distances)
     }
-    let ftype = field_type(ctx.mapping, k.field)
-    if ftype is .Some(t) && t == .Date {
-        let millis: Vec<seeker_core.JsonVal> = []
-        for v in values {
-            if date_ms(v, ctx.now_ms, false) is .Some(ms) {
-                millis.push(seeker_core.json_int(ms))
-            }
-        }
-        return reduce_values(k.mode, millis)
+    reduce_field(k.mode, k.field, values, ctx)
+}
+
+/// One key's value for every document at once, when columns can give it.
+priv fn batch_keys<R: seeker_core.ShardReader>(r: R, k: SortKey, ids: Vec<u32>, ctx: Ctx) -> Option<Vec<Option<seeker_core.JsonVal>>> fails { seeker_core.SeekerError } {
+    if columnar_sort(r, k, ctx) {
+        return .Some(batch_nested_keys(r, k.scopes[0].path, k.scopes[0].filter, k.field, k.mode, ids, ctx)?)
     }
-    reduce_values(k.mode, values)
+    if k.kind == "field" && k.scopes.is_empty() {
+        return .Some(batch_field_keys(r, k.field, k.mode, ids, ctx))
+    }
+    .None
 }
 
 /// A matching document with its sort values; `.Null` stands for a missing value.
@@ -367,19 +382,28 @@ priv fn values_order(keys: Vec<SortKey>, a: Vec<seeker_core.JsonVal>, b: Vec<see
 
 priv fn rows_of<R: seeker_core.ShardReader>(r: R, keys: Vec<SortKey>, docs: Vec<ScoredDoc>, mut ctx: Ctx) -> Vec<Row> fails { seeker_core.SeekerError } {
     let rows: Vec<Row> = []
-    let columnar: Vec<bool> = []
-    for k in keys {
-        columnar.push(columnar_sort(r, k, ctx))
-    }
+    let ids: Vec<u32> = []
     for d in docs {
+        ids.push(d.doc_id)
+    }
+    let batched: Vec<Option<Vec<Option<seeker_core.JsonVal>>>> = []
+    for k in keys {
+        batched.push(batch_keys(r, k, ids, ctx)?)
+    }
+    for n in 0..docs.len() {
         let values: Vec<seeker_core.JsonVal> = []
         for i in 0..keys.len() {
             let k = keys[i]
-            let found = sort_value(r, k, columnar[i], d, mut ctx)?
+            let found: Option<seeker_core.JsonVal> = .None
+            if batched[i] is .Some(column) {
+                found = column[n].clone()
+            } else {
+                found = sort_value(r, k, docs[n], mut ctx)?
+            }
             let fallback = if scalar_text(k.missing) == "_first" || scalar_text(k.missing) == "_last" { seeker_core.json_null() } else { k.missing.clone() }
             values.push(found ?? fallback.clone())
         }
-        rows.push(Row { doc: ScoredDoc { doc_id: d.doc_id, score: d.score, matched_queries: d.matched_queries.clone() }, values: move values })
+        rows.push(Row { doc: ScoredDoc { doc_id: docs[n].doc_id, score: docs[n].score, matched_queries: docs[n].matched_queries.clone() }, values: move values })
     }
     rows.sort_by { a, b => {
         let order = values_order(keys, a.values, b.values)

@@ -33,10 +33,31 @@ priv fn docs_of(hits: Vec<Hit>) -> Vec<u32> {
     out
 }
 
+priv fn ascending(docs: Vec<u32>) -> bool {
+    for i in 1..docs.len() {
+        if docs[i - 1] >= docs[i] {
+            return false
+        }
+    }
+    true
+}
+
 /// The members of `a` that are also in `b`, in `a`'s order.
 priv fn both_in(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
-    let keep = set_of(b)
     let out: Vec<u32> = []
+    if ascending(a) && ascending(b) {
+        let j: u64 = 0
+        for d in a {
+            while j < b.len() && b[j] < d {
+                j += 1
+            }
+            if j < b.len() && b[j] == d {
+                out.push(d)
+            }
+        }
+        return out
+    }
+    let keep = set_of(b)
     for d in a {
         if keep.contains(d) {
             out.push(d)
@@ -109,10 +130,7 @@ priv fn term_docs<R: seeker_core.ShardReader>(r: R, path: str, field: str, value
         if kind == .Boolean && text != "true" && text != "false" {
             return .None
         }
-        let posts = r.postings(field, text)
-        for p in posts {
-            out.push(p.doc_id)
-        }
+        out = r.postings_docs(field, text)
     } else if is_integer_type(kind) {
         let .Some(n) = index_number(value) else { return .None }
         // The index truncates fractions toward zero, so truncate the wanted value too.
@@ -201,6 +219,7 @@ priv fn leaf_docs<R: seeker_core.ShardReader>(r: R, q: Query, path: str, exact: 
                     }
                 }
             }
+            out.sort()
             .Some(move out)
         },
         .Range { .. } => range_docs(r, q, path, exact, ctx),
@@ -254,6 +273,7 @@ priv fn nested_candidates<R: seeker_core.ShardReader>(r: R, q: Query, path: str,
                     }
                 }
             }
+            any.sort()
             .Some(if acc is .Some(a) { both_in(a, any) } else { move any })
         },
         _ => .None,
@@ -306,17 +326,17 @@ priv fn nested_hits<R: seeker_core.ShardReader>(r: R, q: Query, within: Option<S
     let candidates = nested_candidates(r, query[0], path, ctx) ?? r.live_doc_ids()
     // `inner_hits` needs the element JSON later, so it keeps the `_source` path.
     let columnar = inner_hits is .None && r.has_nested_columns(path) && can_eval_columnar(path, query[0], ctx)
+    let docs: Vec<u32> = []
     for d in candidates {
         if within is .Some(w) && !w.contains(d) {
             continue
         }
-        if columnar {
-            let matches = column_matches(r, d, path, query[0], mut ctx)?
-            if !matches.is_empty() {
-                found.push(Hit { doc: d, score: nested_score(score_mode, matches) * boost })
-            }
-            continue
-        }
+        docs.push(d)
+    }
+    if columnar {
+        return batch_nested_hits(r, path, query[0], docs, score_mode, boost, ctx)?
+    }
+    for d in docs {
         let .Some(record) = take_record(r, d, mut ctx) else { continue }
         let matches = nested_matches(r, record.source, path, query[0], mut ctx)?
         if !matches.is_empty() {

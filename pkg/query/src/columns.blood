@@ -1,0 +1,775 @@
+namespace seeker_query
+
+// Nested clauses and sort keys run over one `nested_batch`: each leaf is tested column by
+// column into one flag per element, then the clause tree is folded per element.
+
+const NO_COL: u64 = std.u64.MAX
+
+const NO_VALUE: u8 = 0
+const MISSED: u8 = 1
+const PASSED: u8 = 2
+
+const OP_TERM: u8 = 0
+const OP_TERMS: u8 = 1
+const OP_RANGE: u8 = 2
+const OP_EXISTS: u8 = 3
+const OP_PREFIX: u8 = 4
+const OP_WILDCARD: u8 = 5
+const OP_REGEXP: u8 = 6
+const OP_FUZZY: u8 = 7
+
+const NODE_ALL: u8 = 0
+const NODE_NONE: u8 = 1
+const NODE_LEAF: u8 = 2
+const NODE_BOOL: u8 = 3
+const NODE_CONSTANT: u8 = 4
+const NODE_DIS_MAX: u8 = 5
+const NODE_BOOSTING: u8 = 6
+
+/// How a field's values compare.
+const AS_KEYWORD: u8 = 0
+const AS_NUMBER: u8 = 1
+const AS_DATE: u8 = 2
+const AS_BOOLEAN: u8 = 3
+
+/// One `gt` (0), `gte` (1), `lt` (2) or `lte` (3) bound in every form a column may need.
+priv struct Bound {
+    kind: u8
+    num: f64
+    ms: i64
+    text: str
+}
+
+/// One value leaf with its wanted values converted once.
+priv struct Probe {
+    field: str
+    leaf: Query
+    ftype: Option<seeker_core.FieldType>
+    family: u8
+    op: u8
+    ci: bool
+    col: u64
+    parent: u64
+    text: str
+    texts: Set<str>
+    nums: Vec<f64>
+    millis: Vec<i64>
+    bounds: Vec<Bound>
+    /// Every bound reads as a number, respectively as a date.
+    numeric: bool
+    dated: bool
+}
+
+/// One clause; `op` says which of the child lists it uses.
+priv struct PlanNode {
+    op: u8
+    boost: f64
+    tie: f64
+    need: u64
+    probe: u64
+    must: Vec<u64>
+    filter: Vec<u64>
+    should: Vec<u64>
+    must_not: Vec<u64>
+}
+
+/// A compiled element test and the columns it reads.
+priv struct Plan {
+    path: str
+    fields: Vec<str>
+    slots: Map<str, u64>
+    probes: Vec<Probe>
+    nodes: Vec<PlanNode>
+}
+
+priv fn new_plan(path: str) -> Plan {
+    Plan { path: path.clone(), fields: [], slots: Map.new(), probes: [], nodes: [] }
+}
+
+/// The column of `field`, requested once.
+priv fn column_slot(mut plan: Plan, field: str) -> u64 {
+    if plan.slots.lookup(field) is .Some(at) {
+        return at
+    }
+    let at = plan.fields.len()
+    plan.fields.push(field.clone())
+    plan.slots.insert(field.clone(), at)
+    at
+}
+
+/// The column a multi-field reads when it has no values of its own, else `NO_COL`.
+priv fn parent_slot(mut plan: Plan, field: str) -> u64 {
+    let parts = field.split(".")
+    if parts.len() < 2 {
+        return NO_COL
+    }
+    let parent: str = field[0..field.len() - parts[parts.len() - 1].len() - 1].clone()
+    if !parent.starts_with("${plan.path}.") {
+        return NO_COL
+    }
+    column_slot(mut plan, parent)
+}
+
+priv fn bare_plan_node(op: u8, boost: f64) -> PlanNode {
+    PlanNode { op, boost, tie: 0.0, need: 0, probe: 0, must: [], filter: [], should: [], must_not: [] }
+}
+
+priv fn push_plan_node(mut plan: Plan, move node: PlanNode) -> u64 {
+    plan.nodes.push(move node)
+    plan.nodes.len() - 1
+}
+
+priv fn compile_all(mut plan: Plan, clauses: Vec<Query>, ctx: Ctx) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in clauses {
+        out.push(compile_node(mut plan, c, ctx))
+    }
+    out
+}
+
+priv fn leaf_node(mut plan: Plan, q: Query, field: str, op: u8, boost: f64, ctx: Ctx) -> u64 {
+    let ftype = field_type(ctx.mapping, field)
+    let kind: seeker_core.FieldType = ftype ?? .Keyword
+    let family = if kind == .Date { AS_DATE } else if kind == .Boolean { AS_BOOLEAN } else if is_number_type(kind) { AS_NUMBER } else { AS_KEYWORD }
+    let col = column_slot(mut plan, field)
+    let parent = parent_slot(mut plan, field)
+    let p = Probe { field: field.clone(), leaf: q.clone(), ftype, family, op, ci: false, col, parent, text: "", texts: Set.new(), nums: [], millis: [], bounds: [], numeric: true, dated: true }
+    match q {
+        .Term { value, ci, .. } => {
+            p.ci = ci
+            p.text = if ci { std.text.lower(scalar_text(value)) } else { scalar_text(value) }
+            if num_of(value) is .Some(n) {
+                p.nums.push(n)
+            }
+            if date_ms(value, ctx.now_ms, false) is .Some(ms) {
+                p.millis.push(ms)
+            }
+        },
+        .Terms { values, .. } => {
+            for v in values {
+                let _ = p.texts.insert(scalar_text(v))
+                if num_of(v) is .Some(n) {
+                    p.nums.push(n)
+                }
+                if date_ms(v, ctx.now_ms, false) is .Some(ms) {
+                    p.millis.push(ms)
+                }
+            }
+        },
+        .Range { gt, gte, lt, lte, .. } => {
+            let given: Vec<(Option<seeker_core.JsonVal>, u8)> = [(gt.clone(), 0), (gte.clone(), 1), (lt.clone(), 2), (lte.clone(), 3)]
+            for g in given {
+                let .Some(value) = g.0 else { continue }
+                let num = num_of(value)
+                let ms = date_ms(value, ctx.now_ms, g.1 == 0 || g.1 == 3)
+                p.numeric = p.numeric && num is .Some(_)
+                p.dated = p.dated && ms is .Some(_)
+                p.bounds.push(Bound { kind: g.1, num: num ?? 0.0, ms: ms ?? 0, text: scalar_text(value) })
+            }
+        },
+        .Prefix { value, ci, .. } | .Wildcard { value, ci, .. } => {
+            p.ci = ci
+            p.text = if ci { std.text.lower(value) } else { value.clone() }
+        },
+        .Regexp { value, ci, .. } => {
+            p.ci = ci
+            p.text = value.clone()
+        },
+        .Fuzzy { value, .. } => p.text = value.clone(),
+        _ => {},
+    }
+    plan.probes.push(move p)
+    let node = bare_plan_node(NODE_LEAF, boost)
+    node.probe = plan.probes.len() - 1
+    push_plan_node(mut plan, move node)
+}
+
+/// Compiles a query `can_eval_columnar` accepted; returns its node.
+priv fn compile_node(mut plan: Plan, q: Query, ctx: Ctx) -> u64 {
+    match q {
+        .MatchAll { boost } => push_plan_node(mut plan, bare_plan_node(NODE_ALL, boost)),
+        .Term { field, boost, .. } => leaf_node(mut plan, q, field, OP_TERM, boost, ctx),
+        .Terms { field, boost, .. } => leaf_node(mut plan, q, field, OP_TERMS, boost, ctx),
+        .Range { field, boost, .. } => leaf_node(mut plan, q, field, OP_RANGE, boost, ctx),
+        .Exists { field, boost } => leaf_node(mut plan, q, field, OP_EXISTS, boost, ctx),
+        .Prefix { field, boost, .. } => leaf_node(mut plan, q, field, OP_PREFIX, boost, ctx),
+        .Wildcard { field, boost, .. } => leaf_node(mut plan, q, field, OP_WILDCARD, boost, ctx),
+        .Regexp { field, boost, .. } => leaf_node(mut plan, q, field, OP_REGEXP, boost, ctx),
+        .Fuzzy { field, boost, .. } => leaf_node(mut plan, q, field, OP_FUZZY, boost, ctx),
+        .Bool { must, filter, should, must_not, msm, boost } => {
+            let node = bare_plan_node(NODE_BOOL, boost)
+            node.must = compile_all(mut plan, must, ctx)
+            node.filter = compile_all(mut plan, filter, ctx)
+            node.should = compile_all(mut plan, should, ctx)
+            node.must_not = compile_all(mut plan, must_not, ctx)
+            node.need = if !msm.is_empty() {
+                min_match(msm, should.len())
+            } else if must.is_empty() && filter.is_empty() && !should.is_empty() {
+                1
+            } else {
+                0
+            }
+            push_plan_node(mut plan, move node)
+        },
+        .ConstantScore { filter, boost } => {
+            let node = bare_plan_node(NODE_CONSTANT, boost)
+            node.filter = compile_all(mut plan, filter, ctx)
+            push_plan_node(mut plan, move node)
+        },
+        .DisMax { queries, tie_breaker, boost } => {
+            let node = bare_plan_node(NODE_DIS_MAX, boost)
+            node.tie = tie_breaker
+            node.should = compile_all(mut plan, queries, ctx)
+            push_plan_node(mut plan, move node)
+        },
+        .Boosting { positive, negative, negative_boost, boost } => {
+            let node = bare_plan_node(NODE_BOOSTING, boost)
+            node.tie = negative_boost
+            node.must = compile_all(mut plan, positive, ctx)
+            node.filter = compile_all(mut plan, negative, ctx)
+            push_plan_node(mut plan, move node)
+        },
+        .Named { inner, .. } => compile_node(mut plan, inner[0], ctx),
+        .Wrapper { inner } => compile_node(mut plan, inner[0], ctx),
+        _ => push_plan_node(mut plan, bare_plan_node(NODE_NONE, 0.0)),
+    }
+}
+
+/// The score of element `e` under node `at`; `.None` when it does not match.
+priv fn node_score(plan: Plan, passed: Vec<Vec<bool>>, at: u64, e: u64) -> Option<f64> {
+    let op = plan.nodes[at].op
+    let boost = plan.nodes[at].boost
+    if op == NODE_ALL {
+        return .Some(boost)
+    }
+    if op == NODE_LEAF {
+        return if passed[plan.nodes[at].probe][e] { .Some(boost) } else { .None }
+    }
+    if op == NODE_CONSTANT {
+        return if node_score(plan, passed, plan.nodes[at].filter[0], e) is .Some(_) { .Some(boost) } else { .None }
+    }
+    if op == NODE_BOOL {
+        let score: f64 = 0.0
+        for c in plan.nodes[at].must {
+            let .Some(s) = node_score(plan, passed, c, e) else { return .None }
+            score += s
+        }
+        for c in plan.nodes[at].filter {
+            if node_score(plan, passed, c, e) is .None {
+                return .None
+            }
+        }
+        for c in plan.nodes[at].must_not {
+            if node_score(plan, passed, c, e) is .Some(_) {
+                return .None
+            }
+        }
+        let matched: u64 = 0
+        for c in plan.nodes[at].should {
+            if node_score(plan, passed, c, e) is .Some(s) {
+                matched += 1
+                score += s
+            }
+        }
+        return if matched < plan.nodes[at].need { .None } else { .Some(score * boost) }
+    }
+    if op == NODE_DIS_MAX {
+        let sum: f64 = 0.0
+        let top: f64 = 0.0
+        let any = false
+        for c in plan.nodes[at].should {
+            if node_score(plan, passed, c, e) is .Some(s) {
+                any = true
+                sum += s
+                top = std.f64.max(top, s)
+            }
+        }
+        return if any { .Some((top + plan.nodes[at].tie * (sum - top)) * boost) } else { .None }
+    }
+    if op == NODE_BOOSTING {
+        let .Some(s) = node_score(plan, passed, plan.nodes[at].must[0], e) else { return .None }
+        let factor = if node_score(plan, passed, plan.nodes[at].filter[0], e) is .Some(_) { plan.nodes[at].tie } else { 1.0 }
+        return .Some(s * factor * boost)
+    }
+    .None
+}
+
+/// Byte order, as `compare_values` gives two strings.
+priv fn text_order(a: str, b: str) -> i64 {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a.byte(i) != b.byte(i) {
+            return if a.byte(i) < b.byte(i) { -1 } else { 1 }
+        }
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+priv fn within_bound(kind: u8, order: i64) -> bool {
+    if kind == 0 { order > 0 } else if kind == 1 { order >= 0 } else if kind == 2 { order < 0 } else { order <= 0 }
+}
+
+/// The general test, for a value whose type has no shortcut; mirrors `object_match`.
+priv fn json_passes<R: seeker_core.ShardReader>(r: R, p: Probe, matcher: Option<regex.Matcher>, value: seeker_core.JsonVal, now_ms: i64) -> bool {
+    if p.op == OP_EXISTS {
+        return true
+    }
+    if p.family != AS_KEYWORD || p.op == OP_RANGE {
+        return leaf_test(r, p.leaf, p.field, p.ftype, value, now_ms)
+    }
+    token_passes(p, matcher, scalar_text(value))
+}
+
+/// A keyword value against anything but `range` and `exists`.
+priv fn token_passes(p: Probe, matcher: Option<regex.Matcher>, value: str) -> bool {
+    if p.op == OP_TERM {
+        return if p.ci { std.text.lower(value) == p.text } else { value == p.text }
+    }
+    if p.op == OP_TERMS {
+        return p.texts.contains(value)
+    }
+    if p.op == OP_PREFIX {
+        return if p.ci { std.text.lower(value).starts_with(p.text) } else { value.starts_with(p.text) }
+    }
+    if p.op == OP_WILDCARD {
+        return if p.ci { glob_match(p.text, std.text.lower(value)) } else { glob_match(p.text, value) }
+    }
+    if p.op == OP_REGEXP {
+        if matcher is .Some(m) {
+            return m.matches(value)
+        }
+        return false
+    }
+    if p.leaf is .Fuzzy { fuzziness, .. } {
+        return edit_distance(p.text, value) <= max_edits(fuzziness, p.text)
+    }
+    false
+}
+
+priv fn text_passes<R: seeker_core.ShardReader>(r: R, p: Probe, matcher: Option<regex.Matcher>, value: str, now_ms: i64) -> bool {
+    if p.op == OP_EXISTS {
+        return true
+    }
+    if p.family != AS_KEYWORD {
+        return json_passes(r, p, matcher, seeker_core.json_str(value), now_ms)
+    }
+    if p.op != OP_RANGE {
+        return token_passes(p, matcher, value)
+    }
+    for b in p.bounds {
+        if !within_bound(b.kind, text_order(value, b.text)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn number_passes(p: Probe, value: f64) -> bool {
+    if p.op == OP_RANGE {
+        if !p.numeric {
+            return false
+        }
+        for b in p.bounds {
+            if !within_bound(b.kind, if value < b.num { -1 } else if value > b.num { 1 } else { 0 }) {
+                return false
+            }
+        }
+        return true
+    }
+    for n in p.nums {
+        if !(value < n) && !(value > n) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn date_passes(p: Probe, value: i64) -> bool {
+    if p.op == OP_RANGE {
+        if !p.dated {
+            return false
+        }
+        for b in p.bounds {
+            if !within_bound(b.kind, if value < b.ms { -1 } else if value > b.ms { 1 } else { 0 }) {
+                return false
+            }
+        }
+        return true
+    }
+    for ms in p.millis {
+        if value == ms {
+            return true
+        }
+    }
+    false
+}
+
+priv fn int_passes<R: seeker_core.ShardReader>(r: R, p: Probe, matcher: Option<regex.Matcher>, value: i64, now_ms: i64) -> bool {
+    if p.op == OP_EXISTS {
+        return true
+    }
+    if !p.ci && p.family == AS_NUMBER {
+        return number_passes(p, value.to_f64())
+    }
+    if !p.ci && p.family == AS_DATE {
+        return date_passes(p, value)
+    }
+    json_passes(r, p, matcher, seeker_core.json_int(value), now_ms)
+}
+
+priv fn float_passes<R: seeker_core.ShardReader>(r: R, p: Probe, matcher: Option<regex.Matcher>, value: f64, now_ms: i64) -> bool {
+    if p.op == OP_EXISTS {
+        return true
+    }
+    if !p.ci && p.family == AS_NUMBER {
+        return number_passes(p, value)
+    }
+    json_passes(r, p, matcher, seeker_core.json_float(value), now_ms)
+}
+
+/// Per item, whether `col` has a value and whether one passes `p`.
+priv fn column_flags<R: seeker_core.ShardReader>(r: R, p: Probe, col: seeker_core.TypedCol, count: u64, now_ms: i64) -> Vec<u8> fails { seeker_core.SeekerError } {
+    let out: Vec<u8> = []
+    if col is .Empty {
+        for _ in 0..count {
+            out.push(NO_VALUE)
+        }
+        return out
+    }
+    let matcher: Option<regex.Matcher> = .None
+    if p.op == OP_REGEXP {
+        matcher = .Some(compile_regexp(p.text, p.ci)?)
+    }
+    match col {
+        .Empty => {},
+        .Ints { off, vals } => {
+            for e in 0..count {
+                let flag = NO_VALUE
+                for i in off[e].to_u64()..off[e + 1].to_u64() {
+                    flag = MISSED
+                    if int_passes(r, p, matcher, vals[i], now_ms) {
+                        flag = PASSED
+                        break
+                    }
+                }
+                out.push(flag)
+            }
+        },
+        .Floats { off, vals } => {
+            for e in 0..count {
+                let flag = NO_VALUE
+                for i in off[e].to_u64()..off[e + 1].to_u64() {
+                    flag = MISSED
+                    if float_passes(r, p, matcher, vals[i], now_ms) {
+                        flag = PASSED
+                        break
+                    }
+                }
+                out.push(flag)
+            }
+        },
+        .Strs { off, vals } => {
+            for e in 0..count {
+                let flag = NO_VALUE
+                for i in off[e].to_u64()..off[e + 1].to_u64() {
+                    flag = MISSED
+                    if text_passes(r, p, matcher, vals[i], now_ms) {
+                        flag = PASSED
+                        break
+                    }
+                }
+                out.push(flag)
+            }
+        },
+        .Bools { off, vals } => {
+            // Two possible values, so two verdicts.
+            let on_true = json_passes(r, p, matcher, seeker_core.json_bool(true), now_ms)
+            let on_false = json_passes(r, p, matcher, seeker_core.json_bool(false), now_ms)
+            for e in 0..count {
+                let flag = NO_VALUE
+                for i in off[e].to_u64()..off[e + 1].to_u64() {
+                    flag = MISSED
+                    if (vals[i] && on_true) || (!vals[i] && on_false) {
+                        flag = PASSED
+                        break
+                    }
+                }
+                out.push(flag)
+            }
+        },
+        .Mixed { off, vals } => {
+            for e in 0..count {
+                let flag = NO_VALUE
+                for i in off[e].to_u64()..off[e + 1].to_u64() {
+                    let passes = match vals[i] {
+                        .Int { val } => int_passes(r, p, matcher, val, now_ms),
+                        .Float { val } => float_passes(r, p, matcher, val, now_ms),
+                        .Str { val } => text_passes(r, p, matcher, val, now_ms),
+                        _ => {
+                            let .Some(json) = dv_json(vals[i]) else { continue }
+                            json_passes(r, p, matcher, json, now_ms)
+                        },
+                    }
+                    flag = MISSED
+                    if passes {
+                        flag = PASSED
+                        break
+                    }
+                }
+                out.push(flag)
+            }
+        },
+    }
+    out
+}
+
+/// Per probe, which of the batch's `count` elements pass it.
+priv fn plan_flags<R: seeker_core.ShardReader>(r: R, plan: Plan, batch: seeker_core.NestedBatch, count: u64, now_ms: i64) -> Vec<Vec<bool>> fails { seeker_core.SeekerError } {
+    let out: Vec<Vec<bool>> = []
+    for p in plan.probes {
+        let own = column_flags(r, p, batch.cols[p.col], count, now_ms)?
+        let parent: Vec<u8> = []
+        if p.parent != NO_COL && own.contains(NO_VALUE) {
+            parent = column_flags(r, p, batch.cols[p.parent], count, now_ms)?
+        }
+        let passed: Vec<bool> = []
+        for e in 0..count {
+            let flag = if own[e] == NO_VALUE && !parent.is_empty() { parent[e] } else { own[e] }
+            passed.push(flag == PASSED)
+        }
+        out.push(move passed)
+    }
+    out
+}
+
+/// The `nested` matches of `q` over `docs`, from one batch.
+priv fn batch_nested_hits<R: seeker_core.ShardReader>(r: R, path: str, q: Query, docs: Vec<u32>, score_mode: str, boost: f64, ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let plan = new_plan(path)
+    let root = compile_node(mut plan, q, ctx)
+    let batch = r.nested_batch(path, plan.fields.view_of(), docs.view_of())
+    let count = batch.doc_elem_off[docs.len()].to_u64()
+    let passed = plan_flags(r, plan, batch, count, ctx.now_ms)?
+    let out: Vec<Hit> = []
+    let scores: Vec<f64> = []
+    for d in 0..docs.len() {
+        scores.clear()
+        for e in batch.doc_elem_off[d].to_u64()..batch.doc_elem_off[d + 1].to_u64() {
+            if node_score(plan, passed, root, e) is .Some(s) {
+                scores.push(s)
+            }
+        }
+        if !scores.is_empty() {
+            let score = if score_mode == "none" { 0.0 } else { fold_scores(score_mode, scores) }
+            out.push(Hit { doc: docs[d], score: score * boost })
+        }
+    }
+    out
+}
+
+/// One document's values for a sort key, kept by type.
+priv struct Bag {
+    ints: Vec<i64>
+    floats: Vec<f64>
+    strs: Vec<str>
+    bools: Vec<bool>
+    other: Vec<seeker_core.JsonVal>
+}
+
+priv fn new_bag() -> Bag {
+    Bag { ints: [], floats: [], strs: [], bools: [], other: [] }
+}
+
+priv fn empty_bag(mut bag: Bag) {
+    bag.ints.clear()
+    bag.floats.clear()
+    bag.strs.clear()
+    bag.bools.clear()
+    bag.other.clear()
+}
+
+/// Adds item `at` of `col` to the bag; false when the item has no value.
+priv fn gather(col: seeker_core.TypedCol, at: u64, mut bag: Bag) -> bool {
+    let found = false
+    match col {
+        .Empty => {},
+        .Ints { off, vals } => {
+            for i in off[at].to_u64()..off[at + 1].to_u64() {
+                bag.ints.push(vals[i])
+                found = true
+            }
+        },
+        .Floats { off, vals } => {
+            for i in off[at].to_u64()..off[at + 1].to_u64() {
+                bag.floats.push(vals[i])
+                found = true
+            }
+        },
+        .Strs { off, vals } => {
+            for i in off[at].to_u64()..off[at + 1].to_u64() {
+                bag.strs.push(vals[i].clone())
+                found = true
+            }
+        },
+        .Bools { off, vals } => {
+            for i in off[at].to_u64()..off[at + 1].to_u64() {
+                bag.bools.push(vals[i])
+                found = true
+            }
+        },
+        .Mixed { off, vals } => {
+            for i in off[at].to_u64()..off[at + 1].to_u64() {
+                match vals[i] {
+                    .Int { val } => bag.ints.push(val),
+                    .Float { val } => bag.floats.push(val),
+                    .Str { val } => bag.strs.push(val.clone()),
+                    .Bool { val } => bag.bools.push(val),
+                    _ => {
+                        let .Some(json) = dv_json(vals[i]) else { continue }
+                        bag.other.push(json.clone())
+                    },
+                }
+                found = true
+            }
+        },
+    }
+    found
+}
+
+/// The position of the smallest number, or the largest under `max`; the first of equals.
+priv fn extreme(mode: str, numbers: Vec<f64>) -> u64 {
+    let best: u64 = 0
+    for i in 1..numbers.len() {
+        if (mode == "max" && numbers[i] > numbers[best]) || (mode == "min" && numbers[i] < numbers[best]) {
+            best = i
+        }
+    }
+    best
+}
+
+/// `median`, `avg` or (any other mode) the sum.
+priv fn blended(mode: str, mut numbers: Vec<f64>) -> f64 {
+    if mode == "median" {
+        numbers.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let mid = numbers.len() / 2
+        return if numbers.len() % 2 == 1 { numbers[mid] } else { (numbers[mid - 1] + numbers[mid]) / 2.0 }
+    }
+    let total: f64 = 0.0
+    for n in numbers {
+        total += n
+    }
+    if mode == "avg" { total / numbers.len().to_f64() } else { total }
+}
+
+/// `reduce_field` over a bag, building only the resulting value.
+priv fn reduce_bag(mode: str, is_date: bool, mut bag: Bag, now_ms: i64) -> Option<seeker_core.JsonVal> {
+    if is_date {
+        for x in bag.floats {
+            if seeker_core.json_float(x).as_i64() is .Some(ms) {
+                bag.ints.push(ms)
+            }
+        }
+        for s in bag.strs {
+            if date_ms(seeker_core.json_str(s), now_ms, false) is .Some(ms) {
+                bag.ints.push(ms)
+            }
+        }
+        bag.floats.clear()
+        bag.strs.clear()
+        bag.bools.clear()
+        bag.other.clear()
+    }
+    let total = bag.ints.len() + bag.floats.len() + bag.strs.len() + bag.bools.len() + bag.other.len()
+    if total == 0 {
+        return .None
+    }
+    let by_value = mode == "min" || mode == "max"
+    if bag.ints.len() == total {
+        let numbers: Vec<f64> = []
+        for x in bag.ints {
+            numbers.push(x.to_f64())
+        }
+        return .Some(if by_value { seeker_core.json_int(bag.ints[extreme(mode, numbers)]) } else { seeker_core.json_float(blended(mode, mut numbers)) })
+    }
+    if bag.floats.len() == total {
+        let numbers: Vec<f64> = []
+        for x in bag.floats {
+            numbers.push(x)
+        }
+        return .Some(seeker_core.json_float(if by_value { bag.floats[extreme(mode, numbers)] } else { blended(mode, mut numbers) }))
+    }
+    if bag.strs.len() == total {
+        let best: u64 = 0
+        for i in 1..total {
+            let order = text_order(bag.strs[i], bag.strs[best])
+            if (mode == "max" && order > 0) || (mode != "max" && order < 0) {
+                best = i
+            }
+        }
+        return .Some(seeker_core.json_str(bag.strs[best]))
+    }
+    let values: Vec<seeker_core.JsonVal> = []
+    for x in bag.ints {
+        values.push(seeker_core.json_int(x))
+    }
+    for x in bag.floats {
+        values.push(seeker_core.json_float(x))
+    }
+    for s in bag.strs {
+        values.push(seeker_core.json_str(s))
+    }
+    for x in bag.bools {
+        values.push(seeker_core.json_bool(x))
+    }
+    for v in bag.other {
+        values.push(v.clone())
+    }
+    reduce_values(mode, values)
+}
+
+/// A single-level `nested` sort key for every one of `docs`, from one batch.
+priv fn batch_nested_keys<R: seeker_core.ShardReader>(r: R, path: str, filter: Vec<Query>, field: str, mode: str, docs: Vec<u32>, ctx: Ctx) -> Vec<Option<seeker_core.JsonVal>> fails { seeker_core.SeekerError } {
+    let plan = new_plan(path)
+    let root: Option<u64> = .None
+    if !filter.is_empty() {
+        root = .Some(compile_node(mut plan, filter[0], ctx))
+    }
+    let col = column_slot(mut plan, field)
+    let parent = parent_slot(mut plan, field)
+    let batch = r.nested_batch(path, plan.fields.view_of(), docs.view_of())
+    let count = batch.doc_elem_off[docs.len()].to_u64()
+    let passed = plan_flags(r, plan, batch, count, ctx.now_ms)?
+    let is_date = field_type(ctx.mapping, field) is .Some(t) && t == .Date
+    let out: Vec<Option<seeker_core.JsonVal>> = []
+    let bag = new_bag()
+    for d in 0..docs.len() {
+        empty_bag(mut bag)
+        for e in batch.doc_elem_off[d].to_u64()..batch.doc_elem_off[d + 1].to_u64() {
+            if root is .Some(at) && node_score(plan, passed, at, e) is .None {
+                continue
+            }
+            if !gather(batch.cols[col], e, mut bag) && parent != NO_COL {
+                let _ = gather(batch.cols[parent], e, mut bag)
+            }
+        }
+        out.push(reduce_bag(mode, is_date, mut bag, ctx.now_ms))
+    }
+    out
+}
+
+/// A top-level field sort key for every one of `docs`: one batch of doc values, and the
+/// `_source` of only the documents it has nothing for.
+priv fn batch_field_keys<R: seeker_core.ShardReader>(r: R, field: str, mode: str, docs: Vec<u32>, ctx: Ctx) -> Vec<Option<seeker_core.JsonVal>> {
+    let name = real_field(ctx.mapping, field)
+    let col = r.doc_values_batch(name, docs.view_of())
+    let is_date = field_type(ctx.mapping, field) is .Some(t) && t == .Date
+    let out: Vec<Option<seeker_core.JsonVal>> = []
+    let bag = new_bag()
+    for d in 0..docs.len() {
+        empty_bag(mut bag)
+        if gather(col, d, mut bag) {
+            out.push(reduce_bag(mode, is_date, mut bag, ctx.now_ms))
+        } else {
+            out.push(reduce_field(mode, field, source_values(source_of(r, docs[d]), name), ctx))
+        }
+    }
+    out
+}

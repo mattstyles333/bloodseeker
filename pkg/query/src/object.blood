@@ -1,42 +1,5 @@
 namespace seeker_query
 
-/// One element of a nested path held as columns.
-priv struct Column {
-    path: str
-    doc: u32
-    idx: u32
-}
-
-priv fn column_values<R: seeker_core.ShardReader>(r: R, at: Column, field: str) -> Vec<seeker_core.JsonVal> {
-    let out: Vec<seeker_core.JsonVal> = []
-    let raw = r.nested_elem_values(at.path, at.doc, at.idx, field)
-    for v in raw {
-        if dv_json(v) is .Some(j) {
-            out.push(j.clone())
-        }
-    }
-    out
-}
-
-/// The values of `field` in the element under test: from its columns, or from the loose `obj`.
-/// Like `source_values`, a multi-field with no values of its own reads its parent.
-priv fn element_values<R: seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, field: str, ctx: Ctx) -> Vec<seeker_core.JsonVal> {
-    let .Some(at) = ctx.column else { return source_values(obj, field) }
-    let found = column_values(r, at, field)
-    if !found.is_empty() {
-        return found
-    }
-    let parts = field.split(".")
-    if parts.len() < 2 {
-        return found
-    }
-    let parent: str = field[0..field.len() - parts[parts.len() - 1].len() - 1].clone()
-    if !parent.starts_with("${at.path}.") {
-        return found
-    }
-    column_values(r, at, parent)
-}
-
 /// Whether the columns under `path` answer for `field` exactly as `_source` would: a mapped
 /// scalar, with no nested level in between.
 priv fn column_field(path: str, field: str, ctx: Ctx) -> bool {
@@ -91,44 +54,10 @@ priv fn can_eval_columnar(path: str, q: Query, ctx: Ctx) -> bool {
     }
 }
 
-/// `nested_matches` over stored columns; the element JSON is left null.
-priv fn column_matches<R: seeker_core.ShardReader>(r: R, doc: u32, path: str, q: Query, mut ctx: Ctx) -> Vec<(u64, seeker_core.JsonVal, f64)> fails { seeker_core.SeekerError } {
-    let out: Vec<(u64, seeker_core.JsonVal, f64)> = []
-    let none = seeker_core.json_null()
-    let count = r.nested_elem_count(path, doc)
-    for i in 0..count {
-        ctx.column = .Some(Column { path: path.clone(), doc, idx: i })
-        if object_match(r, q, none, mut ctx)? is .Some(s) {
-            out.push((i.to_u64(), seeker_core.json_null(), s))
-        }
-    }
-    ctx.column = .None
-    out
-}
-
-/// The values of a sort `field` over the stored elements that pass the scope's filter.
-priv fn column_sort_values<R: seeker_core.ShardReader>(r: R, doc: u32, path: str, filter: Vec<Query>, field: str, mut ctx: Ctx) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
-    let out: Vec<seeker_core.JsonVal> = []
-    let none = seeker_core.json_null()
-    let count = r.nested_elem_count(path, doc)
-    for i in 0..count {
-        ctx.column = .Some(Column { path: path.clone(), doc, idx: i })
-        if !filter.is_empty() && object_match(r, filter[0], none, mut ctx)? is .None {
-            continue
-        }
-        let found = element_values(r, none, field, ctx)
-        for v in found {
-            out.push(v.clone())
-        }
-    }
-    ctx.column = .None
-    out
-}
-
 /// Analyzed tokens of every value of `field` in a loose object, with positions.
 priv fn object_tokens<R: seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, field: str, ctx: Ctx) -> Vec<(str, u64)> {
     let out: Vec<(str, u64)> = []
-    let values = element_values(r, obj, field, ctx)
+    let values = source_values(obj, field)
     let exact = field_type(ctx.mapping, field) is .Some(t) && t != .Text
     let base: u64 = 0
     for v in values {
@@ -150,15 +79,14 @@ priv fn object_tokens<R: seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal
 }
 
 /// BM25 over one object's tokens with the index's term statistics.
-priv fn object_score<R: seeker_core.ShardReader>(r: R, field: str, term: str, tokens: Vec<(str, u64)>) -> f64 {
+priv fn object_score<R: seeker_core.ShardReader>(r: R, field: str, term: str, tokens: Vec<(str, u64)>, ctx: Ctx) -> f64 {
     let tf: u64 = 0
     for t in tokens {
         if t.0 == term {
             tf += 1
         }
     }
-    let settings = r.settings()
-    term_idf(r, field, term) * tf_norm(tf.to_f64(), settings.bm25_k1, settings.bm25_b, tokens.len().to_f64(), r.avg_field_length(field))
+    term_idf(r, field, term) * tf_norm(tf.to_f64(), ctx.k1, ctx.b, tokens.len().to_f64(), r.avg_field_length(field))
 }
 
 priv fn object_match_text<R: seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, field: str, text: str, require_all: bool, msm: str, fuzziness: str, boost: f64, prefix_last_term: bool, ctx: Ctx) -> Option<f64> {
@@ -178,7 +106,7 @@ priv fn object_match_text<R: seeker_core.ShardReader>(r: R, obj: seeker_core.Jso
         }
         if found is .Some(term) {
             matched += 1
-            score += object_score(r, field, term, tokens)
+            score += object_score(r, field, term, tokens, ctx)
         }
     }
     if groups.is_empty() || matched < msm_need(require_all, msm, groups.len()) {
@@ -243,7 +171,7 @@ priv fn any_token<R: seeker_core.ShardReader>(r: R, q: Query, obj: seeker_core.J
 
 priv fn object_values<R: seeker_core.ShardReader>(r: R, q: Query, obj: seeker_core.JsonVal, field: str, boost: f64, ctx: Ctx) -> Option<f64> {
     let ftype = field_type(ctx.mapping, field)
-    let values = element_values(r, obj, field, ctx)
+    let values = source_values(obj, field)
     for v in values {
         if leaf_test(r, q, field, ftype, v, ctx.now_ms) {
             return .Some(boost)
@@ -306,7 +234,7 @@ priv fn object_match<R: seeker_core.ShardReader>(r: R, q: Query, obj: seeker_cor
         .Prefix { field, boost, .. } | .Wildcard { field, boost, .. } => if any_token(r, q, obj, field, ctx)? { .Some(boost) } else { .None },
         .Regexp { field, boost, .. } => if any_token(r, q, obj, field, ctx)? { .Some(boost) } else { .None },
         .Fuzzy { field, boost, .. } => if any_token(r, q, obj, field, ctx)? { .Some(boost) } else { .None },
-        .Exists { field, boost } => if element_values(r, obj, field, ctx).is_empty() { .None } else { .Some(boost) },
+        .Exists { field, boost } => if source_values(obj, field).is_empty() { .None } else { .Some(boost) },
         .Range { field, boost, .. } => object_values(r, q, obj, field, boost, ctx),
         .GeoBoundingBox { field, boost, .. } | .GeoDistance { field, boost, .. } => object_values(r, q, obj, field, boost, ctx),
         .GeoPolygon { field, boost, .. } => object_values(r, q, obj, field, boost, ctx),

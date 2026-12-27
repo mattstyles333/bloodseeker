@@ -14,11 +14,15 @@ priv struct Ctx {
     names: Vec<(u32, str)>
     /// Records already loaded by this search, so `_source` is parsed once.
     records: Map<u32, seeker_core.DocRecord>
-    /// The stored nested element being tested; unset when the element is loose JSON.
-    column: Option<Column>
+    /// The index's BM25 constants, read once per search.
+    k1: f64
+    b: f64
 }
 
-priv fn new_ctx<R: seeker_core.ShardReader>(r: R, now_ms: i64) -> Ctx { Ctx { now_ms, mapping: r.mapping(), names: [], records: Map.new(), column: .None } }
+priv fn new_ctx<R: seeker_core.ShardReader>(r: R, now_ms: i64) -> Ctx {
+    let settings = r.settings()
+    Ctx { now_ms, mapping: r.mapping(), names: [], records: Map.new(), k1: settings.bm25_k1, b: settings.bm25_b }
+}
 
 priv fn scores_of(hits: Vec<Hit>) -> Map<u32, f64> {
     let out: Map<u32, f64> = Map.new()
@@ -72,9 +76,8 @@ priv struct Norms {
 
 /// Keyword fields have no length norms.
 priv fn norms<R: seeker_core.ShardReader>(r: R, field: str, ctx: Ctx) -> Norms {
-    let settings = r.settings()
     let flat = field_type(ctx.mapping, field) is .Some(t) && t == .Keyword
-    Norms { k1: settings.bm25_k1, b: if flat { 0.0 } else { settings.bm25_b }, avgdl: r.avg_field_length(field) }
+    Norms { k1: ctx.k1, b: if flat { 0.0 } else { ctx.b }, avgdl: r.avg_field_length(field) }
 }
 
 priv fn bm25<R: seeker_core.ShardReader>(r: R, n: Norms, field: str, doc: u32, tf: f64) -> f64 {
@@ -104,10 +107,11 @@ priv fn any_term<R: seeker_core.ShardReader>(r: R, field: str, terms: Vec<str>, 
     let seen: Set<u32> = Set.new()
     let out: Vec<Hit> = []
     for t in terms {
-        let posts = r.postings(field, t)
-        for p in posts {
-            if r.is_live(p.doc_id) && seen.insert(p.doc_id) {
-                out.push(Hit { doc: p.doc_id, score })
+        // Live documents only, with no positions decoded.
+        let docs = r.postings_docs(field, t)
+        for d in docs {
+            if seen.insert(d) {
+                out.push(Hit { doc: d, score })
             }
         }
     }
@@ -234,6 +238,35 @@ priv fn exact_term<R: seeker_core.ShardReader>(r: R, q: Query, field: str, value
         return any_term(r, field, matching, boost)
     }
     term_hits(r, field, keyword_term(r, field, text, ctx), boost, ctx)
+}
+
+/// A clause whose scores the caller throws away: a `term` or `fuzzy` on an indexed string
+/// needs only the documents, not BM25.
+priv fn eval_unscored<R: seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    match q {
+        .Term { field, value, ci, .. } => {
+            let name = real_field(ctx.mapping, field)
+            let by_value = field_type(ctx.mapping, name) is .Some(t) && is_value_type(t)
+            if !ci && !by_value && name != "_id" && !field.contains("*") {
+                return any_term(r, name, [keyword_term(r, name, scalar_text(value), ctx)], 0.0)
+            }
+        },
+        .Fuzzy { field, value, fuzziness, prefix_length, max_expansions, .. } => {
+            if !field.contains("*") {
+                let name = real_field(ctx.mapping, field)
+                let terms: Vec<str> = []
+                let found = fuzzy_terms(r, name, value, fuzziness, prefix_length, max_expansions)
+                for f in found {
+                    terms.push(f.0.clone())
+                }
+                let hits = any_term(r, name, terms, 0.0)
+                by_doc(mut hits)
+                return hits
+            }
+        },
+        _ => {},
+    }
+    eval(r, q, mut ctx)?
 }
 
 priv fn compile_regexp(value: str, ci: bool) -> regex.Matcher fails { seeker_core.SeekerError } {
@@ -796,7 +829,7 @@ priv fn bool_hits<R: seeker_core.ShardReader>(r: R, q: Query, within: Option<Set
             if is_deferred(clauses[i].0) != late {
                 continue
             }
-            let hits = eval_clause(r, clauses[i].0, narrow, mut ctx)?
+            let hits = if clauses[i].1 || is_deferred(clauses[i].0) { eval_clause(r, clauses[i].0, narrow, mut ctx)? } else { eval_unscored(r, clauses[i].0, mut ctx)? }
             narrow = .Some(narrowed(narrow, docs_of(hits)))
             slots[i] = if clauses[i].1 { move hits } else { rescored(hits, 0.0) }
         }
@@ -812,7 +845,7 @@ priv fn bool_hits<R: seeker_core.ShardReader>(r: R, q: Query, within: Option<Set
     let excluded: Set<u32> = Set.new()
     for c in must_not {
         let named = ctx.names.len()
-        let hits = eval_clause(r, c, narrow, mut ctx)?
+        let hits = if is_deferred(c) { eval_clause(r, c, narrow, mut ctx)? } else { eval_unscored(r, c, mut ctx)? }
         while ctx.names.len() > named {
             ctx.names.pop() ?? (0, "")
         }
@@ -1201,7 +1234,7 @@ priv fn eval<R: seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hi
             }
             found
         },
-        .ConstantScore { filter, boost } => rescored(eval(r, filter[0], mut ctx)?, boost),
+        .ConstantScore { filter, boost } => rescored(eval_unscored(r, filter[0], mut ctx)?, boost),
         .DisMax { queries, tie_breaker, boost } => {
             let groups: Vec<Vec<Hit>> = []
             for c in queries {
