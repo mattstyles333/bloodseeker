@@ -1,4 +1,4 @@
-# Built from the repository root. x86-64 only.
+# Built from the repository root, for linux/amd64 and linux/arm64.
 FROM ubuntu:24.04 AS toolchain
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -14,10 +14,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Blood 0.0.24, verified against the official release SHA256SUMS.txt.
 ARG BLOOD_VERSION=0.0.24
-ARG BLOOD_SHA256=e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94
-RUN curl -fsSL -o /tmp/blood.tar.gz \
-        "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
-    && echo "${BLOOD_SHA256}  /tmp/blood.tar.gz" | sha256sum -c - \
+ARG BLOOD_SHA256_AMD64=e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94
+ARG BLOOD_SHA256_ARM64=668b100fa33ad18a6ecd06977bf758c0c24eccdcdf2ea8f813d37d83c7f483d9
+# Set by BuildKit; the classic builder falls back to the image's architecture.
+ARG TARGETARCH
+RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && case "$arch" in \
+        amd64) platform=linux-x86_64 sha="$BLOOD_SHA256_AMD64" ;; \
+        arm64) platform=linux-arm64 sha="$BLOOD_SHA256_ARM64" ;; \
+        *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL -o /tmp/blood.tar.gz \
+        "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${platform}.tar.gz" \
+    && echo "$sha  /tmp/blood.tar.gz" | sha256sum --strict -c - \
     && mkdir -p /opt/blood \
     && tar -xzf /tmp/blood.tar.gz -C /opt/blood \
     && rm /tmp/blood.tar.gz

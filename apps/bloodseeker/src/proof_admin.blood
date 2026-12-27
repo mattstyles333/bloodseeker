@@ -1,0 +1,184 @@
+namespace seeker_cli
+
+priv fn stage_ingest(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    let _ = put(mut p, "/_ingest/pipeline/logs", r#"{"processors":[
+{"grok":{"field":"msg","patterns":["%{IP:client} %{WORD:verb}"]}},
+{"dissect":{"field":"kv","pattern":"%{who}:%{action}"}},
+{"date":{"field":"when","formats":["yyyy-MM-dd"],"target_field":"@timestamp"}},
+{"convert":{"field":"num","type":"integer"}}],
+"on_failure":[{"set":{"field":"error_flag","value":"failed"}}]}"#)?
+    let sim = post(mut p, "/_ingest/pipeline/logs/_simulate", r#"{"docs":[
+{"_source":{"msg":"10.0.0.1 GET","kv":"amy:login","when":"2026-03-04","num":"42"}},
+{"_source":{"msg":"10.0.0.2 PUT","kv":"bob:edit","when":"2026-03-04","num":"many"}}]}"#)?
+    want_len(mut p, sim.json, "docs", 2)?
+    want_text(mut p, sim.json, "docs.0.doc._source.client", "10.0.0.1")?
+    want_text(mut p, sim.json, "docs.0.doc._source.verb", "GET")?
+    want_text(mut p, sim.json, "docs.0.doc._source.who", "amy")?
+    want_text(mut p, sim.json, "docs.0.doc._source.action", "login")?
+    let stamp = text(sim.json, "docs.0.doc._source.@timestamp")?
+    check(mut p, stamp.starts_with("2026-03-04T00:00:00"), "date processor output: $stamp")?
+    want_num(mut p, sim.json, "docs.0.doc._source.num", 42.0)?
+    want_text(mut p, sim.json, "docs.1.doc._source.error_flag", "failed")?
+    let _ = expect(mut p, "PUT", "/piped/_doc/1?pipeline=logs&refresh=true", r#"{"msg":"10.0.0.3 GET","kv":"cat:view","when":"2026-05-06","num":"7"}"#, 201)?
+    let stored = get(mut p, "/piped/_doc/1")?
+    want_text(mut p, stored.json, "_source.who", "cat")?
+    want_num(mut p, stored.json, "_source.num", 7.0)?
+
+    let _ = put(mut p, "/_index_template/streams", r#"{"index_patterns":["stream-*"],"priority":200,"data_stream":{},"template":{"settings":{"number_of_shards":1},"mappings":{"properties":{"@timestamp":{"type":"date"},"level":{"type":"keyword"}}}}}"#)?
+    let _ = put(mut p, "/_data_stream/stream-app", "")?
+    let first = expect(mut p, "POST", "/stream-app/_doc?refresh=true", r#"{"@timestamp":"2026-05-06T00:00:00Z","level":"warn"}"#, 201)?
+    let backing = text(first.json, "_index")?
+    check(mut p, backing.starts_with(".ds-stream-app-"), "data stream writes go to a backing index, got $backing")?
+    let mapping = get(mut p, "/stream-app/_mapping")?
+    let .Some(one) = mapping.json.get(backing) else { fail ProofFailed { reason: "mapping is not keyed by the backing index" } }
+    want_text(mut p, one, "mappings.properties.level.type", "keyword")?
+    let rolled = post(mut p, "/stream-app/_rollover", "")?
+    want_flag(mut p, rolled.json, "rolled_over", true)?
+    let stream = get(mut p, "/_data_stream/stream-app")?
+    want_num(mut p, stream.json, "data_streams.0.generation", 2.0)?
+    want_len(mut p, stream.json, "data_streams.0.indices", 2)?
+    let second = expect(mut p, "POST", "/stream-app/_doc?refresh=true", r#"{"@timestamp":"2026-05-07T00:00:00Z","level":"info"}"#, 201)?
+    let target = text(second.json, "_index")?
+    check(mut p, target != backing, "rollover must move writes to a new index")?
+    let both = search(mut p, "stream-app", r#"{"query":{"match_all":{}}}"#)?
+    want_num(mut p, both.json, "hits.total.value", 2.0)?
+}
+
+priv fn want_rows(mut p: Proof, v: seeker_core.JsonVal, path: str) fails { ProofFailed } {
+    want_len(mut p, v, path, 2)?
+    want_text(mut p, v, "$path.0.0", "alice")?
+    want_num(mut p, v, "$path.0.1", 100.0)?
+    want_text(mut p, v, "$path.1.0", "carol")?
+    want_num(mut p, v, "$path.1.1", 90.0)?
+}
+
+priv fn stage_sql(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    let _ = put(mut p, "/emp", r#"{"mappings":{"properties":{"name":{"type":"keyword"},"salary":{"type":"long"}}}}"#)?
+    let lines = ""
+    doc_line(mut lines, "1", r#"{"name":"alice","salary":100}"#)
+    doc_line(mut lines, "2", r#"{"name":"bob","salary":80}"#)
+    doc_line(mut lines, "3", r#"{"name":"carol","salary":90}"#)
+    bulk(mut p, "emp", lines)?
+    let sql = r#"{"query":"SELECT name, salary FROM emp WHERE salary > 85 ORDER BY salary DESC"}"#
+    let rows = post(mut p, "/_sql", sql)?
+    want_len(mut p, rows.json, "columns", 2)?
+    want_rows(mut p, rows.json, "rows")?
+    let translated = post(mut p, "/_sql/translate", sql)?
+    check(mut p, translated.json.get("query") is .Some(_), "translate must return a DSL query")?
+    let piped = post(mut p, "/_plugins/_ppl", r#"{"query":"source=emp | where salary > 85 | sort - salary | fields name, salary"}"#)?
+    want_len(mut p, piped.json, "schema", 2)?
+    want_rows(mut p, piped.json, "datarows")?
+
+    let _ = put(mut p, "/events", r#"{"mappings":{"properties":{"@timestamp":{"type":"date"},"user":{"type":"keyword"},"event":{"properties":{"category":{"type":"keyword"}}}}}}"#)?
+    let events = ""
+    doc_line(mut events, "1", r#"{"@timestamp":"2026-01-01T00:00:00Z","user":"u1","event":{"category":"process"}}"#)
+    doc_line(mut events, "2", r#"{"@timestamp":"2026-01-01T00:00:05Z","user":"u1","event":{"category":"network"}}"#)
+    doc_line(mut events, "3", r#"{"@timestamp":"2026-01-01T00:00:00Z","user":"u2","event":{"category":"process"}}"#)
+    doc_line(mut events, "4", r#"{"@timestamp":"2026-01-01T01:00:00Z","user":"u2","event":{"category":"network"}}"#)
+    bulk(mut p, "events", events)?
+    let found = post(mut p, "/events/_eql/search", r#"{"query":"sequence by user with maxspan=1m [process where true] [network where true]"}"#)?
+    want_len(mut p, found.json, "hits.sequences", 1)?
+    want_text(mut p, found.json, "hits.sequences.0.join_keys.0", "u1")?
+    want_len(mut p, found.json, "hits.sequences.0.events", 2)?
+    want_text(mut p, found.json, "hits.sequences.0.events.0._id", "1")?
+    want_text(mut p, found.json, "hits.sequences.0.events.1._id", "2")?
+}
+
+priv fn stage_snapshot(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    let _ = put(mut p, "/snap", r#"{"mappings":{"properties":{"n":{"type":"integer"}}}}"#)?
+    let lines = ""
+    for i in 0..12u64 {
+        doc_line(mut lines, "s$i", "{\"n\":$i}")
+    }
+    bulk(mut p, "snap", lines)?
+    let _ = put(mut p, "/_snapshot/local", r#"{"type":"fs","settings":{"location":"local"}}"#)?
+    let taken = put(mut p, "/_snapshot/local/one?wait_for_completion=true", r#"{"indices":"snap"}"#)?
+    want_text(mut p, taken.json, "snapshot.state", "SUCCESS")?
+    let _ = expect(mut p, "DELETE", "/snap", "", 200)?
+    let _ = expect(mut p, "GET", "/snap/_count", "", 404)?
+    let _ = post(mut p, "/_snapshot/local/one/_restore?wait_for_completion=true", r#"{"indices":"snap"}"#)?
+    let count = get(mut p, "/snap/_count")?
+    want_num(mut p, count.json, "count", 12.0)?
+    for i in 0..12u64 {
+        let doc = get(mut p, "/snap/_doc/s$i")?
+        want_num(mut p, doc.json, "_source.n", i.to_f64())?
+    }
+}
+
+/// Delivers `from`'s vote requests to the two other nodes.
+priv fn elect(mut from: seeker_cluster.RaftNode, mut one: seeker_cluster.RaftNode, mut two: seeker_cluster.RaftNode) {
+    let requests = from.start_election()
+    for request in requests {
+        if request.0 == one.node_id {
+            let reply = one.handle_vote(request.1)
+            let _ = from.receive_vote(request.0, reply)
+        } else {
+            let reply = two.handle_vote(request.1)
+            let _ = from.receive_vote(request.0, reply)
+        }
+    }
+}
+
+/// Delivers append requests to whichever of the two nodes each one names.
+priv fn replicate(mut leader: seeker_cluster.RaftNode, requests: Vec<(str, seeker_cluster.AppendReq)>, mut one: seeker_cluster.RaftNode, mut two: seeker_cluster.RaftNode) {
+    for request in requests {
+        if request.0 == one.node_id {
+            let reply = one.handle_append(request.1)
+            let _ = leader.receive_append_resp(request.0, reply)
+        } else {
+            let reply = two.handle_append(request.1)
+            let _ = leader.receive_append_resp(request.0, reply)
+        }
+    }
+}
+
+priv fn stage_raft(mut p: Proof) fails { ProofFailed } {
+    let a = seeker_cluster.RaftNode.new("n1", ["n2", "n3"])
+    let b = seeker_cluster.RaftNode.new("n2", ["n1", "n3"])
+    let c = seeker_cluster.RaftNode.new("n3", ["n1", "n2"])
+    elect(mut a, mut b, mut c)
+    check(mut p, a.is_leader() && !b.is_leader() && !c.is_leader(), "exactly one leader after the first election")?
+    let first_term = a.current_term()
+    let beats = a.build_heartbeats()
+    replicate(mut a, beats, mut b, mut c)
+    check(mut p, b.leader_id() == "n1" && c.leader_id() == "n1", "followers learn the leader")?
+
+    let command = seeker_core.json_obj([("op", seeker_core.json_str("create-index"))])
+    let (index, appends) = try {
+        a.propose(command)?
+    } catch {
+        seeker_core.SeekerError { reason, .. } => fail ProofFailed { reason: "leader refused a proposal: $reason" },
+    }
+    check(mut p, a.commit_index() < index, "an entry must not commit before a majority has it")?
+    replicate(mut a, appends, mut b, mut c)
+    check(mut p, a.commit_index() == index, "a majority commits the entry")?
+    let follow = a.build_heartbeats()
+    replicate(mut a, follow, mut b, mut c)
+    check(mut p, b.commit_index() == index && c.commit_index() == index, "followers agree on the commit index")?
+    let at_a = a.committed_entries_since(0)
+    let at_c = c.committed_entries_since(0)
+    check(mut p, at_a.len() == at_c.len(), "committed logs have the same length")?
+    for i in 0..at_a.len() {
+        let same = at_a[i].term == at_c[i].term && at_a[i].command.to_json() == at_c[i].command.to_json()
+        check(mut p, same, "committed entries agree")?
+    }
+
+    let refused = try {
+        let _ = b.propose(command)?
+        false
+    } catch {
+        seeker_core.SeekerError { status, .. } => status == 503,
+    }
+    check(mut p, refused, "a follower must refuse proposals")?
+
+    let stale = a.build_heartbeats()
+    elect(mut b, mut a, mut c)
+    check(mut p, b.is_leader() && !a.is_leader() && !c.is_leader(), "one leader after the second election")?
+    check(mut p, b.current_term() > first_term, "a new leader has a newer term")?
+    for request in stale {
+        if request.0 == "n3" {
+            let reply = c.handle_append(request.1)
+            check(mut p, !reply.success, "an old term's append is rejected")?
+        }
+    }
+}

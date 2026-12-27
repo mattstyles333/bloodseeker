@@ -1,0 +1,120 @@
+namespace seeker_cli
+
+priv const BENCH_BATCH: u64 = 500
+
+priv const BENCH_MAPPING: str = r#"{"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"name":{"type":"text"},"brand":{"type":"keyword"},"stock":{"type":"integer"},"price":{"type":"nested","properties":{"customer_group_id":{"type":"integer"},"final_price":{"type":"double"}}},"embedding":{"type":"dense_vector","dims":8,"similarity":"cosine"}}}}"#
+
+priv fn bench_word(i: u64) -> str {
+    let words = ["aviator", "round", "square", "wayfarer", "clubmaster", "oval", "sport", "rimless"]
+    words[i % 8].clone()
+}
+
+priv fn bench_vector(i: u64) -> str {
+    let parts: Vec<str> = []
+    for d in 0..8u64 {
+        parts.push("${(i * 31 + d * 17) % 97 + 1}")
+    }
+    std.text.join(parts, ",")
+}
+
+priv fn bench_document(i: u64) -> str {
+    let brands = ["Ray-Ban", "Oakley", "Persol", "Police"]
+    let price = 20 + (i * 7) % 300
+    "{\"index\":{\"_id\":\"$i\"}}\n{\"name\":\"${bench_word(i)} ${bench_word(i / 8)} eyeglasses\",\"brand\":\"${brands[i % 4]}\",\"stock\":${i % 50},\"price\":[{\"customer_group_id\":0,\"final_price\":$price},{\"customer_group_id\":2,\"final_price\":${price - 10}}],\"embedding\":[${bench_vector(i)}]}\n"
+}
+
+/// Full-text, nested, aggregation and k-NN queries in turn.
+priv fn bench_query(i: u64) -> str {
+    match i % 4 {
+        0 => "{\"query\":{\"match\":{\"name\":\"${bench_word(i / 4)} eyeglasses\"}}}",
+        1 => "{\"query\":{\"nested\":{\"path\":\"price\",\"query\":{\"bool\":{\"filter\":[{\"term\":{\"price.customer_group_id\":0}},{\"range\":{\"price.final_price\":{\"lte\":${50 + i % 200}}}}]}}}}}",
+        2 => "{\"size\":0,\"query\":{\"match\":{\"name\":\"${bench_word(i / 4)}\"}},\"aggs\":{\"brands\":{\"terms\":{\"field\":\"brand\"}},\"stock\":{\"stats\":{\"field\":\"stock\"}}}}",
+        _ => "{\"knn\":{\"field\":\"embedding\",\"query_vector\":[${bench_vector(i)}],\"k\":10,\"num_candidates\":50}}",
+    }
+}
+
+priv fn bench_send(mut engine: seeker_http.BloodseekerEngine, method: str, path: str, body: str) -> seeker_core.JsonVal needs { std.sys.Host, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let headers: Vec<(str, str)> = [("content-type", "application/json")]
+    let reply = engine.dispatch(method, path, "", headers, std.bytes.of_str(body))
+    let text = std.text.from_utf8_lossy(reply.body.view_of())
+    if reply.status < 200 || reply.status >= 300 {
+        fail seeker_core.SeekerError.new(reply.status, "bench_request_failed", "$method $path answered ${reply.status}: $text")
+    }
+    seeker_core.JsonVal.parse(text)?
+}
+
+priv fn millis(ns: u64) -> str {
+    "${ns / 1000000}.${(ns / 100000) % 10}${(ns / 10000) % 10}"
+}
+
+/// Nearest-rank percentile of an ascending list.
+priv fn percentile(sorted: Vec<u64>, p: u64) -> u64 {
+    if sorted.is_empty() {
+        return 0
+    }
+    let rank = (p * sorted.len() + 99) / 100
+    sorted[if rank == 0 { 0 } else { rank - 1 }]
+}
+
+priv fn per_second(count: u64, ns: u64) -> u64 {
+    count * 1000000000 / std.num.max(ns, 1)
+}
+
+priv fn bench(dir: str, docs: u64, queries: u64) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let config = seeker_core.NodeConfig.default()
+    config.data_dir = "$dir/bench-${std.perf.now_ns()}"
+    let engine = seeker_http.BloodseekerEngine.open(config)?
+    let _ = bench_send(mut engine, "PUT", "/bench", BENCH_MAPPING)?
+
+    let started = std.perf.now_ns()
+    let next: u64 = 0
+    while next < docs {
+        let batch = ""
+        let end = std.num.min(docs, next + BENCH_BATCH)
+        while next < end {
+            batch.push(bench_document(next))
+            next += 1
+        }
+        let answer = bench_send(mut engine, "POST", "/bench/_bulk", batch)?
+        let .Some(flag) = answer.get("errors") else { fail seeker_core.SeekerError.internal("bulk response has no [errors] field") }
+        if flag.as_bool() ?? true {
+            fail seeker_core.SeekerError.internal("bulk indexing reported item errors")
+        }
+    }
+    let _ = bench_send(mut engine, "POST", "/bench/_refresh", "")?
+    let indexing = std.perf.now_ns() - started
+
+    let latencies: Vec<u64> = []
+    let searching: u64 = 0
+    for i in 0..queries {
+        let body = bench_query(i)
+        let before = std.perf.now_ns()
+        let answer = bench_send(mut engine, "POST", "/bench/_search", body)?
+        let spent = std.perf.now_ns() - before
+        if answer.get("hits") is .None {
+            fail seeker_core.SeekerError.internal("search response has no [hits]")
+        }
+        latencies.push(spent)
+        searching += spent
+    }
+    latencies.sort()
+    let _ = print_line("indexed $docs docs in ${millis(indexing)} ms: ${per_second(docs, indexing)} docs/sec")
+    print_line("ran $queries queries: ${per_second(queries, searching)} qps, latency ms p50 ${millis(percentile(latencies, 50))} p95 ${millis(percentile(latencies, 95))} p99 ${millis(percentile(latencies, 99))}")
+}
+
+priv fn run_bench(args: Args) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { UsageError } {
+    if args.words.len() > 1 {
+        fail UsageError { reason: "usage: bloodseeker bench [dir] [--docs N] [--queries M]" }
+    }
+    let docs = number_option(args, "docs", 2000, 10000000)?
+    let queries = number_option(args, "queries", 200, 10000000)?
+    let dir = if args.words.is_empty() { std.sys.Env.var("TMPDIR") ?? "/tmp" } else { args.words[0].clone() }
+    try {
+        bench(dir, docs, queries)?
+    } catch {
+        seeker_core.SeekerError { reason, .. } => {
+            std.sys.Stdio.eprintln("bloodseeker: bench failed: $reason")
+            1
+        },
+    }
+}

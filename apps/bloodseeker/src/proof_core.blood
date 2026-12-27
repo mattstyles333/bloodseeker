@@ -1,0 +1,118 @@
+namespace seeker_cli
+
+priv fn stage_crud(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    let _ = put(mut p, "/crud", r#"{"mappings":{"properties":{"title":{"type":"text"}}}}"#)?
+    let first = expect(mut p, "PUT", "/crud/_doc/1", r#"{"title":"one"}"#, 201)?
+    want_text(mut p, first.json, "result", "created")?
+    want_num(mut p, first.json, "_seq_no", 0.0)?
+    want_num(mut p, first.json, "_primary_term", 1.0)?
+    want_num(mut p, first.json, "_version", 1.0)?
+    let second = put(mut p, "/crud/_doc/1", r#"{"title":"one again"}"#)?
+    want_text(mut p, second.json, "result", "updated")?
+    want_num(mut p, second.json, "_version", 2.0)?
+    want_num(mut p, second.json, "_seq_no", 1.0)?
+    let stale = expect(mut p, "PUT", "/crud/_doc/1?if_seq_no=0&if_primary_term=1", r#"{"title":"stale"}"#, 409)?
+    want_text(mut p, stale.json, "error.type", "version_conflict_engine_exception")?
+    let _ = expect(mut p, "PUT", "/crud/_doc/1?op_type=create", r#"{"title":"dup"}"#, 409)?
+    let _ = expect(mut p, "PUT", "/crud/_create/1", r#"{"title":"dup"}"#, 409)?
+    let kept = get(mut p, "/crud/_doc/1")?
+    want_text(mut p, kept.json, "_source.title", "one again")?
+    want_num(mut p, kept.json, "_seq_no", 1.0)?
+    let matched = put(mut p, "/crud/_doc/1?if_seq_no=1&if_primary_term=1", r#"{"title":"one final"}"#)?
+    want_num(mut p, matched.json, "_seq_no", 2.0)?
+
+    let lines = r#"{"index":{"_id":"2"}}
+{"title":"two"}
+{"index":{"_id":"3"}}
+{"title":"three"}
+{"create":{"_id":"1"}}
+{"title":"refused"}
+{"delete":{"_id":"3"}}
+"#
+    let answer = post(mut p, "/crud/_bulk?refresh=true", lines)?
+    want_flag(mut p, answer.json, "errors", true)?
+    want_len(mut p, answer.json, "items", 4)?
+    want_num(mut p, answer.json, "items.0.index.status", 201.0)?
+    want_num(mut p, answer.json, "items.2.create.status", 409.0)?
+    want_text(mut p, answer.json, "items.3.delete.result", "deleted")?
+    let multi = post(mut p, "/crud/_mget", r#"{"ids":["1","2","3"]}"#)?
+    want_len(mut p, multi.json, "docs", 3)?
+    want_flag(mut p, multi.json, "docs.0.found", true)?
+    want_text(mut p, multi.json, "docs.0._source.title", "one final")?
+    want_flag(mut p, multi.json, "docs.1.found", true)?
+    want_flag(mut p, multi.json, "docs.2.found", false)?
+
+    let removed = expect(mut p, "DELETE", "/crud/_doc/2?refresh=true", "", 200)?
+    want_text(mut p, removed.json, "result", "deleted")?
+    let gone = expect(mut p, "GET", "/crud/_doc/2", "", 404)?
+    want_flag(mut p, gone.json, "found", false)?
+    let count = get(mut p, "/crud/_count")?
+    want_num(mut p, count.json, "count", 1.0)?
+    let live = search(mut p, "crud", r#"{"query":{"match_all":{}}}"#)?
+    want_set(mut p, "deleted docs stay gone", live, ["1"])?
+    let ghosts = search(mut p, "crud", r#"{"query":{"match":{"title":"two three"}}}"#)?
+    want_set(mut p, "deleted text stays gone", ghosts, [])?
+}
+
+/// Writes without flushing, reopens the engine on the same directory and reads everything back.
+priv fn stage_recovery(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    let _ = put(mut p, "/wal", r#"{"mappings":{"properties":{"n":{"type":"integer"}}}}"#)?
+    let lines = ""
+    for i in 0..25u64 {
+        doc_line(mut lines, "w$i", "{\"n\":$i}")
+    }
+    let written = post(mut p, "/wal/_bulk", lines)?
+    want_flag(mut p, written.json, "errors", false)?
+    let removed = expect(mut p, "DELETE", "/wal/_doc/w7", "", 200)?
+    let last_seq = num(removed.json, "_seq_no")?
+
+    p.engine = open_engine(p.config)?
+    for i in 0..25u64 {
+        if i == 7 {
+            let _ = expect(mut p, "GET", "/wal/_doc/w7", "", 404)?
+        } else {
+            let doc = get(mut p, "/wal/_doc/w$i")?
+            want_num(mut p, doc.json, "_source.n", i.to_f64())?
+        }
+    }
+    let _ = post(mut p, "/wal/_refresh", "")?
+    let count = get(mut p, "/wal/_count")?
+    want_num(mut p, count.json, "count", 24.0)?
+    let next = expect(mut p, "PUT", "/wal/_doc/after", r#"{"n":99}"#, 201)?
+    let seq = num(next.json, "_seq_no")?
+    check(mut p, seq > last_seq, "_seq_no went back after recovery: $seq after $last_seq")?
+    let earlier = search(mut p, "crud", r#"{"query":{"match_all":{}}}"#)?
+    want_set(mut p, "earlier indices survive the reopen", earlier, ["1"])?
+}
+
+priv fn stage_merge(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    let _ = put(mut p, "/merge", r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"body":{"type":"text"},"kind":{"type":"keyword"},"n":{"type":"integer"}}}}"#)?
+    for round in 0..4u64 {
+        let lines = ""
+        for i in 0..10u64 {
+            let n = round * 10 + i
+            let kind = if n % 2 == 0 { "even" } else { "odd" }
+            doc_line(mut lines, "m$n", "{\"body\":\"segment merge parity $kind\",\"kind\":\"$kind\",\"n\":$n}")
+        }
+        bulk(mut p, "merge", lines)?
+    }
+    for n in [3u64, 14, 25, 36] {
+        let _ = expect(mut p, "DELETE", "/merge/_doc/m$n?refresh=true", "", 200)?
+    }
+    let body = r#"{"size":100,"query":{"match":{"body":"parity"}},"sort":[{"n":"asc"}],"aggs":{"kinds":{"terms":{"field":"kind"}},"n":{"stats":{"field":"n"}}}}"#
+    let before = search(mut p, "merge", body)?
+    want_num(mut p, before.json, "hits.total.value", 36.0)?
+    want_num(mut p, before.json, "aggregations.n.count", 36.0)?
+    want_num(mut p, before.json, "aggregations.n.sum", 702.0)?
+    let _ = post(mut p, "/merge/_forcemerge?max_num_segments=1", "")?
+    let _ = post(mut p, "/merge/_refresh", "")?
+    let after = search(mut p, "merge", body)?
+    want_num(mut p, after.json, "hits.total.value", 36.0)?
+    let same_hits = std.text.join(hit_ids(before)?, ",") == std.text.join(hit_ids(after)?, ",")
+    check(mut p, same_hits, "forcemerge changed the hits")?
+    let same_aggs = node(before.json, "aggregations")?.to_json() == node(after.json, "aggregations")?.to_json()
+    check(mut p, same_aggs, "forcemerge changed the aggregations")?
+    let kept = get(mut p, "/merge/_doc/m39")?
+    want_num(mut p, kept.json, "_source.n", 39.0)?
+    let _ = expect(mut p, "GET", "/merge/_doc/m14", "", 404)?
+}

@@ -1,0 +1,253 @@
+namespace seeker_cli
+
+/// The first assertion that did not hold.
+struct ProofFailed {
+    reason: str,
+}
+
+/// The engine under proof and where it lives.
+struct Proof {
+    engine: seeker_http.BloodseekerEngine,
+    config: seeker_core.NodeConfig,
+    checks: u64,
+}
+
+struct Reply {
+    status: u16,
+    raw: str,
+    json: seeker_core.JsonVal,
+}
+
+priv fn open_engine(config: seeker_core.NodeConfig) -> seeker_http.BloodseekerEngine needs { std.sys.Host } fails { ProofFailed } {
+    try {
+        seeker_http.BloodseekerEngine.open(config)?
+    } catch {
+        seeker_core.SeekerError { reason, .. } => fail ProofFailed { reason: "cannot open the engine: $reason" },
+    }
+}
+
+/// Sends one request and returns whatever came back.
+priv fn call(mut p: Proof, method: str, target: str, body: str) -> Reply needs { std.sys.Host, std.tasks.Tasks } {
+    let path = target.clone()
+    let query = ""
+    let split: Option<u64> = try target.find("?")
+    if split is .Some(at) {
+        path = target[0..at].clone()
+        query = target[at + 1..target.len()].clone()
+    }
+    let content = if path.ends_with("_bulk") { "application/x-ndjson" } else { "application/json" }
+    let headers: Vec<(str, str)> = [("content-type", content), ("x-opaque-id", "bloodseeker-proof")]
+    let reply = p.engine.dispatch(method, path, query, headers, std.bytes.of_str(body))
+    let raw = std.text.from_utf8_lossy(reply.body.view_of())
+    let parsed: Option<seeker_core.JsonVal> = try seeker_core.JsonVal.parse(raw)
+    Reply { status: reply.status, raw, json: parsed ?? seeker_core.json_null() }
+}
+
+priv fn check(mut p: Proof, holds: bool, what: str) fails { ProofFailed } {
+    if !holds {
+        fail ProofFailed { reason: what.clone() }
+    }
+    p.checks += 1
+}
+
+/// A request that must answer exactly `status`.
+priv fn expect(mut p: Proof, method: str, target: str, body: str, status: u16) -> Reply needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    let r = call(mut p, method, target, body)
+    let shown = r.raw[0..r.raw.floor_char_boundary(std.num.min(r.raw.len(), 600))].clone()
+    check(mut p, r.status == status, "$method $target: want HTTP $status, got ${r.status}: $shown")?
+    r
+}
+
+priv fn get(mut p: Proof, target: str) -> Reply needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    expect(mut p, "GET", target, "", 200)?
+}
+
+priv fn post(mut p: Proof, target: str, body: str) -> Reply needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    expect(mut p, "POST", target, body, 200)?
+}
+
+priv fn put(mut p: Proof, target: str, body: str) -> Reply needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    expect(mut p, "PUT", target, body, 200)?
+}
+
+priv fn search(mut p: Proof, index: str, body: str) -> Reply needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    post(mut p, "/$index/_search", body)?
+}
+
+/// NDJSON bulk write with refresh; every item must succeed.
+priv fn bulk(mut p: Proof, index: str, lines: str) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    let r = post(mut p, "/$index/_bulk?refresh=true", lines)?
+    want_flag(mut p, r.json, "errors", false)?
+}
+
+priv fn doc_line(mut lines: str, id: str, source: str) {
+    lines.push("{\"index\":{\"_id\":\"$id\"}}\n$source\n")
+}
+
+/// The value at a dotted path; a missing field fails the proof.
+priv fn node(v: seeker_core.JsonVal, path: str) -> seeker_core.JsonVal fails { ProofFailed } {
+    let .Some(found) = v.get_path(path) else { fail ProofFailed { reason: "missing [$path] in ${v.to_json()}" } }
+    found
+}
+
+priv fn num(v: seeker_core.JsonVal, path: str) -> f64 fails { ProofFailed } {
+    let .Some(n) = node(v, path)?.as_f64() else { fail ProofFailed { reason: "[$path] is not a number in ${v.to_json()}" } }
+    n
+}
+
+priv fn text(v: seeker_core.JsonVal, path: str) -> str fails { ProofFailed } {
+    let .Some(s) = node(v, path)?.as_str() else { fail ProofFailed { reason: "[$path] is not a string in ${v.to_json()}" } }
+    s.clone()
+}
+
+priv fn items(v: seeker_core.JsonVal, path: str) -> Vec<seeker_core.JsonVal> fails { ProofFailed } {
+    let .Some(list) = node(v, path)?.as_array() else { fail ProofFailed { reason: "[$path] is not an array in ${v.to_json()}" } }
+    list
+}
+
+priv fn keys(v: seeker_core.JsonVal) -> Vec<str> fails { ProofFailed } {
+    let .Some(fields) = v.as_object() else { fail ProofFailed { reason: "not an object: ${v.to_json()}" } }
+    let out: Vec<str> = []
+    for f in fields {
+        out.push(f.0.clone())
+    }
+    out
+}
+
+priv fn want_num(mut p: Proof, v: seeker_core.JsonVal, path: str, want: f64) fails { ProofFailed } {
+    let got = num(v, path)?
+    check(mut p, std.f64.abs(got - want) < 0.001, "[$path]: want $want, got $got in ${v.to_json()}")?
+}
+
+priv fn want_text(mut p: Proof, v: seeker_core.JsonVal, path: str, want: str) fails { ProofFailed } {
+    let got = text(v, path)?
+    check(mut p, got == want, "[$path]: want [$want], got [$got]")?
+}
+
+priv fn want_flag(mut p: Proof, v: seeker_core.JsonVal, path: str, want: bool) fails { ProofFailed } {
+    let .Some(got) = node(v, path)?.as_bool() else { fail ProofFailed { reason: "[$path] is not a boolean in ${v.to_json()}" } }
+    check(mut p, got == want, "[$path]: want $want, got $got in ${v.to_json()}")?
+}
+
+priv fn want_len(mut p: Proof, v: seeker_core.JsonVal, path: str, want: u64) fails { ProofFailed } {
+    let got = items(v, path)?.len()
+    check(mut p, got == want, "[$path]: want $want entries, got $got in ${v.to_json()}")?
+}
+
+/// `_id`s of the hits, in response order.
+priv fn hit_ids(r: Reply) -> Vec<str> fails { ProofFailed } {
+    let out: Vec<str> = []
+    for hit in items(r.json, "hits.hits")? {
+        out.push(text(hit, "_id")?)
+    }
+    out
+}
+
+priv fn joined(names: [str]) -> str {
+    let out: Vec<str> = []
+    for i in 0..names.len {
+        out.push(names[i].clone())
+    }
+    std.text.join(out, ",")
+}
+
+/// Exactly these hits in this order, and `hits.total` agrees.
+priv fn want_order(mut p: Proof, what: str, r: Reply, want: [str]) fails { ProofFailed } {
+    let got = std.text.join(hit_ids(r)?, ",")
+    let expected = joined(want)
+    check(mut p, got == expected, "$what: want hits [$expected], got [$got]")?
+    want_num(mut p, r.json, "hits.total.value", want.len.to_f64())?
+}
+
+/// Exactly these hits in any order, and `hits.total` agrees.
+priv fn want_set(mut p: Proof, what: str, r: Reply, want: [str]) fails { ProofFailed } {
+    let got = hit_ids(r)?
+    got.sort()
+    let expected: Vec<str> = []
+    for i in 0..want.len {
+        expected.push(want[i].clone())
+    }
+    expected.sort()
+    let a = std.text.join(got, ",")
+    let b = std.text.join(expected, ",")
+    check(mut p, a == b, "$what: want hits [$b], got [$a]")?
+    want_num(mut p, r.json, "hits.total.value", want.len.to_f64())?
+}
+
+priv fn scores_descend(mut p: Proof, what: str, r: Reply) fails { ProofFailed } {
+    let hits = items(r.json, "hits.hits")?
+    for i in 1..hits.len() {
+        let before = num(hits[i - 1], "_score")?
+        let score = num(hits[i], "_score")?
+        check(mut p, score <= before, "$what: scores are not non-increasing")?
+    }
+}
+
+/// The bucket whose `key` equals `key`.
+priv fn bucket(v: seeker_core.JsonVal, path: str, key: str) -> seeker_core.JsonVal fails { ProofFailed } {
+    for b in items(v, path)? {
+        let found = node(b, "key")?
+        let shown = found.as_str() ?? found.to_json()
+        if shown == key {
+            return b.clone()
+        }
+    }
+    fail ProofFailed { reason: "no bucket [$key] under [$path] in ${v.to_json()}" }
+}
+
+priv fn passed(p: Proof, stage: str, before: u64) needs { std.sys.Stdio } {
+    let _ = print_line("ok   $stage (${p.checks - before} checks)")
+}
+
+priv fn run_stages(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    let mark = p.checks
+    stage_crud(mut p)?
+    passed(p, "1  CRUD, bulk, mget, optimistic concurrency, deletes", mark)
+    mark = p.checks
+    stage_recovery(mut p)?
+    passed(p, "2  WAL crash recovery", mark)
+    mark = p.checks
+    stage_merge(mut p)?
+    passed(p, "3  merge parity", mark)
+    mark = p.checks
+    stage_query(mut p)?
+    passed(p, "4  Query DSL", mark)
+    mark = p.checks
+    stage_aggs(mut p)?
+    passed(p, "5  aggregations across 3 shards", mark)
+    mark = p.checks
+    stage_vector(mut p)?
+    passed(p, "6  vector and hybrid search", mark)
+    mark = p.checks
+    stage_ingest(mut p)?
+    passed(p, "7  ingest, templates, data streams", mark)
+    mark = p.checks
+    stage_sql(mut p)?
+    passed(p, "8  SQL, PPL, EQL", mark)
+    mark = p.checks
+    stage_snapshot(mut p)?
+    passed(p, "9  snapshot and restore", mark)
+    mark = p.checks
+    stage_raft(mut p)?
+    passed(p, "10 three-node Raft", mark)
+    mark = p.checks
+    stage_magento(mut p)?
+    passed(p, "11 Magento 2.4.9 / ElasticSuite 2.12", mark)
+}
+
+/// Runs every stage in a fresh directory under `dir`; exit status 1 at the first failed assertion.
+priv fn run_proof_suite(dir: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    try {
+        let config = seeker_core.NodeConfig.default()
+        config.data_dir = "$dir/run-${std.perf.now_ns()}"
+        let engine = open_engine(config)?
+        let p = Proof { engine, config: config.clone(), checks: 0 }
+        run_stages(mut p)?
+        print_line("proof-suite passed: ${p.checks} checks")
+    } catch {
+        ProofFailed { reason } => {
+            std.sys.Stdio.eprintln("FAIL proof-suite: $reason")
+            1
+        },
+    }
+}

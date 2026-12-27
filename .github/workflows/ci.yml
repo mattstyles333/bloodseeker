@@ -11,29 +11,41 @@ permissions:
 
 env:
   BLOOD_VERSION: "0.0.24"
-  BLOOD_SHA256: e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94
   BLOOD_CC: clang
 
 jobs:
   check-and-build:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            sha256: e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            sha256: 668b100fa33ad18a6ecd06977bf758c0c24eccdcdf2ea8f813d37d83c7f483d9
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - name: Install clang and lld
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
       - name: Install Blood (SHA-256 verified)
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          BLOOD_SHA256: ${{ matrix.sha256 }}
         run: |
           curl -fsSL -o "$RUNNER_TEMP/blood.tar.gz" \
-            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
-          echo "${BLOOD_SHA256}  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${PLATFORM}.tar.gz"
+          echo "${BLOOD_SHA256}  $RUNNER_TEMP/blood.tar.gz" | sha256sum --strict -c -
           mkdir -p "$RUNNER_TEMP/blood"
           tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - uses: actions/cache@v4
         with:
           path: ~/.cache/blood
-          key: blood-${{ env.BLOOD_VERSION }}-${{ runner.os }}-${{ hashFiles('package.lock') }}
-          restore-keys: blood-${{ env.BLOOD_VERSION }}-${{ runner.os }}-
+          key: blood-${{ env.BLOOD_VERSION }}-${{ matrix.platform }}-${{ hashFiles('package.lock') }}
+          restore-keys: blood-${{ env.BLOOD_VERSION }}-${{ matrix.platform }}-
       - run: ./tools/blood.sh pkg fetch
       - run: ./tools/blood.sh check .
       - run: ./tools/blood.sh lint .
@@ -49,23 +61,26 @@ jobs:
           ./build/bloodseeker-tear --self-check
       - name: Package
         if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          PLATFORM: ${{ matrix.platform }}
         run: |
-          name="bloodseeker-${GITHUB_REF_NAME}-linux-x86_64"
+          name="bloodseeker-${GITHUB_REF_NAME}-${PLATFORM}"
           mkdir -p "dist/$name"
           cp build/bloodseeker build/bloodseeker-tear LICENSE README.md config/bloodseeker.yml "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
-          (cd dist && sha256sum "$name.tar.gz" > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/v')
         with:
-          name: release
-          path: |
-            dist/*.tar.gz
-            dist/SHA256SUMS
+          name: release-${{ matrix.platform }}
+          path: dist/*.tar.gz
           if-no-files-found: error
 
   docker-prove:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - run: docker build --target prove .
@@ -79,8 +94,11 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: release
+          pattern: release-*
+          merge-multiple: true
           path: dist
+      - name: Checksum both architectures
+        run: cd dist && sha256sum *.tar.gz > SHA256SUMS
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
