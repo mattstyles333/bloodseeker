@@ -113,6 +113,11 @@ fn gate_release_read(gate: std.sync.Shared<std.sync.Mutex<GateState>>, move snap
     })
 }
 
+/// Whether a writer holds or is waiting for the engine.
+fn gate_busy(gate: std.sync.Shared<std.sync.Mutex<GateState>>) -> bool {
+    std.sync.Shared.with_mutex(gate, { mut st => st.writers > 0 })
+}
+
 priv fn put_back(gate: std.sync.Shared<std.sync.Mutex<GateState>>, move s: std.sync.Shared<BloodseekerEngine>) {
     std.sync.Shared.with_mutex(gate, { mut st =>
         drop_engine(std.mem.replace(mut st.engine, .Some(move s)))
@@ -177,4 +182,14 @@ fn AuxState.swap(mut a: AuxState, mut e: BloodseekerEngine) {
     std.mem.swap(mut a.search_total, mut e.search_total)
     std.mem.swap(mut a.cache_hits, mut e.cache_hits)
     std.mem.swap(mut a.cache_misses, mut e.cache_misses)
+}
+
+/// `swap` back after a write, keeping what lock-free readers counted meanwhile.
+fn AuxState.give_back(mut a: AuxState, mut e: BloodseekerEngine) {
+    a.swap(mut e)
+    a.request_total += std.mem.replace(mut e.request_total, 0)
+    a.search_total += std.mem.replace(mut e.search_total, 0)
+    a.cache_hits += std.mem.replace(mut e.cache_hits, 0)
+    a.cache_misses += std.mem.replace(mut e.cache_misses, 0)
+    a.latency.absorb(mut e.latency)
 }

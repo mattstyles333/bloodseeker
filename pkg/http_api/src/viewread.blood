@@ -1,0 +1,373 @@
+namespace seeker_http
+
+/// What a lock-free read needs besides the view.
+struct ReadContext {
+    /// A writer holds or wants the engine, so a dirty index is read as last published.
+    pub busy: bool,
+    pub aux: std.sync.Shared<std.sync.Mutex<AuxState>>,
+}
+
+/// Requests the published view can answer without the engine.
+fn is_view_read(c: Call) -> bool {
+    let n = c.segs.len()
+    if n == 0 || n > 2 || (c.method != "GET" && c.method != "POST") || param(c.q, "scroll") is .Some(_) {
+        return false
+    }
+    let op: str = if n == 1 { c.segs[0].clone() } else { c.segs[1].clone() }
+    if n == 2 && c.segs[0].starts_with("_") {
+        return false
+    }
+    match op {
+        "_search" | "_count" | "_msearch" | "_analyze" | "_mtermvectors" => true,
+        "_knn_search" | "_termvectors" => n == 2,
+        "_mapping" | "_mappings" => n == 2 && c.method == "GET",
+        _ => false,
+    }
+}
+
+/// Whether the indices can be read from their snapshots: none closed to this read, and none
+/// with unrefreshed writes that the engine is free to refresh now.
+priv fn readable(v: View, names: Vec<str>, ctx: ReadContext) -> bool fails { seeker_core.SeekerError } {
+    for name in names {
+        let i = v.need(name)?
+        let ok_now = true
+        std.sync.Shared.with(v.indices[i], { x =>
+            if x.dirty && !x.closed {
+                if ctx.busy {
+                    std.sync.Shared.with(x.wanted, { w => w.store(true, std.sync.Ordering.Release) })
+                } else {
+                    ok_now = false
+                }
+            }
+        })
+        if !ok_now {
+            return false
+        }
+    }
+    true
+}
+
+priv fn view_shard(v: View, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> ShardOut fails { seeker_core.SeekerError } {
+    let out: Option<Result<ShardOut, seeker_core.SeekerError>> = .None
+    std.sync.Shared.with(v.indices[t.1], { x =>
+        std.sync.Shared.with(x.published, { p =>
+            let done: Result<ShardOut, seeker_core.SeekerError> = try search_reader(p.shards[t.2], local, specs, has_aggs, now)
+            out = .Some(move done)
+        })
+    })
+    let .Some(done) = std.mem.replace(mut out, .None) else { fail seeker_core.SeekerError.internal("shard search did not run") }
+    match move done {
+        .Ok(found) => found,
+        .Err(err) => fail err.clone(),
+    }
+}
+
+/// One search over the snapshots, every shard in parallel. `None` when the engine is needed.
+priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.SearchRequest) -> Option<seeker_core.SearchResponse> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let started = std.sys.Clock.now()
+    let now = now_ms()
+    let names = v.resolve(expr)?
+    for name in names {
+        let i = v.need(name)?
+        let window: u64 = 0
+        std.sync.Shared.with(v.indices[i], { x => window = x.window })
+        if req.scroll_ttl_ms is .None && (req.from > window || req.size > window - req.from) {
+            fail bad("Result window is too large, from + size must be less than or equal to: [$window]")
+        }
+    }
+    if !readable(v, names, ctx)? {
+        return .None
+    }
+    let specs = seeker_agg.parse_aggs(req.aggs)?
+    let has_aggs = !fields_of(req.aggs).is_empty()
+    let locals: Vec<seeker_core.SearchRequest> = []
+    let targets: Vec<(u64, u64, u64)> = []
+    for name in names {
+        let i = v.need(name)?
+        let shards: u64 = 0
+        std.sync.Shared.with(v.indices[i], { x =>
+            if !x.closed {
+                shards = x.shard_mappings.len()
+            }
+        })
+        if shards == 0 {
+            continue
+        }
+        let local = local_request(v.cluster.aliases, expr, name, req)
+        for s in 0..shards {
+            targets.push((locals.len(), i, s))
+        }
+        locals.push(move local)
+    }
+    let outs: Vec<ShardOut> = []
+    if targets.len() > 1 {
+        let ran = std.tasks.par_map(targets.view_of(), { t =>
+            let done: Result<ShardOut, seeker_core.SeekerError> = try view_shard(v, t, locals[t.0], specs, has_aggs, now)
+            let slot: Option<Result<ShardOut, seeker_core.SeekerError>> = .Some(move done)
+            move slot
+        })
+        for k in 0..ran.len() {
+            let .Some(done) = std.mem.replace(mut ran[k], .None) else { continue }
+            match move done {
+                .Ok(out) => outs.push(move out),
+                .Err(err) => fail err.clone(),
+            }
+        }
+    } else {
+        for t in targets {
+            outs.push(view_shard(v, t, locals[t.0], specs, has_aggs, now)?)
+        }
+    }
+    let merged = finish_search(req, names.len(), specs, has_aggs, move outs)?
+    merged.took_ms = (std.sys.Clock.now() - started) / 1_000_000
+    std.sync.Shared.with_mutex(ctx.aux, { mut a => a.search_total += 1 })
+    .Some(move merged)
+}
+
+/// `view_search` plus hybrid RRF; scroll and point-in-time need the engine.
+priv fn view_run(v: View, ctx: ReadContext, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest) -> Option<seeker_core.SearchResponse> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    if req.pit_id is .Some(_) {
+        return .None
+    }
+    let .Some(rank) = req.rank else { return view_search(v, ctx, expr, req)? }
+    let plan = rrf_plan(body, req, rank)
+    let lists: Vec<Vec<seeker_core.SearchHit>> = []
+    for one in plan.requests {
+        let .Some(found) = view_search(v, ctx, expr, one)? else { return .None }
+        lists.push(found.hits.clone())
+    }
+    .Some(rrf_reply(req, plan, lists))
+}
+
+/// The same key `BloodseekerEngine.cache_key` builds, from the snapshots' generations.
+priv fn view_cache_key(v: View, endpoint: str, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<str> {
+    let .Some(base) = cache_prefix(endpoint, expr, body, q) else { return .None }
+    let resolved: Option<Vec<str>> = try v.resolve(expr)
+    let .Some(names) = resolved else { return .None }
+    let key = base.0.clone()
+    key.push("#${v.alias_gen}")
+    for name in names {
+        let .Some(i) = v.find(name) else { return .None }
+        let cacheable = true
+        std.sync.Shared.with(v.indices[i], { x =>
+            std.sync.Shared.with(x.published, { p =>
+                // A snapshot taken mid-write does not stand for its generation.
+                if !p.clean {
+                    cacheable = false
+                }
+                if p.settings.extra.get_path("requests.cache.enable") is .Some(on) {
+                    cacheable = cacheable && (on.as_str() ?? on.to_json()) != "false"
+                }
+                cache_part(mut key, name)
+                key.push("@${p.gen}/${x.closed}")
+            })
+        })
+        if !cacheable {
+            return .None
+        }
+        if alias_filter(v.cluster.aliases, expr, name) is .Some(f) {
+            let filter = f.to_json()
+            if volatile_text(filter) {
+                return .None
+            }
+            cache_part(mut key, filter)
+        }
+    }
+    cache_part(mut key, base.1)
+    .Some(move key)
+}
+
+priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let started = std.sys.Clock.now()
+    let key = view_cache_key(v, "search", expr, body, q)
+    if cached_read(ctx.aux, key) is .Some(found) {
+        // A cached reply still respects a pending refresh.
+        if !readable(v, v.resolve(expr)?, ctx)? {
+            return .None
+        }
+        let us = (std.sys.Clock.now() - started) / 1000
+        std.sync.Shared.with_mutex(ctx.aux, { mut a =>
+            a.search_total += 1
+            a.latency.record(us)
+        })
+        return .Some(json_reply(move found))
+    }
+    let parsed = parse_body(body)?
+    let req = search_request(parsed, q)?
+    let .Some(resp) = view_run(v, ctx, expr, parsed, req)? else { return .None }
+    let out = json_reply(seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0))
+    remember_read(ctx.aux, key, out.body, req.size <= 1000)
+    let us = (std.sys.Clock.now() - started) / 1000
+    std.sync.Shared.with_mutex(ctx.aux, { mut a => a.latency.record(us) })
+    .Some(move out)
+}
+
+priv fn view_count_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let key = view_cache_key(v, "count", expr, body, q)
+    if cached_read(ctx.aux, key) is .Some(found) {
+        if !readable(v, v.resolve(expr)?, ctx)? {
+            return .None
+        }
+        return .Some(json_reply(move found))
+    }
+    let req = count_request(parse_body(body)?, q)?
+    let .Some(resp) = view_search(v, ctx, expr, req)? else { return .None }
+    let out = count_json(resp.total_hits, resp.shards.total)
+    remember_read(ctx.aux, key, out.body, true)
+    .Some(move out)
+}
+
+priv fn view_one_search(v: View, ctx: ReadContext, index: str, text: str, q: Vec<(str, str)>) -> Option<seeker_core.JsonVal> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let body = seeker_core.JsonVal.parse(text)?
+    let req = search_request(body, q)?
+    let .Some(resp) = view_run(v, ctx, index, body, req)? else { return .None }
+    .Some(search_json(resp, req.track_total_hits))
+}
+
+priv fn view_msearch(v: View, ctx: ReadContext, default_index: str, body: [u8], q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let body_text = std.text.from_utf8_lossy(body)
+    let lines = lines_of(body_text)
+    let params = msearch_params(q)
+    let responses: Vec<seeker_core.JsonVal> = []
+    let at: u64 = 0
+    while at + 1 < lines.len() {
+        let index = msearch_index(seeker_core.JsonVal.parse_bytes(lines[at])?, default_index)
+        let text = lines[at + 1]
+        at += 2
+        let result: Result<Option<seeker_core.JsonVal>, seeker_core.SeekerError> = try view_one_search(v, ctx, index, text, params)
+        match result {
+            .Ok(found) => {
+                let .Some(item) = found else { return .None }
+                responses.push(msearch_item(.Ok(item.clone())))
+            },
+            .Err(err) => responses.push(msearch_item(.Err(err.clone()))),
+        }
+    }
+    .Some(ok(jo([("took", ji(0)), ("responses", ja(move responses))])))
+}
+
+priv fn view_analyze(v: View, target: str, body: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if target.is_empty() {
+        return seeker_analysis.AnalyzerRegistry.analyze_request(seeker_analysis.AnalyzerRegistry.new(), body)?
+    }
+    let i = v.single(target)?
+    let out: Option<Result<seeker_core.JsonVal, seeker_core.SeekerError>> = .None
+    std.sync.Shared.with(v.indices[i], { x =>
+        std.sync.Shared.with(x.published, { p =>
+            let request = analyze_request_for(p.mapping, body)
+            std.sync.Shared.with(p.analyzer, { a =>
+                let done: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_analysis.AnalyzerRegistry.analyze_request(a, request)
+                out = .Some(move done)
+            })
+        })
+    })
+    let .Some(done) = std.mem.replace(mut out, .None) else { fail seeker_core.SeekerError.internal("analysis did not run") }
+    match move done {
+        .Ok(found) => found,
+        .Err(err) => fail err.clone(),
+    }
+}
+
+/// The term vectors of an inline document. `None` when the request reads a stored one.
+priv fn view_vectors(v: View, ctx: ReadContext, target: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> Option<seeker_core.JsonVal> needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    let .Some(doc) = body.get("doc") else { return .None }
+    let started = std.sys.Clock.now()
+    let i = v.single(target)?
+    let name = ""
+    let closed = false
+    std.sync.Shared.with(v.indices[i], { x =>
+        name = x.name.clone()
+        closed = x.closed
+    })
+    if closed {
+        fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$name]")
+    }
+    let names: Vec<str> = [name.clone()]
+    if !readable(v, names, ctx)? {
+        return .None
+    }
+    let out = jobj0()
+    std.sync.Shared.with(v.indices[i], { x =>
+        std.sync.Shared.with(x.published, { p => out = artificial_vectors(p.shards.view_of(), name, doc, body, q) })
+    })
+    out.set_field("took", ju(((std.sys.Clock.now() - started) / 1_000_000)))
+    .Some(move out)
+}
+
+priv fn view_mtermvectors(v: View, ctx: ReadContext, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    let docs: Vec<seeker_core.JsonVal> = []
+    for spec in mtermvector_specs(body) {
+        let .Some(found) = view_vectors(v, ctx, meta_text(spec, "_index", default_index), spec, q)? else { return .None }
+        docs.push(found.clone())
+    }
+    .Some(ok(jo([("docs", ja(move docs))])))
+}
+
+priv fn view_route(v: View, ctx: ReadContext, c: Call, body: [u8]) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let single = c.segs.len() == 1
+    let target: str = if single { "" } else { c.segs[0].clone() }
+    let op: str = if single { c.segs[0].clone() } else { c.segs[1].clone() }
+    match op {
+        "_search" => view_search_reply(v, ctx, target, body, c.q)?,
+        "_count" => view_count_reply(v, ctx, target, body, c.q)?,
+        "_msearch" => view_msearch(v, ctx, target, body, c.q)?,
+        "_analyze" => .Some(ok(view_analyze(v, target, parse_body(body)?)?)),
+        "_mtermvectors" => view_mtermvectors(v, ctx, target, parse_body(body)?, c.q)?,
+        "_termvectors" => {
+            let .Some(found) = view_vectors(v, ctx, target, parse_body(body)?, c.q)? else { return .None }
+            .Some(ok(found))
+        },
+        "_knn_search" => {
+            let request = knn_request(parse_body(body)?)
+            let req = search_request(request, c.q)?
+            let .Some(resp) = view_run(v, ctx, target, request, req)? else { return .None }
+            .Some(json_reply(seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0)))
+        },
+        "_mapping" | "_mappings" => {
+            let out: Vec<(str, seeker_core.JsonVal)> = []
+            let names = v.resolve(target)?
+            if !readable(v, names, ctx)? {
+                return .None
+            }
+            for name in names {
+                let i = v.need(name)?
+                std.sync.Shared.with(v.indices[i], { x =>
+                    // The write mapping, so fields added since the last refresh show too.
+                    let merged = seeker_core.IndexMapping.new()
+                    std.sync.Shared.with(x.published, { p => merged = p.mapping.clone() })
+                    for found in x.shard_mappings {
+                        if try { seeker_core.IndexMapping.merge(mut merged, found)? } is .Err(_) {
+                            continue
+                        }
+                    }
+                    out.push((name.clone(), jo([("mappings", seeker_core.IndexMapping.to_json(merged))])))
+                })
+            }
+            .Some(ok(jo(move out)))
+        },
+        _ => .None,
+    }
+}
+
+/// Answers a read from the published view. `None` sends the request to the engine.
+fn answer_from_view(view: std.sync.Shared<View>, ctx: ReadContext, r: Inbound, body: [u8]) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } {
+    if r.early is .Some(_) || !is_view_read(r.call) {
+        return .None
+    }
+    let out: Option<HttpResponseData> = .None
+    std.sync.Shared.with(view, { v =>
+        let result: Result<Option<HttpResponseData>, seeker_core.SeekerError> = if r.unpacked is .Some(bytes) {
+            try view_route(v, ctx, r.call, bytes.view_of())
+        } else {
+            try view_route(v, ctx, r.call, body)
+        }
+        out = match move result {
+            .Ok(found) => found,
+            .Err(err) => Option.Some(error_reply(err)),
+        }
+    })
+    if out is .Some(_) {
+        std.sync.Shared.with_mutex(ctx.aux, { mut a => a.request_total += 1 })
+    }
+    out
+}
