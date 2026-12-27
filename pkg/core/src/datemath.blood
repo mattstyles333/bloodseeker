@@ -1,0 +1,474 @@
+namespace seeker_core
+
+priv const SECOND_MS: i64 = 1000
+priv const MINUTE_MS: i64 = 60000
+priv const HOUR_MS: i64 = 3600000
+priv const DAY_MS: i64 = 86400000
+/// Dates and intervals are limited to about 12,700 years either side of 1970, so arithmetic cannot overflow.
+priv const LIMIT_MS: i64 = 400000000000000
+
+priv fn bad_date(s: str) -> SeekerError {
+    SeekerError.parse_error("failed to parse date field [$s]")
+}
+
+priv fn in_range(ms: i64) -> bool {
+    ms >= 0 - LIMIT_MS && ms <= LIMIT_MS
+}
+
+priv fn checked_ms(ms: i64) -> i64 fails { SeekerError } {
+    if !in_range(ms) {
+        fail SeekerError.parse_error("date is out of range")
+    }
+    ms
+}
+
+/// Largest count of `unit` that stays within `LIMIT_MS`.
+priv fn max_count(unit: str) -> i64 {
+    let months = unit_months(unit)
+    let size = if months > 0 { months * 31 * DAY_MS } else { unit_ms(unit) }
+    LIMIT_MS / size
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+priv fn days_of(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let mp = (month + 9) % 12
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// (year, month, day) of a day number.
+priv fn civil_of(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    (year, month, day)
+}
+
+priv fn month_length(year: i64, month: i64) -> i64 {
+    let next_year = if month == 12 { year + 1 } else { year }
+    let next_month = if month == 12 { 1 } else { month + 1 }
+    days_of(next_year, next_month, 1) - days_of(year, month, 1)
+}
+
+/// A parsed timestamp and the unit of its last written component.
+priv struct Parsed {
+    ms: i64,
+    unit: str,
+}
+
+priv fn digits(s: str, mut at: u64, max: u64) -> i64 fails { SeekerError } {
+    let out: i64 = 0
+    let n: u64 = 0
+    while at < s.len() && n < max && s.byte(at) >= '0' && s.byte(at) <= '9' {
+        out = out * 10 + (s.byte(at) - '0').to_i64()
+        at += 1
+        n += 1
+    }
+    if n == 0 {
+        fail bad_date(s)
+    }
+    out
+}
+
+priv fn eat(s: str, mut at: u64, c: u8) -> bool {
+    if at < s.len() && s.byte(at) == c {
+        at += 1
+        true
+    } else {
+        false
+    }
+}
+
+priv fn is_epoch_millis(s: str) -> bool {
+    let start: u64 = if s.starts_with("-") { 1 } else { 0 }
+    if s.len() <= start + 4 || s.len() > 17 {
+        return false
+    }
+    for i in start..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Offset in ms of `Z` or `[+-]HH[[:]mm]`, or `.None` if `s` is not one.
+priv fn parse_offset_ms(s: str) -> Option<i64> {
+    if s == "Z" || s == "z" {
+        return .Some(0)
+    }
+    if !(s.starts_with("+") || s.starts_with("-")) {
+        return .None
+    }
+    let tail = s[1..s.len()].clone()
+    let body = tail.replace(":", "")
+    if !(body.len() == 2 || body.len() == 4) {
+        return .None
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(body)
+    let .Some(n) = parsed else { return .None }
+    let hours = if body.len() == 4 { n / 100 } else { n }
+    let minutes = if body.len() == 4 { n % 100 } else { 0 }
+    if hours > 18 || minutes > 59 {
+        return .None
+    }
+    let ms = hours.to_i64() * HOUR_MS + minutes.to_i64() * MINUTE_MS
+    .Some(if s.starts_with("-") { 0 - ms } else { ms })
+}
+
+priv fn parse_parts(s: str) -> Parsed fails { SeekerError } {
+    if is_epoch_millis(s) {
+        try {
+            return Parsed { ms: checked_ms(std.num.parse_i64(s)?)?, unit: "ms" }
+        } catch {
+            std.Malformed { .. } => fail bad_date(s),
+            std.Overflow { .. } => fail bad_date(s),
+            _ => ?,
+        }
+    }
+    let at: u64 = 0
+    let year = digits(s, mut at, 4)?
+    if at != 4 {
+        fail bad_date(s)
+    }
+    let month: i64 = 1
+    let day: i64 = 1
+    let ms: i64 = 0
+    let offset: i64 = 0
+    let unit = "y"
+    let sep: u8 = if at < s.len() && s.byte(at) == '/' { '/' } else { '-' }
+    if eat(s, mut at, sep) {
+        month = digits(s, mut at, 2)?
+        unit = "M"
+        if eat(s, mut at, sep) {
+            day = digits(s, mut at, 2)?
+            unit = "d"
+        }
+    }
+    if month < 1 || month > 12 || day < 1 || day > month_length(year, month) {
+        fail bad_date(s)
+    }
+    if unit == "d" && (eat(s, mut at, 'T') || eat(s, mut at, ' ')) {
+        let hour = digits(s, mut at, 2)?
+        let minute: i64 = 0
+        let second: i64 = 0
+        unit = "h"
+        if eat(s, mut at, ':') {
+            minute = digits(s, mut at, 2)?
+            unit = "m"
+            if eat(s, mut at, ':') {
+                second = digits(s, mut at, 2)?
+                unit = "s"
+                if eat(s, mut at, '.') || eat(s, mut at, ',') {
+                    let scale: i64 = 100
+                    let seen: u64 = 0
+                    while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' {
+                        ms += (s.byte(at) - '0').to_i64() * scale
+                        scale /= 10
+                        at += 1
+                        seen += 1
+                    }
+                    if seen == 0 {
+                        fail bad_date(s)
+                    }
+                    unit = "ms"
+                }
+            }
+        }
+        if hour > 23 || minute > 59 || second > 59 {
+            fail bad_date(s)
+        }
+        ms += hour * HOUR_MS + minute * MINUTE_MS + second * SECOND_MS
+        if at < s.len() {
+            let .Some(off) = parse_offset_ms(s[at..s.len()]) else { fail bad_date(s) }
+            offset = off
+            at = s.len()
+        }
+    }
+    if at != s.len() {
+        fail bad_date(s)
+    }
+    Parsed { ms: days_of(year, month, day) * DAY_MS + ms - offset, unit: unit.clone() }
+}
+
+/// RFC 3339 / ISO-8601 dates and datetimes (UTC when no offset), `yyyy/MM/dd`, or epoch millis
+/// (5+ digits; four digits are a year).
+pub fn parse_epoch_ms(s: str) -> i64 fails { SeekerError } {
+    parse_parts(s)?.ms
+}
+
+/// `yyyy-MM-ddTHH:mm:ss.SSSZ`, the Elasticsearch default.
+pub fn format_iso_utc(epoch_ms: i64) -> str {
+    let ms = clamped(epoch_ms)
+    let days = floor_div(ms, DAY_MS)
+    let rest = ms - days * DAY_MS
+    let (year, month, day) = civil_of(days)
+    let out = ""
+    if year < 0 {
+        out.push("-")
+        push_padded(mut out, 0 - year, 4)
+    } else {
+        push_padded(mut out, year, 4)
+    }
+    out.push("-")
+    push_padded(mut out, month, 2)
+    out.push("-")
+    push_padded(mut out, day, 2)
+    out.push("T")
+    push_padded(mut out, rest / HOUR_MS, 2)
+    out.push(":")
+    push_padded(mut out, rest / MINUTE_MS % 60, 2)
+    out.push(":")
+    push_padded(mut out, rest / SECOND_MS % 60, 2)
+    out.push(".")
+    push_padded(mut out, rest % SECOND_MS, 3)
+    out.push("Z")
+    out
+}
+
+priv fn clamped(ms: i64) -> i64 {
+    if ms > LIMIT_MS { LIMIT_MS } else if ms < 0 - LIMIT_MS { 0 - LIMIT_MS } else { ms }
+}
+
+priv fn push_padded(mut out: str, v: i64, width: u64) {
+    std.text.push_u64_pad_start(mut out, v.to_u64(), width, std.text.Char('0'))
+}
+
+priv fn add_months(ms: i64, months: i64) -> i64 {
+    let days = floor_div(ms, DAY_MS)
+    let rest = ms - days * DAY_MS
+    let (year, month, day) = civil_of(days)
+    let total = year * 12 + month - 1 + months
+    let y = floor_div(total, 12)
+    let m = total - y * 12 + 1
+    let last = month_length(y, m)
+    days_of(y, m, if day > last { last } else { day }) * DAY_MS + rest
+}
+
+/// Fixed length of a unit, or 0 for the calendar units `M`, `q` and `y`.
+priv fn unit_ms(unit: str) -> i64 {
+    match unit {
+        "ms" => 1,
+        "s" => SECOND_MS,
+        "m" => MINUTE_MS,
+        "h" | "H" => HOUR_MS,
+        "d" => DAY_MS,
+        "w" => 7 * DAY_MS,
+        _ => 0,
+    }
+}
+
+priv fn unit_months(unit: str) -> i64 {
+    match unit {
+        "M" => 1,
+        "q" => 3,
+        "y" => 12,
+        _ => 0,
+    }
+}
+
+/// Start of the calendar unit containing `ms` (weeks start on Monday).
+priv fn floor_unit(ms: i64, unit: str) -> i64 {
+    if unit == "w" {
+        // 1970-01-01 was a Thursday, three days after a Monday.
+        let day = floor_div(ms, DAY_MS)
+        return (floor_div(day + 3, 7) * 7 - 3) * DAY_MS
+    }
+    let months = unit_months(unit)
+    if months > 0 {
+        let (year, month, _) = civil_of(floor_div(ms, DAY_MS))
+        let first = if unit == "y" { 1 } else { (month - 1) / months * months + 1 }
+        return days_of(year, first, 1) * DAY_MS
+    }
+    let size = unit_ms(unit)
+    floor_div(ms, size) * size
+}
+
+priv fn add_unit(ms: i64, n: i64, unit: str) -> i64 {
+    let months = unit_months(unit)
+    if months > 0 { add_months(ms, n * months) } else { ms + n * unit_ms(unit) }
+}
+
+priv fn round_to(ms: i64, unit: str, round_up: bool) -> i64 {
+    let start = floor_unit(ms, unit)
+    if round_up { add_unit(start, 1, unit) - 1 } else { start }
+}
+
+/// Elasticsearch date math: `now-1d/d`, `2026-01-01||+1M/M`, or a plain date.
+/// With `round_up`, `/u` and partial plain dates resolve to the last millisecond of the period.
+pub fn eval_date_math(expr: str, now_ms: i64, round_up: bool) -> i64 fails { SeekerError } {
+    let at: u64 = 0
+    let value: i64 = 0
+    if expr.starts_with("now") {
+        value = checked_ms(now_ms)?
+        at = 3
+    } else {
+        match try expr.find("||") {
+            .Ok(split) => {
+                value = parse_epoch_ms(expr[0..split])?
+                at = split + 2
+            },
+            .Err(_) => {
+                let parsed = parse_parts(expr)?
+                if round_up && parsed.unit != "ms" {
+                    return add_unit(parsed.ms, 1, parsed.unit) - 1
+                }
+                return parsed.ms
+            },
+        }
+    }
+    while at < expr.len() {
+        let op = expr.byte(at)
+        at += 1
+        let n: i64 = 1
+        if (op == '+' || op == '-') && at < expr.len() && expr.byte(at) >= '0' && expr.byte(at) <= '9' {
+            n = digits(expr, mut at, 9)?
+        }
+        if at >= expr.len() {
+            fail bad_date(expr)
+        }
+        let unit = expr[expr.floor_char_boundary(at)..expr.floor_char_boundary(at + 1)].clone()
+        at += 1
+        if !(unit == "y" || unit == "M" || unit == "w" || unit == "d" || unit == "h" || unit == "H" || unit == "m" || unit == "s") {
+            fail bad_date(expr)
+        }
+        if n > max_count(unit) {
+            fail bad_date(expr)
+        }
+        if op == '+' {
+            value = add_unit(value, n, unit)
+        } else if op == '-' {
+            value = add_unit(value, 0 - n, unit)
+        } else if op == '/' {
+            value = round_to(value, unit, round_up)
+        } else {
+            fail bad_date(expr)
+        }
+        value = checked_ms(value)?
+    }
+    value
+}
+
+/// Splits `15m` or `quarter` into a count and a unit.
+priv fn parse_interval(s: str) -> (i64, str) fails { SeekerError } {
+    let named = match s {
+        "second" => "s",
+        "minute" => "m",
+        "hour" => "h",
+        "day" => "d",
+        "week" => "w",
+        "month" => "M",
+        "quarter" => "q",
+        "year" => "y",
+        _ => "",
+    }
+    if !named.is_empty() {
+        return (1, named.clone())
+    }
+    let at: u64 = 0
+    let n = try { digits(s, mut at, 9)? } catch { SeekerError { .. } => 0 }
+    let unit = s[at..s.len()].clone()
+    if n <= 0 || (unit_ms(unit) == 0 && unit_months(unit) == 0) || n > max_count(unit) {
+        fail SeekerError.parse_error("failed to parse interval [$s]")
+    }
+    (n, unit)
+}
+
+/// Interval length in ms; `M`, `q` and `y` are approximated as 30, 90 and 365 days.
+pub fn parse_interval_ms(s: str) -> i64 fails { SeekerError } {
+    let (n, unit) = parse_interval(s)?
+    match unit {
+        "M" => n * 30 * DAY_MS,
+        "q" => n * 90 * DAY_MS,
+        "y" => n * 365 * DAY_MS,
+        _ => n * unit_ms(unit),
+    }
+}
+
+/// Start of the histogram bucket holding `epoch_ms`, in the zone given by `tz_offset_ms`.
+/// A count of 1 (or a unit name) is a calendar interval; larger counts are fixed multiples of
+/// `ms`..`w`, and are rejected for `M`, `q` and `y`.
+pub fn bucket_floor_ms(epoch_ms: i64, calendar_or_fixed: str, tz_offset_ms: i64) -> i64 fails { SeekerError } {
+    let (n, unit) = parse_interval(calendar_or_fixed)?
+    if tz_offset_ms < 0 - DAY_MS || tz_offset_ms > DAY_MS {
+        fail SeekerError.parse_error("time zone offset is out of range")
+    }
+    let local = checked_ms(epoch_ms)? + tz_offset_ms
+    if n == 1 {
+        return floor_unit(local, unit) - tz_offset_ms
+    }
+    if unit_months(unit) > 0 {
+        fail SeekerError.parse_error("calendar interval [$calendar_or_fixed] only allows a count of 1")
+    }
+    let size = n * unit_ms(unit)
+    floor_div(local, size) * size - tz_offset_ms
+}
+
+@derive(Copy)
+priv enum DstRule { Fixed, Europe, UnitedStates }
+
+priv fn zone_of(tz: str) -> Option<(i64, DstRule)> {
+    match tz {
+        "UTC" | "Z" | "GMT" | "Etc/UTC" | "Etc/GMT" => .Some((0, .Fixed)),
+        "Europe/London" | "Europe/Dublin" | "Europe/Lisbon" => .Some((0, .Europe)),
+        "Europe/Paris" | "Europe/Berlin" | "Europe/Madrid" | "Europe/Rome" | "Europe/Amsterdam" | "Europe/Brussels" | "Europe/Stockholm" | "Europe/Warsaw" | "Europe/Zurich" | "Europe/Vienna" | "Europe/Prague" | "CET" => .Some((60, .Europe)),
+        "Europe/Athens" | "Europe/Helsinki" | "Europe/Bucharest" | "EET" => .Some((120, .Europe)),
+        "America/New_York" | "America/Toronto" | "US/Eastern" => .Some((-300, .UnitedStates)),
+        "America/Chicago" | "US/Central" => .Some((-360, .UnitedStates)),
+        "America/Denver" | "US/Mountain" => .Some((-420, .UnitedStates)),
+        "America/Los_Angeles" | "America/Vancouver" | "US/Pacific" => .Some((-480, .UnitedStates)),
+        "America/Phoenix" => .Some((-420, .Fixed)),
+        "Asia/Tokyo" | "Asia/Seoul" => .Some((540, .Fixed)),
+        "Asia/Shanghai" | "Asia/Hong_Kong" | "Asia/Singapore" => .Some((480, .Fixed)),
+        "Asia/Kolkata" | "Asia/Calcutta" => .Some((330, .Fixed)),
+        "Asia/Dubai" => .Some((240, .Fixed)),
+        _ => .None,
+    }
+}
+
+/// True for offsets and the built-in zone names `tz_offset_ms_for` understands.
+pub fn is_known_tz(tz: str) -> bool {
+    parse_offset_ms(tz).is_some() || zone_of(tz).is_some()
+}
+
+/// Day number of the `nth` Sunday of a month, or of the last one when `nth` is 0.
+priv fn sunday(year: i64, month: i64, nth: i64) -> i64 {
+    if nth == 0 {
+        let last = days_of(year, month, month_length(year, month))
+        return last - (last + 4) % 7
+    }
+    let first = days_of(year, month, 1)
+    first + (7 - (first + 4) % 7) % 7 + (nth - 1) * 7
+}
+
+/// UTC offset of `tz` at an instant. Supports `+HH:mm` offsets and a built-in set of zones with
+/// current EU/US daylight-saving rules; unknown names give 0 (check with `is_known_tz`).
+pub fn tz_offset_ms_for(tz: str, epoch_ms: i64) -> i64 {
+    if parse_offset_ms(tz) is .Some(off) {
+        return off
+    }
+    let .Some(zone) = zone_of(tz) else { return 0 }
+    let standard = zone.0 * MINUTE_MS
+    let (year, _, _) = civil_of(floor_div(clamped(epoch_ms), DAY_MS))
+    let summer = match zone.1 {
+        .Fixed => false,
+        .Europe => epoch_ms >= sunday(year, 3, 0) * DAY_MS + HOUR_MS && epoch_ms < sunday(year, 10, 0) * DAY_MS + HOUR_MS,
+        .UnitedStates => epoch_ms >= sunday(year, 3, 2) * DAY_MS + 2 * HOUR_MS - standard && epoch_ms < sunday(year, 11, 1) * DAY_MS + HOUR_MS - standard,
+    }
+    if summer { standard + HOUR_MS } else { standard }
+}

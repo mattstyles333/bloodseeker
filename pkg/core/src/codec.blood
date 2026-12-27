@@ -1,0 +1,135 @@
+namespace seeker_core
+
+/// LEB128 unsigned varint.
+pub fn put_uvarint(mut b: std.bytes.Bytes, v: u64) {
+    let x = v
+    while x >= 0x80 {
+        b.push_byte((x & 0x7F).to_u8() | 0x80)
+        x >>= 7
+    }
+    b.push_byte(x.to_u8())
+}
+
+/// Reads a varint at `pos` and advances it; fails on truncation or a value above `u64`.
+pub fn get_uvarint(src: [u8], mut pos: u64) -> u64 fails { SeekerError } {
+    let out: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if pos >= src.len() {
+            fail SeekerError.parse_error("truncated varint")
+        }
+        let byte = src[pos]
+        pos += 1
+        if shift == 63 && byte > 1 {
+            fail SeekerError.parse_error("varint overflows u64")
+        }
+        out |= (byte & 0x7F).to_u64() << shift
+        if byte < 0x80 {
+            break out
+        }
+        shift += 7
+    }
+}
+
+/// Zigzag-encoded signed varint.
+@overflow(wrap)
+pub fn put_svarint(mut b: std.bytes.Bytes, v: i64) {
+    put_uvarint(mut b, ((v << 1) ^ (v >> 63)).to_u64())
+}
+
+@overflow(wrap)
+pub fn get_svarint(src: [u8], mut pos: u64) -> i64 fails { SeekerError } {
+    let z = get_uvarint(src, mut pos)?
+    (z >> 1).to_i64() ^ (0 - (z & 1).to_i64())
+}
+
+pub fn put_str(mut b: std.bytes.Bytes, s: str) {
+    put_uvarint(mut b, s.len())
+    b.push_str(s)
+}
+
+pub fn get_str(src: [u8], mut pos: u64) -> str fails { SeekerError } {
+    let len = get_uvarint(src, mut pos)?
+    need(src, pos, len)?
+    let start = pos
+    pos += len
+    try {
+        std.text.from_utf8_slice(src[start..start + len])?
+    } catch {
+        std.Malformed { .. } => fail SeekerError.parse_error("string is not UTF-8"),
+    }
+}
+
+pub fn put_bytes(mut b: std.bytes.Bytes, data: [u8]) {
+    put_uvarint(mut b, data.len())
+    b.push_bytes(data)
+}
+
+pub fn get_bytes(src: [u8], mut pos: u64) -> Vec<u8> fails { SeekerError } {
+    let len = get_uvarint(src, mut pos)?
+    need(src, pos, len)?
+    let start = pos
+    pos += len
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in start..start + len {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn need(src: [u8], pos: u64, len: u64) fails { SeekerError } {
+    if pos > src.len() || len > src.len() - pos {
+        fail SeekerError.parse_error("truncated input")
+    }
+}
+
+pub fn put_u32_le(mut b: std.bytes.Bytes, v: u32) { b.push_u32_le(v) }
+
+pub fn put_u64_le(mut b: std.bytes.Bytes, v: u64) { b.push_u64_le(v) }
+
+pub fn put_f64_le(mut b: std.bytes.Bytes, v: f64) { b.push_u64_le(std.f64.to_bits(v)) }
+
+pub fn get_u32_le(src: [u8], mut pos: u64) -> u32 fails { SeekerError } {
+    get_le(src, mut pos, 4)?.to_u32()
+}
+
+pub fn get_u64_le(src: [u8], mut pos: u64) -> u64 fails { SeekerError } {
+    get_le(src, mut pos, 8)?
+}
+
+pub fn get_f64_le(src: [u8], mut pos: u64) -> f64 fails { SeekerError } {
+    std.f64.from_bits(get_le(src, mut pos, 8)?)
+}
+
+priv fn get_le(src: [u8], mut pos: u64, width: u64) -> u64 fails { SeekerError } {
+    need(src, pos, width)?
+    let out: u64 = 0
+    for i in 0..width {
+        out |= src[pos + i].to_u64() << (i * 8)
+    }
+    pos += width
+    out
+}
+
+/// Writes ascending values as deltas (no count prefix). Input must be sorted.
+pub fn encode_delta_u32(sorted: [u32], mut out: std.bytes.Bytes) {
+    let prev: u32 = 0
+    for i in 0..sorted.len() {
+        put_uvarint(mut out, (sorted[i] - prev).to_u64())
+        prev = sorted[i]
+    }
+}
+
+pub fn decode_delta_u32(src: [u8], count: u64, mut pos: u64) -> Vec<u32> fails { SeekerError } {
+    let out: Vec<u32> = []
+    let prev: u64 = 0
+    for _ in 0..count {
+        let delta = get_uvarint(src, mut pos)?
+        if delta > 0xFFFFFFFF - prev {
+            fail SeekerError.parse_error("delta list overflows u32")
+        }
+        prev += delta
+        out.push(prev.to_u32())
+    }
+    out
+}

@@ -1,0 +1,721 @@
+namespace seeker_core
+
+/// One analyzed token; offsets are byte offsets into the source text.
+@derive(Show)
+pub struct Token {
+    pub term: str,
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub position: u64,
+    pub position_length: u64,
+    pub token_type: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FieldType {
+    Text,
+    Keyword,
+    Long,
+    Integer,
+    Short,
+    Byte,
+    Double,
+    Float,
+    Boolean,
+    Date,
+    Ip,
+    GeoPoint,
+    GeoShape,
+    DenseVector,
+    Object,
+    Nested,
+    Flattened,
+    Binary,
+    RankFeature,
+    Completion,
+    Percolator,
+    Alias,
+}
+
+@derive(Copy, Eq, Show)
+pub enum VectorSimilarity {
+    Cosine,
+    L2Norm,
+    DotProduct,
+    MaxInnerProduct,
+}
+
+/// The mapping of one field. `properties` are object/nested children, `sub_fields` multi-fields.
+pub struct FieldMapping {
+    pub name: str,
+    pub field_type: FieldType,
+    pub analyzer: str,
+    pub search_analyzer: str,
+    pub normalizer: str,
+    pub index: bool,
+    pub store: bool,
+    pub doc_values: bool,
+    pub ignore_above: u64,
+    pub null_value: Option<JsonVal>,
+    pub copy_to: Vec<str>,
+    pub boost: f64,
+    pub similarity: str,
+    pub dims: u32,
+    pub vector_similarity: VectorSimilarity,
+    pub hnsw_m: u32,
+    pub hnsw_ef_construction: u32,
+    pub alias_path: str,
+    pub sub_fields: Vec<FieldMapping>,
+    pub properties: Vec<FieldMapping>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DynamicMode {
+    True,
+    False,
+    Strict,
+}
+
+pub struct DynamicTemplate {
+    pub name: str,
+    pub match_mapping_type: str,
+    pub match_pattern: str,
+    pub unmatch_pattern: str,
+    pub mapping: FieldMapping,
+}
+
+pub struct IndexMapping {
+    pub dynamic: DynamicMode,
+    /// True when the mapping body named `dynamic`; `merge` keeps the old value otherwise.
+    pub dynamic_set: bool,
+    pub source_enabled: bool,
+    pub source_set: bool,
+    pub source_includes: Vec<str>,
+    pub source_excludes: Vec<str>,
+    pub properties: Vec<FieldMapping>,
+    pub dynamic_templates: Vec<DynamicTemplate>,
+}
+
+pub struct AnalyzerDef {
+    pub name: str,
+    pub analyzer_type: str,
+    pub char_filters: Vec<str>,
+    pub tokenizer: str,
+    pub filters: Vec<str>,
+    pub params: JsonVal,
+}
+
+pub struct AnalysisSettings {
+    pub analyzers: Vec<AnalyzerDef>,
+    pub normalizers: Vec<AnalyzerDef>,
+    pub tokenizers: Vec<(str, JsonVal)>,
+    pub char_filters: Vec<(str, JsonVal)>,
+    pub token_filters: Vec<(str, JsonVal)>,
+}
+
+pub struct IndexSettings {
+    pub number_of_shards: u32,
+    pub number_of_replicas: u32,
+    pub refresh_interval_ms: i64,
+    pub max_result_window: u64,
+    pub codec: str,
+    pub bm25_k1: f64,
+    pub bm25_b: f64,
+    pub read_only: bool,
+    pub write_blocked: bool,
+    pub analysis: AnalysisSettings,
+    pub extra: JsonVal,
+}
+
+/// A stored document with its concurrency metadata.
+pub struct DocRecord {
+    pub doc_id: u32,
+    pub index: str,
+    pub id: str,
+    pub routing: str,
+    pub version: u64,
+    pub seq_no: u64,
+    pub primary_term: u64,
+    pub source: JsonVal,
+    pub deleted: bool,
+}
+
+/// The mapping `type` string.
+pub fn FieldType.name(t: FieldType) -> str {
+    let out = match t {
+        .Text => "text",
+        .Keyword => "keyword",
+        .Long => "long",
+        .Integer => "integer",
+        .Short => "short",
+        .Byte => "byte",
+        .Double => "double",
+        .Float => "float",
+        .Boolean => "boolean",
+        .Date => "date",
+        .Ip => "ip",
+        .GeoPoint => "geo_point",
+        .GeoShape => "geo_shape",
+        .DenseVector => "dense_vector",
+        .Object => "object",
+        .Nested => "nested",
+        .Flattened => "flattened",
+        .Binary => "binary",
+        .RankFeature => "rank_feature",
+        .Completion => "completion",
+        .Percolator => "percolator",
+        .Alias => "alias",
+    }
+    out.clone()
+}
+
+/// Parses a mapping `type`, folding Elasticsearch/OpenSearch variants onto the nearest type.
+pub fn FieldType.from_name(name: str) -> Option<FieldType> {
+    let t: FieldType = match name {
+        "text" | "match_only_text" | "search_as_you_type" => .Text,
+        "keyword" | "constant_keyword" | "wildcard" => .Keyword,
+        "long" | "unsigned_long" => .Long,
+        "integer" => .Integer,
+        "short" => .Short,
+        "byte" => .Byte,
+        "double" | "scaled_float" => .Double,
+        "float" | "half_float" => .Float,
+        "boolean" => .Boolean,
+        "date" | "date_nanos" => .Date,
+        "ip" => .Ip,
+        "geo_point" => .GeoPoint,
+        "geo_shape" => .GeoShape,
+        "dense_vector" | "knn_vector" => .DenseVector,
+        "object" => .Object,
+        "nested" => .Nested,
+        "flattened" | "flat_object" => .Flattened,
+        "binary" => .Binary,
+        "rank_feature" => .RankFeature,
+        "completion" => .Completion,
+        "percolator" => .Percolator,
+        "alias" => .Alias,
+        _ => return .None,
+    }
+    .Some(t)
+}
+
+pub fn VectorSimilarity.name(s: VectorSimilarity) -> str {
+    let out = match s {
+        .Cosine => "cosine",
+        .L2Norm => "l2_norm",
+        .DotProduct => "dot_product",
+        .MaxInnerProduct => "max_inner_product",
+    }
+    out.clone()
+}
+
+/// Accepts Elasticsearch names and OpenSearch `space_type` names.
+pub fn VectorSimilarity.from_name(name: str) -> Option<VectorSimilarity> {
+    let s: VectorSimilarity = match name {
+        "cosine" | "cosinesimil" => .Cosine,
+        "l2_norm" | "l2" => .L2Norm,
+        "dot_product" => .DotProduct,
+        "max_inner_product" | "innerproduct" => .MaxInnerProduct,
+        _ => return .None,
+    }
+    .Some(s)
+}
+
+/// A field with Elasticsearch defaults for its type.
+pub fn FieldMapping.new(name: str, field_type: FieldType) -> FieldMapping {
+    let is_text = field_type == .Text
+    FieldMapping {
+        name: name.clone(),
+        field_type,
+        analyzer: if is_text { "standard" } else { "" },
+        search_analyzer: "",
+        normalizer: "",
+        index: true,
+        store: false,
+        doc_values: !is_text,
+        ignore_above: 0,
+        null_value: .None,
+        copy_to: [],
+        boost: 1.0,
+        similarity: "BM25",
+        dims: 0,
+        vector_similarity: .Cosine,
+        hnsw_m: 16,
+        hnsw_ef_construction: 100,
+        alias_path: "",
+        sub_fields: [],
+        properties: [],
+    }
+}
+
+priv fn text_of(v: JsonVal, key: str, fallback: str) -> str {
+    if v.get(key) is .Some(x) {
+        if x.as_str() is .Some(s) {
+            return s.clone()
+        }
+    }
+    fallback.clone()
+}
+
+/// A bool, also accepted as the strings `"true"` / `"false"`.
+priv fn bool_of(v: JsonVal, key: str, fallback: bool) -> bool {
+    let .Some(x) = v.get(key) else { return fallback }
+    match x {
+        .Bool { val } => val,
+        .Str { val } => val == "true",
+        _ => fallback,
+    }
+}
+
+/// A number, also accepted as a numeric string.
+priv fn number_of(v: JsonVal, key: str, fallback: f64) -> f64 fails { SeekerError } {
+    let .Some(x) = v.get(key) else { return fallback }
+    let parsed: Option<f64> = match x.as_f64() {
+        .Some(n) => .Some(n),
+        .None => {
+            let text = x.as_str() ?? ""
+            try std.num.parse_f64(text)
+        },
+    }
+    let .Some(n) = parsed else { fail SeekerError.bad_request("failed to parse [$key] as a number") }
+    if !std.f64.is_finite(n) || n < 0.0 {
+        fail SeekerError.bad_request("[$key] must be a finite, non-negative number")
+    }
+    n
+}
+
+/// A string or an array of strings.
+priv fn strings_of(v: JsonVal, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(x) = v.get(key) else { return out }
+    match x {
+        .Str { val } => out.push(val.clone()),
+        .Array { items } => {
+            for item in items {
+                if item.as_str() is .Some(s) {
+                    out.push(s.clone())
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn members(v: JsonVal, key: str) -> Vec<(str, JsonVal)> {
+    let .Some(x) = v.get(key) else { return [] }
+    x.as_object() ?? []
+}
+
+priv fn fields_from(entries: Vec<(str, JsonVal)>) -> Vec<FieldMapping> fails { SeekerError } {
+    let out: Vec<FieldMapping> = []
+    for e in entries {
+        out.push(FieldMapping.from_json(e.0, e.1)?)
+    }
+    out
+}
+
+/// Parses one entry of `properties` (or `fields`). Without `type` it is an object.
+pub fn FieldMapping.from_json(name: str, v: JsonVal) -> FieldMapping fails { SeekerError } {
+    if !(v is .Object { .. }) {
+        fail SeekerError.mapper_error("mapping for field [$name] must be an object")
+    }
+    let type_name = text_of(v, "type", "object")
+    let .Some(field_type) = FieldType.from_name(type_name) else {
+        fail SeekerError.mapper_error("No handler for type [$type_name] declared on field [$name]")
+    }
+    let f = FieldMapping.new(name, field_type)
+    f.analyzer = text_of(v, "analyzer", f.analyzer)
+    f.search_analyzer = text_of(v, "search_analyzer", "")
+    f.normalizer = text_of(v, "normalizer", "")
+    f.index = bool_of(v, "index", true)
+    f.store = bool_of(v, "store", false)
+    f.doc_values = bool_of(v, "doc_values", f.doc_values)
+    f.ignore_above = number_of(v, "ignore_above", 0.0)?.to_u64()
+    f.null_value = v.get("null_value")
+    f.copy_to = strings_of(v, "copy_to")
+    f.boost = number_of(v, "boost", 1.0)?
+    f.similarity = text_of(v, "similarity", "BM25")
+    f.dims = number_of(v, "dims", number_of(v, "dimension", 0.0)?)?.to_u32()
+    if field_type == .DenseVector {
+        let method = v.get("method") ?? json_obj([])
+        let space = text_of(v, "similarity", text_of(method, "space_type", "cosine"))
+        let .Some(similarity) = VectorSimilarity.from_name(space) else {
+            fail SeekerError.mapper_error("unknown vector similarity [$space] on field [$name]")
+        }
+        f.vector_similarity = similarity
+        let options = v.get("index_options") ?? (method.get("parameters") ?? json_obj([]))
+        f.hnsw_m = number_of(options, "m", 16.0)?.to_u32()
+        f.hnsw_ef_construction = number_of(options, "ef_construction", 100.0)?.to_u32()
+    }
+    f.alias_path = text_of(v, "path", "")
+    f.sub_fields = fields_from(members(v, "fields"))?
+    f.properties = fields_from(members(v, "properties"))?
+    f
+}
+
+priv fn strings_json(items: Vec<str>) -> JsonVal {
+    let out: Vec<JsonVal> = []
+    for s in items {
+        out.push(json_str(s))
+    }
+    json_arr(move out)
+}
+
+priv fn fields_json(fields: Vec<FieldMapping>) -> JsonVal {
+    let out: Vec<(str, JsonVal)> = []
+    for f in fields {
+        out.push((f.name.clone(), FieldMapping.to_json(f)))
+    }
+    json_obj(move out)
+}
+
+/// The mapping entry without the field name; defaults are omitted.
+pub fn FieldMapping.to_json(f: FieldMapping) -> JsonVal {
+    let out: Vec<(str, JsonVal)> = []
+    if f.field_type != .Object || f.properties.is_empty() {
+        out.push(("type", json_str(f.field_type.name())))
+    }
+    if !f.analyzer.is_empty() && f.analyzer != "standard" {
+        out.push(("analyzer", json_str(f.analyzer)))
+    }
+    if !f.search_analyzer.is_empty() {
+        out.push(("search_analyzer", json_str(f.search_analyzer)))
+    }
+    if !f.normalizer.is_empty() {
+        out.push(("normalizer", json_str(f.normalizer)))
+    }
+    if !f.index {
+        out.push(("index", json_bool(false)))
+    }
+    if f.store {
+        out.push(("store", json_bool(true)))
+    }
+    if f.doc_values == (f.field_type == .Text) {
+        out.push(("doc_values", json_bool(f.doc_values)))
+    }
+    if f.ignore_above > 0 {
+        out.push(("ignore_above", json_int(f.ignore_above.to_i64())))
+    }
+    if f.null_value is .Some(value) {
+        out.push(("null_value", value.clone()))
+    }
+    if !f.copy_to.is_empty() {
+        out.push(("copy_to", strings_json(f.copy_to)))
+    }
+    if f.boost != 1.0 {
+        out.push(("boost", json_float(f.boost)))
+    }
+    if f.similarity != "BM25" && f.field_type != .DenseVector {
+        out.push(("similarity", json_str(f.similarity)))
+    }
+    if f.field_type == .DenseVector {
+        out.push(("dims", json_int(f.dims.to_i64())))
+        out.push(("similarity", json_str(f.vector_similarity.name())))
+        out.push(("index_options", json_obj([("type", json_str("hnsw")), ("m", json_int(f.hnsw_m.to_i64())), ("ef_construction", json_int(f.hnsw_ef_construction.to_i64()))])))
+    }
+    if !f.alias_path.is_empty() {
+        out.push(("path", json_str(f.alias_path)))
+    }
+    if !f.sub_fields.is_empty() {
+        out.push(("fields", fields_json(f.sub_fields)))
+    }
+    if !f.properties.is_empty() {
+        out.push(("properties", fields_json(f.properties)))
+    }
+    json_obj(move out)
+}
+
+/// An empty dynamic mapping that keeps `_source`.
+pub fn IndexMapping.new() -> IndexMapping {
+    IndexMapping { dynamic: .True, dynamic_set: false, source_enabled: true, source_set: false, source_includes: [], source_excludes: [], properties: [], dynamic_templates: [] }
+}
+
+/// Parses the body of `mappings`.
+pub fn IndexMapping.from_json(v: JsonVal) -> IndexMapping fails { SeekerError } {
+    let m = IndexMapping.new()
+    if v.get("dynamic") is .Some(dynamic) {
+        let word = dynamic.as_str() ?? dynamic.to_json()
+        m.dynamic_set = true
+        m.dynamic = match word {
+            "true" | "runtime" => .True,
+            "false" => .False,
+            "strict" => .Strict,
+            _ => fail SeekerError.mapper_error("unknown dynamic mode [$word]"),
+        }
+    }
+    m.source_set = v.get("_source") is .Some(_)
+    let source = v.get("_source") ?? json_obj([])
+    m.source_enabled = bool_of(source, "enabled", true)
+    m.source_includes = strings_of(source, "includes")
+    m.source_excludes = strings_of(source, "excludes")
+    m.properties = fields_from(members(v, "properties"))?
+    if v.get("dynamic_templates") is .Some(templates) {
+        let list = templates.as_array() ?? []
+        for entry in list {
+            let named = entry.as_object() ?? []
+            for t in named {
+                let spec = t.1.get("mapping") ?? json_obj([])
+                if spec.get("type") is .None {
+                    // `{dynamic_type}` mappings are resolved by the indexer; keyword stands in.
+                    spec.set_field("type", json_str("keyword"))
+                }
+                m.dynamic_templates.push(DynamicTemplate {
+                    name: t.0.clone(),
+                    match_mapping_type: text_of(t.1, "match_mapping_type", ""),
+                    match_pattern: text_of(t.1, "match", ""),
+                    unmatch_pattern: text_of(t.1, "unmatch", ""),
+                    mapping: FieldMapping.from_json(t.0, spec)?,
+                })
+            }
+        }
+    }
+    m
+}
+
+pub fn IndexMapping.to_json(m: IndexMapping) -> JsonVal {
+    let out: Vec<(str, JsonVal)> = []
+    if m.dynamic == .False {
+        out.push(("dynamic", json_str("false")))
+    } else if m.dynamic == .Strict {
+        out.push(("dynamic", json_str("strict")))
+    }
+    if !m.source_enabled || !m.source_includes.is_empty() || !m.source_excludes.is_empty() {
+        out.push(("_source", json_obj([("enabled", json_bool(m.source_enabled)), ("includes", strings_json(m.source_includes)), ("excludes", strings_json(m.source_excludes))])))
+    }
+    if !m.dynamic_templates.is_empty() {
+        let list: Vec<JsonVal> = []
+        for t in m.dynamic_templates {
+            let spec: Vec<(str, JsonVal)> = []
+            if !t.match_mapping_type.is_empty() {
+                spec.push(("match_mapping_type", json_str(t.match_mapping_type)))
+            }
+            if !t.match_pattern.is_empty() {
+                spec.push(("match", json_str(t.match_pattern)))
+            }
+            if !t.unmatch_pattern.is_empty() {
+                spec.push(("unmatch", json_str(t.unmatch_pattern)))
+            }
+            spec.push(("mapping", FieldMapping.to_json(t.mapping)))
+            list.push(json_obj([(t.name.clone(), json_obj(move spec))]))
+        }
+        out.push(("dynamic_templates", json_arr(move list)))
+    }
+    out.push(("properties", fields_json(m.properties)))
+    json_obj(move out)
+}
+
+/// Resolves `a.b.c` through object properties and multi-fields.
+pub fn IndexMapping.lookup_field(m: IndexMapping, dotted: str) -> Option<FieldMapping> {
+    find_field(m.properties, dotted)
+}
+
+priv fn find_field(fields: Vec<FieldMapping>, dotted: str) -> Option<FieldMapping> {
+    for f in fields {
+        if f.name == dotted {
+            return .Some(f.clone())
+        }
+        if dotted.len() > f.name.len() && dotted.starts_with(f.name) && dotted.byte(f.name.len()) == '.' {
+            let rest = dotted[f.name.len() + 1..dotted.len()].clone()
+            if find_field(f.properties, rest) is .Some(child) {
+                return .Some(child.clone())
+            }
+            if find_field(f.sub_fields, rest) is .Some(sub) {
+                return .Some(sub.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Adds the fields and templates of `other`; changing a field's type is an error and leaves `m` unchanged.
+pub fn IndexMapping.merge(mut m: IndexMapping, other: IndexMapping) fails { SeekerError } {
+    let properties = merge_fields(m.properties, other.properties)?
+    m.properties = properties
+    if other.dynamic_set || other.dynamic != .True {
+        m.dynamic = other.dynamic
+        m.dynamic_set = true
+    }
+    if other.source_set || !other.source_enabled || !other.source_includes.is_empty() || !other.source_excludes.is_empty() {
+        m.source_enabled = other.source_enabled
+        m.source_includes = other.source_includes.clone()
+        m.source_excludes = other.source_excludes.clone()
+        m.source_set = true
+    }
+    if !other.dynamic_templates.is_empty() {
+        m.dynamic_templates = other.dynamic_templates.clone()
+    }
+}
+
+priv fn merge_fields(base: Vec<FieldMapping>, patch: Vec<FieldMapping>) -> Vec<FieldMapping> fails { SeekerError } {
+    let out = base.clone()
+    for f in patch {
+        let at = out.len()
+        for i in 0..out.len() {
+            if out[i].name == f.name {
+                at = i
+            }
+        }
+        if at == out.len() {
+            out.push(f.clone())
+            continue
+        }
+        if out[at].field_type != f.field_type {
+            fail SeekerError.bad_request("mapper [${f.name}] cannot be changed from type [${out[at].field_type.name()}] to [${f.field_type.name()}]")
+        }
+        let merged = f.clone()
+        merged.properties = merge_fields(out[at].properties, f.properties)?
+        merged.sub_fields = merge_fields(out[at].sub_fields, f.sub_fields)?
+        out[at] = merged
+    }
+    out
+}
+
+pub fn AnalysisSettings.new() -> AnalysisSettings {
+    AnalysisSettings { analyzers: [], normalizers: [], tokenizers: [], char_filters: [], token_filters: [] }
+}
+
+priv fn analyzers_from(entries: Vec<(str, JsonVal)>) -> Vec<AnalyzerDef> {
+    let out: Vec<AnalyzerDef> = []
+    for e in entries {
+        out.push(AnalyzerDef {
+            name: e.0.clone(),
+            analyzer_type: text_of(e.1, "type", "custom"),
+            char_filters: strings_of(e.1, "char_filter"),
+            tokenizer: text_of(e.1, "tokenizer", ""),
+            filters: strings_of(e.1, "filter"),
+            params: e.1.clone(),
+        })
+    }
+    out
+}
+
+/// Parses the `analysis` block of index settings.
+pub fn AnalysisSettings.from_json(v: JsonVal) -> AnalysisSettings {
+    AnalysisSettings {
+        analyzers: analyzers_from(members(v, "analyzer")),
+        normalizers: analyzers_from(members(v, "normalizer")),
+        tokenizers: members(v, "tokenizer"),
+        char_filters: members(v, "char_filter"),
+        token_filters: members(v, "filter"),
+    }
+}
+
+pub fn AnalysisSettings.to_json(a: AnalysisSettings) -> JsonVal {
+    let out: Vec<(str, JsonVal)> = []
+    let analyzers: Vec<(str, JsonVal)> = []
+    for d in a.analyzers {
+        analyzers.push((d.name.clone(), d.params.clone()))
+    }
+    let normalizers: Vec<(str, JsonVal)> = []
+    for d in a.normalizers {
+        normalizers.push((d.name.clone(), d.params.clone()))
+    }
+    if !analyzers.is_empty() {
+        out.push(("analyzer", json_obj(move analyzers)))
+    }
+    if !normalizers.is_empty() {
+        out.push(("normalizer", json_obj(move normalizers)))
+    }
+    if !a.tokenizers.is_empty() {
+        out.push(("tokenizer", json_obj(a.tokenizers.clone())))
+    }
+    if !a.char_filters.is_empty() {
+        out.push(("char_filter", json_obj(a.char_filters.clone())))
+    }
+    if !a.token_filters.is_empty() {
+        out.push(("filter", json_obj(a.token_filters.clone())))
+    }
+    json_obj(move out)
+}
+
+pub fn IndexSettings.default() -> IndexSettings {
+    IndexSettings {
+        number_of_shards: 1,
+        number_of_replicas: 1,
+        refresh_interval_ms: 1000,
+        max_result_window: 10000,
+        codec: "default",
+        bm25_k1: 1.2,
+        bm25_b: 0.75,
+        read_only: false,
+        write_blocked: false,
+        analysis: AnalysisSettings.new(),
+        extra: json_obj([]),
+    }
+}
+
+/// Accepts `{"index": {...}}`, flat `index.x` keys and bare keys, with numbers as strings.
+/// Unknown settings are kept in `extra`.
+pub fn IndexSettings.from_json(v: JsonVal) -> IndexSettings fails { SeekerError } {
+    let flat = json_obj([])
+    let top = v.as_object() ?? []
+    for e in top {
+        if e.0 == "index" {
+            let inner = e.1.as_object() ?? []
+            for i in inner {
+                expand_into(mut flat, i.0, i.1)?
+            }
+        } else if e.0.starts_with("index.") {
+            expand_into(mut flat, e.0[6..e.0.len()].clone(), e.1)?
+        } else {
+            expand_into(mut flat, e.0, e.1)?
+        }
+    }
+    let s = IndexSettings.default()
+    s.number_of_shards = number_of(flat, "number_of_shards", 1.0)?.to_u32()
+    if s.number_of_shards < 1 || s.number_of_shards > 1024 {
+        fail SeekerError.bad_request("index.number_of_shards must be between 1 and 1024")
+    }
+    s.number_of_replicas = number_of(flat, "number_of_replicas", 1.0)?.to_u32()
+    if flat.get("refresh_interval") is .Some(interval) {
+        let text = interval.as_str() ?? interval.to_json()
+        s.refresh_interval_ms = if text == "-1" { -1 } else if text == "0" { 0 } else { parse_interval_ms(text)? }
+    }
+    s.max_result_window = number_of(flat, "max_result_window", 10000.0)?.to_u64()
+    s.codec = text_of(flat, "codec", "default")
+    let similarity = flat.get_path("similarity.default") ?? json_obj([])
+    s.bm25_k1 = number_of(similarity, "k1", 1.2)?
+    s.bm25_b = number_of(similarity, "b", 0.75)?
+    let blocks = flat.get("blocks") ?? json_obj([])
+    s.read_only = bool_of(blocks, "read_only", false)
+    s.write_blocked = bool_of(blocks, "write", false)
+    s.analysis = AnalysisSettings.from_json(flat.get("analysis") ?? json_obj([]))
+    for known in ["number_of_shards", "number_of_replicas", "refresh_interval", "max_result_window", "codec", "analysis"] {
+        let _ = flat.remove_field(known)
+    }
+    let _ = flat.remove_path("similarity.default.k1")
+    let _ = flat.remove_path("similarity.default.b")
+    let _ = flat.remove_path("blocks.read_only")
+    let _ = flat.remove_path("blocks.write")
+    s.extra = flat
+    s
+}
+
+priv fn expand_into(mut flat: JsonVal, key: str, value: JsonVal) fails { SeekerError } {
+    if key.split(".").len() > 32 {
+        fail SeekerError.bad_request("setting key is nested too deeply")
+    }
+    let patch = json_obj([])
+    patch.set_path(key, value.clone())
+    flat = JsonVal.deep_merge(flat, patch)
+}
+
+/// The `{"index": {...}}` form; numbers are strings, as Elasticsearch returns them.
+pub fn IndexSettings.to_json(s: IndexSettings) -> JsonVal {
+    let refresh = if s.refresh_interval_ms < 0 { "-1" } else { "${s.refresh_interval_ms}ms" }
+    let body = json_obj([
+        ("number_of_shards", json_str("${s.number_of_shards}")),
+        ("number_of_replicas", json_str("${s.number_of_replicas}")),
+        ("refresh_interval", json_str(refresh)),
+        ("max_result_window", json_str("${s.max_result_window}")),
+        ("codec", json_str(s.codec)),
+        ("similarity", json_obj([("default", json_obj([("k1", json_float(s.bm25_k1)), ("b", json_float(s.bm25_b))]))])),
+        ("blocks", json_obj([("read_only", json_bool(s.read_only)), ("write", json_bool(s.write_blocked))])),
+    ])
+    let analysis = AnalysisSettings.to_json(s.analysis)
+    if !JsonVal.equals(analysis, json_obj([])) {
+        body.set_field("analysis", move analysis)
+    }
+    json_obj([("index", JsonVal.deep_merge(s.extra, body))])
+}

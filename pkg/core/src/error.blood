@@ -1,0 +1,103 @@
+namespace seeker_core
+
+/// The engine-wide error, shaped like an Elasticsearch error response.
+@derive(Show)
+pub struct SeekerError {
+    pub status: u16,
+    pub err_type: str,
+    pub reason: str,
+    pub index: Option<str>,
+    pub shard: Option<u32>,
+    pub caused_by: Option<str>,
+}
+
+pub fn SeekerError.new(status: u16, err_type: str, reason: str) -> SeekerError {
+    SeekerError { status, err_type: err_type.clone(), reason: reason.clone(), index: .None, shard: .None, caused_by: .None }
+}
+
+pub fn SeekerError.with_index(move e: SeekerError, index: str) -> SeekerError {
+    let out = e
+    out.index = .Some(index.clone())
+    out
+}
+
+pub fn SeekerError.with_shard(move e: SeekerError, shard: u32) -> SeekerError {
+    let out = e
+    out.shard = .Some(shard)
+    out
+}
+
+pub fn SeekerError.with_cause(move e: SeekerError, cause: str) -> SeekerError {
+    let out = e
+    out.caused_by = .Some(cause.clone())
+    out
+}
+
+pub fn SeekerError.not_found(reason: str) -> SeekerError {
+    SeekerError.new(404, "resource_not_found_exception", reason)
+}
+
+pub fn SeekerError.index_not_found(index: str) -> SeekerError {
+    SeekerError.new(404, "index_not_found_exception", "no such index [$index]").with_index(index)
+}
+
+pub fn SeekerError.resource_exists(reason: str) -> SeekerError {
+    SeekerError.new(400, "resource_already_exists_exception", reason)
+}
+
+pub fn SeekerError.version_conflict(index: str, id: str, reason: str) -> SeekerError {
+    SeekerError.new(409, "version_conflict_engine_exception", "[$id]: version conflict, $reason").with_index(index)
+}
+
+pub fn SeekerError.doc_missing(index: str, id: str) -> SeekerError {
+    SeekerError.new(404, "document_missing_exception", "[$id]: document missing").with_index(index)
+}
+
+pub fn SeekerError.bad_request(reason: str) -> SeekerError {
+    SeekerError.new(400, "illegal_argument_exception", reason)
+}
+
+pub fn SeekerError.mapper_error(reason: str) -> SeekerError {
+    SeekerError.new(400, "mapper_parsing_exception", reason)
+}
+
+pub fn SeekerError.parse_error(reason: str) -> SeekerError {
+    SeekerError.new(400, "parsing_exception", reason)
+}
+
+pub fn SeekerError.io_error(reason: str) -> SeekerError {
+    SeekerError.new(500, "i_o_exception", reason)
+}
+
+pub fn SeekerError.cluster_block(reason: str) -> SeekerError {
+    SeekerError.new(403, "cluster_block_exception", reason)
+}
+
+pub fn SeekerError.unauthorized(reason: str) -> SeekerError {
+    SeekerError.new(401, "security_exception", reason)
+}
+
+pub fn SeekerError.forbidden(reason: str) -> SeekerError {
+    SeekerError.new(403, "security_exception", reason)
+}
+
+pub fn SeekerError.internal(reason: str) -> SeekerError {
+    SeekerError.new(500, "exception", reason)
+}
+
+/// `{"error": {"root_cause": [..], "type", "reason", ..}, "status": N}`.
+pub fn SeekerError.to_es_json(e: SeekerError) -> JsonVal {
+    let cause: Vec<(str, JsonVal)> = [("type", json_str(e.err_type)), ("reason", json_str(e.reason))]
+    if e.index is .Some(index) {
+        cause.push(("index", json_str(index)))
+    }
+    if e.shard is .Some(shard) {
+        cause.push(("shard", json_int(shard.to_i64())))
+    }
+    let error = cause.clone()
+    if e.caused_by is .Some(why) {
+        error.push(("caused_by", json_obj([("type", json_str("exception")), ("reason", json_str(why))])))
+    }
+    error.push(("root_cause", json_arr([json_obj(move cause)])))
+    json_obj([("error", json_obj(move error)), ("status", json_int(e.status.to_i64()))])
+}

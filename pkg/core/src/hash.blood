@@ -1,0 +1,109 @@
+namespace seeker_core
+
+/// MurmurHash3 x86 32-bit with seed 0, as in Lucene's `StringHelper`, read as a signed `i32`.
+/// Elasticsearch hashes a routing string as UTF-16LE code units: use `shard_for_routing`.
+@overflow(wrap)
+pub fn murmur3_es(data: [u8]) -> i32 {
+    let h: u32 = 0
+    let blocks = data.len() / 4
+    for i in 0..blocks {
+        let at = i * 4
+        let k = data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+        h ^= murmur_mix(k)
+        h = h.rotate_left(13)
+        h = h * 5 + 0xe6546b64
+    }
+    let tail = blocks * 4
+    let rem = data.len() - tail
+    if rem > 0 {
+        let k: u32 = data[tail].to_u32()
+        if rem > 1 {
+            k |= data[tail + 1].to_u32() << 8
+        }
+        if rem > 2 {
+            k |= data[tail + 2].to_u32() << 16
+        }
+        h ^= murmur_mix(k)
+    }
+    h ^= data.len().to_u32()
+    h ^= h >> 16
+    h *= 0x85ebca6b
+    h ^= h >> 13
+    h *= 0xc2b2ae35
+    h ^= h >> 16
+    h.to_i32()
+}
+
+@overflow(wrap)
+priv fn murmur_mix(k: u32) -> u32 {
+    let x = k * 0xcc9e2d51
+    x.rotate_left(15) * 0x1b873593
+}
+
+/// The Elasticsearch default `index.number_of_routing_shards`: `num_shards` doubled as often as
+/// fits in 1024, at least once (5 shards give 640). Pass it to `shard_for_routing`.
+pub fn default_routing_num_shards(num_shards: u32) -> u32 requires num_shards >= 1 && num_shards <= 1024 {
+    let log: u32 = 0
+    let size: u32 = 1
+    while size < num_shards {
+        size *= 2
+        log += 1
+    }
+    let splits: u32 = if log >= 9 { 1 } else { 10 - log }
+    let out = num_shards
+    for _ in 0..splits {
+        out *= 2
+    }
+    out
+}
+
+/// Elasticsearch document routing: `floorMod(hash, routing_num_shards) / routing_factor`.
+/// A `routing_num_shards` of 0 means `num_shards`. Returns 0 when `num_shards` is 0.
+pub fn shard_for_routing(routing: str, num_shards: u32, routing_num_shards: u32) -> u32 {
+    if num_shards == 0 {
+        return 0
+    }
+    let space = if routing_num_shards < num_shards { num_shards } else { routing_num_shards }
+    let hash = murmur3_es(utf16le(routing).view_of()).to_i64()
+    let slot = hash % space.to_i64()
+    if slot < 0 {
+        slot += space.to_i64()
+    }
+    (slot.to_u32() / (space / num_shards)) % num_shards
+}
+
+priv fn utf16le(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in s.chars() {
+        let cp: u32 = c
+        if cp < 0x10000 {
+            push_unit(mut out, cp)
+        } else {
+            let v = cp - 0x10000
+            push_unit(mut out, 0xD800 + (v >> 10))
+            push_unit(mut out, 0xDC00 + (v & 0x3FF))
+        }
+    }
+    out
+}
+
+priv fn push_unit(mut out: Vec<u8>, unit: u32) {
+    out.push((unit & 0xFF).to_u8())
+    out.push((unit >> 8).to_u8())
+}
+
+pub fn crc32c(data: [u8]) -> u32 { std.hash.crc32c(data) }
+
+pub fn xxh64(data: [u8], seed: u64) -> u64 { std.hash.xxh64(data, seed) }
+
+pub fn fnv1a64(data: [u8]) -> u64 { std.hash.fnv1a(data) }
+
+/// Lowercase hex SHA-256 (the underlying `std.crypto` is unaudited).
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let out = ""
+    for i in 0..32u64 {
+        std.text.push_hex_u64(mut out, digest[i].to_u64(), 2)
+    }
+    out
+}
