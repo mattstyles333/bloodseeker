@@ -24,7 +24,7 @@ enum TokenFilter {
     Reverse,
     Delimiter { options: WordDelimiter },
     Elision { articles: Set<str>, fold: bool },
-    PatternReplace { matcher: regex.Matcher, replacement: str, all: bool },
+    PatternReplace { pattern: Pattern, replacement: str, all: bool },
     Keep { words: Set<str>, fold: bool },
     KeepTypes { types: Set<str>, include: bool },
     Limit { max: u64 },
@@ -93,20 +93,13 @@ fn elide(term: str, articles: Set<str>, fold: bool) -> str {
     term.clone()
 }
 
-fn regex_replace(term: str, matcher: regex.Matcher, replacement: str, all: bool) -> str {
+fn regex_replace(term: str, pattern: Pattern, replacement: str, all: bool) -> str {
     let out = ""
     let last: u64 = 0
-    for caps in matcher.captures_all(term) {
-        let .Some(span) = caps.get(0) else { continue }
-        if span.lo < last {
-            continue
-        }
-        out.push(cut(term, last, span.lo))
-        expand(term, caps, replacement, mut out)
-        last = span.hi
-        if !all {
-            break
-        }
+    for hit in replacements(pattern, term, replacement, all) {
+        out.push(cut(term, last, hit.lo))
+        out.push(hit.piece)
+        last = hit.hi
     }
     out.push(cut(term, last, term.len()))
     out
@@ -424,10 +417,10 @@ fn TokenFilter.apply(f: TokenFilter, tokens: Vec<seeker_core.Token>) -> Vec<seek
             }
             out
         },
-        .PatternReplace { matcher, replacement, all } => {
+        .PatternReplace { pattern, replacement, all } => {
             let out: Vec<seeker_core.Token> = []
             for t in tokens {
-                out.push(reword(t, regex_replace(t.term, matcher, replacement, all)))
+                out.push(reword(t, regex_replace(t.term, pattern, replacement, all)))
             }
             out
         },
@@ -562,7 +555,7 @@ fn build_filter(kind: str, p: seeker_core.JsonVal, tokenizer: Tokenizer, prior: 
             let fold = p_bool(p, "articles_case", false)
             .Elision { articles: word_set(words_param(p, "articles", "l m t qu n s j d c lorsqu puisqu jusqu quoiqu"), fold), fold }
         },
-        "pattern_replace" => .PatternReplace { matcher: compile(p_str(p, "pattern", ""), p_str(p, "flags", ""))?, replacement: p_str(p, "replacement", ""), all: p_bool(p, "all", true) },
+        "pattern_replace" => .PatternReplace { pattern: compile_replace(p_str(p, "pattern", ""), p_str(p, "flags", ""))?, replacement: p_str(p, "replacement", ""), all: p_bool(p, "all", true) },
         "keep" => {
             let fold = p_bool(p, "keep_words_case", false)
             .Keep { words: word_set(p_list(p, "keep_words"), fold), fold }

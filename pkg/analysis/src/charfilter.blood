@@ -4,7 +4,7 @@ enum CharFilter {
     HtmlStrip { escaped: Set<str> },
     Mapping { from: Vec<str>, to: Vec<str> },
     Icu { fold: bool },
-    PatternReplace { matcher: regex.Matcher, replacement: str },
+    PatternReplace { pattern: Pattern, replacement: str },
 }
 
 /// Filtered text with, for each output byte, the source span it came from.
@@ -58,19 +58,13 @@ fn CharFilter.apply(f: CharFilter, src: str) -> Mapped {
             }
             out
         },
-        .PatternReplace { matcher, replacement } => {
+        .PatternReplace { pattern, replacement } => {
             let out = Mapped.new()
             let last: u64 = 0
-            for caps in matcher.captures_all(src) {
-                let .Some(span) = caps.get(0) else { continue }
-                if span.lo < last || !src.is_char_boundary(span.lo) || !src.is_char_boundary(span.hi) {
-                    continue
-                }
-                out.keep(src, last, span.lo)
-                let piece = ""
-                expand(src, caps, replacement, mut piece)
-                out.put(piece, span.lo, span.hi)
-                last = span.hi
+            for hit in replacements(pattern, src, replacement, true) {
+                out.keep(src, last, hit.lo)
+                out.put(hit.piece, hit.lo, hit.hi)
+                last = hit.hi
             }
             out.keep(src, last, src.len())
             out
@@ -322,7 +316,7 @@ fn build_char_filter(kind: str, p: seeker_core.JsonVal) -> CharFilter fails { se
             }
             .Mapping { from, to }
         },
-        "pattern_replace" => .PatternReplace { matcher: compile(p_str(p, "pattern", ""), p_str(p, "flags", ""))?, replacement: p_str(p, "replacement", "") },
+        "pattern_replace" => .PatternReplace { pattern: compile_replace(p_str(p, "pattern", ""), p_str(p, "flags", ""))?, replacement: p_str(p, "replacement", "") },
         "icu_normalizer" => .Icu { fold: false },
         "icu_folding" => .Icu { fold: true },
         _ => fail seeker_core.SeekerError.bad_request("unknown char_filter type [$kind]"),
