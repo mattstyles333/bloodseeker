@@ -116,7 +116,7 @@ priv fn action_of(c: Call) -> (str, str) {
 }
 
 /// Routes one decoded request.
-pub fn BloodseekerEngine.route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let first = seg(c, 0)
     if first == "_internal" {
         return e.internal(c, body)?
@@ -142,12 +142,12 @@ pub fn BloodseekerEngine.route(mut e: BloodseekerEngine, c: Call, body: [u8]) ->
             if seg(c, 1) == "point_in_time" && c.method == "DELETE" {
                 return e.close_pit(body)?
             }
-            ok(e.search_api("", parse_body(body)?, c.q)?)
+            e.search_reply("", body, c.q)?
         },
         "_msearch" => ok(e.msearch("", body, c.q)?),
         "_bulk" => ok(e.bulk("", body, c.q)?),
         "_mget" => ok(e.mget("", parse_body(body)?, c.q)?),
-        "_count" => e.count_reply("", parse_body(body)?, c.q)?,
+        "_count" => e.count_reply("", body, c.q)?,
         "_mtermvectors" => ok(e.mtermvectors("", parse_body(body)?)?),
         "_pit" => {
             if c.method != "DELETE" {
@@ -210,11 +210,6 @@ pub fn BloodseekerEngine.route(mut e: BloodseekerEngine, c: Call, body: [u8]) ->
     }
 }
 
-pub fn BloodseekerEngine.count_reply(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let (total, shards) = e.count(expr, body, q)?
-    ok(jo([("count", ju(total)), ("_shards", jo([("total", ju(shards.to_u64())), ("successful", ju(shards.to_u64())), ("skipped", ji(0)), ("failed", ji(0))]))]))
-}
-
 /// ANDs a `_knn_search` top-level filter into each `knn` clause, keeping the clause's own filter.
 priv fn filtered_knn(knn: seeker_core.JsonVal, filter: seeker_core.JsonVal) -> seeker_core.JsonVal {
     if knn.as_array() is .Some(clauses) {
@@ -266,7 +261,7 @@ priv fn exists(found: bool) -> HttpResponseData {
     reply(if found { 200 } else { 404 }, "application/json", "")
 }
 
-pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let target = seg(c, 0)
     let op = seg(c, 1)
     let id = seg(c, 2)
@@ -342,7 +337,7 @@ pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u
         },
         "_bulk" => ok(e.bulk(target, body, c.q)?),
         "_mget" => ok(e.mget(target, parse_body(body)?, c.q)?),
-        "_search" => ok(e.search_api(target, parse_body(body)?, c.q)?),
+        "_search" => e.search_reply(target, body, c.q)?,
         "_msearch" => ok(e.msearch(target, body, c.q)?),
         "_knn_search" => {
             let request = parse_body(body)?
@@ -356,7 +351,7 @@ pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u
             }
             ok(e.search_api(target, request, c.q)?)
         },
-        "_count" => e.count_reply(target, parse_body(body)?, c.q)?,
+        "_count" => e.count_reply(target, body, c.q)?,
         "_explain" => ok(e.explain(target, id, parse_body(body)?, c.q)?),
         "_termvectors" => ok(e.termvectors(target, id, parse_body(body)?, c.q)?),
         "_mtermvectors" => ok(e.mtermvectors(target, parse_body(body)?)?),
@@ -401,6 +396,7 @@ pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u
                     e.flush_index(i)?
                 }
                 e.indices[i].closed = op == "_close"
+                e.indices[i].gen += 1
                 e.save_meta(i)?
             }
             e.replicate_op(("POST", "/$target/$op", ""), "")
@@ -447,7 +443,7 @@ pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u
     }
 }
 
-pub fn BloodseekerEngine.internal(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.internal(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     if e.cm.raft.peers.is_empty() {
         fail seeker_core.SeekerError.forbidden("this node has no peers")
     }
@@ -494,7 +490,7 @@ pub fn BloodseekerEngine.internal(mut e: BloodseekerEngine, c: Call, body: [u8])
 }
 
 /// Replays a replicated request, which is never an internal one.
-pub fn BloodseekerEngine.index_or_cluster(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.index_or_cluster(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let first = seg(c, 0)
     if !first.starts_with("_") {
         return e.index_route(c, body)?
@@ -552,31 +548,34 @@ priv fn finish(mut out: HttpResponseData, q: Vec<(str, str)>, headers: Vec<(str,
 }
 
 /// Handles one request and always answers, turning failures into Elasticsearch error bodies.
-pub fn BloodseekerEngine.dispatch(mut e: BloodseekerEngine, method: str, path: str, query: str, headers: Vec<(str, str)>, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub fn BloodseekerEngine.dispatch(mut e: BloodseekerEngine, method: str, path: str, query: str, headers: Vec<(str, str)>, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     e.request_total += 1
     let q = parse_query_pairs(query)
     let c = Call { method: method.clone(), path: path.clone(), segs: path_segments(path), q: q.clone(), headers: headers.clone() }
     let out = reply(200, "application/json", "")
-    let data: Vec<u8> = body.to_vec()
     let encoding = header_of(headers, "content-encoding") ?? ""
     let early: Option<seeker_core.SeekerError> = .None
+    let unpacked: Option<Vec<u8>> = .None
     if encoding.contains("gzip") {
-        let unpacked: Option<Vec<u8>> = try std.compress.gzip.decompress(body, e.config.max_body_bytes)
-        if unpacked is .Some(bytes) {
-            data = bytes.clone()
-        } else {
+        unpacked = try std.compress.gzip.decompress(body, e.config.max_body_bytes)
+        if unpacked is .None {
             early = .Some(bad("request body is not valid gzip or is too large"))
         }
     }
-    if data.len() > e.config.max_body_bytes {
+    let size = if unpacked is .Some(bytes) { bytes.len() } else { body.len() }
+    if size > e.config.max_body_bytes {
         early = .Some(seeker_core.SeekerError.new(413, "content_too_long_exception", "entity content is too long"))
     }
     if early is .Some(err) {
         out = error_reply(err)
     } else {
-        let result: Result<HttpResponseData, seeker_core.SeekerError> = try e.route(c, data.view_of())
-        match result {
-            .Ok(r) => out = r.clone(),
+        let result: Result<HttpResponseData, seeker_core.SeekerError> = if unpacked is .Some(bytes) {
+            try e.route(c, bytes.view_of())
+        } else {
+            try e.route(c, body)
+        }
+        match move result {
+            .Ok(r) => out = move r,
             .Err(err) => out = error_reply(err),
         }
     }

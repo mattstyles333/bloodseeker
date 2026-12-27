@@ -27,7 +27,7 @@ priv fn open_engine(config: seeker_core.NodeConfig) -> seeker_http.BloodseekerEn
 }
 
 /// Sends one request and returns whatever came back.
-priv fn call(mut p: Proof, method: str, target: str, body: str) -> Reply needs { std.sys.Host } {
+priv fn call(mut p: Proof, method: str, target: str, body: str) -> Reply needs { std.sys.Host, std.tasks.Tasks } {
     let path = target.clone()
     let query = ""
     let split: Option<u64> = try target.find("?")
@@ -51,31 +51,31 @@ priv fn check(mut p: Proof, holds: bool, what: str) fails { ProofFailed } {
 }
 
 /// A request that must answer exactly `status`.
-priv fn expect(mut p: Proof, method: str, target: str, body: str, status: u16) -> Reply needs { std.sys.Host } fails { ProofFailed } {
+priv fn expect(mut p: Proof, method: str, target: str, body: str, status: u16) -> Reply needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
     let r = call(mut p, method, target, body)
     let shown = r.raw[0..r.raw.floor_char_boundary(std.num.min(r.raw.len(), 600))].clone()
     check(mut p, r.status == status, "$method $target: want HTTP $status, got ${r.status}: $shown")?
     r
 }
 
-priv fn get(mut p: Proof, target: str) -> Reply needs { std.sys.Host } fails { ProofFailed } {
+priv fn get(mut p: Proof, target: str) -> Reply needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
     expect(mut p, "GET", target, "", 200)?
 }
 
-priv fn post(mut p: Proof, target: str, body: str) -> Reply needs { std.sys.Host } fails { ProofFailed } {
+priv fn post(mut p: Proof, target: str, body: str) -> Reply needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
     expect(mut p, "POST", target, body, 200)?
 }
 
-priv fn put(mut p: Proof, target: str, body: str) -> Reply needs { std.sys.Host } fails { ProofFailed } {
+priv fn put(mut p: Proof, target: str, body: str) -> Reply needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
     expect(mut p, "PUT", target, body, 200)?
 }
 
-priv fn search(mut p: Proof, index: str, body: str) -> Reply needs { std.sys.Host } fails { ProofFailed } {
+priv fn search(mut p: Proof, index: str, body: str) -> Reply needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
     post(mut p, "/$index/_search", body)?
 }
 
 /// NDJSON bulk write with refresh; every item must succeed.
-priv fn bulk(mut p: Proof, index: str, lines: str) needs { std.sys.Host } fails { ProofFailed } {
+priv fn bulk(mut p: Proof, index: str, lines: str) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
     let r = post(mut p, "/$index/_bulk?refresh=true", lines)?
     want_flag(mut p, r.json, "errors", false)?
 }
@@ -199,7 +199,7 @@ priv fn passed(p: Proof, stage: str, before: u64) needs { std.sys.Stdio } {
     let _ = print_line("ok   $stage (${p.checks - before} checks)")
 }
 
-priv fn run_stages(mut p: Proof) needs { std.sys.Host } fails { ProofFailed } {
+priv fn run_stages(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
     let mark = p.checks
     stage_crud(mut p)?
     passed(p, "1  CRUD, bulk, mget, optimistic concurrency, deletes", mark)
@@ -236,7 +236,7 @@ priv fn run_stages(mut p: Proof) needs { std.sys.Host } fails { ProofFailed } {
 }
 
 /// Runs every stage in a fresh directory under `dir`; exit status 1 at the first failed assertion.
-priv fn run_proof_suite(dir: str) -> u8 needs { std.sys.Host } {
+priv fn run_proof_suite(dir: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     try {
         let config = seeker_core.NodeConfig.default()
         config.data_dir = "$dir/run-${std.perf.now_ns()}"

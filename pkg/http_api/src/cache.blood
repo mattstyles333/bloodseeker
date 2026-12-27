@@ -1,0 +1,161 @@
+namespace seeker_http
+
+/// Upper bounds of the search latency buckets, in microseconds, with their Prometheus labels.
+priv fn latency_bounds() -> Vec<(u64, str)> {
+    [(500, "0.0005"), (1000, "0.001"), (2500, "0.0025"), (5000, "0.005"), (10000, "0.01"), (25000, "0.025"), (50000, "0.05"), (100000, "0.1"), (250000, "0.25"), (500000, "0.5"), (1000000, "1"), (2500000, "2.5")]
+}
+
+/// A latency histogram of `_search` requests.
+pub struct Latency {
+    /// One count per bound, not cumulative.
+    buckets: Vec<u64>,
+    count: u64,
+    sum_us: u64,
+}
+
+pub fn Latency.new() -> Latency {
+    let buckets: Vec<u64> = []
+    for _ in 0..latency_bounds().len() {
+        buckets.push(0)
+    }
+    Latency { buckets: move buckets, count: 0, sum_us: 0 }
+}
+
+fn Latency.record(mut h: Latency, us: u64) {
+    h.count += 1
+    h.sum_us += us
+    let bounds = latency_bounds()
+    for i in 0..bounds.len() {
+        if us <= bounds[i].0 {
+            h.buckets[i] += 1
+            break
+        }
+    }
+}
+
+fn Latency.render(h: Latency, mut out: str) {
+    let name = "bloodseeker_search_duration_seconds"
+    out.push("# TYPE $name histogram\n")
+    let bounds = latency_bounds()
+    let seen: u64 = 0
+    for i in 0..bounds.len() {
+        seen += h.buckets[i]
+        out.push("${name}_bucket{le=\"${bounds[i].1}\"} $seen\n")
+    }
+    let micros = "${1000000 + h.sum_us % 1000000}"
+    out.push("${name}_bucket{le=\"+Inf\"} ${h.count}\n${name}_sum ${h.sum_us / 1000000}.${micros[1..micros.len()]}\n${name}_count ${h.count}\n")
+}
+
+/// Text whose answer depends on the clock or on chance.
+priv fn volatile_text(text: str) -> bool {
+    text.contains("now") || text.contains("random_score") || text.contains("script_score") || text.contains("function_score") || text.contains("\"pit\"")
+}
+
+priv fn part(mut key: str, text: str) {
+    key.push("${text.len()}:")
+    key.push(text)
+}
+
+/// The cache key of a request, or `None` when its reply must not be cached or reused.
+priv fn BloodseekerEngine.cache_key(e: BloodseekerEngine, endpoint: str, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<str> {
+    if param(q, "request_cache") == .Some("false") || param(q, "scroll") is .Some(_) {
+        return .None
+    }
+    let text: Option<str> = try std.text.from_utf8_slice(body)
+    let .Some(raw) = text else { return .None }
+    if volatile_text(raw) {
+        return .None
+    }
+    let params: Vec<str> = []
+    for p in q {
+        if volatile_text(p.1) {
+            return .None
+        }
+        let pair = ""
+        part(mut pair, p.0)
+        part(mut pair, p.1)
+        params.push(move pair)
+    }
+    params.sort()
+    let resolved: Option<Vec<str>> = try e.resolve(expr)
+    let .Some(names) = resolved else { return .None }
+    let key = ""
+    part(mut key, endpoint)
+    part(mut key, expr)
+    for p in params {
+        part(mut key, p)
+    }
+    key.push("#${e.alias_gen}")
+    for name in names {
+        let .Some(i) = e.find(name) else { return .None }
+        let enabled = e.indices[i].settings.extra.get_path("requests.cache.enable")
+        if enabled is .Some(v) {
+            if (v.as_str() ?? v.to_json()) == "false" {
+                return .None
+            }
+        }
+        part(mut key, name)
+        key.push("@${e.indices[i].gen}/${e.indices[i].closed}")
+        if alias_filter(e, expr, name) is .Some(f) {
+            let filter = f.to_json()
+            if volatile_text(filter) {
+                return .None
+            }
+            part(mut key, filter)
+        }
+    }
+    part(mut key, raw)
+    .Some(move key)
+}
+
+priv fn BloodseekerEngine.cached(mut e: BloodseekerEngine, key: Option<str>) -> Option<Vec<u8>> {
+    let .Some(k) = key else { return .None }
+    let found = e.req_cache.get(k)
+    if found is .Some(_) {
+        e.cache_hits += 1
+    } else {
+        e.cache_misses += 1
+    }
+    found
+}
+
+priv fn BloodseekerEngine.remember(mut e: BloodseekerEngine, key: Option<str>, body: Vec<u8>) {
+    let .Some(k) = key else { return }
+    let weight = k.len() + body.len()
+    let _ = e.req_cache.put_weighted(k.clone(), body.clone(), weight)
+}
+
+priv fn json_reply(move body: Vec<u8>) -> HttpResponseData {
+    HttpResponseData { status: 200, content_type: "application/json", headers: [], body: move body }
+}
+
+/// `_search` through the request cache, timed.
+pub fn BloodseekerEngine.search_reply(mut e: BloodseekerEngine, expr: str, body: [u8], q: Vec<(str, str)>) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let started = std.sys.Clock.now()
+    let key = e.cache_key("search", expr, body, q)
+    if e.cached(key) is .Some(found) {
+        e.search_total += 1
+        e.latency.record((std.sys.Clock.now() - started) / 1000)
+        return json_reply(found.clone())
+    }
+    let request = parse_body(body)?
+    let size = search_request(request, q)?.size
+    let out = ok(e.search_api(expr, request, q)?)
+    if size <= 1000 {
+        e.remember(key, out.body)
+    }
+    e.latency.record((std.sys.Clock.now() - started) / 1000)
+    out
+}
+
+/// `_count` through the request cache.
+pub fn BloodseekerEngine.count_reply(mut e: BloodseekerEngine, expr: str, body: [u8], q: Vec<(str, str)>) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let key = e.cache_key("count", expr, body, q)
+    if e.cached(key) is .Some(found) {
+        return json_reply(found.clone())
+    }
+    let (total, shards) = e.count(expr, parse_body(body)?, q)?
+    let out = ok(jo([("count", ju(total)), ("_shards", jo([("total", ju(shards.to_u64())), ("successful", ju(shards.to_u64())), ("skipped", ji(0)), ("failed", ji(0))]))]))
+    e.remember(key, out.body)
+    out
+}

@@ -41,12 +41,13 @@ priv fn meta_num(meta: seeker_core.JsonVal, key: str) -> Option<u64> {
 }
 
 /// NDJSON bulk; a failing item is reported in place and the rest still run.
-pub fn BloodseekerEngine.bulk(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.bulk(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let text = std.text.from_utf8_lossy(body)
     let lines = lines_of(text)
     if lines.is_empty() {
         fail bad("request body is required")
     }
+    e.bulk_total += 1
     e.batching = true
     let done: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.bulk_lines(default_index, lines, q)
     // Items applied before a malformed line stay applied, so they are synced on failure too.
@@ -56,9 +57,24 @@ pub fn BloodseekerEngine.bulk(mut e: BloodseekerEngine, default_index: str, body
     move reply
 }
 
-priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, default_index: str, lines: Vec<view str>, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let items: Vec<seeker_core.JsonVal> = []
-    let errors = false
+/// One parsed action line.
+struct BulkOp {
+    pub verb: str,
+    pub args: WriteArgs,
+    /// The source line; unused by `delete`.
+    pub source_at: u64,
+    /// Set when the action line was not JSON.
+    pub broken: Option<seeker_core.SeekerError>,
+}
+
+/// Replies gathered so far.
+struct BulkReply {
+    pub items: Vec<seeker_core.JsonVal>,
+    pub errors: bool,
+}
+
+/// Appends the action lines to `ops`; a request-level fault leaves the ones before it.
+priv fn parse_actions(default_index: str, lines: Vec<view str>, q: Vec<(str, str)>, mut ops: Vec<BulkOp>) fails { seeker_core.SeekerError } {
     let at: u64 = 0
     while at < lines.len() {
         let action: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse_bytes(lines[at])
@@ -67,8 +83,7 @@ priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, default_index: st
         match action {
             .Ok(v) => line = move v,
             .Err(err) => {
-                errors = true
-                items.push(jo([("index", jo([("status", ji(400)), ("error", seeker_core.SeekerError.to_es_json(err))]))]))
+                ops.push(BulkOp { verb: "index", args: WriteArgs.new("", ""), source_at: 0, broken: .Some(err.clone()) })
                 continue
             },
         }
@@ -85,7 +100,7 @@ priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, default_index: st
             fail bad("missing source line for [$verb] on line [$at]")
         }
         // A delete has no source line.
-        let source: view str = if verb == "delete" { "" } else { lines[at] }
+        let source_at = at
         if verb != "delete" {
             at += 1
         }
@@ -101,22 +116,149 @@ priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, default_index: st
         a.version = meta_num(meta, "version")
         a.version_type = meta_text(meta, "version_type", "internal")
         a.op_type = if verb == "create" { "create" } else { meta_text(meta, "op_type", "index") }
-        let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.bulk_item(verb, a, source)
-        match result {
-            .Ok(r) => {
-                let item = r.0.clone()
-                item.set_field("status", ju(r.1.to_u64()))
-                items.push(jo([(verb.clone(), move item)]))
-            },
-            .Err(err) => {
-                errors = true
-                let wrapped = seeker_core.SeekerError.to_es_json(err)
-                let item = jo([("_index", js(a.index)), ("_id", js(a.id)), ("status", ju(err.status.to_u64())), ("error", wrapped.get("error") ?? wrapped.clone())])
-                items.push(jo([(verb.clone(), move item)]))
+        ops.push(BulkOp { verb: verb.clone(), args: move a, source_at, broken: .None })
+    }
+}
+
+priv fn add_item(mut out: BulkReply, op: BulkOp, result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError>) {
+    match result {
+        .Ok(r) => {
+            let item = r.0.clone()
+            item.set_field("status", ju(r.1.to_u64()))
+            out.items.push(jo([(op.verb.clone(), move item)]))
+        },
+        .Err(err) => {
+            out.errors = true
+            let wrapped = seeker_core.SeekerError.to_es_json(err)
+            let item = jo([("_index", js(op.args.index)), ("_id", js(op.args.id)), ("status", ju(err.status.to_u64())), ("error", wrapped.get("error") ?? wrapped.clone())])
+            out.items.push(jo([(op.verb.clone(), move item)]))
+        },
+    }
+}
+
+/// The index a plain write can be analyzed for ahead of time: open, writable, with no
+/// pipeline and no vector field.
+priv fn BloodseekerEngine.bulk_target(e: BloodseekerEngine, op: BulkOp) -> Option<u64> {
+    let a = op.args.clone()
+    if op.broken is .Some(_) || (op.verb != "index" && op.verb != "create") || a.index.is_empty() {
+        return .None
+    }
+    if !a.pipeline.is_empty() && a.pipeline != "_none" {
+        return .None
+    }
+    let resolved: Option<str> = try seeker_ingest.resolve_write_target(e.cm.cluster, a.index)
+    let .Some(target) = resolved else { return .None }
+    let .Some(i) = e.find(target) else { return .None }
+    if e.indices[i].closed || e.indices[i].settings.write_blocked || e.indices[i].settings.read_only || !e.indices[i].vec_fields.is_empty() {
+        return .None
+    }
+    let fallback = sget(e.indices[i].settings.extra, "default_pipeline")
+    if a.pipeline.is_empty() && !fallback.is_empty() && fallback != "_none" {
+        return .None
+    }
+    .Some(i)
+}
+
+priv fn BloodseekerEngine.bulk_one(mut e: BloodseekerEngine, op: BulkOp, lines: Vec<view str>, mut out: BulkReply) needs { std.sys.Fs, std.sys.Clock } {
+    if op.broken is .Some(err) {
+        out.errors = true
+        out.items.push(jo([("index", jo([("status", ji(400)), ("error", seeker_core.SeekerError.to_es_json(err))]))]))
+        return
+    }
+    let source: view str = if op.verb == "delete" { "" } else { lines[op.source_at] }
+    let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.bulk_item(op.verb, op.args, source)
+    add_item(mut out, op, result)
+}
+
+/// Writes `ops[from..to]`, all aimed at index `i`: parsing, analysis and compression run on
+/// every core, then the writes are applied in request order.
+priv fn BloodseekerEngine.bulk_run(mut e: BloodseekerEngine, i: u64, ops: Vec<BulkOp>, from: u64, to: u64, lines: Vec<view str>, mut out: BulkReply) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let mappings: Vec<seeker_core.IndexMapping> = []
+    let tables: Vec<seeker_index.PreparedFieldTable> = []
+    for s in 0..e.indices[i].shards.len() {
+        let mapping = e.indices[i].shards[s].shard.current_mapping()
+        tables.push(seeker_index.build_field_table(mapping))
+        mappings.push(move mapping)
+    }
+    let analyzer = e.indices[i].analyzer.clone()
+    let ids: Vec<str> = []
+    let sources: Vec<(u64, Vec<u8>)> = []
+    for k in from..to {
+        let id = if ops[k].args.id.is_empty() { e.new_id() } else { ops[k].args.id.clone() }
+        sources.push((shard_of(e, i, id, ops[k].args.routing), std.bytes.of_str(lines[ops[k].source_at])))
+        ids.push(move id)
+    }
+    let ready = std.tasks.par_map(sources.view_of(), { r =>
+        let done: Result<(seeker_core.JsonVal, seeker_index.PreparedBulkDoc), seeker_core.SeekerError> = try seeker_index.prepare_bulk_doc(mappings[r.0], tables[r.0], analyzer, r.1.view_of())
+        let slot: Option<Result<(seeker_core.JsonVal, seeker_index.PreparedBulkDoc), seeker_core.SeekerError>> = .Some(move done)
+        move slot
+    })
+    let name = e.indices[i].name.clone()
+    for k in from..to {
+        let at = k - from
+        let taken = std.mem.replace(mut ready[at], .None)
+        // A rejected or oversized document takes the one-by-one path for its exact error.
+        let .Some(parsed) = taken else { continue }
+        match move parsed {
+            .Err(_) => e.bulk_one(ops[k], lines, mut out),
+            .Ok(pair) => {
+                if ids[at].len() > 512 {
+                    e.bulk_one(ops[k], lines, mut out)
+                } else if pair.1.needs_dynamic {
+                    let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.index_document(ops[k].args, pair.0)
+                    add_item(mut out, ops[k], result)
+                } else {
+                    let (doc, prepared) = move pair
+                    let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.commit_prepared(i, sources[at].0, ids[at], ops[k].args, move prepared)
+                    if result is .Ok(_) && e.replicates() {
+                        e.replicate_index(name, ids[at], ops[k].args.routing, doc)
+                    }
+                    add_item(mut out, ops[k], result)
+                }
             },
         }
     }
-    jo([("took", ji(0)), ("errors", jb(errors)), ("items", ja(move items))])
+}
+
+priv fn BloodseekerEngine.commit_prepared(mut e: BloodseekerEngine, i: u64, s: u64, id: str, a: WriteArgs, move prepared: seeker_index.PreparedBulkDoc) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let op_type: str = if a.id.is_empty() { "create" } else { a.op_type.clone() }
+    e.indices[i].shards[s].shard.set_bulk_mode(e.batching)
+    let outcome = e.indices[i].shards[s].shard.index_doc_prepared(id, a.routing, move prepared, op_type, a.if_seq_no, a.if_primary_term, a.version, a.version_type)?
+    e.indices[i].shards[s].dirty = true
+    e.indices[i].gen += 1
+    e.indexed_total += 1
+    let status: u16 = if outcome.created { 201 } else { 200 }
+    (write_json(e.indices[i].name, outcome), status)
+}
+
+priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, default_index: str, lines: Vec<view str>, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let ops: Vec<BulkOp> = []
+    let parsed: Result<(), seeker_core.SeekerError> = try parse_actions(default_index, lines, q, mut ops)
+    let out = BulkReply { items: [], errors: false }
+    let k: u64 = 0
+    while k < ops.len() {
+        let end = k + 1
+        if e.bulk_target(ops[k]) is .Some(i) {
+            while end < ops.len() && ops[end].args.index == ops[k].args.index && e.bulk_target(ops[end]) is .Some(_) {
+                end += 1
+            }
+            // A handful of documents is not worth handing to other threads.
+            if end - k >= 4 {
+                e.bulk_run(i, ops, k, end, lines, mut out)
+                k = end
+                continue
+            }
+        }
+        for j in k..end {
+            e.bulk_one(ops[j], lines, mut out)
+        }
+        k = end
+    }
+    // The actions before a faulty line are applied first, then the request fails.
+    if parsed is .Err(err) {
+        fail err.clone()
+    }
+    jo([("took", ji(0)), ("errors", jb(out.errors)), ("items", ja(std.mem.replace(mut out.items, [])))])
 }
 
 pub fn BloodseekerEngine.bulk_item(mut e: BloodseekerEngine, verb: str, a: WriteArgs, source: str) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
@@ -262,9 +404,9 @@ pub fn BloodseekerEngine.explain(mut e: BloodseekerEngine, target: str, id: str,
     let query = seeker_query.parse_query(search_request(body, q)?.query)?
     let name = e.indices[i].name.clone()
     for s in 0..e.indices[i].shards.len() {
-        let found = e.indices[i].shards[s].reader[0].view.doc_id_for_external_id(id)
+        let found = e.indices[i].shards[s].shard.r_doc_id_for_external_id(id)
         if found is .Some(doc) {
-            let why = seeker_query.explain_doc(e.indices[i].shards[s].reader[0], query, doc, now_ms())?
+            let why = seeker_query.explain_doc(e.indices[i].shards[s], query, doc, now_ms())?
             return jo([("_index", js(name)), ("_id", js(id)), ("matched", jb(why.value > 0.0)), ("explanation", seeker_core.Explanation.to_json(why))])
         }
     }

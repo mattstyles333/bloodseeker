@@ -3,8 +3,8 @@ namespace seeker_http
 pub struct ShardSlot {
     pub shard: seeker_index.Shard,
     pub graphs: Vec<(str, seeker_vector.HnswIndex)>,
-    /// Zero or one cached read view; emptied by every write.
-    pub reader: Vec<HnswView>,
+    /// The index's analyzer, kept here so the slot is a `ShardReader` by itself.
+    pub analyzer: seeker_analysis.AnalyzerRegistry,
     pub dirty: bool,
 }
 
@@ -17,6 +17,10 @@ pub struct IndexState {
     pub analyzer: seeker_analysis.AnalyzerRegistry,
     pub shards: Vec<ShardSlot>,
     pub closed: bool,
+    /// The `dense_vector` fields of `mapping`.
+    pub vec_fields: Vec<(str, seeker_core.FieldMapping)>,
+    /// Bumped by every change a search could see; part of the request cache key.
+    pub gen: u64,
 }
 
 /// The arguments of one document write.
@@ -208,16 +212,51 @@ priv fn graph_insert(mut graphs: Vec<(str, seeker_vector.HnswIndex)>, field: str
     graphs.push((field.clone(), move graph))
 }
 
-/// Refreshes the shard and rebuilds its HNSW graphs from the stored vectors.
-pub fn BloodseekerEngine.rebuild_graphs(mut e: BloodseekerEngine, i: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+/// A saved graph, only when it holds exactly the shard's stored vectors under the same settings.
+priv fn saved_graph(path: str, spec: seeker_core.FieldMapping, entries: Vec<(u32, Vec<f32>)>) -> Option<seeker_vector.HnswIndex> needs { std.sys.Fs } {
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let .Some(bytes) = read else { return .None }
+    let decoded: Option<seeker_vector.HnswIndex> = try seeker_vector.HnswIndex.decode(bytes.view_of())
+    let .Some(graph) = decoded else { return .None }
+    let same = graph.live_count() == entries.len() && graph.config.similarity == spec.vector_similarity && (spec.dims == 0 || graph.config.dims == spec.dims) && (spec.hnsw_m == 0 || graph.config.m == spec.hnsw_m) && (spec.hnsw_ef_construction == 0 || graph.config.ef_construction == spec.hnsw_ef_construction)
+    if !same {
+        return .None
+    }
+    for entry in entries {
+        let .Some(v) = graph.get_vector(entry.0) else { return .None }
+        if v.len() != entry.1.len() {
+            return .None
+        }
+        for k in 0..v.len() {
+            if v[k] != entry.1[k] {
+                return .None
+            }
+        }
+    }
+    .Some(graph.clone())
+}
+
+/// Refreshes the shard and rebuilds its HNSW graphs from the stored vectors. With `reuse`,
+/// a shard without uncommitted writes takes its saved `vec-<field>.vsk` graphs instead.
+pub fn BloodseekerEngine.rebuild_graphs(mut e: BloodseekerEngine, i: u64, reuse: bool) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let fields: Vec<(str, seeker_core.FieldMapping)> = []
     vector_fields(e.indices[i].mapping.properties, "", mut fields)
     for s in 0..e.indices[i].shards.len() {
+        let committed = reuse && !fields.is_empty() && e.indices[i].shards[s].shard.stats().translog_ops == 0
         let analyzer = e.indices[i].analyzer.clone()
         e.indices[i].shards[s].shard.refresh(analyzer)?
+        let dir = std.path.join(index_root(e.config.data_dir, e.indices[i].name), "shard-$s")
         let graphs: Vec<(str, seeker_vector.HnswIndex)> = []
         for f in fields {
-            for entry in e.indices[i].shards[s].shard.vector_entries(f.0) {
+            let entries = e.indices[i].shards[s].shard.vector_entries(f.0)
+            if committed && !entries.is_empty() {
+                let file = f.0.replace("/", "_")
+                if saved_graph(std.path.join(dir, "vec-$file.vsk"), f.1, entries) is .Some(graph) {
+                    graphs.push((f.0.clone(), graph.clone()))
+                    continue
+                }
+            }
+            for entry in entries {
                 // One bad stored vector must not stop the node from opening.
                 if try { graph_insert(mut graphs, f.0, f.1, entry.0, entry.1)? } is .Err(_) {
                     continue
@@ -225,9 +264,10 @@ pub fn BloodseekerEngine.rebuild_graphs(mut e: BloodseekerEngine, i: u64) needs 
             }
         }
         e.indices[i].shards[s].graphs = move graphs
-        e.indices[i].shards[s].reader = []
         e.indices[i].shards[s].dirty = false
     }
+    e.indices[i].vec_fields = move fields
+    e.indices[i].gen += 1
 }
 
 pub fn check_counts(settings: seeker_core.IndexSettings) -> () fails { seeker_core.SeekerError } {
@@ -245,7 +285,7 @@ priv fn open_shards(data_dir: str, name: str, count: u32, mapping: seeker_core.I
         let dir = std.path.join(index_root(data_dir, name), "shard-$id")
         let shard = seeker_index.Shard.open(dir, name, id, mapping, settings)?
         shard.replay_wal_with_analyzer(analyzer)?
-        out.push(ShardSlot { shard: move shard, graphs: [], reader: [], dirty: true })
+        out.push(ShardSlot { shard: move shard, graphs: [], analyzer: analyzer.clone(), dirty: true })
     }
     out
 }
@@ -272,8 +312,11 @@ pub fn BloodseekerEngine.load_index(mut e: BloodseekerEngine, name: str) -> bool
         analyzer: move analyzer,
         shards: move shards,
         closed: (meta.get("closed") ?? jb(false)).as_bool() ?? false,
+        vec_fields: [],
+        gen: 0,
     })
-    e.rebuild_graphs(e.indices.len() - 1)?
+    e.alias_gen += 1
+    e.rebuild_graphs(e.indices.len() - 1, true)?
     true
 }
 
@@ -343,7 +386,10 @@ pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body:
     let shards = open_shards(e.config.data_dir, name, settings.number_of_shards, mapping, settings, analyzer)?
     let num_shards = settings.number_of_shards
     let replicas = settings.number_of_replicas
-    e.indices.push(IndexState { name: name.clone(), uuid, created_ms: now, settings: move settings, mapping: move mapping, analyzer: move analyzer, shards: move shards, closed: false })
+    let vec_fields: Vec<(str, seeker_core.FieldMapping)> = []
+    vector_fields(mapping.properties, "", mut vec_fields)
+    e.indices.push(IndexState { name: name.clone(), uuid, created_ms: now, settings: move settings, mapping: move mapping, analyzer: move analyzer, shards: move shards, closed: false, vec_fields: move vec_fields, gen: 0 })
+    e.alias_gen += 1
     e.cm.allocate_index_shards(name, num_shards, replicas)
     let aliases = fields_of(body.get("aliases") ?? jobj0())
     if templated {
@@ -373,6 +419,7 @@ pub fn BloodseekerEngine.delete_index(mut e: BloodseekerEngine, name: str) needs
         }
     }
     e.indices = move kept
+    e.alias_gen += 1
     e.cm.remove_index_routes(name)
     let aliases: Vec<seeker_core.AliasDef> = []
     for a in e.cm.cluster.aliases {
@@ -389,7 +436,7 @@ pub fn BloodseekerEngine.delete_index(mut e: BloodseekerEngine, name: str) needs
     }
 }
 
-/// Makes buffered writes searchable and builds missing read views.
+/// Makes buffered writes searchable.
 pub fn BloodseekerEngine.prepare(mut e: BloodseekerEngine, i: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     if e.indices[i].closed {
         let name = e.indices[i].name.clone()
@@ -402,17 +449,12 @@ pub fn BloodseekerEngine.prepare(mut e: BloodseekerEngine, i: u64) needs { std.s
             let analyzer = e.indices[i].analyzer.clone()
             e.indices[i].shards[s].shard.maybe_tiered_merge(analyzer)?
             e.indices[i].shards[s].dirty = false
-            e.indices[i].shards[s].reader = []
-        }
-        if e.indices[i].shards[s].reader.is_empty() {
-            let view = e.indices[i].shards[s].shard.view(e.indices[i].analyzer.clone())
-            let graphs = e.indices[i].shards[s].graphs.clone()
-            e.indices[i].shards[s].reader.push(HnswView { view: move view, graphs: move graphs })
         }
     }
 }
 
 pub fn BloodseekerEngine.flush_index(mut e: BloodseekerEngine, i: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    e.indices[i].gen += 1
     for s in 0..e.indices[i].shards.len() {
         let analyzer = e.indices[i].analyzer.clone()
         e.indices[i].shards[s].shard.flush(analyzer)?
@@ -425,7 +467,7 @@ pub fn BloodseekerEngine.flush_index(mut e: BloodseekerEngine, i: u64) needs { s
     e.save_meta(i)?
 }
 
-priv fn shard_of(e: BloodseekerEngine, i: u64, id: str, routing: str) -> u64 {
+fn shard_of(e: BloodseekerEngine, i: u64, id: str, routing: str) -> u64 {
     let key: str = if routing.is_empty() { id.clone() } else { routing.clone() }
     let n = e.indices[i].shards.len().to_u32()
     seeker_core.shard_for_routing(key, n, n).to_u64()
@@ -472,7 +514,7 @@ pub fn BloodseekerEngine.write_index(mut e: BloodseekerEngine, name: str) -> u64
     i
 }
 
-priv fn write_json(index: str, o: seeker_index.WriteOutcome) -> seeker_core.JsonVal {
+fn write_json(index: str, o: seeker_index.WriteOutcome) -> seeker_core.JsonVal {
     jo([
         ("_index", js(index)),
         ("_id", js(o.id)),
@@ -484,13 +526,23 @@ priv fn write_json(index: str, o: seeker_index.WriteOutcome) -> seeker_core.Json
     ])
 }
 
-priv fn encode_part(s: str) -> str {
+fn encode_part(s: str) -> str {
     s.replace("%", "%25").replace("/", "%2F").replace("?", "%3F").replace("#", "%23").replace("&", "%26").replace("+", "%2B").replace(" ", "%20")
+}
+
+/// Whether writes have peers to reach.
+fn BloodseekerEngine.replicates(e: BloodseekerEngine) -> bool {
+    e.replicate && !e.cm.raft.peers.is_empty()
+}
+
+fn BloodseekerEngine.replicate_index(mut e: BloodseekerEngine, index: str, id: str, routing: str, doc: seeker_core.JsonVal) {
+    let routing_query = if routing.is_empty() { "" } else { "routing=${encode_part(routing)}" }
+    e.replicate_op(("PUT", "/${encode_part(index)}/_doc/${encode_part(id)}", routing_query), doc.to_json())
 }
 
 pub fn BloodseekerEngine.replicate_op(mut e: BloodseekerEngine, request: (str, str, str), body: str) {
     let (method, path, query) = request
-    if e.replicate && !e.cm.raft.peers.is_empty() {
+    if e.replicates() {
         e.outbox.push(jo([("method", js(method)), ("path", js(path)), ("query", js(query)), ("body", js(body))]))
     }
 }
@@ -510,21 +562,24 @@ pub fn BloodseekerEngine.index_document(mut e: BloodseekerEngine, a: WriteArgs, 
     if id.len() > 512 {
         fail bad("_id is too long, must be no longer than 512 bytes")
     }
-    let name = e.indices[i].name.clone()
-    let doc = source.clone()
     let pipeline = a.pipeline.clone()
     if pipeline.is_empty() {
         pipeline = sget(e.indices[i].settings.extra, "default_pipeline")
     }
-    if !pipeline.is_empty() && pipeline != "_none" {
-        let out = seeker_ingest.execute_pipeline(e.pipes, pipeline, doc, now_ms())?
-        let .Some(changed) = out else {
-            return (jo([("_index", js(name)), ("_id", js(id)), ("result", js("noop"))]), 200)
-        }
-        doc = changed.clone()
+    if pipeline.is_empty() || pipeline == "_none" {
+        return e.store_document(i, a, id, op, source)?
     }
-    let fields: Vec<(str, seeker_core.FieldMapping)> = []
-    vector_fields(e.indices[i].mapping.properties, "", mut fields)
+    let out = seeker_ingest.execute_pipeline(e.pipes, pipeline, source, now_ms())?
+    let .Some(changed) = out else {
+        return (jo([("_index", js(e.indices[i].name)), ("_id", js(id)), ("result", js("noop"))]), 200)
+    }
+    e.store_document(i, a, id, op, changed)?
+}
+
+/// The write itself, after any ingest pipeline.
+priv fn BloodseekerEngine.store_document(mut e: BloodseekerEngine, i: u64, a: WriteArgs, id: str, op: str, doc: seeker_core.JsonVal) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let name = e.indices[i].name.clone()
+    let fields = e.indices[i].vec_fields.clone()
     for f in fields {
         if doc.get_path(f.0) is .Some(raw) {
             if !(raw is .Null) {
@@ -536,8 +591,8 @@ pub fn BloodseekerEngine.index_document(mut e: BloodseekerEngine, a: WriteArgs, 
     }
     let s = shard_of(e, i, id, a.routing)
     let old: Option<u32> = .None
-    if e.indices[i].shards[s].shard.get_doc(id) is .Some(prev) {
-        old = .Some(prev.doc_id)
+    if !e.indices[i].shards[s].graphs.is_empty() {
+        old = e.indices[i].shards[s].shard.live_doc_id(id)
     }
     let analyzer = e.indices[i].analyzer.clone()
     e.indices[i].shards[s].shard.set_bulk_mode(e.batching)
@@ -556,8 +611,10 @@ pub fn BloodseekerEngine.index_document(mut e: BloodseekerEngine, a: WriteArgs, 
         }
     }
     e.indexed_total += 1
-    let routing_query = if a.routing.is_empty() { "" } else { "routing=${encode_part(a.routing)}" }
-    e.replicate_op(("PUT", "/${encode_part(name)}/_doc/${encode_part(id)}", routing_query), doc.to_json())
+    e.indices[i].gen += 1
+    if e.replicates() {
+        e.replicate_index(name, id, a.routing, doc)
+    }
     let status: u16 = if outcome.created { 201 } else { 200 }
     (write_json(name, outcome), status)
 }
@@ -568,12 +625,13 @@ pub fn BloodseekerEngine.delete_document(mut e: BloodseekerEngine, a: WriteArgs)
     let i = e.write_index(target)?
     let s = shard_of(e, i, a.id, a.routing)
     let old: Option<u32> = .None
-    if e.indices[i].shards[s].shard.get_doc(a.id) is .Some(prev) {
-        old = .Some(prev.doc_id)
+    if !e.indices[i].shards[s].graphs.is_empty() {
+        old = e.indices[i].shards[s].shard.live_doc_id(a.id)
     }
     e.indices[i].shards[s].shard.set_bulk_mode(e.batching)
     let outcome = e.indices[i].shards[s].shard.delete_doc(a.id, a.if_seq_no, a.if_primary_term)?
     e.indices[i].shards[s].dirty = true
+    e.indices[i].gen += 1
     for g in 0..e.indices[i].shards[s].graphs.len() {
         if old is .Some(d) {
             e.indices[i].shards[s].graphs[g].1.delete(d)

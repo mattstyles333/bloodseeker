@@ -67,7 +67,7 @@ priv fn product_lines() -> str {
     lines
 }
 
-priv fn magento_identity(mut p: Proof) needs { std.sys.Host } fails { ProofFailed } {
+priv fn magento_identity(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
     let root = get(mut p, "/")?
     want_text(mut p, root.json, "version.distribution", "opensearch")?
     let _ = expect(mut p, "HEAD", "/", "", 200)?
@@ -85,19 +85,19 @@ priv fn magento_identity(mut p: Proof) needs { std.sys.Host } fails { ProofFaile
     check(mut p, cat.raw.contains("analysis-icu") && cat.raw.contains("analysis-phonetic"), "/_cat/plugins: ${cat.raw}")?
 }
 
-priv fn attach(mut p: Proof, actions: str) needs { std.sys.Host } fails { ProofFailed } {
+priv fn attach(mut p: Proof, actions: str) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
     let r = post(mut p, "/_aliases", "{\"actions\":[$actions]}")?
     want_flag(mut p, r.json, "acknowledged", true)?
 }
 
 /// ElasticSuite reads index names from the top-level keys, so they must be concrete.
-priv fn want_concrete(mut p: Proof, target: str, index: str) needs { std.sys.Host } fails { ProofFailed } {
+priv fn want_concrete(mut p: Proof, target: str, index: str) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
     let r = get(mut p, target)?
     let got = std.text.join(keys(r.json)?, ",")
     check(mut p, got == index, "$target must be keyed by [$index] only, got [$got]")?
 }
 
-priv fn analyzed_tokens(mut p: Proof, analyzer: str, input: str) -> Vec<str> needs { std.sys.Host } fails { ProofFailed } {
+priv fn analyzed_tokens(mut p: Proof, analyzer: str, input: str) -> Vec<str> needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
     let r = post(mut p, "/$PRODUCTS_V1/_analyze", "{\"analyzer\":\"$analyzer\",\"text\":\"$input\"}")?
     let tokens: Vec<str> = []
     for token in items(r.json, "tokens")? {
@@ -106,7 +106,7 @@ priv fn analyzed_tokens(mut p: Proof, analyzer: str, input: str) -> Vec<str> nee
     tokens
 }
 
-priv fn magento_setup(mut p: Proof) needs { std.sys.Host } fails { ProofFailed } {
+priv fn magento_setup(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
     let created = put(mut p, "/$PRODUCTS_V1", product_index())?
     want_flag(mut p, created.json, "acknowledged", true)?
     attach(mut p, "{\"add\":{\"index\":\"$PRODUCTS_V1\",\"alias\":\"catalog_product\"}}")?
@@ -129,7 +129,7 @@ priv fn magento_setup(mut p: Proof) needs { std.sys.Host } fails { ProofFailed }
     }
 }
 
-priv fn magento_nested(mut p: Proof) needs { std.sys.Host } fails { ProofFailed } {
+priv fn magento_nested(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
     let priced = search(mut p, "catalog_product", r#"{"query":{"nested":{"path":"price","query":{"bool":{"filter":[{"term":{"price.customer_group_id":0}},{"range":{"price.final_price":{"lte":100}}}]}}}}}"#)?
     want_set(mut p, "nested price must not match across elements", priced, ["3", "4"])?
     let sized = search(mut p, "catalog_product", r#"{"query":{"nested":{"path":"size_filter","query":{"bool":{"filter":[{"range":{"size_filter.a2_size_bridge":{"gte":20,"lte":22}}},{"range":{"size_filter.resolved_frame_width":{"gte":130,"lte":140}}}]}}}}}"#)?
@@ -144,7 +144,7 @@ priv fn magento_nested(mut p: Proof) needs { std.sys.Host } fails { ProofFailed 
 }
 
 /// Layered navigation: facets count the set before `post_filter`; nested facets count parents.
-priv fn magento_facets(mut p: Proof) needs { std.sys.Host } fails { ProofFailed } {
+priv fn magento_facets(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
     let body = r#"{"size":10,
 "query":{"nested":{"path":"category","query":{"term":{"category.category_id":42}}}},
 "post_filter":{"term":{"brand":"Ray-Ban"}},
@@ -182,7 +182,7 @@ priv fn magento_facets(mut p: Proof) needs { std.sys.Host } fails { ProofFailed 
     want_num(mut p, other, "products.doc_count", 3.0)?
 }
 
-priv fn magento_search(mut p: Proof) needs { std.sys.Host } fails { ProofFailed } {
+priv fn magento_search(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
     let found = search(mut p, "catalog_product", r#"{"query":{"match":{"reference":"RB5154"}}}"#)?
     want_set(mut p, "SKU without leading zeroes", found, ["1"])?
     let unknown = search(mut p, "catalog_product", r#"{"query":{"match":{"reference":"ZZ9999"}}}"#)?
@@ -201,7 +201,7 @@ priv fn magento_search(mut p: Proof) needs { std.sys.Host } fails { ProofFailed 
     check(mut p, sources.contains(PRODUCTS_V1) && sources.contains("cms_page"), "hits name their concrete index")?
 }
 
-priv fn magento_swap(mut p: Proof) needs { std.sys.Host } fails { ProofFailed } {
+priv fn magento_swap(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
     let _ = put(mut p, "/$PRODUCTS_V2", product_index())?
     let copied = post(mut p, "/_reindex?refresh=true", "{\"source\":{\"index\":\"$PRODUCTS_V1\"},\"dest\":{\"index\":\"$PRODUCTS_V2\"}}")?
     want_num(mut p, copied.json, "created", 5.0)?
@@ -218,7 +218,7 @@ priv fn magento_swap(mut p: Proof) needs { std.sys.Host } fails { ProofFailed } 
 }
 
 /// Plan section 5: the requests Magento 2.4.9, ElasticSuite 2.12 and `Devcore_Filters` depend on.
-priv fn stage_magento(mut p: Proof) needs { std.sys.Host } fails { ProofFailed } {
+priv fn stage_magento(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
     magento_identity(mut p)?
     magento_setup(mut p)?
     magento_nested(mut p)?
