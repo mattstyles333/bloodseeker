@@ -1,0 +1,954 @@
+namespace seeker_query
+
+/// Loop iterations and expression evaluations allowed per script run.
+priv const MAX_STEPS: u64 = 100000
+/// Parser nesting and syntax-tree depth allowed.
+priv const MAX_NEST: u64 = 64
+/// Longest string or list a script may build.
+priv const MAX_GROWTH: u64 = 1000000
+
+/// One syntax node. `op` names the node, `text` a name or operator, `kids` the children.
+priv struct Node {
+    op: str
+    text: str
+    val: seeker_core.JsonVal
+    kids: Vec<Node>
+}
+
+priv fn node(op: str, text: str, move kids: Vec<Node>) -> Node {
+    Node { op: op.clone(), text: text.clone(), val: seeker_core.json_null(), kids }
+}
+
+priv fn literal(move val: seeker_core.JsonVal) -> Node {
+    Node { op: "lit", text: "", val, kids: [] }
+}
+
+priv fn script_error(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "script_exception", reason)
+}
+
+priv struct Sym {
+    kind: u8
+    text: str
+}
+
+priv fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// Lexes into words (`w`), numbers (`n`), strings (`s`) and punctuation (`p`).
+priv fn lex_script(s: str) -> Vec<Sym> fails { seeker_core.SeekerError } {
+    if s.len() > 65535 {
+        fail script_error("script is too long")
+    }
+    let out: Vec<Sym> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1
+        } else if c == '/' && i + 1 < s.len() && s.byte(i + 1) == '/' {
+            while i < s.len() && s.byte(i) != '\n' {
+                i += 1
+            }
+        } else if c == '\'' || c == '"' {
+            let end = closing(s, i + 1, c, c)
+            if end >= s.len() {
+                fail script_error("unterminated string")
+            }
+            out.push(Sym { kind: 's', text: unescape(s[i + 1..end]) })
+            i = end + 1
+        } else if c >= '0' && c <= '9' {
+            let end = i
+            while end < s.len() && (is_word(s.byte(end)) || (s.byte(end) == '.' && end + 1 < s.len() && s.byte(end + 1) >= '0' && s.byte(end + 1) <= '9')) {
+                end += 1
+            }
+            out.push(Sym { kind: 'n', text: s[i..end].clone() })
+            i = end
+        } else if is_word(c) {
+            let end = i
+            while end < s.len() && is_word(s.byte(end)) {
+                end += 1
+            }
+            out.push(Sym { kind: 'w', text: s[i..end].clone() })
+            i = end
+        } else {
+            let width: u64 = 1
+            if i + 1 < s.len() && s.is_char_boundary(i + 2) {
+                let pair: str = s[i..i + 2].clone()
+                for op in ["==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "++", "--", "?:", "?."] {
+                    if pair == op {
+                        width = 2
+                    }
+                }
+            }
+            if !s.is_char_boundary(i + width) {
+                fail script_error("unexpected character in script")
+            }
+            out.push(Sym { kind: 'p', text: s[i..i + width].clone() })
+            i += width
+        }
+    }
+    out
+}
+
+priv fn peek(t: Vec<Sym>, at: u64) -> str {
+    if at < t.len() && t[at].kind != 's' { t[at].text.clone() } else { "" }
+}
+
+priv fn expect(t: Vec<Sym>, mut at: u64, text: str) -> () fails { seeker_core.SeekerError } {
+    if peek(t, at) != text {
+        fail script_error("expected [$text] in script")
+    }
+    at += 1
+}
+
+priv fn is_type_name(w: str) -> bool {
+    for name in ["def", "int", "long", "double", "float", "boolean", "String", "var", "byte", "short", "char", "List", "Map", "Object", "ArrayList", "HashMap"] {
+        if w == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_block(t: Vec<Sym>, mut at: u64, depth: u64) -> Node fails { seeker_core.SeekerError } {
+    if peek(t, at) == "{" {
+        at += 1
+        let kids: Vec<Node> = []
+        while at < t.len() && peek(t, at) != "}" {
+            kids.push(parse_statement(t, mut at, depth + 1)?)
+        }
+        expect(t, mut at, "}")?
+        return node("block", "", move kids)
+    }
+    node("block", "", [parse_statement(t, mut at, depth + 1)?])
+}
+
+priv fn parse_statement(t: Vec<Sym>, mut at: u64, depth: u64) -> Node fails { seeker_core.SeekerError } {
+    if depth > MAX_NEST {
+        fail script_error("script is nested too deeply")
+    }
+    let word = peek(t, at)
+    if word == ";" {
+        at += 1
+        return node("block", "", [])
+    }
+    if word == "{" {
+        return parse_block(t, mut at, depth)?
+    }
+    if word == "if" {
+        at += 1
+        expect(t, mut at, "(")?
+        let cond = parse_expr(t, mut at, depth + 1)?
+        expect(t, mut at, ")")?
+        let then = parse_block(t, mut at, depth)?
+        let other = node("block", "", [])
+        if peek(t, at) == "else" {
+            at += 1
+            other = parse_block(t, mut at, depth)?
+        }
+        return node("if", "", [move cond, move then, move other])
+    }
+    if word == "while" {
+        at += 1
+        expect(t, mut at, "(")?
+        let cond = parse_expr(t, mut at, depth + 1)?
+        expect(t, mut at, ")")?
+        let body = parse_block(t, mut at, depth)?
+        return node("for", "", [node("block", "", []), move cond, node("block", "", []), move body])
+    }
+    if word == "for" {
+        at += 1
+        expect(t, mut at, "(")?
+        if at + 2 < t.len() && (peek(t, at + 2) == ":" || peek(t, at + 2) == "in") {
+            at += 1
+            let name = peek(t, at)
+            at += 2
+            let list = parse_expr(t, mut at, depth + 1)?
+            expect(t, mut at, ")")?
+            let body = parse_block(t, mut at, depth)?
+            return node("each", name, [move list, move body])
+        }
+        let init = parse_statement(t, mut at, depth + 1)?
+        let cond = literal(seeker_core.json_bool(true))
+        if peek(t, at) != ";" {
+            cond = parse_expr(t, mut at, depth + 1)?
+        }
+        expect(t, mut at, ";")?
+        let step = node("block", "", [])
+        if peek(t, at) != ")" {
+            step = parse_expr(t, mut at, depth + 1)?
+        }
+        expect(t, mut at, ")")?
+        let body = parse_block(t, mut at, depth)?
+        return node("for", "", [move init, move cond, move step, move body])
+    }
+    let out = node("block", "", [])
+    if word == "return" {
+        at += 1
+        let kids: Vec<Node> = []
+        if peek(t, at) != ";" && peek(t, at) != "}" && at < t.len() {
+            kids.push(parse_expr(t, mut at, depth + 1)?)
+        }
+        out = node("return", "", move kids)
+    } else if word == "break" || word == "continue" {
+        at += 1
+        out = node(word, "", [])
+    } else if is_type_name(word) && at + 1 < t.len() && t[at + 1].kind == 'w' {
+        let name = t[at + 1].text.clone()
+        at += 2
+        let value = literal(seeker_core.json_null())
+        if peek(t, at) == "=" {
+            at += 1
+            value = parse_expr(t, mut at, depth + 1)?
+        }
+        out = node("decl", name, [move value])
+    } else {
+        out = parse_expr(t, mut at, depth + 1)?
+    }
+    if peek(t, at) == ";" {
+        at += 1
+    }
+    out
+}
+
+priv fn parse_expr(t: Vec<Sym>, mut at: u64, depth: u64) -> Node fails { seeker_core.SeekerError } {
+    if depth > MAX_NEST {
+        fail script_error("script is nested too deeply")
+    }
+    let left = parse_ternary(t, mut at, depth)?
+    let op = peek(t, at)
+    if op == "=" || op == "+=" || op == "-=" || op == "*=" || op == "/=" {
+        at += 1
+        let right = parse_expr(t, mut at, depth + 1)?
+        return node("assign", op, [move left, move right])
+    }
+    left
+}
+
+priv fn parse_ternary(t: Vec<Sym>, mut at: u64, depth: u64) -> Node fails { seeker_core.SeekerError } {
+    let cond = parse_binary(t, mut at, depth, 0)?
+    if peek(t, at) == "?:" {
+        at += 1
+        let other = parse_expr(t, mut at, depth + 1)?
+        return node("elvis", "", [move cond, move other])
+    }
+    if peek(t, at) != "?" {
+        return cond
+    }
+    at += 1
+    let then = parse_expr(t, mut at, depth + 1)?
+    expect(t, mut at, ":")?
+    let other = parse_expr(t, mut at, depth + 1)?
+    node("ternary", "", [move cond, move then, move other])
+}
+
+priv fn precedence(op: str) -> u64 {
+    match op {
+        "||" => 1,
+        "&&" => 2,
+        "==" | "!=" => 3,
+        "<" | "<=" | ">" | ">=" | "instanceof" => 4,
+        "+" | "-" => 5,
+        "*" | "/" | "%" => 6,
+        _ => 0,
+    }
+}
+
+priv fn parse_binary(t: Vec<Sym>, mut at: u64, depth: u64, floor: u64) -> Node fails { seeker_core.SeekerError } {
+    let left = parse_unary(t, mut at, depth)?
+    let chain: u64 = 0
+    loop {
+        let op = peek(t, at)
+        let level = precedence(op)
+        if level == 0 || level <= floor {
+            break
+        }
+        chain += 1
+        if chain + depth > MAX_NEST * 4 {
+            fail script_error("expression is too long")
+        }
+        at += 1
+        let right = parse_binary(t, mut at, depth + 1, level)?
+        left = node("binary", op, [left.clone(), move right])
+    }
+    left
+}
+
+priv fn parse_unary(t: Vec<Sym>, mut at: u64, depth: u64) -> Node fails { seeker_core.SeekerError } {
+    if depth > MAX_NEST {
+        fail script_error("script is nested too deeply")
+    }
+    let op = peek(t, at)
+    if op == "!" || op == "-" {
+        at += 1
+        return node("unary", op, [parse_unary(t, mut at, depth + 1)?])
+    }
+    if op == "++" || op == "--" {
+        at += 1
+        let target = parse_unary(t, mut at, depth + 1)?
+        return node("assign", if op == "++" { "+=" } else { "-=" }, [move target, literal(seeker_core.json_int(1))])
+    }
+    parse_postfix(t, mut at, depth)?
+}
+
+priv fn parse_args(t: Vec<Sym>, mut at: u64, close: str, depth: u64) -> Vec<Node> fails { seeker_core.SeekerError } {
+    let out: Vec<Node> = []
+    while at < t.len() && peek(t, at) != close {
+        out.push(parse_expr(t, mut at, depth + 1)?)
+        if peek(t, at) == "," {
+            at += 1
+        } else {
+            break
+        }
+    }
+    expect(t, mut at, close)?
+    out
+}
+
+priv fn parse_primary(t: Vec<Sym>, mut at: u64, depth: u64) -> Node fails { seeker_core.SeekerError } {
+    if at >= t.len() {
+        fail script_error("unexpected end of script")
+    }
+    let kind = t[at].kind
+    let text = t[at].text.clone()
+    at += 1
+    if kind == 's' {
+        return literal(seeker_core.json_str(text))
+    }
+    if kind == 'n' {
+        let digits: str = text.replace("L", "").replace("l", "").replace("d", "").replace("f", "").replace("_", "")
+        if !digits.contains(".") {
+            let whole: Option<i64> = try std.num.parse_i64(digits)
+            if whole is .Some(n) {
+                return literal(seeker_core.json_int(n))
+            }
+        }
+        let parsed: Option<f64> = try std.num.parse_f64(digits)
+        let .Some(n) = parsed else { fail script_error("bad number [$text]") }
+        return literal(seeker_core.json_float(n))
+    }
+    if kind == 'w' {
+        if text == "true" || text == "false" {
+            return literal(seeker_core.json_bool(text == "true"))
+        }
+        if text == "null" {
+            return literal(seeker_core.json_null())
+        }
+        if text == "new" {
+            let class = peek(t, at)
+            at += 1
+            if peek(t, at) == "<" {
+                while at < t.len() && peek(t, at) != "(" {
+                    at += 1
+                }
+            }
+            expect(t, mut at, "(")?
+            let _ = parse_args(t, mut at, ")", depth)?
+            return node(if class.contains("Map") { "map" } else { "list" }, "", [])
+        }
+        return node("var", text, [])
+    }
+    if text == "(" {
+        if is_type_name(peek(t, at)) && peek(t, at + 1) == ")" {
+            let cast = peek(t, at)
+            at += 2
+            return node("cast", cast, [parse_unary(t, mut at, depth + 1)?])
+        }
+        let inner = parse_expr(t, mut at, depth + 1)?
+        expect(t, mut at, ")")?
+        return inner
+    }
+    if text == "[" {
+        if peek(t, at) == ":" {
+            at += 1
+            expect(t, mut at, "]")?
+            return node("map", "", [])
+        }
+        return node("list", "", parse_args(t, mut at, "]", depth)?)
+    }
+    fail script_error("unexpected [$text] in script")
+}
+
+priv fn parse_postfix(t: Vec<Sym>, mut at: u64, depth: u64) -> Node fails { seeker_core.SeekerError } {
+    let out = parse_primary(t, mut at, depth)?
+    let chain: u64 = 0
+    loop {
+        let op = peek(t, at)
+        chain += 1
+        if chain + depth > MAX_NEST * 4 {
+            fail script_error("expression is too long")
+        }
+        if op == "." || op == "?." {
+            at += 1
+            let name = peek(t, at)
+            at += 1
+            if peek(t, at) == "(" {
+                at += 1
+                let kids: Vec<Node> = [out.clone()]
+                let args = parse_args(t, mut at, ")", depth)?
+                for a in args {
+                    kids.push(a.clone())
+                }
+                out = node("call", name, move kids)
+            } else {
+                out = node("index", "", [out.clone(), literal(seeker_core.json_str(name))])
+            }
+        } else if op == "[" {
+            at += 1
+            let key = parse_expr(t, mut at, depth + 1)?
+            expect(t, mut at, "]")?
+            out = node("index", "", [out.clone(), move key])
+        } else if op == "++" || op == "--" {
+            at += 1
+            out = node("assign", if op == "++" { "+=" } else { "-=" }, [out.clone(), literal(seeker_core.json_int(1))])
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn parse_script(source: str) -> Node fails { seeker_core.SeekerError } {
+    let t = lex_script(source)?
+    let at: u64 = 0
+    let kids: Vec<Node> = []
+    while at < t.len() {
+        kids.push(parse_statement(t, mut at, 0)?)
+    }
+    node("block", "", move kids)
+}
+
+/// Run state: variables and the remaining step budget. `signal` is 1 after `return`,
+/// 2 after `break`, 3 after `continue`.
+priv struct Env {
+    names: Vec<str>
+    values: Vec<seeker_core.JsonVal>
+    doc: seeker_core.JsonVal
+    steps: u64
+    signal: u8
+}
+
+priv fn slot(env: Env, name: str) -> Option<u64> {
+    let i = env.names.len()
+    while i > 0 {
+        i -= 1
+        if env.names[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn bind(mut env: Env, name: str, move value: seeker_core.JsonVal) {
+    if slot(env, name) is .Some(i) {
+        env.values[i] = value
+    } else {
+        env.names.push(name.clone())
+        env.values.push(value)
+    }
+}
+
+priv fn truth(v: seeker_core.JsonVal) -> bool { v.as_bool() ?? false }
+
+priv fn number(v: seeker_core.JsonVal) -> f64 fails { seeker_core.SeekerError } {
+    let .Some(n) = v.as_f64() else { fail script_error("expected a number, got ${v.to_json()}") }
+    n
+}
+
+priv fn integral(x: f64) -> seeker_core.JsonVal {
+    if std.f64.is_finite(x) && x > -9.0e18 && x < 9.0e18 {
+        seeker_core.json_int(x.to_i64())
+    } else {
+        seeker_core.json_float(x)
+    }
+}
+
+/// The `doc['field']` view of a document.
+priv fn doc_field(doc: seeker_core.JsonVal, field: str) -> seeker_core.JsonVal {
+    let found = values_at(doc, field)
+    if found.is_empty() && field.ends_with(".keyword") {
+        found = values_at(doc, field[0..field.len() - 8])
+    }
+    let first = if found.is_empty() { seeker_core.json_null() } else { found[0].clone() }
+    let size = found.len().to_i64()
+    seeker_core.json_obj([("value", move first), ("values", seeker_core.json_arr(move found)), ("length", seeker_core.json_int(size)), ("empty", seeker_core.json_bool(size == 0))])
+}
+
+priv fn member(v: seeker_core.JsonVal, key: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    match v {
+        .Object { .. } => v.get(scalar_text(key)) ?? seeker_core.json_null(),
+        .Array { items } => {
+            if key.as_i64() is .Some(i) {
+                if i < 0 || i.to_u64() >= items.len() {
+                    fail script_error("list index $i out of bounds")
+                }
+                return items[i.to_u64()].clone()
+            }
+            if scalar_text(key) == "length" { seeker_core.json_int(items.len().to_i64()) } else { seeker_core.json_null() }
+        },
+        .Str { val } => if scalar_text(key) == "length" { seeker_core.json_int(chars_of(val).len().to_i64()) } else { seeker_core.json_null() },
+        .Null => fail script_error("cannot read [${scalar_text(key)}] of null"),
+        _ => seeker_core.json_null(),
+    }
+}
+
+priv fn arithmetic(op: str, a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if op == "==" {
+        return seeker_core.json_bool(seeker_core.JsonVal.equals(a, b))
+    }
+    if op == "!=" {
+        return seeker_core.json_bool(!seeker_core.JsonVal.equals(a, b))
+    }
+    if op == "+" && (a is .Str { .. } || b is .Str { .. }) {
+        let joined = scalar_text(a)
+        joined.push(scalar_text(b))
+        if joined.len() > MAX_GROWTH {
+            fail script_error("string is too long")
+        }
+        return seeker_core.json_str(joined)
+    }
+    if a is .Str { .. } && b is .Str { .. } {
+        let order = compare_values(a, b)
+        let hit = if op == "<" { order < 0 } else if op == "<=" { order <= 0 } else if op == ">" { order > 0 } else { order >= 0 }
+        return seeker_core.json_bool(hit)
+    }
+    let x = number(a)?
+    let y = number(b)?
+    if op == "<" {
+        return seeker_core.json_bool(x < y)
+    }
+    if op == "<=" {
+        return seeker_core.json_bool(x <= y)
+    }
+    if op == ">" {
+        return seeker_core.json_bool(x > y)
+    }
+    if op == ">=" {
+        return seeker_core.json_bool(x >= y)
+    }
+    let whole = a is .Int { .. } && b is .Int { .. }
+    if (op == "/" || op == "%") && whole && y == 0.0 {
+        fail script_error("/ by zero")
+    }
+    let out = if op == "+" {
+        x + y
+    } else if op == "-" {
+        x - y
+    } else if op == "*" {
+        x * y
+    } else if op == "/" {
+        x / y
+    } else {
+        x - y * std.f64.signum(x / y) * std.f64.floor(std.f64.max(x / y, 0.0 - x / y))
+    }
+    if whole {
+        integral(out)
+    } else {
+        seeker_core.json_float(out)
+    }
+}
+
+/// -1, 0 or 1: numbers by value, strings bytewise, other kinds equal.
+priv fn compare_values(a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> i64 {
+    if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) {
+        return if x < y { -1 } else if x > y { 1 } else { 0 }
+    }
+    let x = scalar_text(a)
+    let y = scalar_text(b)
+    let n = std.num.min(x.len(), y.len())
+    for i in 0..n {
+        if x.byte(i) != y.byte(i) {
+            return if x.byte(i) < y.byte(i) { -1 } else { 1 }
+        }
+    }
+    if x.len() < y.len() { -1 } else if x.len() > y.len() { 1 } else { 0 }
+}
+
+priv fn math_call(name: str, args: Vec<seeker_core.JsonVal>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if args.is_empty() {
+        fail script_error("Math.$name needs an argument")
+    }
+    let x = number(args[0])?
+    let y = if args.len() > 1 { number(args[1])? } else { 0.0 }
+    let whole = args[0] is .Int { .. } && (args.len() < 2 || args[1] is .Int { .. })
+    let out = match name {
+        "log" => std.f64.ln(x),
+        "log10" => std.f64.log10(x),
+        "log1p" => std.f64.log1p(x),
+        "exp" => std.f64.exp(x),
+        "sqrt" => std.f64.pow(x, 0.5),
+        "pow" => std.f64.pow(x, y),
+        "min" => std.f64.min(x, y),
+        "max" => std.f64.max(x, y),
+        "abs" => std.f64.max(x, 0.0 - x),
+        "floor" => std.f64.floor(x),
+        "ceil" => std.f64.ceil(x),
+        "round" => std.f64.floor(x + 0.5),
+        _ => fail script_error("unknown function Math.$name"),
+    }
+    if whole && (name == "min" || name == "max" || name == "abs") {
+        integral(out)
+    } else {
+        seeker_core.json_float(out)
+    }
+}
+
+/// A method on a value: the result, and the receiver's new value when it changed.
+priv fn method(name: str, target: seeker_core.JsonVal, args: Vec<seeker_core.JsonVal>) -> (seeker_core.JsonVal, Option<seeker_core.JsonVal>) fails { seeker_core.SeekerError } {
+    let first = if args.is_empty() { seeker_core.json_null() } else { args[0].clone() }
+    let second = if args.len() > 1 { args[1].clone() } else { seeker_core.json_null() }
+    match target {
+        .Str { val } => {
+            let needle = scalar_text(first)
+            let out = match name {
+                "contains" => seeker_core.json_bool(val.contains(needle)),
+                "startsWith" => seeker_core.json_bool(val.starts_with(needle)),
+                "endsWith" => seeker_core.json_bool(val.ends_with(needle)),
+                "length" => seeker_core.json_int(chars_of(val).len().to_i64()),
+                "toLowerCase" => seeker_core.json_str(std.text.lower(val)),
+                "toUpperCase" => seeker_core.json_str(std.text.upper(val)),
+                "trim" => seeker_core.json_str(val.trim()),
+                "isEmpty" => seeker_core.json_bool(val.is_empty()),
+                "equals" => seeker_core.json_bool(val == needle),
+                "toString" => seeker_core.json_str(val),
+                "indexOf" => match try val.find(needle) {
+                    .Ok(i) => seeker_core.json_int(i.to_i64()),
+                    .Err(_) => seeker_core.json_int(-1),
+                },
+                _ => fail script_error("unknown string method [$name]"),
+            }
+            (move out, .None)
+        },
+        .Array { items } => {
+            let at: Option<u64> = .None
+            for i in 0..items.len() {
+                if at is .None && seeker_core.JsonVal.equals(items[i], first) {
+                    at = .Some(i)
+                }
+            }
+            if name == "contains" {
+                return (seeker_core.json_bool(at is .Some(_)), .None)
+            }
+            if name == "size" || name == "length" {
+                return (seeker_core.json_int(items.len().to_i64()), .None)
+            }
+            if name == "isEmpty" {
+                return (seeker_core.json_bool(items.is_empty()), .None)
+            }
+            if name == "indexOf" {
+                let found = match at {
+                    .Some(i) => i.to_i64(),
+                    .None => -1,
+                }
+                return (seeker_core.json_int(found), .None)
+            }
+            if name == "get" {
+                return (member(target, first)?, .None)
+            }
+            if name == "add" {
+                if items.len() >= 100000 {
+                    fail script_error("list is too long")
+                }
+                let out = items.clone()
+                out.push(move first)
+                return (seeker_core.json_bool(true), .Some(seeker_core.json_arr(move out)))
+            }
+            if name == "remove" {
+                let index: Option<u64> = .None
+                if first.as_i64() is .Some(i) {
+                    if i >= 0 && i.to_u64() < items.len() {
+                        index = .Some(i.to_u64())
+                    }
+                } else {
+                    index = at
+                }
+                let .Some(drop) = index else { return (seeker_core.json_bool(false), .None) }
+                let out: Vec<seeker_core.JsonVal> = []
+                for i in 0..items.len() {
+                    if i != drop {
+                        out.push(items[i].clone())
+                    }
+                }
+                return (items[drop].clone(), .Some(seeker_core.json_arr(move out)))
+            }
+            fail script_error("unknown list method [$name]")
+        },
+        .Object { fields } => {
+            let key = scalar_text(first)
+            if name == "containsKey" {
+                return (seeker_core.json_bool(target.get(key) is .Some(_)), .None)
+            }
+            if name == "get" {
+                return (target.get(key) ?? seeker_core.json_null(), .None)
+            }
+            if name == "getOrDefault" {
+                return (target.get(key) ?? second.clone(), .None)
+            }
+            if name == "size" {
+                return (target.get("length") ?? seeker_core.json_int(fields.len().to_i64()), .None)
+            }
+            if name == "isEmpty" {
+                return (seeker_core.json_bool(fields.is_empty()), .None)
+            }
+            if name == "put" {
+                let out = target.clone()
+                out.set_field(key, move second)
+                return (seeker_core.json_null(), .Some(move out))
+            }
+            if name == "remove" {
+                let out = target.clone()
+                let old = out.get(key) ?? seeker_core.json_null()
+                let _ = out.remove_field(key)
+                return (move old, .Some(move out))
+            }
+            fail script_error("unknown method [$name]")
+        },
+        _ => fail script_error("cannot call [$name] on ${target.to_json()}"),
+    }
+}
+
+/// Replaces the value at `keys` below `base`.
+priv fn store(base: seeker_core.JsonVal, keys: Vec<seeker_core.JsonVal>, at: u64, move value: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if at == keys.len() {
+        return value
+    }
+    if base is .Array { .. } {
+        let items = base.as_array() ?? []
+        let i = keys[at].as_i64() ?? -1
+        if i < 0 || i.to_u64() >= items.len() {
+            fail script_error("list index out of bounds")
+        }
+        let slot_at = i.to_u64()
+        items[slot_at] = store(items[slot_at], keys, at + 1, move value)?
+        return seeker_core.json_arr(move items)
+    }
+    let out = base.clone()
+    let key = scalar_text(keys[at])
+    let inner = base.get(key) ?? seeker_core.json_null()
+    out.set_field(key, store(inner, keys, at + 1, move value)?)
+    out
+}
+
+/// The variable and key path an assignable expression names.
+priv fn place(n: Node, mut env: Env, mut keys: Vec<seeker_core.JsonVal>) -> Option<u64> fails { seeker_core.SeekerError } {
+    if n.op == "var" {
+        return slot(env, n.text)
+    }
+    if n.op != "index" {
+        return .None
+    }
+    let root = place(n.kids[0], mut env, mut keys)?
+    keys.push(eval_node(n.kids[1], mut env)?)
+    root
+}
+
+priv fn write_place(n: Node, mut env: Env, move value: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
+    let keys: Vec<seeker_core.JsonVal> = []
+    let .Some(root) = place(n, mut env, mut keys)? else { fail script_error("left side is not assignable") }
+    let updated = store(env.values[root], keys, 0, move value)?
+    env.values[root] = updated
+}
+
+priv fn eval_node(n: Node, mut env: Env) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if env.steps == 0 {
+        fail script_error("script ran past its step limit")
+    }
+    env.steps -= 1
+    match n.op {
+        "lit" => n.val.clone(),
+        "var" => {
+            if slot(env, n.text) is .Some(i) {
+                env.values[i].clone()
+            } else {
+                fail script_error("unknown variable [${n.text}]")
+            }
+        },
+        "list" => {
+            let items: Vec<seeker_core.JsonVal> = []
+            for k in n.kids {
+                items.push(eval_node(k, mut env)?)
+            }
+            seeker_core.json_arr(move items)
+        },
+        "map" => seeker_core.json_obj([]),
+        "cast" => {
+            let v = eval_node(n.kids[0], mut env)?
+            if n.text == "int" || n.text == "long" || n.text == "short" || n.text == "byte" {
+                integral(number(v)?)
+            } else if n.text == "double" || n.text == "float" {
+                seeker_core.json_float(number(v)?)
+            } else {
+                v
+            }
+        },
+        "index" => {
+            if n.kids[0].op == "var" && n.kids[0].text == "doc" && slot(env, "doc") is .None {
+                let field = scalar_text(eval_node(n.kids[1], mut env)?)
+                return doc_field(env.doc, field)
+            }
+            let target = eval_node(n.kids[0], mut env)?
+            let key = eval_node(n.kids[1], mut env)?
+            member(target, key)?
+        },
+        "unary" => {
+            let v = eval_node(n.kids[0], mut env)?
+            if n.text == "!" {
+                seeker_core.json_bool(!truth(v))
+            } else if v is .Int { .. } {
+                integral(0.0 - number(v)?)
+            } else {
+                seeker_core.json_float(0.0 - number(v)?)
+            }
+        },
+        "binary" => {
+            let left = eval_node(n.kids[0], mut env)?
+            if n.text == "&&" {
+                return seeker_core.json_bool(truth(left) && truth(eval_node(n.kids[1], mut env)?))
+            }
+            if n.text == "||" {
+                if truth(left) {
+                    return seeker_core.json_bool(true)
+                }
+                return seeker_core.json_bool(truth(eval_node(n.kids[1], mut env)?))
+            }
+            let right = eval_node(n.kids[1], mut env)?
+            arithmetic(n.text, left, right)?
+        },
+        "ternary" => {
+            if truth(eval_node(n.kids[0], mut env)?) {
+                eval_node(n.kids[1], mut env)?
+            } else {
+                eval_node(n.kids[2], mut env)?
+            }
+        },
+        "elvis" => {
+            let v = eval_node(n.kids[0], mut env)?
+            if v.is_null() { eval_node(n.kids[1], mut env)? } else { v }
+        },
+        "assign" => {
+            let value = eval_node(n.kids[1], mut env)?
+            if n.text != "=" {
+                let old = eval_node(n.kids[0], mut env)?
+                value = arithmetic(n.text[0..1], old, value)?
+            }
+            write_place(n.kids[0], mut env, value.clone())?
+            value
+        },
+        "call" => eval_call(n, mut env)?,
+        "decl" => {
+            let value = eval_node(n.kids[0], mut env)?
+            bind(mut env, n.text, move value)
+            seeker_core.json_null()
+        },
+        "block" => {
+            let last = seeker_core.json_null()
+            for k in n.kids {
+                last = eval_node(k, mut env)?
+                if env.signal != 0 {
+                    break
+                }
+            }
+            last
+        },
+        "if" => {
+            if truth(eval_node(n.kids[0], mut env)?) {
+                eval_node(n.kids[1], mut env)?
+            } else {
+                eval_node(n.kids[2], mut env)?
+            }
+        },
+        "for" => {
+            let _ = eval_node(n.kids[0], mut env)?
+            let out = seeker_core.json_null()
+            while truth(eval_node(n.kids[1], mut env)?) {
+                let v = eval_node(n.kids[3], mut env)?
+                if env.signal == 1 {
+                    out = v
+                    break
+                }
+                if env.signal == 2 {
+                    env.signal = 0
+                    break
+                }
+                env.signal = 0
+                let _ = eval_node(n.kids[2], mut env)?
+            }
+            out
+        },
+        "each" => {
+            let source = eval_node(n.kids[0], mut env)?
+            let items = source.as_array() ?? []
+            let out = seeker_core.json_null()
+            for item in items {
+                bind(mut env, n.text, item.clone())
+                let v = eval_node(n.kids[1], mut env)?
+                if env.signal == 1 {
+                    out = v
+                    break
+                }
+                if env.signal == 2 {
+                    env.signal = 0
+                    break
+                }
+                env.signal = 0
+            }
+            out
+        },
+        "return" => {
+            let v = seeker_core.json_null()
+            if !n.kids.is_empty() {
+                v = eval_node(n.kids[0], mut env)?
+            }
+            env.signal = 1
+            v
+        },
+        "break" => {
+            env.signal = 2
+            seeker_core.json_null()
+        },
+        "continue" => {
+            env.signal = 3
+            seeker_core.json_null()
+        },
+        _ => fail script_error("unknown script node"),
+    }
+}
+
+priv fn eval_call(n: Node, mut env: Env) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let args: Vec<seeker_core.JsonVal> = []
+    for i in 1..n.kids.len() {
+        args.push(eval_node(n.kids[i], mut env)?)
+    }
+    if n.kids[0].op == "var" && n.kids[0].text == "Math" {
+        return math_call(n.text, args)?
+    }
+    let target = eval_node(n.kids[0], mut env)?
+    let (out, changed) = method(n.text, target, args)?
+    if changed is .Some(updated) {
+        let keys: Vec<seeker_core.JsonVal> = []
+        if place(n.kids[0], mut env, mut keys)? is .Some(root) {
+            let stored = store(env.values[root], keys, 0, updated.clone())?
+            env.values[root] = stored
+        }
+    }
+    out
+}
+
+/// Runs an already parsed script; returns its value and the (possibly updated) `ctx._source`.
+priv fn run_script(program: Node, doc: seeker_core.JsonVal, params: seeker_core.JsonVal, score: f64) -> (seeker_core.JsonVal, seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let ctx = seeker_core.json_obj([("_source", doc.clone()), ("op", seeker_core.json_str("index"))])
+    let env = Env { names: ["params", "_score", "ctx"], values: [params.clone(), seeker_core.json_float(score), move ctx], doc: doc.clone(), steps: MAX_STEPS, signal: 0 }
+    let out = eval_node(program, mut env)?
+    let after = env.values[2].get("_source") ?? doc.clone()
+    (move out, move after)
+}
+
+pub fn eval_painless(source: str, doc: seeker_core.JsonVal, params: seeker_core.JsonVal, score: f64) -> (seeker_core.JsonVal, seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    run_script(parse_script(source)?, doc, params, score)?
+}
+
+priv fn check_script(source: str) -> () fails { seeker_core.SeekerError } {
+    let _ = parse_script(source)?
+}

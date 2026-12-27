@@ -1,0 +1,318 @@
+namespace seeker_query
+
+/// What a query looks for in one field. `kind` is `term`, `prefix`, `wildcard`, `fuzzy` or
+/// `phrase` (with `words` in order).
+priv struct Needle {
+    field: str
+    kind: str
+    text: str
+    words: Vec<str>
+}
+
+priv fn needle<R: seeker_core.ShardReader>(r: R, field: str, kind: str, text: str, mut out: Vec<Needle>) {
+    out.push(Needle { field: field.clone(), kind: kind.clone(), text: text.clone(), words: [] })
+}
+
+priv fn analyzed<R: seeker_core.ShardReader>(r: R, field: str, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let name: str = if field.contains("*") { "_all" } else { field.clone() }
+    let tokens = r.analyze_field(name, text, true)
+    for t in tokens {
+        out.push(t.term.clone())
+    }
+    out
+}
+
+priv fn text_needles<R: seeker_core.ShardReader>(r: R, field: str, text: str, fuzziness: str, mut out: Vec<Needle>) {
+    let words = analyzed(r, field, text)
+    for w in words {
+        if fuzziness.is_empty() {
+            needle(r, field, "term", w, mut out)
+        } else {
+            out.push(Needle { field: field.clone(), kind: "fuzzy", text: w.clone(), words: [fuzziness.clone()] })
+        }
+    }
+}
+
+/// Every positive term, pattern and phrase a query names.
+priv fn needles<R: seeker_core.ShardReader>(r: R, q: Query, mut out: Vec<Needle>) {
+    match q {
+        .Term { field, value, .. } => needle(r, field, "term", scalar_text(value), mut out),
+        .Terms { field, values, .. } => {
+            for v in values {
+                needle(r, field, "term", scalar_text(v), mut out)
+            }
+        },
+        .Prefix { field, value, .. } => needle(r, field, "prefix", std.text.lower(value), mut out),
+        .Wildcard { field, value, .. } => needle(r, field, "wildcard", std.text.lower(value), mut out),
+        .Fuzzy { field, value, fuzziness, .. } => out.push(Needle { field: field.clone(), kind: "fuzzy", text: value.clone(), words: [fuzziness.clone()] }),
+        .Match { field, text, fuzziness, .. } => text_needles(r, field, text, fuzziness, mut out),
+        .MatchPhrase { field, text, .. } => out.push(Needle { field: field.clone(), kind: "phrase", text: "", words: analyzed(r, field, text) }),
+        .MatchPhrasePrefix { field, text, .. } => out.push(Needle { field: field.clone(), kind: "phrase", text: "prefix", words: analyzed(r, field, text) }),
+        .MatchBoolPrefix { field, text, .. } => {
+            let words = analyzed(r, field, text)
+            for i in 0..words.len() {
+                needle(r, field, if i + 1 == words.len() { "prefix" } else { "term" }, words[i], mut out)
+            }
+        },
+        .MultiMatch { fields, text, fuzziness, .. } => {
+            for f in fields {
+                text_needles(r, f.0, text, fuzziness, mut out)
+            }
+        },
+        .SpanTerm { field, value, .. } => needle(r, field, "term", value, mut out),
+        .SpanNear { clauses, .. } | .SpanOr { clauses, .. } => {
+            for c in clauses {
+                needles(r, c, mut out)
+            }
+        },
+        .SpanNot { include, .. } => needles(r, include[0], mut out),
+        .SpanFirst { inner, .. } => needles(r, inner[0], mut out),
+        .Nested { query, .. } => needles(r, query[0], mut out),
+        .HasChild { query, .. } | .HasParent { query, .. } => needles(r, query[0], mut out),
+        _ => {
+            let children = sub_queries(q)
+            for c in children {
+                if c.0 != "must_not" {
+                    needles(r, c.1, mut out)
+                }
+            }
+        },
+    }
+}
+
+priv fn token_matches(n: Needle, term: str) -> bool {
+    match n.kind {
+        "term" => term == n.text,
+        "prefix" => term.starts_with(n.text),
+        "wildcard" => glob_match(n.text, term),
+        "fuzzy" => edit_distance(n.text, term) <= max_edits(if n.words.is_empty() { "AUTO" } else { n.words[0] }, n.text),
+        _ => false,
+    }
+}
+
+/// The byte spans of `text` that the needles hit, ordered and non-overlapping, on character
+/// boundaries.
+priv fn marks<R: seeker_core.ShardReader>(r: R, field: str, text: str, wanted: Vec<Needle>) -> Vec<(u64, u64)> {
+    let tokens = r.analyze_field(field, text, false)
+    let found: Vec<(u64, u64)> = []
+    for n in wanted {
+        if n.kind == "phrase" {
+            let size = n.words.len()
+            if size == 0 || size > tokens.len() {
+                continue
+            }
+            for start in 0..tokens.len() - size + 1 {
+                let all = true
+                for i in 0..size {
+                    let term = tokens[start + i].term.clone()
+                    let ok = term == n.words[i] || (n.text == "prefix" && i + 1 == size && term.starts_with(n.words[i]))
+                    if !ok {
+                        all = false
+                    }
+                }
+                if all {
+                    for i in 0..size {
+                        found.push((tokens[start + i].start_offset, tokens[start + i].end_offset))
+                    }
+                }
+            }
+        } else {
+            for t in tokens {
+                if token_matches(n, t.term) {
+                    found.push((t.start_offset, t.end_offset))
+                }
+            }
+        }
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<(u64, u64)> = []
+    for s in found {
+        let start = std.num.min(s.0, text.len())
+        let end = std.num.min(s.1, text.len())
+        while start > 0 && !text.is_char_boundary(start) {
+            start -= 1
+        }
+        while end < text.len() && !text.is_char_boundary(end) {
+            end += 1
+        }
+        if end <= start || (!out.is_empty() && start < out[out.len() - 1].1) {
+            continue
+        }
+        out.push((start, end))
+    }
+    out
+}
+
+/// `text[from..to]` with each mark inside it wrapped in the tags.
+priv fn tagged(text: str, spans: Vec<(u64, u64)>, from: u64, to: u64, pre: str, post: str) -> str {
+    let out: str = ""
+    let at = from
+    for s in spans {
+        if s.0 < from || s.1 > to {
+            continue
+        }
+        out.push(text[at..s.0])
+        out.push(pre)
+        out.push(text[s.0..s.1])
+        out.push(post)
+        at = s.1
+    }
+    out.push(text[at..to])
+    out
+}
+
+/// Fragments of about `size` bytes around the marks, best first, as `(marks inside, text)`.
+priv fn fragments(text: str, spans: Vec<(u64, u64)>, size: u64, pre: str, post: str) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let covered: u64 = 0
+    for i in 0..spans.len() {
+        if spans[i].0 < covered {
+            continue
+        }
+        let lead = if size > spans[i].1 - spans[i].0 { (size - (spans[i].1 - spans[i].0)) / 4 } else { 0 }
+        let from = if spans[i].0 > lead { spans[i].0 - lead } else { 0 }
+        from = std.num.max(from, covered)
+        while from > covered && text.byte(from - 1) != ' ' {
+            from -= 1
+        }
+        while !text.is_char_boundary(from) {
+            from -= 1
+        }
+        let to = std.num.max(std.num.min(from + size, text.len()), spans[i].1)
+        while to < text.len() && text.byte(to) != ' ' {
+            to += 1
+        }
+        let inside: u64 = 0
+        for s in spans {
+            if s.0 >= from && s.1 <= to {
+                inside += 1
+            }
+        }
+        out.push((inside, tagged(text, spans, from, to, pre, post)))
+        covered = to
+    }
+    out
+}
+
+/// The first of `key` set on the field's options or the request-level options.
+priv fn setting(field: seeker_core.JsonVal, config: seeker_core.JsonVal, key: str) -> Option<seeker_core.JsonVal> {
+    if field.get(key) is .Some(v) {
+        return .Some(v.clone())
+    }
+    config.get(key)
+}
+
+/// The needles that apply to the highlighted field `name`.
+priv fn applicable(source: Vec<Needle>, name: str, required: bool, mut out: Vec<Needle>) {
+    for n in source {
+        let parent_of_name = name.starts_with("${n.field}.")
+        let child_of_name = n.field.starts_with("$name.")
+        if !required || glob_match(n.field, name) || parent_of_name || child_of_name {
+            out.push(Needle { field: n.field.clone(), kind: n.kind.clone(), text: n.text.clone(), words: n.words.clone() })
+        }
+    }
+}
+
+pub fn highlight_doc<R: seeker_core.ShardReader>(r: R, q: Query, doc_id: u32, config: seeker_core.JsonVal) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    let .Some(record) = r.doc_by_id(doc_id) else { return out }
+    let mapping = r.mapping()
+    let entries: Vec<(str, seeker_core.JsonVal)> = []
+    let listed = list_of(config.get("fields"))
+    for item in listed {
+        let fields = item.as_object() ?? []
+        for f in fields {
+            entries.push((f.0.clone(), f.1.clone()))
+        }
+    }
+    let global: Vec<Needle> = []
+    needles(r, q, mut global)
+    let done: Set<str> = Set.new()
+    for entry in entries {
+        let options = entry.1.clone()
+        let query_needles: Vec<Needle> = []
+        let own: Option<Query> = .None
+        if setting(options, config, "highlight_query") is .Some(raw) {
+            let parsed: Result<Query, seeker_core.SeekerError> = try parse_query(raw)
+            if parsed is .Ok(p) {
+                own = .Some(p.clone())
+            }
+        }
+        if own is .Some(h) {
+            needles(r, h, mut query_needles)
+        }
+        let required = true
+        if setting(options, config, "require_field_match") is .Some(v) {
+            required = scalar_text(v) != "false"
+        }
+        let pre: str = "<em>"
+        let post: str = "</em>"
+        let pre_tags = list_of(setting(options, config, "pre_tags"))
+        let post_tags = list_of(setting(options, config, "post_tags"))
+        if !pre_tags.is_empty() {
+            pre = scalar_text(pre_tags[0])
+        }
+        if !post_tags.is_empty() {
+            post = scalar_text(post_tags[0])
+        }
+        let size: u64 = 100
+        if setting(options, config, "fragment_size") is .Some(v) {
+            size = std.num.min((num_of(v) ?? 100.0).to_u64(), 100000)
+        }
+        let count: u64 = 5
+        if setting(options, config, "number_of_fragments") is .Some(v) {
+            count = (num_of(v) ?? 5.0).to_u64()
+        }
+        let names: Vec<str> = []
+        if entry.0.contains("*") {
+            names = expand_fields(mapping, entry.0)
+        } else {
+            names.push(entry.0.clone())
+        }
+        for name in names {
+            if !done.insert(name.clone()) {
+                continue
+            }
+            let wanted: Vec<Needle> = []
+            if own is .Some(_) {
+                applicable(query_needles, name, required, mut wanted)
+            } else {
+                applicable(global, name, required, mut wanted)
+            }
+            let pieces: Vec<(u64, str)> = []
+            let values = source_values(record.source, name)
+            for value in values {
+                if !(value is .Str { .. }) {
+                    continue
+                }
+                let text = scalar_text(value)
+                let spans = marks(r, name, text, wanted)
+                if spans.is_empty() {
+                    continue
+                }
+                if count == 0 {
+                    pieces.push((spans.len(), tagged(text, spans, 0, text.len(), pre, post)))
+                } else {
+                    let found = fragments(text, spans, size, pre, post)
+                    for f in found {
+                        pieces.push((f.0, f.1.clone()))
+                    }
+                }
+            }
+            if setting(options, config, "order") is .Some(order) && scalar_text(order) == "score" {
+                pieces.sort_by { a, b => b.0.cmp(a.0) }
+            }
+            let texts: Vec<str> = []
+            for p in pieces {
+                if count == 0 || texts.len() < count {
+                    texts.push(p.1.clone())
+                }
+            }
+            if !texts.is_empty() {
+                out.push((name.clone(), move texts))
+            }
+        }
+    }
+    out
+}

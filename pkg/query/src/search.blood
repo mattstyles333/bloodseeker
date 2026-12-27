@@ -1,0 +1,750 @@
+namespace seeker_query
+
+priv fn names_of(names: Vec<(u32, str)>) -> Map<u32, Vec<str>> {
+    let out: Map<u32, Vec<str>> = Map.new()
+    for n in names {
+        let have = out.lookup(n.0) ?? []
+        if !have.contains(n.1.clone()) {
+            have.push(n.1.clone())
+            out.insert(n.0, move have)
+        }
+    }
+    out
+}
+
+priv fn scored(hits: Vec<Hit>, names: Map<u32, Vec<str>>) -> Vec<ScoredDoc> {
+    let out: Vec<ScoredDoc> = []
+    for h in hits {
+        out.push(ScoredDoc { doc_id: h.doc, score: h.score, matched_queries: names.lookup(h.doc) ?? [] })
+    }
+    out
+}
+
+pub fn collect_matches<R: seeker_core.ShardReader>(r: R, q: Query, now_ms: i64) -> Vec<ScoredDoc> fails { seeker_core.SeekerError } {
+    let ctx = new_ctx(r, now_ms)
+    let hits = eval(r, q, mut ctx)?
+    scored(hits, names_of(ctx.names))
+}
+
+pub fn count_matches<R: seeker_core.ShardReader>(r: R, q: Query, now_ms: i64) -> u64 fails { seeker_core.SeekerError } {
+    let ctx = new_ctx(r, now_ms)
+    eval(r, q, mut ctx)?.len()
+}
+
+/// The direct sub-queries of a compound query, with the role each plays.
+priv fn sub_queries(q: Query) -> Vec<(str, Query)> {
+    let out: Vec<(str, Query)> = []
+    match q {
+        .Bool { must, filter, should, must_not, .. } => {
+            for c in must {
+                out.push(("must", c.clone()))
+            }
+            for c in filter {
+                out.push(("filter", c.clone()))
+            }
+            for c in should {
+                out.push(("should", c.clone()))
+            }
+            for c in must_not {
+                out.push(("must_not", c.clone()))
+            }
+        },
+        .DisMax { queries, .. } => {
+            for c in queries {
+                out.push(("dis_max", c.clone()))
+            }
+        },
+        .Boosting { positive, .. } => out.push(("positive", positive[0].clone())),
+        .ConstantScore { filter, .. } => out.push(("filter", filter[0].clone())),
+        .FunctionScore { query, .. } => out.push(("query", query[0].clone())),
+        .ScriptScore { query, .. } => out.push(("query", query[0].clone())),
+        .Pinned { organic, .. } => out.push(("organic", organic[0].clone())),
+        .Named { inner, .. } => out.push(("named", inner[0].clone())),
+        .QueryString { inner, .. } | .SimpleQueryString { inner, .. } => out.push(("query", inner[0].clone())),
+        .Wrapper { inner } => out.push(("wrapper", inner[0].clone())),
+        _ => {},
+    }
+    out
+}
+
+priv fn describe(q: Query) -> str {
+    match q {
+        .Term { field, value, .. } => "weight($field:${scalar_text(value)}) [BM25]",
+        .Match { field, text, .. } => "weight($field:$text) [BM25]",
+        .MatchPhrase { field, text, .. } => "weight($field:\"$text\") [BM25 phrase]",
+        .MultiMatch { text, kind, .. } => "$kind of ($text)",
+        .Bool { .. } => "sum of:",
+        .DisMax { .. } => "max plus tie_breaker of:",
+        .FunctionScore { .. } => "function score of:",
+        .ScriptScore { source, .. } => "script score: $source",
+        .ConstantScore { .. } => "ConstantScore of:",
+        .Nested { path, .. } => "score of nested elements at $path",
+        .MatchAll { .. } => "*:*",
+        _ => "score of:",
+    }
+}
+
+priv fn explain_node<R: seeker_core.ShardReader>(r: R, q: Query, doc: u32, mut ctx: Ctx) -> Option<seeker_core.Explanation> fails { seeker_core.SeekerError } {
+    let hits = eval(r, q, mut ctx)?
+    let found: Option<f64> = .None
+    for h in hits {
+        if h.doc == doc {
+            found = .Some(h.score)
+        }
+    }
+    let .Some(score) = found else { return .None }
+    let out = seeker_core.Explanation.new(score, describe(q))
+    let children = sub_queries(q)
+    for c in children {
+        if c.0 == "must_not" {
+            continue
+        }
+        if explain_node(r, c.1, doc, mut ctx)? is .Some(e) {
+            out.details.push(e.clone())
+        }
+    }
+    .Some(move out)
+}
+
+pub fn explain_doc<R: seeker_core.ShardReader>(r: R, q: Query, doc_id: u32, now_ms: i64) -> seeker_core.Explanation fails { seeker_core.SeekerError } {
+    let ctx = new_ctx(r, now_ms)
+    if explain_node(r, q, doc_id, mut ctx)? is .Some(e) {
+        return e.clone()
+    }
+    seeker_core.Explanation.new(0.0, "no matching clause")
+}
+
+/// The `nested` scope of a sort key: elements at `path` passing `filter`, then `child`.
+priv struct Scope {
+    path: str
+    filter: Vec<Query>
+}
+
+/// One parsed sort key. `kind` is `score`, `doc`, `id`, `field`, `geo` or `script`.
+priv struct SortKey {
+    kind: str
+    field: str
+    desc: bool
+    missing_first: bool
+    missing: seeker_core.JsonVal
+    mode: str
+    scopes: Vec<Scope>
+    origin: Vec<seeker_core.GeoPoint>
+    unit: f64
+    script: str
+    params: seeker_core.JsonVal
+}
+
+priv fn scopes_of(options: seeker_core.JsonVal) -> Vec<Scope> fails { seeker_core.SeekerError } {
+    let out: Vec<Scope> = []
+    let current: Option<seeker_core.JsonVal> = options.get("nested")
+    while current is .Some(nested) && out.len() < 16 {
+        let filter: Vec<Query> = []
+        if nested.get("filter") is .Some(f) {
+            filter.push(parse_query(f)?)
+        }
+        out.push(Scope { path: opt_str(nested, "path", ""), filter: move filter })
+        current = nested.get("nested")
+    }
+    if out.is_empty() {
+        let path = opt_str(options, "nested_path", "")
+        if !path.is_empty() {
+            let filter: Vec<Query> = []
+            if options.get("nested_filter") is .Some(f) {
+                filter.push(parse_query(f)?)
+            }
+            out.push(Scope { path: move path, filter: move filter })
+        }
+    }
+    out
+}
+
+priv fn sort_key(spec: seeker_core.JsonVal) -> SortKey fails { seeker_core.SeekerError } {
+    let field: str = ""
+    let options = seeker_core.json_obj([])
+    if spec is .Str { .. } {
+        field = scalar_text(spec)
+    } else {
+        let entries = spec.as_object() ?? []
+        if entries.len() != 1 {
+            fail bad("each sort element must name exactly one field")
+        }
+        field = entries[0].0.clone()
+        options = entries[0].1.clone()
+        if options is .Str { .. } {
+            options = seeker_core.json_obj([("order", options.clone())])
+        }
+    }
+    let kind: str = if field == "_score" { "score" } else if field == "_doc" || field == "_shard_doc" { "doc" } else if field == "_id" { "id" } else if field == "_geo_distance" { "geo" } else if field == "_script" { "script" } else { "field" }
+    let default_order: str = if kind == "score" { "desc" } else { "asc" }
+    let desc = opt_str(options, "order", default_order) == "desc"
+    let missing = options.get("missing") ?? seeker_core.json_str("_last")
+    let script: str = ""
+    let params = seeker_core.json_obj([])
+    let origin: Vec<seeker_core.GeoPoint> = []
+    let unit: f64 = 1.0
+    if kind == "script" {
+        let (source, p) = script_source(options.get("script") ?? seeker_core.json_str("0"))
+        script = source
+        params = p
+    }
+    if kind == "geo" {
+        let entries = options.as_object() ?? []
+        for e in entries {
+            let name = e.0.clone()
+            if name != "order" && name != "unit" && name != "mode" && name != "distance_type" && name != "nested" && name != "nested_path" && name != "nested_filter" && name != "ignore_unmapped" {
+                field = name
+                let points = list_of(.Some(e.1.clone()))
+                if points.len() == 2 && points[0] is .Float { .. } {
+                    origin.push(seeker_core.parse_geo_point(e.1)?)
+                } else {
+                    for p in points {
+                        origin.push(seeker_core.parse_geo_point(p)?)
+                    }
+                }
+            }
+        }
+        unit = seeker_core.parse_distance_meters("1${opt_str(options, "unit", "m")}")?
+    }
+    let mode = opt_str(options, "mode", if desc { "max" } else { "min" })
+    SortKey { kind: move kind, field: move field, desc, missing_first: scalar_text(missing) == "_first", missing: missing.clone(), mode: move mode, scopes: scopes_of(options)?, origin: move origin, unit, script: move script, params: move params }
+}
+
+/// Walks the nested scopes, returning the elements that survive every filter.
+priv fn scoped_elements<R: seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, scopes: Vec<Scope>, at: u64, mut ctx: Ctx, mut out: Vec<seeker_core.JsonVal>) -> () fails { seeker_core.SeekerError } {
+    if at == scopes.len() {
+        out.push(obj.clone())
+        return
+    }
+    let elements = nested_elements(obj, scopes[at].path)
+    for e in elements {
+        if !scopes[at].filter.is_empty() && object_match(r, scopes[at].filter[0], e.2, mut ctx)? is .None {
+            continue
+        }
+        scoped_elements(r, e.2, scopes, at + 1, mut ctx, mut out)?
+    }
+}
+
+priv fn reduce_values(mode: str, values: Vec<seeker_core.JsonVal>) -> Option<seeker_core.JsonVal> {
+    if values.is_empty() {
+        return .None
+    }
+    let numbers: Vec<f64> = []
+    for v in values {
+        if v.as_f64() is .Some(n) {
+            numbers.push(n)
+        }
+    }
+    if numbers.len() != values.len() {
+        let best = values[0].clone()
+        for v in values {
+            let order = compare_values(v, best)
+            if (mode == "max" && order > 0) || (mode != "max" && order < 0) {
+                best = v.clone()
+            }
+        }
+        return .Some(move best)
+    }
+    if mode == "min" || mode == "max" {
+        let best: u64 = 0
+        for i in 1..numbers.len() {
+            if (mode == "max" && numbers[i] > numbers[best]) || (mode == "min" && numbers[i] < numbers[best]) {
+                best = i
+            }
+        }
+        return .Some(values[best].clone())
+    }
+    if mode == "median" {
+        numbers.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let mid = numbers.len() / 2
+        let median = if numbers.len() % 2 == 1 { numbers[mid] } else { (numbers[mid - 1] + numbers[mid]) / 2.0 }
+        return .Some(seeker_core.json_float(median))
+    }
+    let total: f64 = 0.0
+    for n in numbers {
+        total += n
+    }
+    .Some(seeker_core.json_float(if mode == "avg" { total / numbers.len().to_f64() } else { total }))
+}
+
+/// A document's value for one sort key; `.None` when it has none.
+priv fn sort_value<R: seeker_core.ShardReader>(r: R, k: SortKey, doc: ScoredDoc, mut ctx: Ctx) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    if k.kind == "score" {
+        return .Some(seeker_core.json_float(doc.score))
+    }
+    if k.kind == "doc" {
+        return .Some(seeker_core.json_int(doc.doc_id.to_i64()))
+    }
+    if k.kind == "id" {
+        let .Some(record) = r.doc_by_id(doc.doc_id) else { return .None }
+        return .Some(seeker_core.json_str(record.id))
+    }
+    if k.kind == "script" {
+        let (result, _) = eval_painless(k.script, source_of(r, doc.doc_id), k.params, doc.score)?
+        return .Some(move result)
+    }
+    let values: Vec<seeker_core.JsonVal> = []
+    if !k.scopes.is_empty() {
+        let elements: Vec<seeker_core.JsonVal> = []
+        scoped_elements(r, source_of(r, doc.doc_id), k.scopes, 0, mut ctx, mut elements)?
+        for e in elements {
+            let found = source_values(e, k.field)
+            for v in found {
+                values.push(v.clone())
+            }
+        }
+    } else {
+        values = field_values(r, real_field(ctx.mapping, k.field), doc.doc_id)
+    }
+    if k.kind == "geo" {
+        let distances: Vec<seeker_core.JsonVal> = []
+        for v in values {
+            if as_point(v) is .Some(p) {
+                for o in k.origin {
+                    distances.push(seeker_core.json_float(seeker_core.haversine_meters(o, p) / k.unit))
+                }
+            }
+        }
+        return reduce_values(k.mode, distances)
+    }
+    let ftype = field_type(ctx.mapping, k.field)
+    if ftype is .Some(t) && t == .Date {
+        let millis: Vec<seeker_core.JsonVal> = []
+        for v in values {
+            if date_ms(v, ctx.now_ms, false) is .Some(ms) {
+                millis.push(seeker_core.json_int(ms))
+            }
+        }
+        return reduce_values(k.mode, millis)
+    }
+    reduce_values(k.mode, values)
+}
+
+/// A matching document with its sort values; `.Null` stands for a missing value.
+priv struct Row {
+    doc: ScoredDoc
+    values: Vec<seeker_core.JsonVal>
+}
+
+/// Negative when `a` sorts before `b` under key `k`.
+priv fn key_order(k: SortKey, a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> i64 {
+    if a.is_null() || b.is_null() {
+        if a.is_null() && b.is_null() {
+            return 0
+        }
+        let null_first: i64 = if k.missing_first { -1 } else { 1 }
+        return if a.is_null() { null_first } else { 0 - null_first }
+    }
+    let order = compare_values(a, b)
+    if k.desc { 0 - order } else { order }
+}
+
+priv fn values_order(keys: Vec<SortKey>, a: Vec<seeker_core.JsonVal>, b: Vec<seeker_core.JsonVal>) -> i64 {
+    for i in 0..std.num.min(keys.len(), std.num.min(a.len(), b.len())) {
+        let order = key_order(keys[i], a[i], b[i])
+        if order != 0 {
+            return order
+        }
+    }
+    0
+}
+
+priv fn rows_of<R: seeker_core.ShardReader>(r: R, keys: Vec<SortKey>, docs: Vec<ScoredDoc>, mut ctx: Ctx) -> Vec<Row> fails { seeker_core.SeekerError } {
+    let rows: Vec<Row> = []
+    for d in docs {
+        let values: Vec<seeker_core.JsonVal> = []
+        for k in keys {
+            let found = sort_value(r, k, d, mut ctx)?
+            let fallback = if scalar_text(k.missing) == "_first" || scalar_text(k.missing) == "_last" { seeker_core.json_null() } else { k.missing.clone() }
+            values.push(found ?? fallback.clone())
+        }
+        rows.push(Row { doc: ScoredDoc { doc_id: d.doc_id, score: d.score, matched_queries: d.matched_queries.clone() }, values: move values })
+    }
+    rows.sort_by { a, b => {
+        let order = values_order(keys, a.values, b.values)
+        if order < 0 {
+            .Less
+        } else if order > 0 {
+            .Greater
+        } else if keys.is_empty() && a.doc.score > b.doc.score {
+            .Less
+        } else if keys.is_empty() && a.doc.score < b.doc.score {
+            .Greater
+        } else {
+            a.doc.doc_id.cmp(b.doc.doc_id)
+        }
+    } }
+    rows
+}
+
+/// Re-scores the top window of the score-ordered rows.
+priv fn rescore_rows<R: seeker_core.ShardReader>(r: R, rows: Vec<Row>, spec: seeker_core.JsonVal, mut ctx: Ctx) -> Vec<Row> fails { seeker_core.SeekerError } {
+    let window = opt_count(spec, "window_size", 10)
+    let options = spec.get("query") ?? seeker_core.json_null()
+    let query = parse_query(options.get("rescore_query") ?? seeker_core.json_null())?
+    let primary = opt_num(options, "query_weight", 1.0)
+    let secondary = opt_num(options, "rescore_query_weight", 1.0)
+    let mode = opt_str(options, "score_mode", "total")
+    let extra = scores_of(eval(r, query, mut ctx)?)
+    let top: Vec<Row> = []
+    let rest: Vec<Row> = []
+    for i in 0..rows.len() {
+        let score = rows[i].doc.score
+        if i < window {
+            let base = score * primary
+            if extra.lookup(rows[i].doc.doc_id) is .Some(s) {
+                let other = s * secondary
+                score = match mode {
+                    "multiply" => base * other,
+                    "avg" => (base + other) / 2.0,
+                    "max" => std.f64.max(base, other),
+                    "min" => std.f64.min(base, other),
+                    _ => base + other,
+                }
+            } else {
+                score = base
+            }
+        }
+        let row = Row { doc: ScoredDoc { doc_id: rows[i].doc.doc_id, score, matched_queries: rows[i].doc.matched_queries.clone() }, values: rows[i].values.clone() }
+        if i < window {
+            top.push(move row)
+        } else {
+            rest.push(move row)
+        }
+    }
+    top.sort_by { a, b => if a.doc.score > b.doc.score { .Less } else if a.doc.score < b.doc.score { .Greater } else { a.doc.doc_id.cmp(b.doc.doc_id) } }
+    for row in rest {
+        top.push(Row { doc: ScoredDoc { doc_id: row.doc.doc_id, score: row.doc.score, matched_queries: row.doc.matched_queries.clone() }, values: row.values.clone() })
+    }
+    top
+}
+
+/// Adds the `fields`, `docvalue_fields`, `stored_fields` and `script_fields` of one hit.
+priv fn hit_fields<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, doc: ScoredDoc, source: seeker_core.JsonVal, ctx: Ctx) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let out = seeker_core.json_obj([])
+    let any = false
+    let requested: Vec<str> = []
+    for f in req.fields {
+        requested.push(f.clone())
+    }
+    for f in req.stored_fields {
+        if f != "_source" && f != "_none_" {
+            requested.push(f.clone())
+        }
+    }
+    for pattern in requested {
+        let names: Vec<str> = []
+        if pattern.contains("*") {
+            names = expand_fields(ctx.mapping, pattern)
+        } else {
+            names.push(pattern.clone())
+        }
+        for n in names {
+            let values = source_values(source, n)
+            if !values.is_empty() {
+                out.set_field(n, seeker_core.json_arr(move values))
+                any = true
+            }
+        }
+    }
+    for f in req.docvalue_fields {
+        let values = field_values(r, f, doc.doc_id)
+        if !values.is_empty() {
+            out.set_field(f, seeker_core.json_arr(move values))
+            any = true
+        }
+    }
+    let scripts = req.script_fields.as_object() ?? []
+    for s in scripts {
+        let (code, params) = script_source(s.1.get("script") ?? seeker_core.json_str("null"))
+        let (result, _) = eval_painless(code, source, params, doc.score)?
+        out.set_field(s.0, seeker_core.json_arr([result.clone()]))
+        any = true
+    }
+    if any { .Some(move out) } else { .None }
+}
+
+/// The `Nested` clauses of a query that ask for `inner_hits`.
+priv fn wants_inner(q: Query, mut out: Vec<Query>) {
+    if q is .Nested { .. } {
+        let .Nested { query, inner_hits, .. } = q else { return }
+        if inner_hits is .Some(_) {
+            out.push(q.clone())
+        }
+        wants_inner(query[0], mut out)
+        return
+    }
+    let children = sub_queries(q)
+    for c in children {
+        if c.0 != "must_not" {
+            wants_inner(c.1, mut out)
+        }
+    }
+}
+
+priv fn hits_block(total: u64, max: Option<f64>, move hits: Vec<seeker_core.JsonVal>) -> seeker_core.JsonVal {
+    let max_json = match max {
+        .Some(m) => seeker_core.json_float(m),
+        .None => seeker_core.json_null(),
+    }
+    let count = seeker_core.json_obj([("value", seeker_core.json_int(total.to_i64())), ("relation", seeker_core.json_str("eq"))])
+    seeker_core.json_obj([("hits", seeker_core.json_obj([("total", count), ("max_score", max_json), ("hits", seeker_core.json_arr(move hits))]))])
+}
+
+priv fn nested_inner_hits<R: seeker_core.ShardReader>(r: R, q: Query, doc: u32, mut ctx: Ctx, mut out: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
+    let .Nested { path, query, inner_hits, .. } = q else { return }
+    let options = inner_hits ?? seeker_core.json_obj([])
+    let .Some(record) = r.doc_by_id(doc) else { return }
+    let matches = nested_matches(r, record.source, path, query[0], mut ctx)?
+    matches.sort_by { a, b => if a.2 > b.2 { .Less } else if a.2 < b.2 { .Greater } else { a.0.cmp(b.0) } }
+    let from = opt_count(options, "from", 0)
+    let size = opt_count(options, "size", 3)
+    let filter = options.get("_source") ?? seeker_core.json_bool(true)
+    let hits: Vec<seeker_core.JsonVal> = []
+    let max: Option<f64> = .None
+    if !matches.is_empty() {
+        max = .Some(matches[0].2)
+    }
+    for i in from..matches.len() {
+        if hits.len() >= size {
+            break
+        }
+        let position = seeker_core.json_obj([("field", seeker_core.json_str(path)), ("offset", seeker_core.json_int(matches[i].0.to_i64()))])
+        let hit = seeker_core.json_obj([("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(record.id)), ("_nested", position), ("_score", seeker_core.json_float(matches[i].2))])
+        if filter_source(matches[i].1, filter) is .Some(s) {
+            hit.set_field("_source", s.clone())
+        }
+        hits.push(move hit)
+    }
+    out.set_field(opt_str(options, "name", path), hits_block(matches.len(), max, move hits))
+}
+
+/// Keeps the best row per value of the collapse field.
+priv fn collapse_rows<R: seeker_core.ShardReader>(r: R, rows: Vec<Row>, field: str, mut keys: Vec<str>, mut members: Map<str, Vec<u64>>) -> Vec<u64> {
+    let heads: Vec<u64> = []
+    for i in 0..rows.len() {
+        let values = field_values(r, field, rows[i].doc.doc_id)
+        let key: str = if values.is_empty() { "" } else { "=${scalar_text(values[0])}" }
+        let group = members.lookup(key) ?? []
+        if group.is_empty() {
+            heads.push(i)
+            keys.push(key.clone())
+        }
+        group.push(i)
+        members.insert(key.clone(), move group)
+    }
+    heads
+}
+
+/// The expanded hits of one collapsed group.
+priv fn collapse_inner<R: seeker_core.ShardReader>(r: R, spec: seeker_core.JsonVal, rows: Vec<Row>, group: Vec<u64>, mut ctx: Ctx, mut out: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
+    let expansions = list_of(spec.get("inner_hits"))
+    for options in expansions {
+        let keys: Vec<SortKey> = []
+        let sorts = list_of(options.get("sort"))
+        for s in sorts {
+            keys.push(sort_key(s)?)
+        }
+        let docs: Vec<ScoredDoc> = []
+        for i in group {
+            docs.push(ScoredDoc { doc_id: rows[i].doc.doc_id, score: rows[i].doc.score, matched_queries: [] })
+        }
+        let ordered = rows_of(r, keys, docs, mut ctx)?
+        let size = opt_count(options, "size", 3)
+        let filter = options.get("_source") ?? seeker_core.json_bool(true)
+        let hits: Vec<seeker_core.JsonVal> = []
+        let max: Option<f64> = .None
+        for row in ordered {
+            max = .Some(std.f64.max(max ?? row.doc.score, row.doc.score))
+            if hits.len() >= size {
+                continue
+            }
+            let .Some(record) = r.doc_by_id(row.doc.doc_id) else { continue }
+            let hit = seeker_core.json_obj([("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(record.id)), ("_score", seeker_core.json_float(row.doc.score))])
+            if filter_source(record.source, filter) is .Some(s) {
+                hit.set_field("_source", s.clone())
+            }
+            hits.push(move hit)
+        }
+        out.set_field(opt_str(options, "name", "collapsed"), hits_block(group.len(), max, move hits))
+    }
+}
+
+/// Adds the request's `knn` clauses to the query result, summing scores.
+priv fn add_knn<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, main: Vec<Hit>, only_knn: bool, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let .Some(knn) = req.knn else { return main.clone() }
+    let groups: Vec<Vec<Hit>> = []
+    if !only_knn {
+        groups.push(main.clone())
+    }
+    let clauses = list_of(.Some(knn.clone()))
+    for c in clauses {
+        let query = parse_query(seeker_core.json_obj([("knn", c.clone())]))?
+        groups.push(eval(r, query, mut ctx)?)
+    }
+    let out = combine(groups, 1, false, 0.0, 1.0)
+    by_doc(mut out)
+    out
+}
+
+pub fn execute_search<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, now_ms: i64) -> ShardSearchOutput fails { seeker_core.SeekerError } {
+    let ctx = new_ctx(r, now_ms)
+    let query = parse_query(req.query)?
+    if req.hybrid is .Some(hybrid) {
+        query = parse_query(seeker_core.json_obj([("hybrid", hybrid.clone())]))?
+    }
+    let only_knn = req.knn is .Some(_) && req.hybrid is .None && query is .MatchAll { .. }
+    let found: Vec<Hit> = if only_knn { [] } else { eval(r, query, mut ctx)? }
+    let hits = add_knn(r, req, found, only_knn, mut ctx)?
+    if req.min_score is .Some(floor) {
+        let kept: Vec<Hit> = []
+        for h in hits {
+            if h.score >= floor {
+                kept.push(h)
+            }
+        }
+        hits = move kept
+    }
+    let names = names_of(ctx.names)
+    // Aggregations run over the matches before `post_filter`.
+    let matched = scored(hits, names)
+    let selected: Vec<ScoredDoc> = []
+    if req.post_filter is .Some(filter) {
+        let allowed = scores_of(eval(r, parse_query(filter)?, mut ctx)?)
+        for h in hits {
+            if allowed.contains(h.doc) {
+                selected.push(ScoredDoc { doc_id: h.doc, score: h.score, matched_queries: names.lookup(h.doc) ?? [] })
+            }
+        }
+    } else {
+        selected = scored(hits, names)
+    }
+    let total = selected.len()
+    let relation: str = "eq"
+    if req.track_total_hits >= 0 && total > req.track_total_hits.to_u64() {
+        total = req.track_total_hits.to_u64()
+        relation = "gte"
+    }
+    let keys: Vec<SortKey> = []
+    for s in req.sort {
+        keys.push(sort_key(s)?)
+    }
+    let scoring = keys.is_empty() || req.track_scores
+    for k in keys {
+        if k.kind == "score" {
+            scoring = true
+        }
+    }
+    let max_score: Option<f64> = .None
+    if scoring {
+        for d in selected {
+            max_score = .Some(std.f64.max(max_score ?? d.score, d.score))
+        }
+    }
+    let rows = rows_of(r, keys, selected, mut ctx)?
+    if keys.is_empty() {
+        for spec in req.rescore {
+            rows = rescore_rows(r, rows, spec, mut ctx)?
+            max_score = .None
+            for row in rows {
+                max_score = .Some(std.f64.max(max_score ?? row.doc.score, row.doc.score))
+            }
+        }
+    }
+    let collapse_field: str = ""
+    if req.collapse is .Some(c) {
+        collapse_field = opt_str(c, "field", "")
+    }
+    let group_keys: Vec<str> = []
+    let members: Map<str, Vec<u64>> = Map.new()
+    let order: Vec<u64> = []
+    if collapse_field.is_empty() {
+        for i in 0..rows.len() {
+            order.push(i)
+        }
+    } else {
+        order = collapse_rows(r, rows, collapse_field, mut group_keys, mut members)
+    }
+    let inner: Vec<Query> = []
+    wants_inner(query, mut inner)
+    if req.post_filter is .Some(filter) {
+        wants_inner(parse_query(filter)?, mut inner)
+    }
+    let out: Vec<seeker_core.SearchHit> = []
+    let skipped: u64 = 0
+    for position in 0..order.len() {
+        if out.len() >= req.size {
+            break
+        }
+        let at = order[position]
+        if !req.search_after.is_empty() {
+            let after = if keys.is_empty() {
+                let .Some(last) = num_of(req.search_after[0]) else { fail bad("search_after on a score sort needs a number") }
+                rows[at].doc.score < last
+            } else {
+                values_order(keys, rows[at].values, req.search_after) > 0
+            }
+            if !after {
+                continue
+            }
+        }
+        if skipped < req.from {
+            skipped += 1
+            continue
+        }
+        let doc_id = rows[at].doc.doc_id
+        let .Some(record) = r.doc_by_id(doc_id) else { continue }
+        let hit = seeker_core.SearchHit.new(r.index_name(), record.id)
+        if scoring {
+            hit.score = .Some(rows[at].doc.score)
+        }
+        let show_source = req.stored_fields.is_empty() || req.stored_fields.contains("_source")
+        if show_source {
+            hit.source = filter_source(record.source, req.source_filter)
+        }
+        hit.fields = hit_fields(r, req, rows[at].doc, record.source, ctx)?
+        hit.matched_queries = rows[at].doc.matched_queries.clone()
+        hit.sort = rows[at].values.clone()
+        if req.version {
+            hit.version = .Some(record.version)
+        }
+        if req.seq_no_primary_term {
+            hit.seq_no = .Some(record.seq_no)
+            hit.primary_term = .Some(record.primary_term)
+        }
+        if req.explain {
+            hit.explanation = .Some(explain_doc(r, query, doc_id, now_ms)?)
+        }
+        if req.highlight is .Some(config) {
+            let marked = highlight_doc(r, query, doc_id, config)
+            if !marked.is_empty() {
+                hit.highlight = .Some(move marked)
+            }
+        }
+        let extra = seeker_core.json_obj([])
+        for q in inner {
+            nested_inner_hits(r, q, doc_id, mut ctx, mut extra)?
+        }
+        if !collapse_field.is_empty() {
+            let group = members.lookup(group_keys[position]) ?? []
+            if req.collapse is .Some(spec) {
+                collapse_inner(r, spec, rows, group, mut ctx, mut extra)?
+            }
+            let values = field_values(r, collapse_field, doc_id)
+            if !values.is_empty() {
+                let fields = hit.fields ?? seeker_core.json_obj([])
+                fields.set_field(collapse_field.clone(), seeker_core.json_arr([values[0].clone()]))
+                hit.fields = .Some(move fields)
+            }
+        }
+        if !(extra.as_object() ?? []).is_empty() {
+            hit.inner_hits = .Some(move extra)
+        }
+        out.push(move hit)
+    }
+    let suggest: Option<seeker_core.JsonVal> = .None
+    if req.suggest is .Some(spec) {
+        suggest = .Some(run_suggesters(r, spec))
+    }
+    ShardSearchOutput { total_hits: total, total_relation: move relation, max_score, hits: move out, matched_docs: move matched, suggest: move suggest }
+}

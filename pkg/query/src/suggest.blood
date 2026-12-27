@@ -1,0 +1,195 @@
+namespace seeker_query
+
+/// Indexed terms within reach of `word` as `(term, score, df)`, best first.
+priv fn corrections<R: seeker_core.ShardReader>(r: R, field: str, word: str, options: seeker_core.JsonVal) -> Vec<(str, f64, u64)> {
+    let edits = std.num.min(opt_count(options, "max_edits", 2), 2)
+    let prefix: str = word[0..prefix_bytes(word, opt_count(options, "prefix_length", 1))].clone()
+    let out: Vec<(str, f64, u64)> = []
+    if chars_of(word).len() < opt_count(options, "min_word_length", 4) {
+        return out
+    }
+    let candidates = if prefix.is_empty() { r.all_terms(field) } else { r.terms_with_prefix(field, prefix) }
+    let length = std.num.max(chars_of(word).len(), 1).to_f64()
+    for t in candidates {
+        let d = edit_distance(word, t)
+        if d == 0 || d > edits {
+            continue
+        }
+        let stats = r.term_stats(field, t)
+        if stats.df == 0 {
+            continue
+        }
+        out.push((t.clone(), 1.0 - d.to_f64() / length, stats.df))
+    }
+    out.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { b.2.cmp(a.2) } }
+    out
+}
+
+priv fn entry_of(text: str, offset: u64, length: u64, move options: Vec<seeker_core.JsonVal>) -> seeker_core.JsonVal {
+    seeker_core.json_obj([("text", seeker_core.json_str(text)), ("offset", seeker_core.json_int(offset.to_i64())), ("length", seeker_core.json_int(length.to_i64())), ("options", seeker_core.json_arr(move options))])
+}
+
+priv fn term_suggest<R: seeker_core.ShardReader>(r: R, text: str, options: seeker_core.JsonVal) -> Vec<seeker_core.JsonVal> {
+    let field = opt_str(options, "field", "")
+    let size = opt_count(options, "size", 5)
+    let mode = opt_str(options, "suggest_mode", "missing")
+    let out: Vec<seeker_core.JsonVal> = []
+    let tokens = r.analyze_field(field, text, true)
+    for t in tokens {
+        let have = r.term_stats(field, t.term).df
+        let found: Vec<seeker_core.JsonVal> = []
+        if mode == "always" || mode == "popular" || have == 0 {
+            let candidates = corrections(r, field, t.term, options)
+            for c in candidates {
+                if found.len() >= size {
+                    break
+                }
+                if mode == "popular" && c.2 <= have {
+                    continue
+                }
+                found.push(seeker_core.json_obj([("text", seeker_core.json_str(c.0)), ("score", seeker_core.json_float(c.1)), ("freq", seeker_core.json_int(c.2.to_i64()))]))
+            }
+        }
+        out.push(entry_of(t.term, t.start_offset, t.end_offset - t.start_offset, move found))
+    }
+    out
+}
+
+/// Corrects each unknown word to its best neighbour.
+priv fn phrase_suggest<R: seeker_core.ShardReader>(r: R, text: str, options: seeker_core.JsonVal) -> Vec<seeker_core.JsonVal> {
+    let field = opt_str(options, "field", "")
+    let pre: str = ""
+    let post: str = ""
+    if options.get("highlight") is .Some(h) {
+        pre = opt_str(h, "pre_tag", "<em>")
+        post = opt_str(h, "post_tag", "</em>")
+    }
+    let words: Vec<str> = []
+    let marked: Vec<str> = []
+    let score: f64 = 1.0
+    let changed = false
+    let tokens = r.analyze_field(field, text, true)
+    for t in tokens {
+        let word = t.term.clone()
+        if r.term_stats(field, word).df == 0 {
+            let candidates = corrections(r, field, word, seeker_core.json_obj([("min_word_length", seeker_core.json_int(2))]))
+            if !candidates.is_empty() {
+                score = score * candidates[0].1
+                words.push(candidates[0].0.clone())
+                marked.push("$pre${candidates[0].0}$post")
+                changed = true
+                continue
+            }
+        }
+        words.push(word.clone())
+        marked.push(word.clone())
+    }
+    let found: Vec<seeker_core.JsonVal> = []
+    if changed {
+        let option = seeker_core.json_obj([("text", seeker_core.json_str(joined_words(words))), ("score", seeker_core.json_float(score))])
+        if !pre.is_empty() || !post.is_empty() {
+            option.set_field("highlighted", seeker_core.json_str(joined_words(marked)))
+        }
+        found.push(move option)
+    }
+    [entry_of(text, 0, text.len(), move found)]
+}
+
+priv fn joined_words(words: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..words.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        out.push(words[i])
+    }
+    out
+}
+
+/// Stored completion inputs starting with the prefix, by descending weight.
+priv fn completion_suggest<R: seeker_core.ShardReader>(r: R, prefix: str, options: seeker_core.JsonVal) -> Vec<seeker_core.JsonVal> {
+    let field = opt_str(options, "field", "")
+    let size = opt_count(options, "size", 5)
+    let skip = opt_bool(options, "skip_duplicates", false)
+    let fuzzy = options.get("fuzzy") is .Some(_)
+    let wanted = std.text.lower(prefix)
+    let found: Vec<(str, f64, u32)> = []
+    let live = r.live_doc_ids()
+    for d in live {
+        let values = source_values(source_of(r, d), field)
+        let best: Option<(str, f64)> = .None
+        for v in values {
+            let weight = opt_num(v, "weight", 1.0)
+            let inputs: Vec<seeker_core.JsonVal> = []
+            if v is .Object { .. } {
+                inputs = list_of(v.get("input"))
+            } else {
+                inputs.push(v.clone())
+            }
+            for input in inputs {
+                let text = scalar_text(input)
+                let lowered = std.text.lower(text)
+                let hit = lowered.starts_with(wanted)
+                if !hit && fuzzy {
+                    let head: str = lowered[0..prefix_bytes(lowered, chars_of(wanted).len())].clone()
+                    hit = edit_distance(wanted, head) <= max_edits("AUTO", wanted)
+                }
+                if !hit {
+                    continue
+                }
+                let better = match best {
+                    .Some(b) => weight > b.1,
+                    .None => true,
+                }
+                if better {
+                    best = .Some((text.clone(), weight))
+                }
+            }
+        }
+        if best is .Some(b) {
+            found.push((b.0.clone(), b.1, d))
+        }
+    }
+    found.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.2.cmp(b.2) } }
+    let out: Vec<seeker_core.JsonVal> = []
+    let seen: Set<str> = Set.new()
+    let filter = options.get("_source") ?? seeker_core.json_bool(true)
+    for f in found {
+        if out.len() >= size {
+            break
+        }
+        if skip && !seen.insert(f.0.clone()) {
+            continue
+        }
+        let .Some(record) = r.doc_by_id(f.2) else { continue }
+        let option = seeker_core.json_obj([("text", seeker_core.json_str(f.0)), ("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(record.id)), ("_score", seeker_core.json_float(f.1))])
+        if filter_source(record.source, filter) is .Some(s) {
+            option.set_field("_source", s.clone())
+        }
+        out.push(move option)
+    }
+    [entry_of(prefix, 0, prefix.len(), move out)]
+}
+
+pub fn run_suggesters<R: seeker_core.ShardReader>(r: R, suggest_json: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    let out = seeker_core.json_obj([])
+    let global = opt_str(suggest_json, "text", "")
+    let entries = suggest_json.as_object() ?? []
+    for e in entries {
+        if e.0 == "text" {
+            continue
+        }
+        let spec = e.1.clone()
+        let text = opt_str(spec, "text", opt_str(spec, "prefix", global))
+        let found: Vec<seeker_core.JsonVal> = []
+        if spec.get("term") is .Some(options) {
+            found = term_suggest(r, text, options)
+        } else if spec.get("phrase") is .Some(options) {
+            found = phrase_suggest(r, text, options)
+        } else if spec.get("completion") is .Some(options) {
+            found = completion_suggest(r, text, options)
+        }
+        out.set_field(e.0, seeker_core.json_arr(move found))
+    }
+    out
+}

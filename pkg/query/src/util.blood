@@ -1,0 +1,345 @@
+namespace seeker_query
+
+priv fn bad(reason: str) -> seeker_core.SeekerError { seeker_core.SeekerError.parse_error(reason) }
+
+/// Text of a scalar; strings are unquoted.
+priv fn scalar_text(v: seeker_core.JsonVal) -> str {
+    match v {
+        .Str { val } => val.clone(),
+        _ => v.to_json(),
+    }
+}
+
+/// A number, or a numeric string.
+priv fn num_of(v: seeker_core.JsonVal) -> Option<f64> {
+    if v.as_f64() is .Some(n) {
+        return .Some(n)
+    }
+    let .Str { val } = v else { return .None }
+    let parsed: Option<f64> = try std.num.parse_f64(val)
+    parsed
+}
+
+priv fn opt_num(v: seeker_core.JsonVal, key: str, fallback: f64) -> f64 {
+    let .Some(x) = v.get(key) else { return fallback }
+    num_of(x) ?? fallback
+}
+
+priv fn opt_count(v: seeker_core.JsonVal, key: str, fallback: u64) -> u64 {
+    let n = opt_num(v, key, fallback.to_f64())
+    if n < 0.0 { 0 } else { n.to_u64() }
+}
+
+priv fn opt_str(v: seeker_core.JsonVal, key: str, fallback: str) -> str {
+    let .Some(x) = v.get(key) else { return fallback.clone() }
+    scalar_text(x)
+}
+
+priv fn opt_bool(v: seeker_core.JsonVal, key: str, fallback: bool) -> bool {
+    let .Some(x) = v.get(key) else { return fallback }
+    match x {
+        .Bool { val } => val,
+        .Str { val } => val == "true",
+        _ => fallback,
+    }
+}
+
+/// An array's items, or a single value as a list of one; missing is empty.
+priv fn list_of(v: Option<seeker_core.JsonVal>) -> Vec<seeker_core.JsonVal> {
+    let .Some(x) = v else { return [] }
+    match x {
+        .Array { items } => items.clone(),
+        .Null => [],
+        _ => [x.clone()],
+    }
+}
+
+priv fn strings_in(v: Option<seeker_core.JsonVal>) -> Vec<str> {
+    let out: Vec<str> = []
+    let items = list_of(v)
+    for item in items {
+        out.push(scalar_text(item))
+    }
+    out
+}
+
+/// Byte offset just past the character starting at `at`.
+priv fn next_boundary(s: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1
+    }
+    i
+}
+
+priv fn chars_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let end = next_boundary(s, at)
+        let code: u32 = 0
+        for i in at..end {
+            code = code * 64 + s.byte(i).to_u32()
+        }
+        out.push(code)
+        at = end
+    }
+    out
+}
+
+/// `*` and `?` wildcards with `\` escapes; matches the whole text.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let pat: Vec<str> = []
+    let wild: Vec<u8> = []
+    let at: u64 = 0
+    while at < pattern.len() {
+        let end = next_boundary(pattern, at)
+        let c = pattern.byte(at)
+        if c == '\\' && end < pattern.len() {
+            let after = next_boundary(pattern, end)
+            pat.push(pattern[end..after].clone())
+            wild.push(0)
+            at = after
+        } else {
+            pat.push(pattern[at..end].clone())
+            wild.push(if c == '*' { 1 } else if c == '?' { 2 } else { 0 })
+            at = end
+        }
+    }
+    let p: u64 = 0
+    let t: u64 = 0
+    let star: u64 = pat.len()
+    let resume: u64 = 0
+    while t < text.len() {
+        let end = next_boundary(text, t)
+        if p < pat.len() && wild[p] == 1 {
+            star = p
+            resume = t
+            p += 1
+        } else if p < pat.len() && (wild[p] == 2 || pat[p] == text[t..end]) {
+            p += 1
+            t = end
+        } else if star < pat.len() {
+            p = star + 1
+            resume = next_boundary(text, resume)
+            t = resume
+        } else {
+            return false
+        }
+    }
+    while p < pat.len() && wild[p] == 1 {
+        p += 1
+    }
+    p == pat.len()
+}
+
+/// Damerau-Levenshtein distance (adjacent transpositions count once) over characters.
+priv fn edit_distance(a: str, b: str) -> u64 {
+    let x = chars_of(a)
+    let y = chars_of(b)
+    let two: Vec<u64> = []
+    let prev: Vec<u64> = []
+    for j in 0..=y.len() {
+        prev.push(j)
+        two.push(0)
+    }
+    for i in 1..=x.len() {
+        let cur: Vec<u64> = [i]
+        for j in 1..=y.len() {
+            let cost: u64 = if x[i - 1] == y[j - 1] { 0 } else { 1 }
+            let best = std.num.min(prev[j] + 1, std.num.min(cur[j - 1] + 1, prev[j - 1] + cost))
+            if i > 1 && j > 1 && x[i - 1] == y[j - 2] && x[i - 2] == y[j - 1] {
+                best = std.num.min(best, two[j - 2] + 1)
+            }
+            cur.push(best)
+        }
+        two = prev.clone()
+        prev = move cur
+    }
+    prev[y.len()]
+}
+
+/// The edit budget for a `fuzziness` value applied to `term`.
+priv fn max_edits(fuzziness: str, term: str) -> u64 {
+    if fuzziness.is_empty() {
+        return 0
+    }
+    if fuzziness.starts_with("AUTO") || fuzziness.starts_with("auto") {
+        let n = chars_of(term).len()
+        return if n <= 2 { 0 } else if n <= 5 { 1 } else { 2 }
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(fuzziness)
+    let n = parsed ?? 0.0
+    if n >= 2.0 { 2 } else if n >= 1.0 { 1 } else { 0 }
+}
+
+priv fn prefix_bytes(s: str, chars: u64) -> u64 {
+    let at: u64 = 0
+    let left = chars
+    while left > 0 && at < s.len() {
+        at = next_boundary(s, at)
+        left -= 1
+    }
+    at
+}
+
+/// Resolves `msm` (`2`, `-1`, `75%`, `-25%`, `2<75%`) against `total` optional clauses.
+priv fn min_match(msm: str, total: u64) -> u64 {
+    let spec = msm.trim()
+    if spec.is_empty() {
+        return 0
+    }
+    let text: str = spec.clone()
+    if text.contains("<") {
+        let result: u64 = total
+        let parts = text.split(" ")
+        for part in parts {
+            let sides = part.split("<")
+            if sides.len() == 2 {
+                let bound: Option<u64> = try std.num.parse_u64(sides[0])
+                if total > (bound ?? 0) {
+                    result = min_match(sides[1], total)
+                }
+            }
+        }
+        return result
+    }
+    let percent = text.ends_with("%")
+    let body: str = if percent { text[0..text.len() - 1].clone() } else { text.clone() }
+    let parsed: Option<f64> = try std.num.parse_f64(body)
+    let n = parsed ?? 0.0
+    let amount = if percent { std.f64.floor(std.f64.max(n, 0.0 - n) * total.to_f64() / 100.0) } else { std.f64.max(n, 0.0 - n) }
+    let want = if n < 0.0 { total.to_f64() - amount } else { amount }
+    if want <= 0.0 { 0 } else { want.to_u64() }
+}
+
+priv fn pattern_list(v: Option<seeker_core.JsonVal>) -> Vec<str> { strings_in(v) }
+
+priv fn first_of(v: seeker_core.JsonVal, a: str, b: str) -> Option<seeker_core.JsonVal> {
+    if v.get(a) is .Some(x) {
+        return .Some(x.clone())
+    }
+    v.get(b)
+}
+
+priv fn any_glob(patterns: Vec<str>, text: str) -> bool {
+    for p in patterns {
+        if glob_match(p, text) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when some include pattern could match a path below `path`.
+priv fn may_contain(patterns: Vec<str>, path: str) -> bool {
+    let under = "$path."
+    for p in patterns {
+        if p.starts_with(under) || p.starts_with("*") {
+            return true
+        }
+        if p.contains("*") && glob_match(p, under) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn prune(v: seeker_core.JsonVal, path: str, includes: Vec<str>, excludes: Vec<str>, inside: bool) -> Option<seeker_core.JsonVal> {
+    match v {
+        .Object { fields } => {
+            let out: Vec<(str, seeker_core.JsonVal)> = []
+            for f in fields {
+                let full = if path.is_empty() { f.0.clone() } else { "$path.${f.0}" }
+                if any_glob(excludes, full) {
+                    continue
+                }
+                let hit = inside || includes.is_empty() || any_glob(includes, full)
+                if !hit && !may_contain(includes, full) {
+                    continue
+                }
+                if prune(f.1, full, includes, excludes, hit) is .Some(kept) {
+                    out.push((f.0.clone(), kept.clone()))
+                }
+            }
+            if out.is_empty() && !inside && !path.is_empty() {
+                .None
+            } else {
+                .Some(seeker_core.json_obj(move out))
+            }
+        },
+        .Array { items } => {
+            let out: Vec<seeker_core.JsonVal> = []
+            for item in items {
+                if prune(item, path, includes, excludes, inside) is .Some(kept) {
+                    out.push(kept.clone())
+                }
+            }
+            if out.is_empty() && !inside { .None } else { .Some(seeker_core.json_arr(move out)) }
+        },
+        _ => if inside { .Some(v.clone()) } else { .None },
+    }
+}
+
+/// Applies a `_source` filter; `.None` when the source is disabled.
+pub fn filter_source(source: seeker_core.JsonVal, filter: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> {
+    let includes: Vec<str> = []
+    let excludes: Vec<str> = []
+    match filter {
+        .Bool { val } => {
+            return if val { .Some(source.clone()) } else { .None }
+        },
+        .Str { val } => {
+            if val == "false" {
+                return .None
+            }
+            if val != "true" {
+                includes.push(val.clone())
+            }
+        },
+        .Array { .. } => {
+            includes = pattern_list(.Some(filter.clone()))
+        },
+        .Object { .. } => {
+            includes = pattern_list(first_of(filter, "includes", "include"))
+            excludes = pattern_list(first_of(filter, "excludes", "exclude"))
+        },
+        _ => {},
+    }
+    if includes.is_empty() && excludes.is_empty() {
+        return .Some(source.clone())
+    }
+    let kept = prune(source, "", includes, excludes, false)
+    .Some(kept ?? seeker_core.json_obj([]))
+}
+
+/// Every value at a dotted path, descending through arrays.
+priv fn values_at(v: seeker_core.JsonVal, path: str) -> Vec<seeker_core.JsonVal> {
+    let out: Vec<seeker_core.JsonVal> = []
+    let parts = path.split(".")
+    let owned: Vec<str> = []
+    for p in parts {
+        owned.push(p.clone())
+    }
+    collect_at(v, owned, 0, mut out)
+    out
+}
+
+priv fn collect_at(v: seeker_core.JsonVal, parts: Vec<str>, at: u64, mut out: Vec<seeker_core.JsonVal>) {
+    if v is .Array { .. } {
+        let items = v.as_array() ?? []
+        for item in items {
+            collect_at(item, parts, at, mut out)
+        }
+        return
+    }
+    if at == parts.len() {
+        if !v.is_null() {
+            out.push(v.clone())
+        }
+        return
+    }
+    if v.get(parts[at]) is .Some(child) {
+        collect_at(child, parts, at + 1, mut out)
+    }
+}

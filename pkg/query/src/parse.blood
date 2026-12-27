@@ -1,0 +1,451 @@
+namespace seeker_query
+
+/// Query clauses may nest this deep.
+priv const MAX_QUERY_DEPTH: u64 = 64
+
+/// `(field, body)` of the single field a leaf query names, skipping option keys.
+priv fn field_body(v: seeker_core.JsonVal, kind: str) -> (str, seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let fields = v.as_object() ?? []
+    for f in fields {
+        if f.0 == "boost" || f.0 == "_name" {
+            continue
+        }
+        return (f.0.clone(), f.1.clone())
+    }
+    fail bad("[$kind] query requires a field name")
+}
+
+/// The value of a leaf body given either as a scalar or as `{key: value, ...}`.
+priv fn leaf_value(body: seeker_core.JsonVal, key: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if !(body is .Object { .. }) {
+        return body.clone()
+    }
+    if body.get(key) is .Some(x) {
+        return x.clone()
+    }
+    if body.get("value") is .Some(x) {
+        return x.clone()
+    }
+    fail bad("query is missing [$key]")
+}
+
+priv fn need(v: seeker_core.JsonVal, key: str, kind: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let .Some(x) = v.get(key) else { fail bad("[$kind] query requires [$key]") }
+    x.clone()
+}
+
+priv fn boost_of(v: seeker_core.JsonVal) -> f64 { opt_num(v, "boost", 1.0) }
+
+priv fn require_all(v: seeker_core.JsonVal) -> bool {
+    let op = opt_str(v, "operator", "or")
+    op == "and" || op == "AND"
+}
+
+/// `name^boost` field specs.
+priv fn boosted_fields(v: Option<seeker_core.JsonVal>) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    let names = strings_in(v)
+    for name in names {
+        let parts = name.split("^")
+        let boost: f64 = 1.0
+        if parts.len() == 2 {
+            let parsed: Option<f64> = try std.num.parse_f64(parts[1])
+            boost = parsed ?? 1.0
+        }
+        out.push((parts[0].clone(), boost))
+    }
+    out
+}
+
+priv fn parse_at(j: seeker_core.JsonVal, depth: u64) -> Query fails { seeker_core.SeekerError } {
+    if depth > MAX_QUERY_DEPTH {
+        fail bad("query is nested too deeply")
+    }
+    let fields = j.as_object() ?? []
+    if fields.len() != 1 {
+        fail bad("query must be an object with exactly one query type")
+    }
+    let kind = fields[0].0.clone()
+    let v = fields[0].1.clone()
+    let q = parse_kind(kind, v, depth)?
+    let name = opt_str(v, "_name", "")
+    if name.is_empty() {
+        if v is .Object { .. } {
+            let inner = v.as_object() ?? []
+            if inner.len() == 1 {
+                let nested = opt_str(inner[0].1, "_name", "")
+                if !nested.is_empty() {
+                    return .Named { name: nested, inner: [q] }
+                }
+            }
+        }
+        return q
+    }
+    .Named { name, inner: [q] }
+}
+
+priv fn child(v: seeker_core.JsonVal, key: str, kind: str, depth: u64) -> Vec<Query> fails { seeker_core.SeekerError } {
+    let body = need(v, key, kind)?
+    [parse_at(body, depth + 1)?]
+}
+
+priv fn clauses(v: seeker_core.JsonVal, key: str, depth: u64) -> Vec<Query> fails { seeker_core.SeekerError } {
+    let out: Vec<Query> = []
+    let items = list_of(v.get(key))
+    for item in items {
+        out.push(parse_at(item, depth + 1)?)
+    }
+    out
+}
+
+priv fn geo_of(v: seeker_core.JsonVal) -> seeker_core.GeoPoint fails { seeker_core.SeekerError } {
+    seeker_core.parse_geo_point(v)?
+}
+
+priv fn points_of(v: seeker_core.JsonVal) -> Vec<seeker_core.GeoPoint> fails { seeker_core.SeekerError } {
+    let out: Vec<seeker_core.GeoPoint> = []
+    let items = list_of(.Some(v.clone()))
+    for item in items {
+        out.push(geo_of(item)?)
+    }
+    out
+}
+
+/// The first key of `v` that is not one of the geo query options.
+priv fn geo_field(v: seeker_core.JsonVal) -> (str, seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let fields = v.as_object() ?? []
+    for f in fields {
+        if f.0 != "distance" && f.0 != "distance_type" && f.0 != "validation_method" && f.0 != "boost" && f.0 != "_name" && f.0 != "type" && f.0 != "ignore_unmapped" {
+            return (f.0.clone(), f.1.clone())
+        }
+    }
+    fail bad("geo query requires a field")
+}
+
+priv fn function_of(v: seeker_core.JsonVal, depth: u64) -> Option<ScoreFunction> fails { seeker_core.SeekerError } {
+    let filter: Vec<Query> = []
+    if v.get("filter") is .Some(f) {
+        filter.push(parse_at(f, depth + 1)?)
+    }
+    let weight: Option<f64> = .None
+    if v.get("weight") is .Some(w) {
+        weight = num_of(w)
+    }
+    for kind in ["field_value_factor", "random_score", "gauss", "linear", "exp", "script_score"] {
+        if v.get(kind) is .Some(body) {
+            return .Some(ScoreFunction { filter: move filter, weight, kind: kind.clone(), body: body.clone() })
+        }
+    }
+    if weight is .None {
+        return .None
+    }
+    .Some(ScoreFunction { filter: move filter, weight, kind: "weight", body: seeker_core.json_null() })
+}
+
+priv fn script_source(v: seeker_core.JsonVal) -> (str, seeker_core.JsonVal) {
+    if v is .Str { .. } {
+        return (scalar_text(v), seeker_core.json_obj([]))
+    }
+    let source = opt_str(v, "source", opt_str(v, "inline", ""))
+    let params = v.get("params") ?? seeker_core.json_obj([])
+    (source, params)
+}
+
+priv fn span_value(v: seeker_core.JsonVal) -> (str, str, f64) fails { seeker_core.SeekerError } {
+    let (field, body) = field_body(v, "span_term")?
+    let value = scalar_text(leaf_value(body, "term")?)
+    (field, value, boost_of(body))
+}
+
+priv fn parse_kind(kind: str, v: seeker_core.JsonVal, depth: u64) -> Query fails { seeker_core.SeekerError } {
+    let boost = boost_of(v)
+    match kind {
+        "match_all" => .MatchAll { boost },
+        "match_none" => .MatchNone,
+        "term" => {
+            let (field, body) = field_body(v, kind)?
+            .Term { field, value: leaf_value(body, "value")?, boost: boost_of(body), ci: opt_bool(body, "case_insensitive", false) }
+        },
+        "terms" => {
+            let (field, body) = field_body(v, kind)?
+            if !(body is .Array { .. }) {
+                fail bad("[terms] query requires an array of values")
+            }
+            .Terms { field, values: list_of(.Some(body.clone())), boost }
+        },
+        "terms_set" => {
+            let (field, body) = field_body(v, kind)?
+            let script = body.get("minimum_should_match_script") ?? seeker_core.json_str("")
+            let (source, _) = script_source(script)
+            .TermsSet { field, values: list_of(body.get("terms")), msm_field: opt_str(body, "minimum_should_match_field", ""), msm_script: source, boost: boost_of(body) }
+        },
+        "ids" => .Ids { values: strings_in(v.get("values")), boost },
+        "exists" => .Exists { field: scalar_text(need(v, "field", kind)?), boost },
+        "prefix" | "wildcard" | "regexp" => {
+            let (field, body) = field_body(v, kind)?
+            let key = if kind == "wildcard" && body.get("wildcard") is .Some(_) { "wildcard" } else { "value" }
+            let value = scalar_text(leaf_value(body, key)?)
+            let ci = opt_bool(body, "case_insensitive", false)
+            let b = boost_of(body)
+            if kind == "prefix" {
+                .Prefix { field, value, boost: b, ci }
+            } else if kind == "wildcard" {
+                .Wildcard { field, value, boost: b, ci }
+            } else {
+                .Regexp { field, value, boost: b, ci }
+            }
+        },
+        "fuzzy" => {
+            let (field, body) = field_body(v, kind)?
+            .Fuzzy { field, value: scalar_text(leaf_value(body, "value")?), fuzziness: opt_str(body, "fuzziness", "AUTO"), prefix_length: opt_count(body, "prefix_length", 0), max_expansions: opt_count(body, "max_expansions", 50), boost: boost_of(body) }
+        },
+        "range" => {
+            let (field, body) = field_body(v, kind)?
+            let gt = body.get("gt")
+            let gte = body.get("gte")
+            let lt = body.get("lt")
+            let lte = body.get("lte")
+            if body.get("from") is .Some(from) && !from.is_null() {
+                if opt_bool(body, "include_lower", true) {
+                    gte = .Some(from.clone())
+                } else {
+                    gt = .Some(from.clone())
+                }
+            }
+            if body.get("to") is .Some(to) && !to.is_null() {
+                if opt_bool(body, "include_upper", true) {
+                    lte = .Some(to.clone())
+                } else {
+                    lt = .Some(to.clone())
+                }
+            }
+            .Range { field, gt: move gt, gte: move gte, lt: move lt, lte: move lte, boost: boost_of(body) }
+        },
+        "match" => {
+            let (field, body) = field_body(v, kind)?
+            .Match { field, text: scalar_text(leaf_value(body, "query")?), require_all: require_all(body), msm: opt_str(body, "minimum_should_match", ""), fuzziness: opt_str(body, "fuzziness", ""), prefix_length: opt_count(body, "prefix_length", 0), max_expansions: opt_count(body, "max_expansions", 50), analyzer: opt_str(body, "analyzer", ""), boost: boost_of(body) }
+        },
+        "match_phrase" => {
+            let (field, body) = field_body(v, kind)?
+            .MatchPhrase { field, text: scalar_text(leaf_value(body, "query")?), slop: opt_count(body, "slop", 0), boost: boost_of(body) }
+        },
+        "match_phrase_prefix" => {
+            let (field, body) = field_body(v, kind)?
+            .MatchPhrasePrefix { field, text: scalar_text(leaf_value(body, "query")?), slop: opt_count(body, "slop", 0), max_expansions: opt_count(body, "max_expansions", 50), boost: boost_of(body) }
+        },
+        "match_bool_prefix" => {
+            let (field, body) = field_body(v, kind)?
+            .MatchBoolPrefix { field, text: scalar_text(leaf_value(body, "query")?), require_all: require_all(body), msm: opt_str(body, "minimum_should_match", ""), boost: boost_of(body) }
+        },
+        "multi_match" | "combined_fields" => {
+            let fields = boosted_fields(v.get("fields"))
+            if fields.is_empty() {
+                fields.push(("*", 1.0))
+            }
+            let default_kind = if kind == "combined_fields" { "cross_fields" } else { "best_fields" }
+            .MultiMatch { fields: move fields, text: scalar_text(need(v, "query", kind)?), kind: opt_str(v, "type", default_kind), require_all: require_all(v), msm: opt_str(v, "minimum_should_match", ""), fuzziness: opt_str(v, "fuzziness", ""), prefix_length: opt_count(v, "prefix_length", 0), max_expansions: opt_count(v, "max_expansions", 50), tie_breaker: opt_num(v, "tie_breaker", 0.0), slop: opt_count(v, "slop", 0), boost }
+        },
+        "query_string" | "simple_query_string" => {
+            let text = scalar_text(need(v, "query", kind)?)
+            let fields = boosted_fields(v.get("fields"))
+            if fields.is_empty() {
+                fields.push((opt_str(v, "default_field", "*"), 1.0))
+            }
+            let op = opt_str(v, "default_operator", "or")
+            if kind == "query_string" {
+                .QueryString { inner: [parse_lucene(text, fields, op)?], boost }
+            } else {
+                .SimpleQueryString { inner: [parse_simple(text, fields, op)], boost }
+            }
+        },
+        "intervals" => {
+            let (field, body) = field_body(v, kind)?
+            .Intervals { field, rule: body.clone(), boost: boost_of(body) }
+        },
+        "bool" => .Bool { must: clauses(v, "must", depth)?, filter: clauses(v, "filter", depth)?, should: clauses(v, "should", depth)?, must_not: clauses(v, "must_not", depth)?, msm: opt_str(v, "minimum_should_match", ""), boost },
+        "hybrid" => .Bool { must: [], filter: [], should: clauses(v, "queries", depth)?, must_not: [], msm: "1", boost },
+        "boosting" => .Boosting { positive: child(v, "positive", kind, depth)?, negative: child(v, "negative", kind, depth)?, negative_boost: opt_num(v, "negative_boost", 0.0), boost },
+        "constant_score" => .ConstantScore { filter: child(v, "filter", kind, depth)?, boost },
+        "dis_max" => .DisMax { queries: clauses(v, "queries", depth)?, tie_breaker: opt_num(v, "tie_breaker", 0.0), boost },
+        "function_score" => {
+            let query: Vec<Query> = []
+            if v.get("query") is .Some(body) {
+                query.push(parse_at(body, depth + 1)?)
+            } else {
+                query.push(.MatchAll { boost: 1.0 })
+            }
+            let functions: Vec<ScoreFunction> = []
+            if v.get("functions") is .Some(_) {
+                let items = list_of(v.get("functions"))
+                for item in items {
+                    if function_of(item, depth)? is .Some(f) {
+                        functions.push(f.clone())
+                    }
+                }
+            } else {
+                let inline = v.clone()
+                let _ = inline.remove_field("filter")
+                if function_of(inline, depth)? is .Some(f) {
+                    functions.push(f.clone())
+                }
+            }
+            let min_score: Option<f64> = .None
+            if v.get("min_score") is .Some(m) {
+                min_score = num_of(m)
+            }
+            .FunctionScore { query: move query, functions: move functions, score_mode: opt_str(v, "score_mode", "multiply"), boost_mode: opt_str(v, "boost_mode", "multiply"), max_boost: opt_num(v, "max_boost", std.f64.MAX), min_score, boost }
+        },
+        "script_score" => {
+            let (source, params) = script_source(need(v, "script", kind)?)
+            check_script(source)?
+            let min_score: Option<f64> = .None
+            if v.get("min_score") is .Some(m) {
+                min_score = num_of(m)
+            }
+            .ScriptScore { query: child(v, "query", kind, depth)?, source, params: move params, min_score, boost }
+        },
+        "script" => {
+            let (source, params) = script_source(need(v, "script", kind)?)
+            check_script(source)?
+            .Script { source, params: move params, boost }
+        },
+        "pinned" => {
+            let ids = strings_in(v.get("ids"))
+            let docs = list_of(v.get("docs"))
+            for d in docs {
+                ids.push(opt_str(d, "_id", ""))
+            }
+            .Pinned { ids: move ids, organic: child(v, "organic", kind, depth)? }
+        },
+        "nested" => .Nested { path: scalar_text(need(v, "path", kind)?), query: child(v, "query", kind, depth)?, score_mode: opt_str(v, "score_mode", "avg"), inner_hits: v.get("inner_hits"), boost },
+        "has_child" => .HasChild { kind: scalar_text(need(v, "type", kind)?), query: child(v, "query", kind, depth)?, score_mode: opt_str(v, "score_mode", "none"), min_children: opt_count(v, "min_children", 1), max_children: opt_count(v, "max_children", std.u64.MAX), boost },
+        "has_parent" => .HasParent { kind: scalar_text(need(v, "parent_type", kind)?), query: child(v, "query", kind, depth)?, score: opt_bool(v, "score", false), boost },
+        "parent_id" => .ParentId { kind: scalar_text(need(v, "type", kind)?), id: scalar_text(need(v, "id", kind)?), boost },
+        "geo_bounding_box" => {
+            let (field, body) = geo_field(v)?
+            let tl = body.get("top_left")
+            let br = body.get("bottom_right")
+            let top_left = match tl {
+                .Some(p) => geo_of(p)?,
+                .None => seeker_core.GeoPoint { lat: opt_num(body, "top", 90.0), lon: opt_num(body, "left", -180.0) },
+            }
+            let bottom_right = match br {
+                .Some(p) => geo_of(p)?,
+                .None => seeker_core.GeoPoint { lat: opt_num(body, "bottom", -90.0), lon: opt_num(body, "right", 180.0) },
+            }
+            .GeoBoundingBox { field, top_left, bottom_right, boost }
+        },
+        "geo_distance" => {
+            let (field, body) = geo_field(v)?
+            .GeoDistance { field, center: geo_of(body)?, meters: seeker_core.parse_distance_meters(scalar_text(need(v, "distance", kind)?))?, boost }
+        },
+        "geo_polygon" => {
+            let (field, body) = geo_field(v)?
+            .GeoPolygon { field, points: points_of(need(body, "points", kind)?)?, boost }
+        },
+        "geo_shape" => {
+            let (field, body) = geo_field(v)?
+            .GeoShape { field, shape: need(body, "shape", kind)?, relation: opt_str(body, "relation", "intersects"), boost }
+        },
+        "span_term" => {
+            let (field, value, b) = span_value(v)?
+            .SpanTerm { field, value, boost: b }
+        },
+        "span_multi" => child(v, "match", kind, depth)?[0].clone(),
+        "field_masking_span" => child(v, "query", kind, depth)?[0].clone(),
+        "span_near" => .SpanNear { clauses: clauses(v, "clauses", depth)?, slop: opt_count(v, "slop", 0), in_order: opt_bool(v, "in_order", true), boost },
+        "span_or" => .SpanOr { clauses: clauses(v, "clauses", depth)?, boost },
+        "span_not" => {
+            let dist = opt_count(v, "dist", 0)
+            .SpanNot { include: child(v, "include", kind, depth)?, exclude: child(v, "exclude", kind, depth)?, pre: opt_count(v, "pre", dist), post: opt_count(v, "post", dist), boost }
+        },
+        "span_first" => .SpanFirst { inner: child(v, "match", kind, depth)?, end: opt_count(v, "end", 1), boost },
+        "more_like_this" => {
+            let texts: Vec<str> = []
+            let ids: Vec<str> = []
+            let likes = list_of(v.get("like"))
+            for like in likes {
+                if like is .Str { .. } {
+                    texts.push(scalar_text(like))
+                } else if like.get("_id") is .Some(id) {
+                    ids.push(scalar_text(id))
+                }
+            }
+            .MoreLikeThis { fields: strings_in(v.get("fields")), texts: move texts, ids: move ids, min_tf: opt_count(v, "min_term_freq", 2), min_df: opt_count(v, "min_doc_freq", 5), max_terms: opt_count(v, "max_query_terms", 25), msm: opt_str(v, "minimum_should_match", "30%"), boost }
+        },
+        "rank_feature" => {
+            let field = scalar_text(need(v, "field", kind)?)
+            let function: str = "saturation"
+            let options = seeker_core.json_obj([])
+            for f in ["saturation", "log", "sigmoid", "linear"] {
+                if v.get(f) is .Some(o) {
+                    function = f.clone()
+                    options = o.clone()
+                }
+            }
+            .RankFeature { field, function, pivot: opt_num(options, "pivot", 1.0), exponent: opt_num(options, "exponent", 1.0), scaling: opt_num(options, "scaling_factor", 1.0), boost }
+        },
+        "wrapper" => {
+            let encoded = scalar_text(need(v, "query", kind)?)
+            let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard)
+            let .Ok(raw) = decoded else { fail bad("[wrapper] query is not valid base64") }
+            let body = seeker_core.JsonVal.parse_bytes(raw)?
+            .Wrapper { inner: [parse_at(body, depth + 1)?] }
+        },
+        "knn" => parse_knn(v, depth)?,
+        "percolate" => {
+            let docs = list_of(v.get("documents"))
+            if v.get("document") is .Some(d) {
+                docs.push(d.clone())
+            }
+            if docs.is_empty() {
+                fail bad("[percolate] query requires [document] or [documents]")
+            }
+            .Percolate { field: scalar_text(need(v, "field", kind)?), documents: move docs }
+        },
+        _ => fail bad("unknown query [$kind]"),
+    }
+}
+
+/// Accepts the ES `{field, query_vector}` form and the OpenSearch `{field: {vector}}` form.
+priv fn parse_knn(v: seeker_core.JsonVal, depth: u64) -> Query fails { seeker_core.SeekerError } {
+    let field = opt_str(v, "field", "")
+    let body = v.clone()
+    if field.is_empty() {
+        let (name, inner) = field_body(v, "knn")?
+        field = name
+        body = inner
+    }
+    let raw = list_of(body.get("query_vector"))
+    if raw.is_empty() {
+        raw = list_of(.Some(need(body, "vector", "knn")?))
+    }
+    let vector: Vec<f32> = []
+    for x in raw {
+        let .Some(n) = num_of(x) else { fail bad("[knn] query vector must be numeric") }
+        vector.push(n.to_f32())
+    }
+    let k = opt_count(body, "k", 10)
+    let filter: Vec<Query> = []
+    let filters = list_of(body.get("filter"))
+    for f in filters {
+        filter.push(parse_at(f, depth + 1)?)
+    }
+    let similarity: Option<f64> = .None
+    if body.get("similarity") is .Some(s) {
+        similarity = num_of(s)
+    }
+    .Knn { field, vector: move vector, k, num_candidates: opt_count(body, "num_candidates", std.num.max(k, 100)), filter: move filter, similarity, boost: boost_of(body) }
+}
+
+pub fn parse_query(j: seeker_core.JsonVal) -> Query fails { seeker_core.SeekerError } {
+    parse_at(j, 0)?
+}
+
+pub fn validate_query(j: seeker_core.JsonVal) -> (bool, str) {
+    let body = j.get("query") ?? j.clone()
+    match try parse_query(body) {
+        .Ok(_) => (true, ""),
+        .Err(e) => (false, e.reason.clone()),
+    }
+}
