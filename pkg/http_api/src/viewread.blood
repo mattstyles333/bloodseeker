@@ -246,26 +246,41 @@ priv fn view_msearch(v: View, ctx: ReadContext, default_index: str, body: [u8], 
     .Some(ok(jo([("took", ji(0)), ("responses", ja(move responses))])))
 }
 
-priv fn view_analyze(v: View, target: str, body: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+/// `_analyze` with the write mapping, which may be newer than the snapshot. `None` when the
+/// analyzers changed since the snapshot, so only the engine has them.
+priv fn view_analyze(v: View, target: str, body: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
     if target.is_empty() {
-        return seeker_analysis.AnalyzerRegistry.analyze_request(seeker_analysis.AnalyzerRegistry.new(), body)?
+        return .Some(seeker_analysis.AnalyzerRegistry.analyze_request(seeker_analysis.AnalyzerRegistry.new(), body)?)
     }
     let i = v.single(target)?
     let out: Option<Result<seeker_core.JsonVal, seeker_core.SeekerError>> = .None
     std.sync.Shared.with(v.indices[i], { x =>
         std.sync.Shared.with(x.published, { p =>
-            let request = analyze_request_for(p.mapping, body)
-            std.sync.Shared.with(p.analyzer, { a =>
-                let done: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_analysis.AnalyzerRegistry.analyze_request(a, request)
-                out = .Some(move done)
-            })
+            if p.schema == x.schema {
+                let request = analyze_request_for(write_mapping(x, p), body)
+                std.sync.Shared.with(p.analyzer, { a =>
+                    let done: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_analysis.AnalyzerRegistry.analyze_request(a, request)
+                    out = .Some(move done)
+                })
+            }
         })
     })
-    let .Some(done) = std.mem.replace(mut out, .None) else { fail seeker_core.SeekerError.internal("analysis did not run") }
+    let .Some(done) = std.mem.replace(mut out, .None) else { return .None }
     match move done {
-        .Ok(found) => found,
+        .Ok(found) => .Some(found.clone()),
         .Err(err) => fail err.clone(),
     }
+}
+
+/// The snapshot's mapping plus the fields added by writes since.
+priv fn write_mapping(x: ViewIndex, p: PublishedIndex) -> seeker_core.IndexMapping {
+    let merged = p.mapping.clone()
+    for found in x.shard_mappings {
+        if try { seeker_core.IndexMapping.merge(mut merged, found)? } is .Err(_) {
+            continue
+        }
+    }
+    merged
 }
 
 /// The term vectors of an inline document. `None` when the request reads a stored one.
@@ -311,7 +326,10 @@ priv fn view_route(v: View, ctx: ReadContext, c: Call, body: [u8]) -> Option<Htt
         "_search" => view_search_reply(v, ctx, target, body, c.q)?,
         "_count" => view_count_reply(v, ctx, target, body, c.q)?,
         "_msearch" => view_msearch(v, ctx, target, body, c.q)?,
-        "_analyze" => .Some(ok(view_analyze(v, target, parse_body(body)?)?)),
+        "_analyze" => {
+            let .Some(found) = view_analyze(v, target, parse_body(body)?)? else { return .None }
+            .Some(ok(found))
+        },
         "_mtermvectors" => view_mtermvectors(v, ctx, target, parse_body(body)?, c.q)?,
         "_termvectors" => {
             let .Some(found) = view_vectors(v, ctx, target, parse_body(body)?, c.q)? else { return .None }
@@ -332,15 +350,9 @@ priv fn view_route(v: View, ctx: ReadContext, c: Call, body: [u8]) -> Option<Htt
             for name in names {
                 let i = v.need(name)?
                 std.sync.Shared.with(v.indices[i], { x =>
-                    // The write mapping, so fields added since the last refresh show too.
-                    let merged = seeker_core.IndexMapping.new()
-                    std.sync.Shared.with(x.published, { p => merged = p.mapping.clone() })
-                    for found in x.shard_mappings {
-                        if try { seeker_core.IndexMapping.merge(mut merged, found)? } is .Err(_) {
-                            continue
-                        }
-                    }
-                    out.push((name.clone(), jo([("mappings", seeker_core.IndexMapping.to_json(merged))])))
+                    std.sync.Shared.with(x.published, { p =>
+                        out.push((name.clone(), jo([("mappings", seeker_core.IndexMapping.to_json(write_mapping(x, p)))])))
+                    })
                 })
             }
             .Some(ok(jo(move out)))
