@@ -9,6 +9,8 @@ struct StoredDoc {
     pub seq_no: u64,
     pub primary_term: u64,
     pub source: Vec<u8>,
+    /// `source` already decoded; never written to disk.
+    pub parsed_source: Option<seeker_core.JsonVal>,
 }
 
 struct FieldIndex {
@@ -122,7 +124,7 @@ fn Segment.seal(mut s: Segment) {
         for term in order {
             if s.fields[i].term_at.lookup(term) is .Some(old) {
                 term_at.insert(term.clone(), postings.len())
-                postings.push(s.fields[i].postings[old].clone())
+                postings.push(std.mem.take(mut s.fields[i].postings[old]))
             }
         }
         s.fields[i].exists.sort()
@@ -136,7 +138,7 @@ fn Segment.seal(mut s: Segment) {
         let vectors: Vec<Vec<f32>> = []
         for x in by_doc {
             vector_docs.push(x.0)
-            vectors.push(s.fields[i].vectors[x.1].clone())
+            vectors.push(std.mem.take(mut s.fields[i].vectors[x.1]))
         }
         s.fields[i].vector_docs = vector_docs
         s.fields[i].vectors = vectors
@@ -182,25 +184,25 @@ fn merge_segments(sources: Vec<Segment>, seg_id: u64) -> Segment fails { seeker_
     for o in order {
         out.add_doc(sources[o.1].docs[o.2].clone())
     }
-    for o in order {
-        let doc_id = o.0
-        for f in sources[o.1].fields {
-            if f.exists.is_empty() || !sorted_has(f.exists, doc_id) {
-                continue
-            }
-            let at = out.field_slot(f.name)
-            out.fields[at].exists.push(doc_id)
-            if f.lengths.lookup(doc_id) is .Some(n) {
-                out.fields[at].lengths.insert(doc_id, n)
-            }
-            if f.values.lookup(doc_id) is .Some(v) {
-                out.fields[at].values.insert(doc_id, v)
-            }
-        }
-    }
     for source in sources {
         for f in source.fields {
-            let at = out.field_slot(f.name)
+            // A field with no live document left is dropped.
+            let at: Option<u64> = .None
+            for doc_id in f.exists {
+                if !source.live.contains(doc_id.to_u64()) {
+                    continue
+                }
+                let slot = out.field_slot(f.name)
+                at = .Some(slot)
+                out.fields[slot].exists.push(doc_id)
+                if f.lengths.lookup(doc_id) is .Some(n) {
+                    out.fields[slot].lengths.insert(doc_id, n)
+                }
+                if f.values.lookup(doc_id) is .Some(v) {
+                    out.fields[slot].values.insert(doc_id, v)
+                }
+            }
+            let .Some(at) = at else { continue }
             for t in 0..f.terms.len() {
                 for hit in f.postings[t] {
                     if source.live.contains(hit.doc_id.to_u64()) {
@@ -236,18 +238,4 @@ fn merge_segments(sources: Vec<Segment>, seg_id: u64) -> Segment fails { seeker_
     }
     out.seal()
     out
-}
-
-fn sorted_has(ids: Vec<u32>, id: u32) -> bool {
-    let lo: u64 = 0
-    let hi: u64 = ids.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if ids[mid] < id {
-            lo = mid + 1
-        } else {
-            hi = mid
-        }
-    }
-    lo < ids.len() && ids[lo] == id
 }
