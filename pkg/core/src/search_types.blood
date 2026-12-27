@@ -1,0 +1,357 @@
+namespace seeker_core
+
+/// A parsed `_search` request. `track_total_hits` is the counting cap: `std.i64.MAX` for
+/// exact counts, -1 when disabled, default 10000.
+pub struct SearchRequest {
+    pub indices: Vec<str>,
+    pub query: JsonVal,
+    pub aggs: JsonVal,
+    pub knn: Option<JsonVal>,
+    pub hybrid: Option<JsonVal>,
+    pub sort: Vec<JsonVal>,
+    pub from: u64,
+    pub size: u64,
+    pub source_filter: JsonVal,
+    pub fields: Vec<str>,
+    pub stored_fields: Vec<str>,
+    pub docvalue_fields: Vec<str>,
+    pub script_fields: JsonVal,
+    pub runtime_mappings: JsonVal,
+    pub highlight: Option<JsonVal>,
+    pub suggest: Option<JsonVal>,
+    pub collapse: Option<JsonVal>,
+    pub post_filter: Option<JsonVal>,
+    pub search_after: Vec<JsonVal>,
+    pub pit_id: Option<str>,
+    pub scroll_ttl_ms: Option<i64>,
+    pub explain: bool,
+    pub profile: bool,
+    pub track_scores: bool,
+    pub track_total_hits: i64,
+    pub min_score: Option<f64>,
+    pub timeout_ms: Option<u64>,
+    pub routing: Option<str>,
+    pub search_type: str,
+    pub rank: Option<JsonVal>,
+    pub rescore: Vec<JsonVal>,
+    pub version: bool,
+    pub seq_no_primary_term: bool,
+}
+
+pub struct Explanation {
+    pub value: f64,
+    pub description: str,
+    pub details: Vec<Explanation>,
+}
+
+pub struct SearchHit {
+    pub index: str,
+    pub id: str,
+    pub score: Option<f64>,
+    pub source: Option<JsonVal>,
+    pub fields: Option<JsonVal>,
+    pub highlight: Option<Vec<(str, Vec<str>)>>,
+    pub sort: Vec<JsonVal>,
+    pub version: Option<u64>,
+    pub seq_no: Option<u64>,
+    pub primary_term: Option<u64>,
+    pub explanation: Option<Explanation>,
+    pub inner_hits: Option<JsonVal>,
+    pub matched_queries: Vec<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShardSummary {
+    pub total: u32,
+    pub successful: u32,
+    pub skipped: u32,
+    pub failed: u32,
+}
+
+pub struct SearchResponse {
+    pub took_ms: u64,
+    pub timed_out: bool,
+    pub shards: ShardSummary,
+    pub total_hits: u64,
+    pub total_relation: str,
+    pub max_score: Option<f64>,
+    pub hits: Vec<SearchHit>,
+    pub aggregations: Option<JsonVal>,
+    pub suggest: Option<JsonVal>,
+    pub scroll_id: Option<str>,
+    pub pit_id: Option<str>,
+    pub profile: Option<JsonVal>,
+}
+
+/// `match_all`, 10 hits, full `_source`.
+pub fn SearchRequest.new(move indices: Vec<str>) -> SearchRequest {
+    SearchRequest {
+        indices,
+        query: json_obj([("match_all", json_obj([]))]),
+        aggs: json_obj([]),
+        knn: .None,
+        hybrid: .None,
+        sort: [],
+        from: 0,
+        size: 10,
+        source_filter: json_bool(true),
+        fields: [],
+        stored_fields: [],
+        docvalue_fields: [],
+        script_fields: json_obj([]),
+        runtime_mappings: json_obj([]),
+        highlight: .None,
+        suggest: .None,
+        collapse: .None,
+        post_filter: .None,
+        search_after: [],
+        pit_id: .None,
+        scroll_ttl_ms: .None,
+        explain: false,
+        profile: false,
+        track_scores: false,
+        track_total_hits: 10000,
+        min_score: .None,
+        timeout_ms: .None,
+        routing: .None,
+        search_type: "query_then_fetch",
+        rank: .None,
+        rescore: [],
+        version: false,
+        seq_no_primary_term: false,
+    }
+}
+
+/// A list, or one value standing for a list of one.
+priv fn listed(v: JsonVal) -> Vec<JsonVal> {
+    match v {
+        .Array { items } => items.clone(),
+        _ => [v.clone()],
+    }
+}
+
+/// Field names given as strings or `{"field": name}` objects.
+priv fn field_names(v: JsonVal, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(x) = v.get(key) else { return out }
+    let items = listed(x)
+    for item in items {
+        if item.as_str() is .Some(s) {
+            out.push(s.clone())
+        } else {
+            let name = text_of(item, "field", "")
+            if !name.is_empty() {
+                out.push(name)
+            }
+        }
+    }
+    out
+}
+
+priv fn count_of(v: JsonVal, key: str, fallback: u64) -> u64 fails { SeekerError } {
+    let n = number_of(v, key, fallback.to_f64())?
+    if n < 0.0 {
+        fail SeekerError.bad_request("[$key] parameter cannot be negative")
+    }
+    n.to_u64()
+}
+
+/// Parses a `_search` body. URL-only options (`pit`, `scroll`, `routing`) are set by the caller,
+/// except `pit.id`.
+pub fn SearchRequest.from_json(move indices: Vec<str>, body: JsonVal) -> SearchRequest fails { SeekerError } {
+    let r = SearchRequest.new(move indices)
+    if body is .Null {
+        return r
+    }
+    if !(body is .Object { .. }) {
+        fail SeekerError.parse_error("search body must be a JSON object")
+    }
+    if body.get("query") is .Some(query) {
+        r.query = query.clone()
+    }
+    r.aggs = body.get("aggs") ?? (body.get("aggregations") ?? json_obj([]))
+    r.knn = body.get("knn")
+    r.hybrid = body.get("hybrid")
+    if body.get("sort") is .Some(sort) {
+        r.sort = listed(sort)
+    }
+    r.from = count_of(body, "from", 0)?
+    r.size = count_of(body, "size", 10)?
+    if body.get("_source") is .Some(source) {
+        r.source_filter = source.clone()
+    }
+    r.fields = field_names(body, "fields")
+    r.stored_fields = field_names(body, "stored_fields")
+    r.docvalue_fields = field_names(body, "docvalue_fields")
+    r.script_fields = body.get("script_fields") ?? json_obj([])
+    r.runtime_mappings = body.get("runtime_mappings") ?? json_obj([])
+    r.highlight = body.get("highlight")
+    r.suggest = body.get("suggest")
+    r.collapse = body.get("collapse")
+    r.post_filter = body.get("post_filter")
+    if body.get("search_after") is .Some(after) {
+        r.search_after = listed(after)
+    }
+    if body.get_path("pit.id") is .Some(pit) {
+        r.pit_id = pit.as_str()
+    }
+    r.explain = bool_of(body, "explain", false)
+    r.profile = bool_of(body, "profile", false)
+    r.track_scores = bool_of(body, "track_scores", false)
+    if body.get("track_total_hits") is .Some(track) {
+        r.track_total_hits = match track {
+            .Bool { val } => if val { std.i64.MAX } else { -1 },
+            _ => track.as_i64() ?? 10000,
+        }
+    }
+    if body.get("min_score") is .Some(min) {
+        r.min_score = min.as_f64()
+    }
+    if body.get("timeout") is .Some(timeout) {
+        let text = timeout.as_str() ?? ""
+        r.timeout_ms = .Some(parse_interval_ms(text)?.to_u64())
+    }
+    r.search_type = text_of(body, "search_type", "query_then_fetch")
+    r.rank = body.get("rank")
+    if body.get("rescore") is .Some(rescore) {
+        r.rescore = listed(rescore)
+    }
+    r.version = bool_of(body, "version", false)
+    r.seq_no_primary_term = bool_of(body, "seq_no_primary_term", false)
+    r
+}
+
+pub fn Explanation.new(value: f64, description: str) -> Explanation {
+    Explanation { value, description: description.clone(), details: [] }
+}
+
+pub fn Explanation.to_json(e: Explanation) -> JsonVal {
+    let details: Vec<JsonVal> = []
+    for d in e.details {
+        details.push(Explanation.to_json(d))
+    }
+    json_obj([("value", json_float(e.value)), ("description", json_str(e.description)), ("details", json_arr(move details))])
+}
+
+/// A hit with only its identity set.
+pub fn SearchHit.new(index: str, id: str) -> SearchHit {
+    SearchHit {
+        index: index.clone(),
+        id: id.clone(),
+        score: .None,
+        source: .None,
+        fields: .None,
+        highlight: .None,
+        sort: [],
+        version: .None,
+        seq_no: .None,
+        primary_term: .None,
+        explanation: .None,
+        inner_hits: .None,
+        matched_queries: [],
+    }
+}
+
+priv fn score_json(score: Option<f64>) -> JsonVal {
+    match score {
+        .Some(x) => json_float(x),
+        .None => json_null(),
+    }
+}
+
+pub fn SearchHit.to_es_json(h: SearchHit) -> JsonVal {
+    let out: Vec<(str, JsonVal)> = [("_index", json_str(h.index)), ("_id", json_str(h.id))]
+    if h.version is .Some(v) {
+        out.push(("_version", json_int(v.to_i64())))
+    }
+    if h.seq_no is .Some(n) {
+        out.push(("_seq_no", json_int(n.to_i64())))
+    }
+    if h.primary_term is .Some(t) {
+        out.push(("_primary_term", json_int(t.to_i64())))
+    }
+    out.push(("_score", score_json(h.score)))
+    if h.source is .Some(source) {
+        out.push(("_source", source.clone()))
+    }
+    if h.fields is .Some(fields) {
+        out.push(("fields", fields.clone()))
+    }
+    if h.highlight is .Some(highlight) {
+        let entries: Vec<(str, JsonVal)> = []
+        for e in highlight {
+            entries.push((e.0.clone(), strings_json(e.1)))
+        }
+        out.push(("highlight", json_obj(move entries)))
+    }
+    if !h.sort.is_empty() {
+        out.push(("sort", json_arr(h.sort.clone())))
+    }
+    if h.explanation is .Some(explanation) {
+        out.push(("_explanation", Explanation.to_json(explanation)))
+    }
+    if h.inner_hits is .Some(inner) {
+        out.push(("inner_hits", inner.clone()))
+    }
+    if !h.matched_queries.is_empty() {
+        out.push(("matched_queries", strings_json(h.matched_queries)))
+    }
+    json_obj(move out)
+}
+
+/// All `total` shards succeeded.
+pub fn ShardSummary.ok(total: u32) -> ShardSummary {
+    ShardSummary { total, successful: total, skipped: 0, failed: 0 }
+}
+
+pub fn ShardSummary.to_json(s: ShardSummary) -> JsonVal {
+    json_obj([("total", json_int(s.total.to_i64())), ("successful", json_int(s.successful.to_i64())), ("skipped", json_int(s.skipped.to_i64())), ("failed", json_int(s.failed.to_i64()))])
+}
+
+/// An empty, successful response over `shards` shards.
+pub fn SearchResponse.new(shards: u32) -> SearchResponse {
+    SearchResponse {
+        took_ms: 0,
+        timed_out: false,
+        shards: ShardSummary.ok(shards),
+        total_hits: 0,
+        total_relation: "eq",
+        max_score: .None,
+        hits: [],
+        aggregations: .None,
+        suggest: .None,
+        scroll_id: .None,
+        pit_id: .None,
+        profile: .None,
+    }
+}
+
+pub fn SearchResponse.to_es_json(r: SearchResponse) -> JsonVal {
+    let hits: Vec<JsonVal> = []
+    for h in r.hits {
+        hits.push(SearchHit.to_es_json(h))
+    }
+    let total = json_obj([("value", json_int(r.total_hits.to_i64())), ("relation", json_str(r.total_relation))])
+    let out: Vec<(str, JsonVal)> = [
+        ("took", json_int(r.took_ms.to_i64())),
+        ("timed_out", json_bool(r.timed_out)),
+        ("_shards", ShardSummary.to_json(r.shards)),
+        ("hits", json_obj([("total", total), ("max_score", score_json(r.max_score)), ("hits", json_arr(move hits))])),
+    ]
+    if r.aggregations is .Some(aggs) {
+        out.push(("aggregations", aggs.clone()))
+    }
+    if r.suggest is .Some(suggest) {
+        out.push(("suggest", suggest.clone()))
+    }
+    if r.scroll_id is .Some(id) {
+        out.push(("_scroll_id", json_str(id)))
+    }
+    if r.pit_id is .Some(id) {
+        out.push(("pit_id", json_str(id)))
+    }
+    if r.profile is .Some(profile) {
+        out.push(("profile", profile.clone()))
+    }
+    json_obj(move out)
+}

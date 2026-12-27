@@ -1,0 +1,64 @@
+namespace seeker_core
+
+/// One document in a term's posting list.
+pub struct PostingHit {
+    pub doc_id: u32,
+    pub tf: u32,
+    pub positions: Vec<u32>,
+    pub offsets: Vec<(u64, u64)>,
+}
+
+/// Document frequency and total term frequency.
+@derive(Copy, Eq, Show)
+pub struct TermStats {
+    pub df: u64,
+    pub ttf: u64,
+}
+
+pub enum DocValue {
+    Missing,
+    Int { val: i64 },
+    Float { val: f64 },
+    Str { val: str },
+    Bool { val: bool },
+    Geo { pt: GeoPoint },
+    Ip { hi: u64, lo: u64 },
+    Bytes { data: Vec<u8> },
+}
+
+@derive(Copy, Show)
+pub struct KnnHit {
+    pub doc_id: u32,
+    pub score: f64,
+}
+
+/// Implemented by `seeker_analysis`; take it as a generic `<A: seeker_core.TextAnalyzer>`.
+pub trait TextAnalyzer {
+    fn analyze(a: Self, analyzer_name: str, text: str) -> Vec<Token>;
+    fn normalize(a: Self, normalizer_name: str, text: str) -> str;
+}
+
+/// A read view of one shard; take it as a generic `<R: seeker_core.ShardReader>`.
+pub trait ShardReader {
+    fn index_name(r: Self) -> str;
+    fn mapping(r: Self) -> IndexMapping;
+    fn settings(r: Self) -> IndexSettings;
+    fn doc_count(r: Self) -> u64;
+    fn max_doc_id(r: Self) -> u32;
+    fn is_live(r: Self, doc_id: u32) -> bool;
+    fn live_doc_ids(r: Self) -> Vec<u32>;
+    fn doc_by_id(r: Self, doc_id: u32) -> Option<DocRecord>;
+    fn doc_id_for_external_id(r: Self, ext_id: str) -> Option<u32>;
+    fn postings(r: Self, field: str, term: str) -> Vec<PostingHit>;
+    fn terms_with_prefix(r: Self, field: str, prefix: str) -> Vec<str>;
+    fn all_terms(r: Self, field: str) -> Vec<str>;
+    fn term_stats(r: Self, field: str, term: str) -> TermStats;
+    fn field_length(r: Self, field: str, doc_id: u32) -> u32;
+    fn avg_field_length(r: Self, field: str) -> f64;
+    fn doc_values(r: Self, field: str, doc_id: u32) -> Vec<DocValue>;
+    fn range_i64(r: Self, field: str, lo: Option<i64>, lo_inc: bool, hi: Option<i64>, hi_inc: bool) -> Vec<u32>;
+    fn range_f64(r: Self, field: str, lo: Option<f64>, lo_inc: bool, hi: Option<f64>, hi_inc: bool) -> Vec<u32>;
+    fn field_exists_docs(r: Self, field: str) -> Vec<u32>;
+    fn knn_search(r: Self, field: str, query_vec: [f32], k: u64, ef: u64, allowed_docs: Option<Vec<u32>>) -> Vec<KnnHit>;
+    fn analyze_field(r: Self, field: str, text: str, for_search: bool) -> Vec<Token>;
+}

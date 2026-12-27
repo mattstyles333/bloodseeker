@@ -1,0 +1,239 @@
+namespace seeker_core
+
+@derive(Copy, Show)
+pub struct GeoPoint {
+    pub lat: f64,
+    pub lon: f64,
+}
+
+/// ES mean earth radius in meters.
+priv const EARTH_RADIUS_M: f64 = 6371008.7714
+priv const GEOHASH_CHARS: str = "0123456789bcdefghjkmnpqrstuvwxyz"
+
+/// Accepts `{lat, lon}`, `[lon, lat]`, `"lat,lon"`, a geohash, or a GeoJSON Point.
+pub fn parse_geo_point(v: JsonVal) -> GeoPoint fails { SeekerError } {
+    match v {
+        .Object { .. } => {
+            if v.get("coordinates") is .Some(coords) {
+                return parse_geo_point(coords)?
+            }
+            let .Some(lat) = v.get("lat") else { fail bad_point() }
+            let .Some(lon) = v.get("lon") else { fail bad_point() }
+            checked_point(coordinate(lat)?, coordinate(lon)?)?
+        },
+        .Array { items } => {
+            if items.len() < 2 {
+                fail bad_point()
+            }
+            checked_point(coordinate(items[1])?, coordinate(items[0])?)?
+        },
+        .Str { val } => {
+            if val.contains(",") {
+                let parts = val.split(",")
+                if parts.len() < 2 {
+                    fail bad_point()
+                }
+                checked_point(number(parts[0].trim())?, number(parts[1].trim())?)?
+            } else {
+                if !is_geohash(val) {
+                    fail bad_point()
+                }
+                let (lo, hi) = geohash_decode(val)
+                GeoPoint { lat: (lo.lat + hi.lat) / 2.0, lon: (lo.lon + hi.lon) / 2.0 }
+            }
+        },
+        _ => fail bad_point(),
+    }
+}
+
+priv fn bad_point() -> SeekerError {
+    SeekerError.parse_error("failed to parse geo point")
+}
+
+priv fn number(s: str) -> f64 fails { SeekerError } {
+    try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed { .. } => fail SeekerError.parse_error("invalid number [$s]"),
+    }
+}
+
+priv fn coordinate(v: JsonVal) -> f64 fails { SeekerError } {
+    if v.as_f64() is .Some(x) {
+        return x
+    }
+    if v.as_str() is .Some(s) {
+        return number(s.trim())?
+    }
+    fail bad_point()
+}
+
+priv fn checked_point(lat: f64, lon: f64) -> GeoPoint fails { SeekerError } {
+    if !(lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0) {
+        fail SeekerError.parse_error("geo point out of range: lat=$lat lon=$lon")
+    }
+    GeoPoint { lat, lon }
+}
+
+priv fn geohash_index(c: u32) -> Option<u32> {
+    let i: u32 = 0
+    for g in GEOHASH_CHARS.chars() {
+        let cp: u32 = g
+        if cp == c {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_geohash(s: str) -> bool {
+    if s.is_empty() || s.len() > 12 {
+        return false
+    }
+    for c in s.chars() {
+        if geohash_index(c).is_none() {
+            return false
+        }
+    }
+    true
+}
+
+/// Geohash of a point; `precision` is clamped to 1..=12 characters.
+pub fn geohash_encode(lat: f64, lon: f64, precision: u32) -> str {
+    let want: u32 = if precision < 1 { 1 } else if precision > 12 { 12 } else { precision }
+    let lat_lo: f64 = -90.0
+    let lat_hi: f64 = 90.0
+    let lon_lo: f64 = -180.0
+    let lon_hi: f64 = 180.0
+    let even = true
+    let out = ""
+    for _ in 0..want {
+        let index: u32 = 0
+        for _ in 0..5u32 {
+            index <<= 1
+            if even {
+                let mid = (lon_lo + lon_hi) / 2.0
+                if lon >= mid {
+                    index |= 1
+                    lon_lo = mid
+                } else {
+                    lon_hi = mid
+                }
+            } else {
+                let mid = (lat_lo + lat_hi) / 2.0
+                if lat >= mid {
+                    index |= 1
+                    lat_lo = mid
+                } else {
+                    lat_hi = mid
+                }
+            }
+            even = !even
+        }
+        let at = index.to_u64()
+        out.push(GEOHASH_CHARS[at..at + 1])
+    }
+    out
+}
+
+/// The (south-west, north-east) corners of a geohash cell. Decoding stops at the first invalid character.
+pub fn geohash_decode(hash: str) -> (GeoPoint, GeoPoint) {
+    let lat_lo: f64 = -90.0
+    let lat_hi: f64 = 90.0
+    let lon_lo: f64 = -180.0
+    let lon_hi: f64 = 180.0
+    let even = true
+    for c in hash.chars() {
+        let .Some(index) = geohash_index(c) else { break }
+        for step in 0..5u32 {
+            let bit = (index >> (4 - step)) & 1
+            if even {
+                let mid = (lon_lo + lon_hi) / 2.0
+                if bit == 1 {
+                    lon_lo = mid
+                } else {
+                    lon_hi = mid
+                }
+            } else {
+                let mid = (lat_lo + lat_hi) / 2.0
+                if bit == 1 {
+                    lat_lo = mid
+                } else {
+                    lat_hi = mid
+                }
+            }
+            even = !even
+        }
+    }
+    (GeoPoint { lat: lat_lo, lon: lon_lo }, GeoPoint { lat: lat_hi, lon: lon_hi })
+}
+
+/// Great-circle distance in meters.
+pub fn haversine_meters(a: GeoPoint, b: GeoPoint) -> f64 {
+    let rad = std.f64.PI / 180.0
+    let s_lat = std.f64.sin((b.lat - a.lat) * rad / 2.0)
+    let s_lon = std.f64.sin((b.lon - a.lon) * rad / 2.0)
+    let h = s_lat * s_lat + std.f64.cos(a.lat * rad) * std.f64.cos(b.lat * rad) * s_lon * s_lon
+    2.0 * EARTH_RADIUS_M * std.f64.asin(std.f64.min(1.0, std.f64.pow(h, 0.5)))
+}
+
+/// `12km`, `500m`, `3mi`, `yd`, `ft`, `in`, `nm`/`nmi` (nautical miles), `mm`, `cm`; bare numbers are meters.
+pub fn parse_distance_meters(s: str) -> f64 fails { SeekerError } {
+    let text = s.trim().clone()
+    let end = text.len()
+    while end > 0 && is_letter(text.byte(end - 1)) {
+        end -= 1
+    }
+    let unit = text[end..text.len()].clone()
+    let scale: f64 = match unit {
+        "" | "m" | "meters" => 1.0,
+        "km" | "kilometers" => 1000.0,
+        "mi" | "miles" => 1609.344,
+        "yd" | "yards" => 0.9144,
+        "ft" | "feet" => 0.3048,
+        "in" | "inch" => 0.0254,
+        "nm" | "nmi" | "NM" => 1852.0,
+        "mm" => 0.001,
+        "cm" => 0.01,
+        _ => fail SeekerError.parse_error("unknown distance unit [$unit]"),
+    }
+    number(text[0..end].trim())? * scale
+}
+
+priv fn is_letter(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Bounding box test; a box whose left longitude exceeds its right one crosses the date line.
+pub fn point_in_bbox(p: GeoPoint, top_left: GeoPoint, bottom_right: GeoPoint) -> bool {
+    if p.lat > top_left.lat || p.lat < bottom_right.lat {
+        return false
+    }
+    if top_left.lon <= bottom_right.lon {
+        p.lon >= top_left.lon && p.lon <= bottom_right.lon
+    } else {
+        p.lon >= top_left.lon || p.lon <= bottom_right.lon
+    }
+}
+
+/// Ray-casting test on the lat/lon plane; the polygon closes implicitly.
+pub fn point_in_polygon(p: GeoPoint, poly: [GeoPoint]) -> bool {
+    if poly.len() < 3 {
+        return false
+    }
+    let inside = false
+    let j = poly.len() - 1
+    for i in 0..poly.len() {
+        let a = poly[i]
+        let b = poly[j]
+        if (a.lat > p.lat) != (b.lat > p.lat) {
+            let cross = (b.lon - a.lon) * (p.lat - a.lat) / (b.lat - a.lat) + a.lon
+            if p.lon < cross {
+                inside = !inside
+            }
+        }
+        j = i
+    }
+    inside
+}

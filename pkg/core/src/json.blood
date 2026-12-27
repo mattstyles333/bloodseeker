@@ -1,0 +1,408 @@
+namespace seeker_core
+
+/// A dynamic JSON value. Objects keep their field order.
+pub enum JsonVal {
+    Null,
+    Bool { val: bool },
+    Int { val: i64 },
+    Float { val: f64 },
+    Str { val: str },
+    Array { items: Vec<JsonVal> },
+    Object { fields: Vec<(str, JsonVal)> },
+}
+
+pub fn json_null() -> JsonVal { .Null }
+pub fn json_bool(v: bool) -> JsonVal { .Bool { val: v } }
+pub fn json_int(v: i64) -> JsonVal { .Int { val: v } }
+pub fn json_float(v: f64) -> JsonVal { .Float { val: v } }
+pub fn json_str(v: str) -> JsonVal { .Str { val: v.clone() } }
+pub fn json_obj(move fields: Vec<(str, JsonVal)>) -> JsonVal { .Object { fields } }
+pub fn json_arr(move items: Vec<JsonVal>) -> JsonVal { .Array { items } }
+
+pub fn JsonVal.obj(move fields: Vec<(str, JsonVal)>) -> JsonVal { .Object { fields } }
+pub fn JsonVal.arr(move items: Vec<JsonVal>) -> JsonVal { .Array { items } }
+
+/// Parses exactly one JSON document; trailing non-whitespace is an error.
+pub fn JsonVal.parse(src: str) -> JsonVal fails { SeekerError } {
+    JsonVal.parse_bytes(std.bytes.of_str(src))?
+}
+
+/// Like `JsonVal.parse`, over raw UTF-8 bytes. Nesting is limited to `std.json.MAX_DEPTH`.
+pub fn JsonVal.parse_bytes(src: [u8]) -> JsonVal fails { SeekerError } {
+    try {
+        let probe = std.json.Cursor.new(src)
+        probe.skip_value()?
+        if !probe.at_end() {
+            fail SeekerError.parse_error("invalid JSON: trailing content at byte ${probe.offset()}")
+        }
+        let cur = std.json.Cursor.new(src)
+        read_value(mut cur)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail SeekerError.parse_error("invalid JSON at byte $at: expected $expected"),
+        _ => ?,
+    }
+}
+
+priv fn read_value(mut cur: std.json.Cursor) -> JsonVal fails { std.json.Bad } {
+    match cur.kind()? {
+        .Null => .Null,
+        .Bool => .Bool { val: cur.as_bool()? },
+        .Str => .Str { val: cur.as_str()? },
+        .Number => read_number(cur.raw()?),
+        .Array => {
+            let items: Vec<JsonVal> = []
+            while cur.next_elem()? is .Some(elem) {
+                let child = elem
+                items.push(read_value(mut child)?)
+            }
+            .Array { items }
+        },
+        .Object => {
+            let fields: Vec<(str, JsonVal)> = []
+            let seen: Map<str, u64> = Map.new()
+            while cur.next_field()? is .Some(field) {
+                let key = std.json.key_str(field.key_raw)?
+                let child = field.value
+                let val = read_value(mut child)?
+                if seen.lookup(key) is .Some(at) {
+                    fields[at].1 = val
+                } else {
+                    seen.insert(key.clone(), fields.len())
+                    fields.push((key, val))
+                }
+            }
+            .Object { fields }
+        },
+    }
+}
+
+/// Integers that fit `i64` stay `Int`; fractions, exponents and larger values become `Float`.
+priv fn read_number(raw: [u8]) -> JsonVal {
+    let text = std.text.from_utf8_lossy(raw)
+    if !(text.contains(".") || text.contains("e") || text.contains("E")) {
+        let whole: Option<i64> = try std.num.parse_i64(text)
+        if whole is .Some(n) {
+            return .Int { val: n }
+        }
+    }
+    match try std.num.parse_f64(text) {
+        .Ok(x) => .Float { val: x },
+        .Err(_) => .Null,
+    }
+}
+
+/// Compact JSON. NaN and infinities serialize as `null`.
+pub fn JsonVal.to_json(v: JsonVal) -> str {
+    let out = std.bytes.Bytes.new()
+    JsonVal.write_json(v, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn JsonVal.to_pretty_json(v: JsonVal) -> str {
+    let compact = v.to_json()
+    std.json.format_pretty(compact) ?? compact.clone()
+}
+
+/// Appends the compact JSON form of `v` to `out`.
+pub fn JsonVal.write_json(v: JsonVal, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { val } => out.push_str(if val { "true" } else { "false" }),
+        .Int { val } => out.push_i64(val),
+        .Float { val } => {
+            if std.f64.is_finite(val) {
+                let s = ""
+                std.text.push_f64_shortest(mut s, val)
+                out.push_str(s)
+            } else {
+                out.push_str("null")
+            }
+        },
+        .Str { val } => std.json.push_str(mut out, val),
+        .Array { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                JsonVal.write_json(items[i], mut out)
+            }
+            out.push_byte(']')
+        },
+        .Object { fields } => {
+            out.push_byte('{')
+            for i in 0..fields.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                std.json.push_str(mut out, fields[i].0)
+                out.push_byte(':')
+                JsonVal.write_json(fields[i].1, mut out)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+pub fn JsonVal.is_null(v: JsonVal) -> bool { v is .Null }
+
+pub fn JsonVal.as_bool(v: JsonVal) -> Option<bool> {
+    match v {
+        .Bool { val } => .Some(val),
+        _ => .None,
+    }
+}
+
+/// `Int`, or a `Float` with no fraction that fits `i64`. Strings are not coerced.
+pub fn JsonVal.as_i64(v: JsonVal) -> Option<i64> {
+    match v {
+        .Int { val } => .Some(val),
+        .Float { val } => {
+            if std.f64.trunc(val) == val && val >= -9223372036854775808.0 && val < 9223372036854775808.0 {
+                .Some(val.to_i64())
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub fn JsonVal.as_f64(v: JsonVal) -> Option<f64> {
+    match v {
+        .Int { val } => .Some(val.to_f64()),
+        .Float { val } => .Some(val),
+        _ => .None,
+    }
+}
+
+pub fn JsonVal.as_str(v: JsonVal) -> Option<str> {
+    match v {
+        .Str { val } => .Some(val.clone()),
+        _ => .None,
+    }
+}
+
+pub fn JsonVal.as_array(v: JsonVal) -> Option<Vec<JsonVal>> {
+    match v {
+        .Array { items } => .Some(items.clone()),
+        _ => .None,
+    }
+}
+
+pub fn JsonVal.as_object(v: JsonVal) -> Option<Vec<(str, JsonVal)>> {
+    match v {
+        .Object { fields } => .Some(fields.clone()),
+        _ => .None,
+    }
+}
+
+/// A clone of the object member `key`, or `.None` for a missing key or a non-object.
+pub fn JsonVal.get(v: JsonVal, key: str) -> Option<JsonVal> {
+    match v {
+        .Object { fields } => {
+            for f in fields {
+                if f.0 == key {
+                    return .Some(f.1.clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Follows `a.b.0.c`: object keys, and numeric segments as array indexes.
+/// A literal dotted key (`{"a.b": 1}`) wins over the nested path.
+pub fn JsonVal.get_path(v: JsonVal, dotted: str) -> Option<JsonVal> {
+    if v.get(dotted) is .Some(direct) {
+        return .Some(direct.clone())
+    }
+    let (head, rest) = split_path(dotted)
+    let next: Option<JsonVal> = match v {
+        .Array { items } => {
+            let index: Option<u64> = try std.num.parse_u64(head)
+            match index {
+                .Some(i) => items.get_cloned(i),
+                .None => .None,
+            }
+        },
+        _ => v.get(head),
+    }
+    let .Some(child) = next else { return .None }
+    if rest.is_empty() {
+        .Some(child.clone())
+    } else {
+        child.get_path(rest)
+    }
+}
+
+priv fn split_path(dotted: str) -> (str, str) {
+    match try dotted.find(".") {
+        .Ok(at) => (dotted[0..at].clone(), dotted[at + 1..dotted.len()].clone()),
+        .Err(_) => (dotted.clone(), ""),
+    }
+}
+
+/// Sets `key` on an object; any other value is first replaced by an empty object.
+pub fn JsonVal.set_field(mut v: JsonVal, key: str, move val: JsonVal) {
+    if !(v is .Object { .. }) {
+        v = .Object { fields: [] }
+    }
+    match move std.mem.replace(mut v, .Null) {
+        .Object { fields } => {
+            let out = fields
+            let at = field_index(out, key)
+            if at < out.len() {
+                out[at].1 = val
+            } else {
+                out.push((key.clone(), val))
+            }
+            v = .Object { fields: out }
+        },
+        other => { v = other },
+    }
+}
+
+priv fn field_index(fields: Vec<(str, JsonVal)>, key: str) -> u64 {
+    for i in 0..fields.len() {
+        if fields[i].0 == key {
+            return i
+        }
+    }
+    fields.len()
+}
+
+/// Removes `key` from an object; true when it was present.
+pub fn JsonVal.remove_field(mut v: JsonVal, key: str) -> bool {
+    match move std.mem.replace(mut v, .Null) {
+        .Object { fields } => {
+            let out: Vec<(str, JsonVal)> = []
+            let found = false
+            for f in move fields {
+                if f.0 == key {
+                    found = true
+                } else {
+                    out.push(f)
+                }
+            }
+            v = .Object { fields: out }
+            found
+        },
+        other => {
+            v = other
+            false
+        },
+    }
+}
+
+/// Sets a dotted path, creating (or overwriting non-objects with) intermediate objects.
+pub fn JsonVal.set_path(mut v: JsonVal, dotted: str, move val: JsonVal) {
+    let (head, rest) = split_path(dotted)
+    if rest.is_empty() {
+        v.set_field(head, move val)
+    } else {
+        let child = v.get(head) ?? json_null()
+        child.set_path(rest, move val)
+        v.set_field(head, move child)
+    }
+}
+
+/// Removes a dotted path; true when something was removed.
+pub fn JsonVal.remove_path(mut v: JsonVal, dotted: str) -> bool {
+    if v.remove_field(dotted) {
+        return true
+    }
+    let (head, rest) = split_path(dotted)
+    if rest.is_empty() {
+        return false
+    }
+    let .Some(found) = v.get(head) else { return false }
+    let child = found.clone()
+    let removed = child.remove_path(rest)
+    if removed {
+        v.set_field(head, move child)
+    }
+    removed
+}
+
+/// Recursively merges `patch` over `base`; non-object values are replaced.
+pub fn JsonVal.deep_merge(base: JsonVal, patch: JsonVal) -> JsonVal {
+    let .Object { fields } = patch else { return patch.clone() }
+    if !(base is .Object { .. }) {
+        return patch.clone()
+    }
+    let out = base.clone()
+    for f in fields {
+        let merged = match out.get(f.0) {
+            .Some(old) => JsonVal.deep_merge(old, f.1),
+            .None => f.1.clone(),
+        }
+        out.set_field(f.0, move merged)
+    }
+    out
+}
+
+/// Dotted-path leaves. Array elements share their parent's path; empty containers yield nothing.
+pub fn JsonVal.flatten_leaves(v: JsonVal, prefix: str) -> Vec<(str, JsonVal)> {
+    let out: Vec<(str, JsonVal)> = []
+    flatten_into(v, prefix, mut out)
+    out
+}
+
+priv fn flatten_into(v: JsonVal, prefix: str, mut out: Vec<(str, JsonVal)>) {
+    match v {
+        .Object { fields } => {
+            for f in fields {
+                let path = if prefix.is_empty() { f.0.clone() } else { "$prefix.${f.0}" }
+                flatten_into(f.1, path, mut out)
+            }
+        },
+        .Array { items } => {
+            for item in items {
+                flatten_into(item, prefix, mut out)
+            }
+        },
+        _ => out.push((prefix.clone(), v.clone())),
+    }
+}
+
+/// Structural equality: numbers compare by value and object field order is ignored.
+pub fn JsonVal.equals(a: JsonVal, b: JsonVal) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool { val } => b.as_bool() is .Some(other) && other == val,
+        .Int { val } => match b {
+            .Int { val: other } => other == val,
+            .Float { val: other } => other == val.to_f64(),
+            _ => false,
+        },
+        .Float { val } => b.as_f64() is .Some(other) && other == val,
+        .Str { val } => b.as_str() is .Some(other) && other == val,
+        .Array { items } => {
+            let .Array { items: others } = b else { return false }
+            if items.len() != others.len() {
+                return false
+            }
+            for i in 0..items.len() {
+                if !JsonVal.equals(items[i], others[i]) {
+                    return false
+                }
+            }
+            true
+        },
+        .Object { fields } => {
+            let .Object { fields: others } = b else { return false }
+            if fields.len() != others.len() {
+                return false
+            }
+            for f in fields {
+                let .Some(other) = b.get(f.0) else { return false }
+                if !JsonVal.equals(f.1, other) {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}
