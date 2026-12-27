@@ -434,6 +434,22 @@ priv fn float_passes<R: ?Discard + seeker_core.ShardReader>(r: R, p: Probe, matc
     json_passes(r, p, matcher, seeker_core.json_float(value), now_ms)
 }
 
+/// Whether a parent of `name` is mapped `flattened`.
+priv fn under_flattened(mapping: seeker_core.IndexMapping, name: str) -> bool {
+    let parts = name.split(".")
+    let prefix: str = ""
+    for part in parts {
+        if !prefix.is_empty() && field_type(mapping, prefix) is .Some(t) && t == .Flattened {
+            return true
+        }
+        if !prefix.is_empty() {
+            prefix.push(".")
+        }
+        prefix.push(part)
+    }
+    false
+}
+
 /// The ordinal of `text` in the sorted `dict`.
 priv fn ordinal_of(dict: Vec<str>, text: str) -> Option<u64> {
     let lo: u64 = 0
@@ -969,7 +985,8 @@ priv fn batch_field_keys<R: ?Discard + seeker_core.ShardReader>(r: R, field: str
     let name = real_field(ctx.mapping, field)
     let out: Vec<Option<seeker_core.JsonVal>> = []
     // An unmapped field is missing everywhere (`unmapped_type`), with no `_source` read.
-    if ctx.mapping.lookup_field(name) is .None {
+    // Metadata fields and keys of a `flattened` object have values without a mapping.
+    if ctx.mapping.lookup_field(name) is .None && !name.starts_with("_") && !under_flattened(ctx.mapping, name) {
         for _ in docs {
             out.push(.None)
         }

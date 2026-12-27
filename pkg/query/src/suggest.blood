@@ -125,13 +125,13 @@ priv fn collate_query(collate: seeker_core.JsonVal, phrase: str) -> Option<Query
 }
 
 /// Whether the collate query for `phrase` matches any document.
-priv fn collates<R: ?Discard + seeker_core.ShardReader>(r: R, collate: seeker_core.JsonVal, field: str, phrase: str) -> bool fails { seeker_core.SeekerError } {
+priv fn collates<R: ?Discard + seeker_core.ShardReader>(r: R, collate: seeker_core.JsonVal, field: str, phrase: str, now_ms: i64) -> bool fails { seeker_core.SeekerError } {
     let query = collate_query(collate, phrase)? ?? .Match { field: field.clone(), text: phrase.clone(), require_all: false, msm: "", fuzziness: "", prefix_length: 0, max_expansions: 50, analyzer: "", boost: 1.0 }
-    count_matches(r, query, 0)? > 0
+    count_matches(r, query, now_ms)? > 0
 }
 
 /// Corrects the words of a phrase, best whole phrase first.
-priv fn phrase_suggest<R: ?Discard + seeker_core.ShardReader>(r: R, text: str, options: seeker_core.JsonVal) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+priv fn phrase_suggest<R: ?Discard + seeker_core.ShardReader>(r: R, text: str, options: seeker_core.JsonVal, now_ms: i64) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
     let field = opt_str(options, "field", "")
     let size = opt_count(options, "size", 5)
     let pre: str = ""
@@ -186,7 +186,7 @@ priv fn phrase_suggest<R: ?Discard + seeker_core.ShardReader>(r: R, text: str, o
             option.set_field("highlighted", seeker_core.json_str(joined_words(marked)))
         }
         if collate is .Some(c) {
-            let hit = collates(r, c, field, phrase)?
+            let hit = collates(r, c, field, phrase, now_ms)?
             if prune && !hit {
                 continue
             }
@@ -273,7 +273,7 @@ priv fn completion_suggest<R: ?Discard + seeker_core.ShardReader>(r: R, prefix: 
     [entry_of(prefix, 0, prefix.len(), move out)]
 }
 
-pub fn run_suggesters<R: ?Discard + seeker_core.ShardReader>(r: R, suggest_json: seeker_core.JsonVal) -> seeker_core.JsonVal {
+pub fn run_suggesters<R: ?Discard + seeker_core.ShardReader>(r: R, suggest_json: seeker_core.JsonVal, now_ms: i64) -> seeker_core.JsonVal {
     let out = seeker_core.json_obj([])
     let global = opt_str(suggest_json, "text", "")
     let entries = suggest_json.as_object() ?? []
@@ -287,7 +287,7 @@ pub fn run_suggesters<R: ?Discard + seeker_core.ShardReader>(r: R, suggest_json:
         if spec.get("term") is .Some(options) {
             found = term_suggest(r, text, options)
         } else if spec.get("phrase") is .Some(options) {
-            let phrases: Result<Vec<seeker_core.JsonVal>, seeker_core.SeekerError> = try phrase_suggest(r, text, options)
+            let phrases: Result<Vec<seeker_core.JsonVal>, seeker_core.SeekerError> = try phrase_suggest(r, text, options, now_ms)
             found = match phrases {
                 .Ok(entries) => entries.clone(),
                 // A `collate` template that is not a query leaves the suggestion empty.
