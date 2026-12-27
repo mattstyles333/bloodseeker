@@ -1,0 +1,137 @@
+namespace seeker_index
+
+const COL_INTS: u8 = 1
+const COL_FLOATS: u8 = 2
+const COL_STRS: u8 = 3
+const COL_BOOLS: u8 = 4
+const COL_MIXED: u8 = 5
+
+/// Appendable doc values. A homogeneous column is stored as primitives in the one vector
+/// `kind` names; any other value moves the whole column to `mixed`.
+struct ColData {
+    pub kind: u8,
+    pub ints: Vec<i64>,
+    pub floats: Vec<f64>,
+    pub strs: Vec<str>,
+    pub bools: Vec<bool>,
+    pub mixed: Vec<seeker_core.DocValue>,
+}
+
+fn ColData.new() -> ColData {
+    ColData { kind: 0, ints: [], floats: [], strs: [], bools: [], mixed: [] }
+}
+
+fn ColData.len(c: ColData) -> u64 {
+    c.ints.len() + c.floats.len() + c.strs.len() + c.bools.len() + c.mixed.len()
+}
+
+fn ColData.get(c: ColData, i: u64) -> seeker_core.DocValue {
+    match c.kind {
+        1 => .Int { val: c.ints[i] },
+        2 => .Float { val: c.floats[i] },
+        3 => .Str { val: c.strs[i].clone() },
+        4 => .Bool { val: c.bools[i] },
+        _ => c.mixed[i].clone(),
+    }
+}
+
+fn ColData.promote(mut c: ColData) {
+    if c.kind == COL_MIXED {
+        return
+    }
+    let all: Vec<seeker_core.DocValue> = Vec.with_capacity(c.len() + 1)
+    for i in 0..c.len() {
+        all.push(c.get(i))
+    }
+    c.ints = []
+    c.floats = []
+    c.strs = []
+    c.bools = []
+    c.mixed = all
+    c.kind = COL_MIXED
+}
+
+/// Makes the column ready to take values of `kind`.
+fn ColData.accept(mut c: ColData, kind: u8) {
+    if c.kind == kind || c.kind == COL_MIXED {
+        return
+    }
+    if c.len() == 0 {
+        c.kind = kind
+    } else {
+        c.promote()
+    }
+}
+
+fn ColData.push(mut c: ColData, v: seeker_core.DocValue) {
+    match v {
+        .Int { val } => {
+            c.accept(COL_INTS)
+            if c.kind == COL_INTS {
+                c.ints.push(val)
+                return
+            }
+        },
+        .Float { val } => {
+            c.accept(COL_FLOATS)
+            if c.kind == COL_FLOATS {
+                c.floats.push(val)
+                return
+            }
+        },
+        .Str { val } => {
+            c.accept(COL_STRS)
+            if c.kind == COL_STRS {
+                c.strs.push(val.clone())
+                return
+            }
+        },
+        .Bool { val } => {
+            c.accept(COL_BOOLS)
+            if c.kind == COL_BOOLS {
+                c.bools.push(val)
+                return
+            }
+        },
+        _ => c.accept(COL_MIXED),
+    }
+    c.mixed.push(v.clone())
+}
+
+/// Appends values `from..to` of `src`, without boxing them while the kinds agree.
+fn ColData.append(mut c: ColData, src: ColData, from: u64, to: u64) {
+    if from >= to {
+        return
+    }
+    c.accept(src.kind)
+    if c.kind != src.kind {
+        for i in from..to {
+            c.mixed.push(src.get(i))
+        }
+        return
+    }
+    for i in from..to {
+        match src.kind {
+            1 => c.ints.push(src.ints[i]),
+            2 => c.floats.push(src.floats[i]),
+            3 => c.strs.push(src.strs[i].clone()),
+            4 => c.bools.push(src.bools[i]),
+            _ => c.mixed.push(src.mixed[i].clone()),
+        }
+    }
+}
+
+/// The batch column of these values; `off` delimits each row.
+fn ColData.into_typed(move c: ColData, move off: Vec<u32>) -> seeker_core.TypedCol {
+    let col = c
+    if col.len() == 0 {
+        return .Empty
+    }
+    match col.kind {
+        1 => .Ints { off, vals: std.mem.take(mut col.ints) },
+        2 => .Floats { off, vals: std.mem.take(mut col.floats) },
+        3 => .Strs { off, vals: std.mem.take(mut col.strs) },
+        4 => .Bools { off, vals: std.mem.take(mut col.bools) },
+        _ => .Mixed { off, vals: std.mem.take(mut col.mixed) },
+    }
+}

@@ -58,13 +58,10 @@ fn merge_field(mut out: Segment, sources: Vec<Segment>, name: str) {
             let start = sources[d.1].fields[d.2].dv_start[v].to_u64()
             let len = sources[d.1].fields[d.2].dv_len[v]
             out.fields[at].dv_doc_id.push(d.0)
-            let end = out.fields[at].dv_items.len().to_u32()
+            let end = out.fields[at].dv.len().to_u32()
             out.fields[at].dv_start.push(end)
             out.fields[at].dv_len.push(len)
-            for k in start..start + len.to_u64() {
-                let value = sources[d.1].fields[d.2].dv_items[k].clone()
-                out.fields[at].dv_items.push(value)
-            }
+            out.fields[at].dv.append(sources[d.1].fields[d.2].dv, start, start + len.to_u64())
         }
     }
     for p in parts {
@@ -94,24 +91,33 @@ fn merge_terms(mut out: FieldIndex, sources: Vec<Segment>, parts: Vec<(u64, u64)
     for _ in parts {
         next.push(0)
     }
+    let term: Vec<u8> = []
+    // (doc, part, payload start, payload end)
+    let hits: Vec<(u32, u64, u64, u64)> = []
+    let data: Vec<u8> = []
     loop {
-        let least: Option<str> = .None
+        term.clear()
+        let found = false
         for k in 0..parts.len() {
             let p = parts[k]
-            if next[k] >= sources[p.0].fields[p.1].terms.len() {
+            if next[k] >= sources[p.0].fields[p.1].term_count() {
                 continue
             }
-            let smaller = if least is .Some(l) { sources[p.0].fields[p.1].terms[next[k]] < l } else { true }
-            if smaller {
-                least = .Some(sources[p.0].fields[p.1].terms[next[k]].clone())
+            if !found || sources[p.0].fields[p.1].compare_term(next[k], term.view_of()) < 0 {
+                found = true
+                let from = sources[p.0].fields[p.1].term_off[next[k]].to_u64()
+                let to = sources[p.0].fields[p.1].term_off[next[k] + 1].to_u64()
+                term.clear()
+                term.push_bytes(sources[p.0].fields[p.1].term_bytes[from..to])
             }
         }
-        let .Some(term) = least else { break }
-        // (doc, part, payload start, payload end)
-        let hits: Vec<(u32, u64, u64, u64)> = []
+        if !found {
+            break
+        }
+        hits.clear()
         for k in 0..parts.len() {
             let p = parts[k]
-            if next[k] >= sources[p.0].fields[p.1].terms.len() || sources[p.0].fields[p.1].terms[next[k]] != term {
+            if next[k] >= sources[p.0].fields[p.1].term_count() || sources[p.0].fields[p.1].compare_term(next[k], term.view_of()) != 0 {
                 continue
             }
             for d in sources[p.0].fields[p.1].term_docs(next[k]) {
@@ -128,7 +134,7 @@ fn merge_terms(mut out: FieldIndex, sources: Vec<Segment>, parts: Vec<(u64, u64)
         }
         // Sources may interleave doc ids, so restore posting order.
         hits.sort()
-        let data: Vec<u8> = []
+        data.clear()
         let last: u32 = 0
         for h in hits {
             let p = parts[h.1]
@@ -136,6 +142,6 @@ fn merge_terms(mut out: FieldIndex, sources: Vec<Segment>, parts: Vec<(u64, u64)
             data.push_bytes(sources[p.0].fields[p.1].posts[h.2..h.3])
             last = h.0
         }
-        out.add_term_bytes(term, hits.len().to_u32(), data.view_of())
+        out.add_term(term.view_of(), hits.len().to_u32(), data.view_of())
     }
 }

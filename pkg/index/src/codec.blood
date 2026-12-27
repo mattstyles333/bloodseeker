@@ -116,9 +116,9 @@ fn get_ids(src: [u8], mut pos: u64) -> Vec<u32> fails { seeker_core.SeekerError 
 fn put_field(mut b: std.bytes.Bytes, f: FieldIndex) {
     seeker_core.put_str(mut b, f.name)
     put_ids(mut b, f.exists)
-    put_n(mut b, f.terms.len())
-    for t in 0..f.terms.len() {
-        seeker_core.put_str(mut b, f.terms[t])
+    put_n(mut b, f.term_count())
+    for t in 0..f.term_count() {
+        seeker_core.put_bytes(mut b, f.term_bytes[f.term_off[t].to_u64()..f.term_off[t + 1].to_u64()])
         put_n(mut b, f.term_df[t].to_u64())
         put_n(mut b, f.term_end(t) - f.term_start[t].to_u64())
     }
@@ -131,8 +131,8 @@ fn put_field(mut b: std.bytes.Bytes, f: FieldIndex) {
     for n in f.dv_len {
         put_n(mut b, n.to_u64())
     }
-    for v in f.dv_items {
-        put_value(mut b, v)
+    for i in 0..f.dv.len() {
+        put_value(mut b, f.dv.get(i))
     }
     // BKD leaf blocks: each carries its minimum and maximum ahead of the sorted points.
     put_n(mut b, f.ints.len())
@@ -170,7 +170,13 @@ fn get_field(src: [u8], mut pos: u64) -> FieldIndex fails { seeker_core.SeekerEr
     let terms = get_n(src, mut pos)?
     let start: u64 = 0
     for _ in 0..terms {
-        f.terms.push(seeker_core.get_str(src, mut pos)?)
+        let len = get_n(src, mut pos)?
+        if len > src.len() - pos {
+            fail corrupt("term dictionary")
+        }
+        f.term_bytes.push_bytes(src[pos..pos + len])
+        f.term_off.push(f.term_bytes.len().to_u32())
+        pos += len
         f.term_df.push(get_doc_id(src, mut pos)?)
         f.term_start.push(start.to_u32())
         start += get_n(src, mut pos)?
@@ -192,7 +198,7 @@ fn get_field(src: [u8], mut pos: u64) -> FieldIndex fails { seeker_core.SeekerEr
         items += n.to_u64()
     }
     for _ in 0..items {
-        f.dv_items.push(get_value(src, mut pos)?)
+        f.dv.push(get_value(src, mut pos)?)
     }
     let ints = get_n(src, mut pos)?
     for i in 0..ints {
@@ -237,8 +243,8 @@ fn put_table(mut b: std.bytes.Bytes, t: NestedTable) {
         for n in c.val_len {
             put_n(mut b, n.to_u64())
         }
-        for v in c.values {
-            put_value(mut b, v)
+        for i in 0..c.data.len() {
+            put_value(mut b, c.data.get(i))
         }
     }
 }
@@ -254,7 +260,7 @@ fn get_table(src: [u8], mut pos: u64) -> NestedTable fails { seeker_core.SeekerE
     for i in 0..cols {
         let field = seeker_core.get_str(src, mut pos)?
         t.col_at.insert(field.clone(), i)
-        let c = NestedCol { field, val_start: [], val_len: [], values: [] }
+        let c = NestedCol { field, val_start: [], val_len: [], data: ColData.new() }
         let elements = get_n(src, mut pos)?
         let items: u64 = 0
         for _ in 0..elements {
@@ -264,7 +270,7 @@ fn get_table(src: [u8], mut pos: u64) -> NestedTable fails { seeker_core.SeekerE
             items += n.to_u64()
         }
         for _ in 0..items {
-            c.values.push(get_value(src, mut pos)?)
+            c.data.push(get_value(src, mut pos)?)
         }
         t.cols.push(c)
     }
