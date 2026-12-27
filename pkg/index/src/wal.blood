@@ -1,0 +1,74 @@
+namespace seeker_index
+
+/// One translog record.
+struct WalOp {
+    pub delete: bool,
+    pub doc_id: u32,
+    pub id: str,
+    pub routing: str,
+    pub version: u64,
+    pub seq_no: u64,
+    pub primary_term: u64,
+    pub source: str,
+}
+
+/// `u32 length | u32 crc32c | payload`.
+fn encode_frame(op: WalOp) -> Vec<u8> {
+    let p = std.bytes.Bytes.new()
+    p.push_byte(if op.delete { 2 } else { 1 })
+    put_n(mut p, op.doc_id.to_u64())
+    seeker_core.put_str(mut p, op.id)
+    seeker_core.put_str(mut p, op.routing)
+    put_n(mut p, op.version)
+    put_n(mut p, op.seq_no)
+    put_n(mut p, op.primary_term)
+    seeker_core.put_str(mut p, op.source)
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(p.len().to_u32())
+    out.push_u32_le(seeker_core.crc32c(p.view_of()))
+    out.push_bytes(p.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn decode_payload(src: [u8]) -> WalOp fails { seeker_core.SeekerError } {
+    let pos: u64 = 0
+    let kind = get_n(src, mut pos)?
+    if kind != 1 && kind != 2 {
+        fail corrupt("translog record")
+    }
+    let doc_id = get_doc_id(src, mut pos)?
+    let id = seeker_core.get_str(src, mut pos)?
+    let routing = seeker_core.get_str(src, mut pos)?
+    let version = get_n(src, mut pos)?
+    let seq_no = get_n(src, mut pos)?
+    let primary_term = get_n(src, mut pos)?
+    let source = seeker_core.get_str(src, mut pos)?
+    WalOp { delete: kind == 2, doc_id, id, routing, version, seq_no, primary_term, source }
+}
+
+/// The longest valid prefix of a translog: its records and its byte length. Never fails:
+/// a torn or corrupted frame ends the log.
+fn scan_wal(data: [u8]) -> (Vec<WalOp>, u64) {
+    let ops: Vec<WalOp> = []
+    let at: u64 = 0
+    while data.len() - at >= 8 {
+        let len: u64 = 0
+        let crc: u64 = 0
+        for i in 0..4u64 {
+            len |= data[at + i].to_u64() << (i * 8)
+            crc |= data[at + 4 + i].to_u64() << (i * 8)
+        }
+        if len == 0 || len > data.len() - at - 8 {
+            break
+        }
+        let payload = data[at + 8..at + 8 + len]
+        if seeker_core.crc32c(payload).to_u64() != crc {
+            break
+        }
+        let op: Option<WalOp> = try decode_payload(payload)
+        let .Some(o) = op else { break }
+        ops.push(o)
+        at += 8 + len
+    }
+    (ops, at)
+}

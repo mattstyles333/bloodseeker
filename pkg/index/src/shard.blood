@@ -1,0 +1,746 @@
+namespace seeker_index
+
+/// Segments beyond this count are merged, this many at a time.
+const MERGE_FACTOR: u64 = 10
+
+struct BufferedDoc {
+    pub doc: StoredDoc,
+    /// Missing for documents recovered from the translog and not yet analyzed.
+    pub parsed: Option<ParsedDoc>,
+    pub live: bool,
+}
+
+@derive(Copy)
+struct Tombstone {
+    pub version: u64,
+    pub seq_no: u64,
+    pub primary_term: u64,
+}
+
+/// What is known about the latest write of one `_id`.
+@derive(Copy)
+struct Current {
+    pub live: bool,
+    pub doc_id: u32,
+    pub version: u64,
+    pub seq_no: u64,
+    pub primary_term: u64,
+}
+
+/// One shard: immutable segments, an in-memory write buffer and its translog.
+pub struct Shard {
+    dir: str,
+    index_name: str,
+    shard_id: u32,
+    mapping: seeker_core.IndexMapping,
+    settings: seeker_core.IndexSettings,
+    primary_term: u64,
+    next_seq_no: u64,
+    next_doc_id: u32,
+    next_seg_id: u64,
+    segments: Vec<Segment>,
+    buffer: Vec<BufferedDoc>,
+    buffer_at: Map<str, u64>,
+    tombstones: Map<str, Tombstone>,
+    commit_gen: u64,
+    wal_gen: u64,
+    wal_bytes: u64,
+    wal_size: u64,
+    wal_ops: u64,
+    /// Set when the disk state is unknown; writes stop until the shard is reopened.
+    failed: bool,
+}
+
+/// Opens or creates the shard in `dir`, loading the last commit and replaying the translog.
+pub fn Shard.open(dir: str, index_name: str, shard_id: u32, mapping: seeker_core.IndexMapping, settings: seeker_core.IndexSettings) -> Shard needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    make_dir(dir)?
+    let s = Shard {
+        dir: dir.clone(),
+        index_name: index_name.clone(),
+        shard_id,
+        mapping: mapping.clone(),
+        settings: settings.clone(),
+        primary_term: 1,
+        next_seq_no: 0,
+        next_doc_id: 0,
+        next_seg_id: 1,
+        segments: [],
+        buffer: [],
+        buffer_at: Map.new(),
+        tombstones: Map.new(),
+        commit_gen: 0,
+        wal_gen: 1,
+        wal_bytes: 0,
+        wal_size: 0,
+        wal_ops: 0,
+        failed: false,
+    }
+    let names = list_names(dir)?
+    let wals: Vec<u64> = []
+    for name in names {
+        if name_number(name, "segments_", "") is .Some(gen) {
+            if gen > s.commit_gen {
+                s.commit_gen = gen
+            }
+        }
+        if name_number(name, "translog-", ".wal") is .Some(gen) {
+            wals.push(gen)
+        }
+    }
+    if s.commit_gen > 0 {
+        s.load_commit(mapping)?
+    }
+    wals.sort()
+    let first = s.wal_gen
+    for gen in wals {
+        if gen < first {
+            continue
+        }
+        s.replay(gen)?
+    }
+    if !wals.contains(s.wal_gen) {
+        let empty: Vec<u8> = []
+        write_file(wal_path(dir, s.wal_gen), empty.view_of())?
+        s.wal_size = 0
+    }
+    s
+}
+
+fn Shard.replay(mut s: Shard, gen: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let path = wal_path(s.dir, gen)
+    let data = read_file(path)?
+    let scanned = scan_wal(data.view_of())
+    // Cut a torn tail now, or records appended after it would be unreachable.
+    if scanned.1 < data.len() {
+        write_file(path, data[0..scanned.1])?
+    }
+    s.wal_gen = gen
+    s.wal_size = scanned.1
+    s.wal_bytes += scanned.1
+    for op in scanned.0 {
+        s.wal_ops += 1
+        s.apply(op, .None)
+    }
+}
+
+fn Shard.load_commit(mut s: Shard, incoming: seeker_core.IndexMapping) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let data = read_file(manifest_path(s.dir, s.commit_gen))?
+    let end = checked_body(data.view_of(), "BSKC", "commit point")?
+    let src = data[0..end]
+    let pos: u64 = 4
+    s.wal_gen = get_n(src, mut pos)?
+    s.next_doc_id = get_doc_id(src, mut pos)?
+    s.next_seq_no = get_n(src, mut pos)?
+    s.next_seg_id = get_n(src, mut pos)?
+    s.primary_term = get_n(src, mut pos)?
+    let stored = seeker_core.IndexMapping.from_json(seeker_core.JsonVal.parse(seeker_core.get_str(src, mut pos)?)?)?
+    // The stored mapping holds the dynamic fields; a caller that retypes one is refused.
+    stored.merge(incoming)?
+    s.mapping = stored
+    let _ = seeker_core.get_str(src, mut pos)?
+    let segments = get_n(src, mut pos)?
+    for _ in 0..segments {
+        let seg_id = get_n(src, mut pos)?
+        let bits = seeker_core.get_bytes(src, mut pos)?
+        let file = read_file(segment_path(s.dir, seg_id))?
+        let segment = decode_segment(file.view_of())?
+        segment.live = try {
+            bitmap.Dense.decode(bits.view_of())?
+        } catch {
+            _ => fail corrupt("live docs"),
+        }
+        s.segments.push(segment)
+    }
+    let tombs = get_n(src, mut pos)?
+    for _ in 0..tombs {
+        let id = seeker_core.get_str(src, mut pos)?
+        let version = get_n(src, mut pos)?
+        let seq_no = get_n(src, mut pos)?
+        let primary_term = get_n(src, mut pos)?
+        s.tombstones.insert(id, Tombstone { version, seq_no, primary_term })
+    }
+}
+
+/// Clears `id` everywhere it is still live.
+fn Shard.clear_live(mut s: Shard, id: str) {
+    if s.buffer_at.remove(id) is .Some(i) {
+        s.buffer[i].live = false
+    }
+    for i in 0..s.segments.len() {
+        if s.segments[i].find_live(id) is .Some(at) {
+            let doc_id = s.segments[i].docs[at].doc_id
+            let _ = s.segments[i].live.remove(doc_id.to_u64())
+        }
+    }
+}
+
+/// Applies an already durable record to memory.
+fn Shard.apply(mut s: Shard, op: WalOp, move parsed: Option<ParsedDoc>) {
+    s.clear_live(op.id)
+    if op.seq_no >= s.next_seq_no {
+        s.next_seq_no = op.seq_no + 1
+    }
+    if op.primary_term > s.primary_term {
+        s.primary_term = op.primary_term
+    }
+    if op.delete {
+        s.tombstones.insert(op.id.clone(), Tombstone { version: op.version, seq_no: op.seq_no, primary_term: op.primary_term })
+        return
+    }
+    let _ = s.tombstones.remove(op.id)
+    if op.doc_id >= s.next_doc_id {
+        s.next_doc_id = op.doc_id + 1
+    }
+    let source = lz4.compress_frame(std.bytes.of_str(op.source).view_of())
+    s.buffer_at.insert(op.id.clone(), s.buffer.len())
+    s.buffer.push(BufferedDoc {
+        doc: StoredDoc { doc_id: op.doc_id, id: op.id.clone(), routing: op.routing.clone(), version: op.version, seq_no: op.seq_no, primary_term: op.primary_term, source },
+        parsed,
+        live: true,
+    })
+}
+
+fn stored_current(d: StoredDoc) -> Current {
+    Current { live: true, doc_id: d.doc_id, version: d.version, seq_no: d.seq_no, primary_term: d.primary_term }
+}
+
+fn Shard.current(s: Shard, id: str) -> Option<Current> {
+    if s.find_stored(id) is .Some(d) {
+        return .Some(stored_current(d))
+    }
+    let .Some(t) = s.tombstones.lookup(id) else { return .None }
+    .Some(Current { live: false, doc_id: 0, version: t.version, seq_no: t.seq_no, primary_term: t.primary_term })
+}
+
+fn Shard.find_stored(s: Shard, id: str) -> Option<StoredDoc> {
+    if s.buffer_at.lookup(id) is .Some(i) {
+        return .Some(s.buffer[i].doc.clone())
+    }
+    for i in 0..s.segments.len() {
+        if s.segments[i].find_live(id) is .Some(at) {
+            return .Some(s.segments[i].docs[at].clone())
+        }
+    }
+    .None
+}
+
+fn Shard.check_writable(s: Shard) fails { seeker_core.SeekerError } {
+    if s.failed {
+        fail io_fail("shard failed an earlier write; reopen it")
+    }
+}
+
+fn Shard.conflict(s: Shard, id: str, reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.version_conflict(s.index_name, id, reason)
+}
+
+fn Shard.check_condition(s: Shard, id: str, current: Option<Current>, if_seq_no: Option<u64>, if_primary_term: Option<u64>) fails { seeker_core.SeekerError } {
+    if if_seq_no is .None && if_primary_term is .None {
+        return
+    }
+    let matches = if current is .Some(c) {
+        c.live && (if_seq_no ?? c.seq_no) == c.seq_no && (if_primary_term ?? c.primary_term) == c.primary_term
+    } else {
+        false
+    }
+    if !matches {
+        fail s.conflict(id, "required seqNo and primary term do not match the current document")
+    }
+}
+
+/// Appends and syncs one record; a failed append is cut off again.
+fn Shard.log(mut s: Shard, op: WalOp) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let frame = encode_frame(op)
+    let path = wal_path(s.dir, s.wal_gen)
+    try {
+        append_file(path, frame.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                truncate_file(path, s.wal_size)?
+            } catch {
+                std.sys.IoError { .. } => { s.failed = true },
+            }
+            fail io_fail("append to translog")
+        },
+    }
+    s.wal_size += frame.len()
+    s.wal_bytes += frame.len()
+    s.wal_ops += 1
+}
+
+/// Indexes or replaces a document. A rejected write changes nothing.
+pub fn Shard.index_doc<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A, id: str, routing: str, source: seeker_core.JsonVal, op_type: str, if_seq_no: Option<u64>, if_primary_term: Option<u64>, ext_version: Option<u64>, version_type: str) -> WriteOutcome needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    s.check_writable()?
+    if s.settings.read_only || s.settings.write_blocked {
+        fail seeker_core.SeekerError.cluster_block("index [${s.index_name}] is blocked for writes")
+    }
+    if id.is_empty() {
+        fail seeker_core.SeekerError.bad_request("_id must not be empty")
+    }
+    if !op_type.is_empty() && op_type != "index" && op_type != "create" {
+        fail seeker_core.SeekerError.bad_request("unknown op_type [$op_type]")
+    }
+    let current = s.current(id)
+    let live = if current is .Some(c) { c.live } else { false }
+    if op_type == "create" && live {
+        fail s.conflict(id, "document already exists")
+    }
+    s.check_condition(id, current, if_seq_no, if_primary_term)?
+    let previous: Option<u64> = if current is .Some(c) { .Some(c.version) } else { .None }
+    let version: u64 = 1
+    if version_type == "external" || version_type == "external_gt" || version_type == "external_gte" {
+        let .Some(wanted) = ext_version else { fail seeker_core.SeekerError.bad_request("external versioning requires a version") }
+        if previous is .Some(have) {
+            let ok = if version_type == "external_gte" { wanted >= have } else { wanted > have }
+            if !ok {
+                fail s.conflict(id, "current version [$have] is higher or equal to the one provided [$wanted]")
+            }
+        }
+        version = wanted
+    } else if version_type.is_empty() || version_type == "internal" {
+        if ext_version is .Some(_) {
+            fail seeker_core.SeekerError.bad_request("internal versioning does not accept a version; use if_seq_no and if_primary_term")
+        }
+        if previous is .Some(have) {
+            version = have + 1
+        }
+    } else {
+        fail seeker_core.SeekerError.bad_request("unknown version_type [$version_type]")
+    }
+    if s.next_doc_id == std.u32.MAX {
+        fail seeker_core.SeekerError.internal("shard is out of document ids; reindex it")
+    }
+    let mapping = s.mapping.clone()
+    let parsed = parse_document(mut mapping, analyzer, source)?
+    let op = WalOp { delete: false, doc_id: s.next_doc_id, id: id.clone(), routing: routing.clone(), version, seq_no: s.next_seq_no, primary_term: s.primary_term, source: source.to_json() }
+    s.log(op)?
+    s.mapping = mapping
+    s.apply(op, .Some(parsed))
+    let result = if live { "updated" } else { "created" }
+    WriteOutcome { created: !live, result: result.clone(), id: id.clone(), version, seq_no: op.seq_no, primary_term: op.primary_term, doc_id: op.doc_id }
+}
+
+/// Deletes by `_id`. A missing document reports `not_found` and writes nothing.
+pub fn Shard.delete_doc(mut s: Shard, id: str, if_seq_no: Option<u64>, if_primary_term: Option<u64>) -> WriteOutcome needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    s.check_writable()?
+    if s.settings.read_only || s.settings.write_blocked {
+        fail seeker_core.SeekerError.cluster_block("index [${s.index_name}] is blocked for writes")
+    }
+    let current = s.current(id)
+    s.check_condition(id, current, if_seq_no, if_primary_term)?
+    let found: Option<Current> = if current is .Some(c) { if c.live { .Some(c) } else { .None } } else { .None }
+    let .Some(c) = found else {
+        let seq_no = if s.next_seq_no == 0 { 0 } else { s.next_seq_no - 1 }
+        return WriteOutcome { created: false, result: "not_found", id: id.clone(), version: 1, seq_no, primary_term: s.primary_term, doc_id: 0 }
+    }
+    let op = WalOp { delete: true, doc_id: c.doc_id, id: id.clone(), routing: "", version: c.version + 1, seq_no: s.next_seq_no, primary_term: s.primary_term, source: "" }
+    s.log(op)?
+    s.apply(op, .None)
+    WriteOutcome { created: false, result: "deleted", id: id.clone(), version: op.version, seq_no: op.seq_no, primary_term: op.primary_term, doc_id: c.doc_id }
+}
+
+/// The JSON of a stored document, as parsed from its compressed form.
+fn stored_json(d: StoredDoc) -> seeker_core.JsonVal {
+    let out: Option<seeker_core.JsonVal> = try {
+        try {
+            let raw = lz4.decompress_frame(d.source.view_of(), 0x40000000)?
+            seeker_core.JsonVal.parse_bytes(raw.view_of())?
+        } catch {
+            _ => fail seeker_core.SeekerError.io_error("corrupt _source"),
+        }
+    }
+    // Segment files are CRC checked, so this only falls back on memory corruption.
+    out ?? seeker_core.json_obj([])
+}
+
+fn Shard.record(s: Shard, d: StoredDoc) -> seeker_core.DocRecord {
+    let source = if !s.mapping.source_enabled {
+        seeker_core.json_obj([])
+    } else {
+        filter_stored(stored_json(d), s.mapping.source_includes, s.mapping.source_excludes, "", false)
+    }
+    seeker_core.DocRecord { doc_id: d.doc_id, index: s.index_name.clone(), id: d.id.clone(), routing: d.routing.clone(), version: d.version, seq_no: d.seq_no, primary_term: d.primary_term, source, deleted: false }
+}
+
+/// Applies the mapping's `_source.includes` / `excludes`.
+fn filter_stored(v: seeker_core.JsonVal, includes: Vec<str>, excludes: Vec<str>, prefix: str, included: bool) -> seeker_core.JsonVal {
+    if includes.is_empty() && excludes.is_empty() {
+        return v.clone()
+    }
+    let .Some(entries) = v.as_object() else { return v.clone() }
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for item in entries {
+        let e = item.clone()
+        let path = if prefix.is_empty() { e.0.clone() } else { "$prefix.${e.0}" }
+        if matches_any(excludes, path) {
+            continue
+        }
+        let keep = included || includes.is_empty() || matches_any(includes, path)
+        let value = e.1.clone()
+        if value is .Object { .. } {
+            let child = filter_stored(value, includes, excludes, path, keep)
+            let size = (child.as_object() ?? []).len()
+            if keep || size > 0 {
+                out.push((e.0.clone(), child))
+            }
+        } else if keep {
+            out.push((e.0.clone(), value.clone()))
+        }
+    }
+    seeker_core.json_obj(move out)
+}
+
+fn matches_any(patterns: Vec<str>, path: str) -> bool {
+    for p in patterns {
+        if wildcard(p, path) {
+            return true
+        }
+    }
+    false
+}
+
+/// Real-time get: sees writes that have not been refreshed yet.
+pub fn Shard.get_doc(s: Shard, id: str) -> Option<seeker_core.DocRecord> {
+    let .Some(d) = s.find_stored(id) else { return .None }
+    .Some(s.record(d))
+}
+
+pub fn Shard.exists_doc(s: Shard, id: str) -> bool {
+    s.find_stored(id) is .Some(_)
+}
+
+/// Analyzes documents recovered from the translog, in write order.
+pub fn Shard.replay_wal_with_analyzer<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let recovered = false
+    for i in 0..s.buffer.len() {
+        recovered = recovered || s.buffer[i].parsed is .None
+    }
+    // Recovered documents are only worth indexing while their translog is still there.
+    if recovered && !file_exists(wal_path(s.dir, s.wal_gen))? {
+        fail io_fail("translog is missing")
+    }
+    for i in 0..s.buffer.len() {
+        if s.buffer[i].parsed is .Some(_) {
+            continue
+        }
+        let mapping = s.mapping.clone()
+        let source = stored_json(s.buffer[i].doc)
+        // An acknowledged write must survive even if the mapping now rejects its fields.
+        let parsed: Option<ParsedDoc> = try parse_document(mut mapping, analyzer, source)
+        if parsed is .Some(p) {
+            s.mapping = mapping
+            s.buffer[i].parsed = .Some(p.clone())
+        } else {
+            s.buffer[i].parsed = .Some(ParsedDoc.new())
+        }
+    }
+}
+
+/// Turns the write buffer into a searchable segment.
+pub fn Shard.refresh<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    s.replay_wal_with_analyzer(analyzer)?
+    if s.buffer_at.len() > 0 {
+        let segment = Segment.empty(s.next_seg_id, s.buffer_at.len())?
+        for i in 0..s.buffer.len() {
+            if !s.buffer[i].live {
+                continue
+            }
+            let doc_id = s.buffer[i].doc.doc_id
+            segment.add_doc(s.buffer[i].doc.clone())
+            if s.buffer[i].parsed is .Some(p) {
+                segment.add_parsed(doc_id, p)
+            }
+        }
+        segment.seal()
+        s.next_seg_id += 1
+        s.segments.push(segment)
+    }
+    s.buffer = []
+    s.buffer_at = Map.new()
+}
+
+/// Writes new segments and a commit point, then starts an empty translog.
+pub fn Shard.flush<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    s.check_writable()?
+    s.refresh(analyzer)?
+    s.commit()?
+}
+
+fn Shard.commit(mut s: Shard) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let kept: Vec<Segment> = []
+    for i in 0..s.segments.len() {
+        if s.segments[i].live_count() > 0 {
+            kept.push(s.segments[i].clone())
+        }
+    }
+    s.segments = kept
+    for i in 0..s.segments.len() {
+        if !s.segments[i].committed {
+            let data = encode_segment(s.segments[i])
+            write_file(segment_path(s.dir, s.segments[i].seg_id), data.view_of())?
+            s.segments[i].size_bytes = data.len()
+        }
+    }
+    let wal_gen = s.wal_gen + 1
+    let empty: Vec<u8> = []
+    write_file(wal_path(s.dir, wal_gen), empty.view_of())?
+    let gen = s.commit_gen + 1
+    let b = std.bytes.Bytes.new()
+    b.push_str("BSKC")
+    put_n(mut b, wal_gen)
+    put_n(mut b, s.next_doc_id.to_u64())
+    put_n(mut b, s.next_seq_no)
+    put_n(mut b, s.next_seg_id)
+    put_n(mut b, s.primary_term)
+    seeker_core.put_str(mut b, seeker_core.IndexMapping.to_json(s.mapping).to_json())
+    seeker_core.put_str(mut b, seeker_core.IndexSettings.to_json(s.settings).to_json())
+    put_n(mut b, s.segments.len())
+    for i in 0..s.segments.len() {
+        put_n(mut b, s.segments[i].seg_id)
+        seeker_core.put_bytes(mut b, s.segments[i].live.encode().view_of())
+    }
+    put_n(mut b, s.tombstones.len())
+    for id in s.tombstones.keys_view() {
+        if s.tombstones.lookup(id) is .Some(t) {
+            seeker_core.put_str(mut b, id)
+            put_n(mut b, t.version)
+            put_n(mut b, t.seq_no)
+            put_n(mut b, t.primary_term)
+        }
+    }
+    let manifest = seal_bytes(move b)
+    try {
+        write_file(manifest_path(s.dir, gen), manifest.view_of())?
+    } catch {
+        seeker_core.SeekerError { .. } => {
+            // The rename may have happened, which would orphan the old translog.
+            s.failed = true
+            fail io_fail("write commit point")
+        },
+    }
+    s.commit_gen = gen
+    s.wal_gen = wal_gen
+    s.wal_size = 0
+    s.wal_bytes = 0
+    s.wal_ops = 0
+    for i in 0..s.segments.len() {
+        s.segments[i].committed = true
+    }
+    s.remove_obsolete()?
+}
+
+fn Shard.remove_obsolete(s: Shard) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let used: Set<u64> = Set.new()
+    for i in 0..s.segments.len() {
+        let _ = used.insert(s.segments[i].seg_id)
+    }
+    for name in list_names(s.dir)? {
+        let stale = if name_number(name, "seg-", ".bsk") is .Some(id) {
+            !used.contains(id)
+        } else if name_number(name, "segments_", "") is .Some(gen) {
+            gen < s.commit_gen
+        } else if name_number(name, "translog-", ".wal") is .Some(gen) {
+            gen < s.wal_gen
+        } else {
+            false
+        }
+        if stale {
+            let _ = try_remove("${s.dir}/$name")
+        }
+    }
+}
+
+/// Positions of the `count` segments with the fewest live documents.
+fn Shard.smallest(s: Shard, count: u64) -> Set<u64> {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..s.segments.len() {
+        order.push((s.segments[i].live_count(), i))
+    }
+    order.sort()
+    let out: Set<u64> = Set.new()
+    for i in 0..std.num.min(count, order.len()) {
+        let _ = out.insert(order[i].1)
+    }
+    out
+}
+
+fn Shard.merge_smallest(mut s: Shard, count: u64) fails { seeker_core.SeekerError } {
+    let chosen = s.smallest(count)
+    let sources: Vec<Segment> = []
+    let rest: Vec<Segment> = []
+    for i in 0..s.segments.len() {
+        if chosen.contains(i) {
+            sources.push(s.segments[i].clone())
+        } else {
+            rest.push(s.segments[i].clone())
+        }
+    }
+    let merged = merge_segments(sources, s.next_seg_id)?
+    s.next_seg_id += 1
+    rest.push(merged)
+    s.segments = rest
+}
+
+/// Rewrites segments whose deleted share is above `percent`. Returns whether any was.
+fn Shard.expunge(mut s: Shard, percent: u64) -> bool fails { seeker_core.SeekerError } {
+    let changed = false
+    for i in 0..s.segments.len() {
+        let total = s.segments[i].docs.len()
+        let dead = total - s.segments[i].live_count()
+        if dead > 0 && dead * 100 > total * percent {
+            let merged = merge_segments([s.segments[i].clone()], s.next_seg_id)?
+            s.next_seg_id += 1
+            s.segments[i] = merged
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Merges down to `max_num_segments` (at least 1), drops deleted documents and commits.
+pub fn Shard.force_merge<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A, max_num_segments: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    s.check_writable()?
+    s.refresh(analyzer)?
+    let max = if max_num_segments == 0 { 1 } else { max_num_segments }
+    if s.segments.len() > max {
+        s.merge_smallest(s.segments.len() - max + 1)?
+    }
+    let _ = s.expunge(0)?
+    s.commit()?
+}
+
+/// Merges when there are too many segments or one is mostly deleted.
+pub fn Shard.maybe_tiered_merge<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    s.check_writable()?
+    s.refresh(analyzer)?
+    let changed = false
+    while s.segments.len() > MERGE_FACTOR {
+        s.merge_smallest(MERGE_FACTOR)?
+        changed = true
+    }
+    if s.expunge(33)? {
+        changed = true
+    }
+    if changed {
+        s.commit()?
+    }
+}
+
+/// Adds fields; changing a field's type fails.
+pub fn Shard.update_mapping(mut s: Shard, incoming: seeker_core.IndexMapping) fails { seeker_core.SeekerError } {
+    s.mapping.merge(incoming)?
+}
+
+pub fn Shard.update_settings(mut s: Shard, incoming: seeker_core.IndexSettings) {
+    s.settings = incoming.clone()
+}
+
+pub fn Shard.set_primary_term(mut s: Shard, term: u64) {
+    s.primary_term = term
+}
+
+pub fn Shard.stats(s: Shard) -> ShardStats {
+    let docs: u64 = 0
+    let deleted: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..s.segments.len() {
+        let live = s.segments[i].live_count()
+        docs += live
+        deleted += s.segments[i].docs.len() - live
+        bytes += s.segments[i].size_bytes
+    }
+    let max_seq_no = if s.next_seq_no == 0 { 0 } else { s.next_seq_no - 1 }
+    ShardStats { index: s.index_name.clone(), shard_id: s.shard_id, docs_count: docs, docs_deleted: deleted, store_bytes: bytes, segments_count: s.segments.len(), translog_ops: s.wal_ops, translog_bytes: s.wal_bytes, max_seq_no, primary_term: s.primary_term }
+}
+
+pub fn Shard.segments(s: Shard) -> Vec<SegmentInfo> {
+    let out: Vec<SegmentInfo> = []
+    for i in 0..s.segments.len() {
+        let total = s.segments[i].docs.len()
+        let live = s.segments[i].live_count()
+        out.push(SegmentInfo { seg_id: s.segments[i].seg_id, doc_count: total, live_count: live, deleted_count: total - live, size_bytes: s.segments[i].size_bytes, committed: s.segments[i].committed })
+    }
+    out
+}
+
+/// Live `(doc_id, vector)` pairs of a `dense_vector` field, ascending by document.
+pub fn Shard.vector_entries(s: Shard, field: str) -> Vec<(u32, Vec<f32>)> {
+    let found: Vec<(u32, u64, u64, u64)> = []
+    for i in 0..s.segments.len() {
+        let .Some(f) = s.segments[i].field_at.lookup(field) else { continue }
+        for j in 0..s.segments[i].fields[f].vector_docs.len() {
+            let doc_id = s.segments[i].fields[f].vector_docs[j]
+            if s.segments[i].live.contains(doc_id.to_u64()) {
+                found.push((doc_id, i, f, j))
+            }
+        }
+    }
+    found.sort()
+    let out: Vec<(u32, Vec<f32>)> = []
+    for x in found {
+        out.push((x.0, s.segments[x.1].fields[x.2].vectors[x.3].clone()))
+    }
+    out
+}
+
+fn term_json(hit: seeker_core.PostingHit) -> seeker_core.JsonVal {
+    let tokens: Vec<seeker_core.JsonVal> = []
+    for i in 0..hit.positions.len() {
+        let token: Vec<(str, seeker_core.JsonVal)> = [("position", seeker_core.json_int(hit.positions[i].to_i64()))]
+        if i < hit.offsets.len() {
+            token.push(("start_offset", seeker_core.json_int(hit.offsets[i].0.to_i64())))
+            token.push(("end_offset", seeker_core.json_int(hit.offsets[i].1.to_i64())))
+        }
+        tokens.push(seeker_core.json_obj(move token))
+    }
+    seeker_core.json_obj([("term_freq", seeker_core.json_int(hit.tf.to_i64())), ("tokens", seeker_core.json_arr(move tokens))])
+}
+
+/// The `_termvectors` body for one document; an empty `fields` means all.
+pub fn Shard.termvectors(s: Shard, id: str, fields: [str]) -> seeker_core.JsonVal {
+    let wanted: Set<str> = Set.new()
+    for f in fields {
+        let _ = wanted.insert(f.clone())
+    }
+    let vectors: Vec<(str, seeker_core.JsonVal)> = []
+    let found = false
+    if s.buffer_at.lookup(id) is .Some(b) {
+        found = true
+        if s.buffer[b].parsed is .Some(p) {
+            for f in p.fields {
+                if f.terms.is_empty() || (!wanted.items_view().is_empty() && !wanted.contains(f.name)) {
+                    continue
+                }
+                let terms: Vec<(str, seeker_core.JsonVal)> = []
+                for t in f.terms {
+                    terms.push((t.term.clone(), term_json(seeker_core.PostingHit { doc_id: 0, tf: t.tf, positions: t.positions.clone(), offsets: t.offsets.clone() })))
+                }
+                vectors.push((f.name.clone(), seeker_core.json_obj([("terms", seeker_core.json_obj(move terms))])))
+            }
+        }
+    } else {
+        for i in 0..s.segments.len() {
+            let .Some(at) = s.segments[i].find_live(id) else { continue }
+            found = true
+            let doc_id = s.segments[i].docs[at].doc_id
+            for f in s.segments[i].fields {
+                if !wanted.items_view().is_empty() && !wanted.contains(f.name) {
+                    continue
+                }
+                let terms: Vec<(str, seeker_core.JsonVal)> = []
+                for t in 0..f.terms.len() {
+                    for hit in f.postings[t] {
+                        if hit.doc_id == doc_id {
+                            terms.push((f.terms[t].clone(), term_json(hit)))
+                        }
+                    }
+                }
+                if !terms.is_empty() {
+                    vectors.push((f.name.clone(), seeker_core.json_obj([("terms", seeker_core.json_obj(move terms))])))
+                }
+            }
+        }
+    }
+    seeker_core.json_obj([("_index", seeker_core.json_str(s.index_name)), ("_id", seeker_core.json_str(id)), ("found", seeker_core.json_bool(found)), ("term_vectors", seeker_core.json_obj(move vectors))])
+}
