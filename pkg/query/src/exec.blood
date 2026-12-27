@@ -12,9 +12,11 @@ priv struct Ctx {
     now_ms: i64
     mapping: seeker_core.IndexMapping
     names: Vec<(u32, str)>
+    /// Records already loaded by this search, so `_source` is parsed once.
+    records: Map<u32, seeker_core.DocRecord>
 }
 
-priv fn new_ctx<R: seeker_core.ShardReader>(r: R, now_ms: i64) -> Ctx { Ctx { now_ms, mapping: r.mapping(), names: [] } }
+priv fn new_ctx<R: seeker_core.ShardReader>(r: R, now_ms: i64) -> Ctx { Ctx { now_ms, mapping: r.mapping(), names: [], records: Map.new() } }
 
 priv fn scores_of(hits: Vec<Hit>) -> Map<u32, f64> {
     let out: Map<u32, f64> = Map.new()
@@ -338,6 +340,75 @@ priv fn term_groups<R: seeker_core.ShardReader>(r: R, field: str, text: str, ana
     out
 }
 
+/// Most alternative spellings read from one stretch of a token graph.
+const GRAPH_PATHS: u64 = 32
+
+/// Every way through a token graph from `at` to `end`, each a list of `(position, [term])`.
+priv fn graph_paths(tokens: Vec<seeker_core.Token>, at: u64, end: u64, mut path: Vec<(u64, str)>, mut out: Vec<Vec<(u64, Vec<str>)>>) {
+    if out.len() >= GRAPH_PATHS {
+        return
+    }
+    if at >= end {
+        let found: Vec<(u64, Vec<str>)> = []
+        for step in path {
+            found.push((step.0, [step.1.clone()]))
+        }
+        out.push(move found)
+        return
+    }
+    // A removed token leaves a hole; go on from the next position that has one.
+    let next = end
+    for t in tokens {
+        if t.position >= at && t.position < next {
+            next = t.position
+        }
+    }
+    if next >= end {
+        graph_paths(tokens, end, end, mut path, mut out)
+        return
+    }
+    for t in tokens {
+        if t.position == next {
+            path.push((next, t.term.clone()))
+            graph_paths(tokens, next + std.num.max(t.position_length, 1), end, mut path, mut out)
+            let _ = path.pop() ?? (0, "")
+        }
+    }
+}
+
+/// Cuts a token graph where no token spans across; each stretch lists its alternative paths.
+priv fn graph_segments(tokens: Vec<seeker_core.Token>) -> Vec<Vec<Vec<(u64, Vec<str>)>>> {
+    let out: Vec<Vec<Vec<(u64, Vec<str>)>>> = []
+    let from: u64 = 0
+    loop {
+        let start: Option<u64> = .None
+        for t in tokens {
+            if t.position >= from && (start is .None || t.position < (start ?? 0)) {
+                start = .Some(t.position)
+            }
+        }
+        let .Some(first) = start else { break }
+        let end = first + 1
+        let grown = true
+        while grown {
+            grown = false
+            for t in tokens {
+                let reach = t.position + std.num.max(t.position_length, 1)
+                if t.position >= first && t.position < end && reach > end {
+                    end = reach
+                    grown = true
+                }
+            }
+        }
+        let paths: Vec<Vec<(u64, Vec<str>)>> = []
+        let path: Vec<(u64, str)> = []
+        graph_paths(tokens, first, end, mut path, mut paths)
+        out.push(move paths)
+        from = end
+    }
+    out
+}
+
 /// Sloppy phrase over term groups: every group within `slop` moves of its place.
 priv fn phrase_hits<R: seeker_core.ShardReader>(r: R, field: str, groups: Vec<(u64, Vec<str>)>, slop: u64, boost: f64, ctx: Ctx) -> Vec<Hit> {
     let out: Vec<Hit> = []
@@ -462,6 +533,32 @@ priv fn match_hits<R: seeker_core.ShardReader>(r: R, q: Query, ctx: Ctx) -> Vec<
     if field_type(ctx.mapping, name) is .Some(t) && is_value_type(t) {
         let term: Query = .Term { field: name.clone(), value: seeker_core.json_str(text), boost, ci: false }
         return scan_values(r, term, name, ctx, boost)
+    }
+    if analyzer != "keyword" && analyzer != "whitespace" {
+        let analyzed = r.analyze_field(name, text, true)
+        let graph = false
+        for t in analyzed {
+            graph = graph || t.position_length > 1
+        }
+        if graph {
+            // Each stretch is one clause; a path of several tokens must match them as a phrase.
+            let segments = graph_segments(analyzed)
+            let clauses: Vec<Vec<Hit>> = []
+            for paths in segments {
+                let alternatives: Vec<Vec<Hit>> = []
+                for path in paths {
+                    if path.len() != 1 {
+                        alternatives.push(phrase_hits(r, name, path, 0, 1.0, ctx))
+                    } else if fuzziness.is_empty() {
+                        alternatives.push(term_hits(r, name, path[0].1[0], 1.0, ctx))
+                    } else {
+                        alternatives.push(fuzzy_hits(r, name, path[0].1[0], fuzziness, prefix_length, max_expansions, 1.0, ctx))
+                    }
+                }
+                clauses.push(combine(alternatives, 1, true, 0.0, 1.0))
+            }
+            return combine(clauses, msm_need(require_all, msm, segments.len()), false, 0.0, boost)
+        }
     }
     let tokens = term_groups(r, name, text, analyzer)
     let groups: Vec<Vec<Hit>> = []
@@ -676,23 +773,44 @@ priv fn interval_spans<R: seeker_core.ShardReader>(r: R, field: str, rule: seeke
     spans
 }
 
-priv fn bool_hits<R: seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+priv fn bool_hits<R: seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let .Bool { must, filter, should, must_not, msm, boost } = q else { return [] }
-    let required: Vec<Vec<Hit>> = []
+    // Cheap clauses run first; `nested` and scripts then see only the documents left.
+    let narrow: Option<Set<u32>> = within.clone()
+    let clauses: Vec<(Query, bool)> = []
     for c in must {
-        required.push(eval(r, c, mut ctx)?)
+        clauses.push((c.clone(), true))
     }
     for c in filter {
-        required.push(rescored(eval(r, c, mut ctx)?, 0.0))
+        clauses.push((c.clone(), false))
+    }
+    let slots: Vec<Vec<Hit>> = []
+    for c in clauses {
+        let empty: Vec<Hit> = []
+        slots.push(move empty)
+    }
+    for late in [false, true] {
+        for i in 0..clauses.len() {
+            if is_deferred(clauses[i].0) != late {
+                continue
+            }
+            let hits = eval_clause(r, clauses[i].0, narrow, mut ctx)?
+            narrow = .Some(narrowed(narrow, docs_of(hits)))
+            slots[i] = if clauses[i].1 { move hits } else { rescored(hits, 0.0) }
+        }
+    }
+    let required: Vec<Vec<Hit>> = []
+    for group in slots {
+        required.push(group.clone())
     }
     let optional: Vec<Vec<Hit>> = []
     for c in should {
-        optional.push(eval(r, c, mut ctx)?)
+        optional.push(eval_clause(r, c, narrow, mut ctx)?)
     }
     let excluded: Set<u32> = Set.new()
     for c in must_not {
         let named = ctx.names.len()
-        let hits = eval(r, c, mut ctx)?
+        let hits = eval_clause(r, c, narrow, mut ctx)?
         while ctx.names.len() > named {
             ctx.names.pop() ?? (0, "")
         }
@@ -721,7 +839,13 @@ priv fn bool_hits<R: seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> V
     } else if need > 0 {
         base = rescored(combine(optional, 1, false, 0.0, 1.0), 0.0)
     } else {
-        base = constant_hits(r.live_doc_ids(), 0.0)
+        let every = r.live_doc_ids()
+        for d in every {
+            if within is .Some(w) && !w.contains(d) {
+                continue
+            }
+            base.push(Hit { doc: d, score: 0.0 })
+        }
     }
     let out: Vec<Hit> = []
     for h in base {
@@ -1064,7 +1188,7 @@ priv fn eval<R: seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hi
             let spans = interval_spans(r, name, rule, 0)?
             span_scores(r, name, 1.0, spans, boost, ctx)
         },
-        .Bool { .. } => bool_hits(r, q, mut ctx)?,
+        .Bool { .. } => bool_hits(r, q, .None, mut ctx)?,
         .Boosting { positive, negative, negative_boost, boost } => {
             let base = eval(r, positive[0], mut ctx)?
             let demoted = scores_of(eval(r, negative[0], mut ctx)?)
@@ -1101,18 +1225,7 @@ priv fn eval<R: seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hi
             }
             found
         },
-        .Script { source, params, boost } => {
-            let program = parse_script(source)?
-            let found: Vec<Hit> = []
-            let live = r.live_doc_ids()
-            for d in live {
-                let (result, _) = run_script(program, source_of(r, d), params, 0.0)?
-                if truth(result) {
-                    found.push(Hit { doc: d, score: boost })
-                }
-            }
-            found
-        },
+        .Script { .. } => script_hits(r, q, .None, mut ctx)?,
         .Pinned { ids, organic } => {
             let base = eval(r, organic[0], mut ctx)?
             let found: Vec<Hit> = []
@@ -1129,17 +1242,7 @@ priv fn eval<R: seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hi
             }
             found
         },
-        .Nested { path, query, score_mode, boost, .. } => {
-            let found: Vec<Hit> = []
-            let live = r.live_doc_ids()
-            for d in live {
-                let matches = nested_matches(r, source_of(r, d), path, query[0], mut ctx)?
-                if !matches.is_empty() {
-                    found.push(Hit { doc: d, score: nested_score(score_mode, matches) * boost })
-                }
-            }
-            found
-        },
+        .Nested { .. } => nested_hits(r, q, .None, mut ctx)?,
         .HasChild { .. } | .HasParent { .. } => join_hits(r, q, mut ctx)?,
         .ParentId { .. } => join_hits(r, q, mut ctx)?,
         .GeoBoundingBox { field, boost, .. } | .GeoDistance { field, boost, .. } => scan_values(r, q, real_field(ctx.mapping, field), ctx, boost),

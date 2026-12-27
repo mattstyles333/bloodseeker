@@ -280,13 +280,18 @@ priv fn sort_value<R: seeker_core.ShardReader>(r: R, k: SortKey, doc: ScoredDoc,
         return .Some(seeker_core.json_str(record.id))
     }
     if k.kind == "script" {
-        let (result, _) = eval_painless(k.script, source_of(r, doc.doc_id), k.params, doc.score)?
+        let .Some(record) = take_record(r, doc.doc_id, mut ctx) else { return .None }
+        let (result, _) = eval_painless(k.script, record.source, k.params, doc.score)?
+        keep_record(move record, mut ctx)
         return .Some(move result)
     }
     let values: Vec<seeker_core.JsonVal> = []
     if !k.scopes.is_empty() {
         let elements: Vec<seeker_core.JsonVal> = []
-        scoped_elements(r, source_of(r, doc.doc_id), k.scopes, 0, mut ctx, mut elements)?
+        if take_record(r, doc.doc_id, mut ctx) is .Some(record) {
+            scoped_elements(r, record.source, k.scopes, 0, mut ctx, mut elements)?
+            keep_record(move record, mut ctx)
+        }
         for e in elements {
             let found = source_values(e, k.field)
             for v in found {
@@ -491,10 +496,9 @@ priv fn hits_block(total: u64, max: Option<f64>, move hits: Vec<seeker_core.Json
     seeker_core.json_obj([("hits", seeker_core.json_obj([("total", count), ("max_score", max_json), ("hits", seeker_core.json_arr(move hits))]))])
 }
 
-priv fn nested_inner_hits<R: seeker_core.ShardReader>(r: R, q: Query, doc: u32, mut ctx: Ctx, mut out: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
+priv fn nested_inner_hits<R: seeker_core.ShardReader>(r: R, q: Query, record: seeker_core.DocRecord, mut ctx: Ctx, mut out: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
     let .Nested { path, query, inner_hits, .. } = q else { return }
     let options = inner_hits ?? seeker_core.json_obj([])
-    let .Some(record) = r.doc_by_id(doc) else { return }
     let matches = nested_matches(r, record.source, path, query[0], mut ctx)?
     matches.sort_by { a, b => if a.2 > b.2 { .Less } else if a.2 < b.2 { .Greater } else { a.0.cmp(b.0) } }
     let from = opt_count(options, "from", 0)
@@ -610,7 +614,8 @@ pub fn execute_search<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchR
     let matched = scored(hits, names)
     let selected: Vec<ScoredDoc> = []
     if req.post_filter is .Some(filter) {
-        let allowed = scores_of(eval(r, parse_query(filter)?, mut ctx)?)
+        let found = set_of(docs_of(hits))
+        let allowed = scores_of(eval_within(r, parse_query(filter)?, found, mut ctx)?)
         for h in hits {
             if allowed.contains(h.doc) {
                 selected.push(ScoredDoc { doc_id: h.doc, score: h.score, matched_queries: names.lookup(h.doc) ?? [] })
@@ -693,7 +698,7 @@ pub fn execute_search<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchR
             continue
         }
         let doc_id = rows[at].doc.doc_id
-        let .Some(record) = r.doc_by_id(doc_id) else { continue }
+        let .Some(record) = take_record(r, doc_id, mut ctx) else { continue }
         let hit = seeker_core.SearchHit.new(r.index_name(), record.id)
         if scoring {
             hit.score = .Some(rows[at].doc.score)
@@ -716,14 +721,14 @@ pub fn execute_search<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchR
             hit.explanation = .Some(explain_doc(r, query, doc_id, now_ms)?)
         }
         if req.highlight is .Some(config) {
-            let marked = highlight_doc(r, query, doc_id, config)
+            let marked = highlight_source(r, query, record.source, config)
             if !marked.is_empty() {
                 hit.highlight = .Some(move marked)
             }
         }
         let extra = seeker_core.json_obj([])
         for q in inner {
-            nested_inner_hits(r, q, doc_id, mut ctx, mut extra)?
+            nested_inner_hits(r, q, record, mut ctx, mut extra)?
         }
         if !collapse_field.is_empty() {
             let group = members.lookup(group_keys[position]) ?? []
