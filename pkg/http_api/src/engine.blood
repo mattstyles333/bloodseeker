@@ -276,6 +276,22 @@ pub fn BloodseekerEngine.load_index(mut e: BloodseekerEngine, name: str) -> bool
     true
 }
 
+/// Templates match a data stream's backing index `.ds-<stream>-<generation>` by the stream name.
+priv fn template_name(index: str) -> str {
+    if !index.starts_with(".ds-") {
+        return index.clone()
+    }
+    let end = index.len()
+    while end > 4 && index.byte(end - 1) >= '0' && index.byte(end - 1) <= '9' {
+        end -= 1
+    }
+    if end == index.len() || end < 6 || index.byte(end - 1) != '-' {
+        return index.clone()
+    }
+    index[4..end - 1].clone()
+}
+
+/// Creates an index from matching templates overlaid with the request body.
 pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body: seeker_core.JsonVal) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     check_index_name(name)?
     if e.find(name) is .Some(_) {
@@ -286,11 +302,12 @@ pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body:
             fail seeker_core.SeekerError.new(400, "invalid_index_name_exception", "an alias with the name [$name] already exists")
         }
     }
-    let resolved = seeker_ingest.resolve_templates(name, e.cm.cluster.index_templates, e.cm.cluster.component_templates)
+    let pattern_name = template_name(name)
+    let resolved = seeker_ingest.resolve_templates(pattern_name, e.cm.cluster.index_templates, e.cm.cluster.component_templates)
     let templated = false
     for t in e.cm.cluster.index_templates {
         for p in t.index_patterns {
-            templated = templated || seeker_query.glob_match(p, name)
+            templated = templated || seeker_query.glob_match(p, pattern_name)
         }
     }
     let flat = jo([("number_of_shards", ju(e.config.default_shards.to_u64())), ("number_of_replicas", ju(e.config.default_replicas.to_u64()))])

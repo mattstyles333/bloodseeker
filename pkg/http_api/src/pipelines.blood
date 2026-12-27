@@ -208,6 +208,18 @@ pub fn BloodseekerEngine.template_route(mut e: BloodseekerEngine, c: Call, body:
     ok(jo([(if component { "component_templates" } else { "index_templates" }, ja(move found))]))
 }
 
+/// `create_index` records the name in the cluster state, and the stream and rollover
+/// transitions refuse a recorded name; drop it so they can record it themselves.
+priv fn BloodseekerEngine.release_index_name(mut e: BloodseekerEngine, name: str) {
+    let kept: Vec<str> = []
+    for index in e.cm.cluster.indices {
+        if index != name {
+            kept.push(index.clone())
+        }
+    }
+    e.cm.cluster.indices = move kept
+}
+
 pub fn BloodseekerEngine.data_stream_route(mut e: BloodseekerEngine, c: Call) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let name: str = if c.segs.len() > 1 { c.segs[1].clone() } else { "" }
     if c.method == "PUT" {
@@ -216,6 +228,7 @@ pub fn BloodseekerEngine.data_stream_route(mut e: BloodseekerEngine, c: Call) ->
         if e.find(backing) is .None {
             e.create_index(backing, jo([("mappings", jo([("properties", jo([("@timestamp", jo([("type", js("date"))]))]))]))]))?
         }
+        e.release_index_name(backing)
         let _ = seeker_ingest.create_data_stream(mut e.cm.cluster, name, "@timestamp")?
         e.cm.save_state()?
         return ok(ack())
@@ -263,6 +276,7 @@ pub fn BloodseekerEngine.rollover(mut e: BloodseekerEngine, target: str, new_nam
         if e.find(fresh) is .None {
             e.create_index(fresh, body)?
         }
+        e.release_index_name(fresh)
         let _ = seeker_ingest.rollover_target(mut e.cm.cluster, target, wanted, body, totals.0, totals.2, age, dry)?
         e.cm.save_state()?
     }
