@@ -12,10 +12,18 @@ priv fn names_of(names: Vec<(u32, str)>) -> Map<u32, Vec<str>> {
     out
 }
 
+/// The `_name`s of the clauses that matched `doc`.
+priv fn matched_names(names: Map<u32, Vec<str>>, doc: u32) -> Vec<str> {
+    if names.len() == 0 {
+        return []
+    }
+    names.lookup(doc) ?? []
+}
+
 priv fn scored(hits: Vec<Hit>, names: Map<u32, Vec<str>>) -> Vec<ScoredDoc> {
     let out: Vec<ScoredDoc> = []
     for h in hits {
-        out.push(ScoredDoc { doc_id: h.doc, score: h.score, matched_queries: names.lookup(h.doc) ?? [] })
+        out.push(ScoredDoc { doc_id: h.doc, score: h.score, matched_queries: matched_names(names, h.doc) })
     }
     out
 }
@@ -631,6 +639,25 @@ priv fn add_knn<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest
     out
 }
 
+/// The parts of a hit that need no `_source`.
+priv fn fill_hit<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, query: Query, row: Row, scoring: bool, version: u64, seq_no: u64, primary_term: u64, now_ms: i64, mut hit: seeker_core.SearchHit) -> () fails { seeker_core.SeekerError } {
+    if scoring {
+        hit.score = .Some(row.doc.score)
+    }
+    hit.matched_queries = row.doc.matched_queries.clone()
+    hit.sort = row.values.clone()
+    if req.version {
+        hit.version = .Some(version)
+    }
+    if req.seq_no_primary_term {
+        hit.seq_no = .Some(seq_no)
+        hit.primary_term = .Some(primary_term)
+    }
+    if req.explain {
+        hit.explanation = .Some(explain_doc(r, query, row.doc.doc_id, now_ms)?)
+    }
+}
+
 pub fn execute_search<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, now_ms: i64) -> ShardSearchOutput fails { seeker_core.SeekerError } {
     let ctx = new_ctx(r, now_ms)
     let query = parse_query(req.query)?
@@ -650,15 +677,18 @@ pub fn execute_search<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchR
         hits = move kept
     }
     let names = names_of(ctx.names)
-    // Aggregations run over the matches before `post_filter`.
-    let matched = scored(hits, names)
+    // Aggregations run over the matches before `post_filter`; nothing else reads them.
+    let matched: Vec<ScoredDoc> = []
+    if !(req.aggs.as_object() ?? []).is_empty() {
+        matched = scored(hits, names)
+    }
     let selected: Vec<ScoredDoc> = []
     if req.post_filter is .Some(filter) {
         let found = set_of(docs_of(hits))
         let allowed = scores_of(eval_within(r, parse_query(filter)?, found, mut ctx)?)
         for h in hits {
             if allowed.contains(h.doc) {
-                selected.push(ScoredDoc { doc_id: h.doc, score: h.score, matched_queries: names.lookup(h.doc) ?? [] })
+                selected.push(ScoredDoc { doc_id: h.doc, score: h.score, matched_queries: matched_names(names, h.doc) })
             }
         }
     } else {
@@ -686,7 +716,11 @@ pub fn execute_search<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchR
             max_score = .Some(std.f64.max(max_score ?? d.score, d.score))
         }
     }
-    let rows = rows_of(r, keys, selected, mut ctx)?
+    // With no hits to return, only a rescore or a collapse still needs the order.
+    let rows: Vec<Row> = []
+    if req.size > 0 || !req.rescore.is_empty() || req.collapse is .Some(_) {
+        rows = rows_of(r, keys, selected, mut ctx)?
+    }
     if keys.is_empty() {
         for spec in req.rescore {
             rows = rescore_rows(r, rows, spec, mut ctx)?
@@ -715,6 +749,11 @@ pub fn execute_search<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchR
     if req.post_filter is .Some(filter) {
         wants_inner(parse_query(filter)?, mut inner)
     }
+    // Plain hits take the stored `_source` bytes and never parse them.
+    let show_source = req.stored_fields.is_empty() || req.stored_fields.contains("_source")
+    let want_raw = req.source_filter is .Bool { val } && val
+    let plain_stored = req.stored_fields.is_empty() || (req.stored_fields.len() == 1 && show_source)
+    let can_use_raw = req.source_filter is .Bool { .. } && plain_stored && req.highlight is .None && inner.is_empty() && collapse_field.is_empty() && req.fields.is_empty() && (req.script_fields.as_object() ?? []).is_empty()
     let out: Vec<seeker_core.SearchHit> = []
     let skipped: u64 = 0
     for position in 0..order.len() {
@@ -738,28 +777,27 @@ pub fn execute_search<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchR
             continue
         }
         let doc_id = rows[at].doc.doc_id
+        if can_use_raw && !ctx.records.contains(doc_id) && r.doc_raw(doc_id) is .Some(found) {
+            // `.None` bytes under `want_raw` mean the mapping filters `_source`.
+            if !want_raw || found.1 is .Some(_) {
+                let hit = seeker_core.SearchHit.new(r.index_name(), found.0.id)
+                if want_raw {
+                    hit.raw_source = std.mem.replace(mut found.1, .None)
+                }
+                // Only `docvalue_fields` can be asked for here, which need no `_source`.
+                hit.fields = hit_fields(r, req, rows[at].doc, seeker_core.json_null(), ctx)?
+                fill_hit(r, req, query, rows[at], scoring, found.0.version, found.0.seq_no, found.0.primary_term, now_ms, mut hit)?
+                out.push(move hit)
+                continue
+            }
+        }
         let .Some(record) = take_record(r, doc_id, mut ctx) else { continue }
         let hit = seeker_core.SearchHit.new(r.index_name(), record.id)
-        if scoring {
-            hit.score = .Some(rows[at].doc.score)
-        }
-        let show_source = req.stored_fields.is_empty() || req.stored_fields.contains("_source")
         if show_source {
             hit.source = filter_source(record.source, req.source_filter)
         }
         hit.fields = hit_fields(r, req, rows[at].doc, record.source, ctx)?
-        hit.matched_queries = rows[at].doc.matched_queries.clone()
-        hit.sort = rows[at].values.clone()
-        if req.version {
-            hit.version = .Some(record.version)
-        }
-        if req.seq_no_primary_term {
-            hit.seq_no = .Some(record.seq_no)
-            hit.primary_term = .Some(record.primary_term)
-        }
-        if req.explain {
-            hit.explanation = .Some(explain_doc(r, query, doc_id, now_ms)?)
-        }
+        fill_hit(r, req, query, rows[at], scoring, record.version, record.seq_no, record.primary_term, now_ms, mut hit)?
         if req.highlight is .Some(config) {
             let marked = highlight_source(r, query, record.source, config)
             if !marked.is_empty() {
@@ -778,7 +816,7 @@ pub fn execute_search<R: seeker_core.ShardReader>(r: R, req: seeker_core.SearchR
             let values = field_values(r, collapse_field, doc_id)
             if !values.is_empty() {
                 let fields = hit.fields ?? seeker_core.json_obj([])
-                fields.set_field(collapse_field.clone(), seeker_core.json_arr([values[0].clone()]))
+                fields.set_field(collapse_field, seeker_core.json_arr([values[0].clone()]))
                 hit.fields = .Some(move fields)
             }
         }

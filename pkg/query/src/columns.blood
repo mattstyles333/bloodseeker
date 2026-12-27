@@ -725,6 +725,106 @@ priv fn reduce_bag(mode: str, is_date: bool, mut bag: Bag, now_ms: i64) -> Optio
     reduce_values(mode, values)
 }
 
+/// Whether `min`/`max` over `col` can be kept in a register, with no `Bag`.
+priv fn numeric_extreme(mode: str, is_date: bool, col: seeker_core.TypedCol) -> bool {
+    (mode == "min" || mode == "max") && !is_date && (col is .Ints { .. } || col is .Floats { .. })
+}
+
+/// The probe of a filter that is one leaf over an integer column, testable in place.
+priv fn single_int_leaf(plan: Plan, root: Option<u64>, batch: seeker_core.NestedBatch) -> Option<u64> {
+    let .Some(at) = root else { return .None }
+    if plan.probes.len() != 1 || plan.nodes[at].op != NODE_LEAF {
+        return .None
+    }
+    let i = plan.nodes[at].probe
+    if plan.probes[i].op == OP_REGEXP || plan.probes[i].parent != NO_COL || !(batch.cols[plan.probes[i].col] is .Ints { .. }) {
+        return .None
+    }
+    .Some(i)
+}
+
+/// Whether one of item `e`'s integers passes `p`.
+priv fn any_int_passes<R: seeker_core.ShardReader>(r: R, p: Probe, col: seeker_core.TypedCol, e: u64, now_ms: i64) -> bool {
+    let matcher: Option<regex.Matcher> = .None
+    if col is .Ints { off, vals } {
+        for i in off[e].to_u64()..off[e + 1].to_u64() {
+            if int_passes(r, p, matcher, vals[i], now_ms) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `min`/`max` of item `at`'s numbers folded into `best`, keeping the first of equals.
+priv fn fold_ints(max: bool, off: Vec<u32>, vals: Vec<i64>, at: u64, mut best: Option<i64>) {
+    for i in off[at].to_u64()..off[at + 1].to_u64() {
+        let v = vals[i]
+        if best is .Some(b) && !((max && v > b) || (!max && v < b)) {
+            continue
+        }
+        best = .Some(v)
+    }
+}
+
+priv fn fold_floats(max: bool, off: Vec<u32>, vals: Vec<f64>, at: u64, mut best: Option<f64>) {
+    for i in off[at].to_u64()..off[at + 1].to_u64() {
+        let v = vals[i]
+        if best is .Some(b) && !((max && v > b) || (!max && v < b)) {
+            continue
+        }
+        best = .Some(v)
+    }
+}
+
+/// `batch_nested_keys` for a numeric `min`/`max`: no per-document allocation.
+priv fn nested_extremes<R: seeker_core.ShardReader>(r: R, plan: Plan, root: Option<u64>, batch: seeker_core.NestedBatch, col: u64, max: bool, docs: u64, now_ms: i64) -> Vec<Option<seeker_core.JsonVal>> fails { seeker_core.SeekerError } {
+    let leaf = single_int_leaf(plan, root, batch)
+    let count = batch.doc_elem_off[docs].to_u64()
+    let passed: Vec<Vec<bool>> = []
+    if leaf is .None {
+        passed = plan_flags(r, plan, batch, count, now_ms)?
+    }
+    let kept: Vec<bool> = []
+    for e in 0..count {
+        let keep = if leaf is .Some(i) {
+            any_int_passes(r, plan.probes[i], batch.cols[plan.probes[i].col], e, now_ms)
+        } else if root is .Some(at) {
+            node_score(plan, passed, at, e) is .Some(_)
+        } else {
+            true
+        }
+        kept.push(keep)
+    }
+    let out: Vec<Option<seeker_core.JsonVal>> = []
+    match batch.cols[col] {
+        .Ints { off, vals } => {
+            for d in 0..docs {
+                let best: Option<i64> = .None
+                for e in batch.doc_elem_off[d].to_u64()..batch.doc_elem_off[d + 1].to_u64() {
+                    if kept[e] {
+                        fold_ints(max, off, vals, e, mut best)
+                    }
+                }
+                out.push(best.map { move v => seeker_core.json_int(v) })
+            }
+        },
+        .Floats { off, vals } => {
+            for d in 0..docs {
+                let best: Option<f64> = .None
+                for e in batch.doc_elem_off[d].to_u64()..batch.doc_elem_off[d + 1].to_u64() {
+                    if kept[e] {
+                        fold_floats(max, off, vals, e, mut best)
+                    }
+                }
+                out.push(best.map { move v => seeker_core.json_float(v) })
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
 /// A single-level `nested` sort key for every one of `docs`, from one batch.
 priv fn batch_nested_keys<R: seeker_core.ShardReader>(r: R, path: str, filter: Vec<Query>, field: str, mode: str, docs: Vec<u32>, ctx: Ctx) -> Vec<Option<seeker_core.JsonVal>> fails { seeker_core.SeekerError } {
     let plan = new_plan(path)
@@ -735,9 +835,12 @@ priv fn batch_nested_keys<R: seeker_core.ShardReader>(r: R, path: str, filter: V
     let col = column_slot(mut plan, field)
     let parent = parent_slot(mut plan, field)
     let batch = r.nested_batch(path, plan.fields.view_of(), docs.view_of())
+    let is_date = field_type(ctx.mapping, field) is .Some(t) && t == .Date
+    if parent == NO_COL && numeric_extreme(mode, is_date, batch.cols[col]) {
+        return nested_extremes(r, plan, root, batch, col, mode == "max", docs.len(), ctx.now_ms)?
+    }
     let count = batch.doc_elem_off[docs.len()].to_u64()
     let passed = plan_flags(r, plan, batch, count, ctx.now_ms)?
-    let is_date = field_type(ctx.mapping, field) is .Some(t) && t == .Date
     let out: Vec<Option<seeker_core.JsonVal>> = []
     let bag = new_bag()
     for d in 0..docs.len() {
@@ -762,6 +865,35 @@ priv fn batch_field_keys<R: seeker_core.ShardReader>(r: R, field: str, mode: str
     let col = r.doc_values_batch(name, docs.view_of())
     let is_date = field_type(ctx.mapping, field) is .Some(t) && t == .Date
     let out: Vec<Option<seeker_core.JsonVal>> = []
+    if numeric_extreme(mode, is_date, col) {
+        let max = mode == "max"
+        match col {
+            .Ints { off, vals } => {
+                for d in 0..docs.len() {
+                    let best: Option<i64> = .None
+                    fold_ints(max, off, vals, d, mut best)
+                    if best is .Some(v) {
+                        out.push(.Some(seeker_core.json_int(v)))
+                    } else {
+                        out.push(reduce_field(mode, field, source_values(source_of(r, docs[d]), name), ctx))
+                    }
+                }
+            },
+            .Floats { off, vals } => {
+                for d in 0..docs.len() {
+                    let best: Option<f64> = .None
+                    fold_floats(max, off, vals, d, mut best)
+                    if best is .Some(v) {
+                        out.push(.Some(seeker_core.json_float(v)))
+                    } else {
+                        out.push(reduce_field(mode, field, source_values(source_of(r, docs[d]), name), ctx))
+                    }
+                }
+            },
+            _ => {},
+        }
+        return out
+    }
     let bag = new_bag()
     for d in 0..docs.len() {
         empty_bag(mut bag)
