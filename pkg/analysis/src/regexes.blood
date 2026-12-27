@@ -1,0 +1,56 @@
+namespace seeker_analysis
+
+fn compile(pattern: str, flags: str) -> regex.Matcher fails { seeker_core.SeekerError } {
+    let prefix = ""
+    for flag in flags.split("|") {
+        if flag == "CASE_INSENSITIVE" {
+            prefix.push("(?i)")
+        } else if flag == "DOTALL" {
+            prefix.push("(?s)")
+        } else if flag == "MULTILINE" {
+            prefix.push("(?m)")
+        }
+    }
+    let full = "$prefix$pattern"
+    let out: Option<regex.Matcher> = try regex.Matcher.compile(full, regex.CompileOptions {})
+    let .Some(m) = out else { fail seeker_core.SeekerError.bad_request("invalid or unsupported regex [$pattern]") }
+    m.clone()
+}
+
+/// Java replacement syntax: `$1`, `${1}` and `\x` escapes.
+fn expand(hay: str, caps: regex.Captures, replacement: str, mut out: str) {
+    let cs = decode(replacement)
+    let i: u64 = 0
+    while i < cs.len() {
+        let c = cs[i].c
+        if c == '\\' && i + 1 < cs.len() {
+            std.text.push_scalar(mut out, cs[i + 1].c)
+            i += 2
+            continue
+        }
+        if c == '$' && i + 1 < cs.len() {
+            let j = i + 1
+            let braced = cs[j].c == '{'
+            if braced {
+                j += 1
+            }
+            if j < cs.len() && cs[j].c >= '0' && cs[j].c <= '9' {
+                let group: u64 = (cs[j].c - '0').to_u64()
+                j += 1
+                if braced {
+                    while j < cs.len() && cs[j].c != '}' {
+                        j += 1
+                    }
+                    j += 1
+                }
+                if caps.get(group) is .Some(span) {
+                    out.push(cut(hay, span.lo, span.hi))
+                }
+                i = j
+                continue
+            }
+        }
+        std.text.push_scalar(mut out, c)
+        i += 1
+    }
+}

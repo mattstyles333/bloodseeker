@@ -1,4 +1,415 @@
 namespace seeker_analysis
 
-/// Package name, until its Wave 1 chunk fills this package in.
-pub fn package_name() -> str { "seeker_analysis" }
+/// Char filters, one tokenizer and token filters, run in that order.
+struct Chain {
+    chars: Vec<CharFilter>,
+    tokenizer: Tokenizer,
+    filters: Vec<TokenFilter>,
+}
+
+/// The built-in and index-defined analyzers and normalizers.
+pub struct AnalyzerRegistry {
+    priv analyzers: Map<str, Chain>,
+    priv normalizers: Map<str, Chain>,
+    priv tokenizers: Vec<(str, seeker_core.JsonVal)>,
+    priv char_filters: Vec<(str, seeker_core.JsonVal)>,
+    priv token_filters: Vec<(str, seeker_core.JsonVal)>,
+}
+
+/// Every intermediate result of one chain run.
+struct Trace {
+    filtered: Vec<str>,
+    stages: Vec<Vec<seeker_core.Token>>,
+}
+
+fn Chain.run(c: Chain, text: str) -> Vec<seeker_core.Token> {
+    let trace = Trace { filtered: [], stages: [] }
+    c.run_traced(text, false, mut trace)
+}
+
+fn Chain.run_traced(c: Chain, text: str, explain: bool, mut trace: Trace) -> Vec<seeker_core.Token> {
+    let current = text.clone()
+    let maps: Vec<Mapped> = []
+    let lengths: Vec<u64> = []
+    for f in c.chars {
+        let mapped = f.apply(current)
+        lengths.push(current.len())
+        current = mapped.text.clone()
+        if explain {
+            trace.filtered.push(current.clone())
+        }
+        maps.push(move mapped)
+    }
+    let tokens = c.tokenizer.tokenize(current)
+    // Offsets are restored before the filters run, newest char filter first.
+    for i in 0..tokens.len() {
+        let k = maps.len()
+        while k > 0 {
+            k -= 1
+            let (start, end) = maps[k].span(tokens[i].start_offset, tokens[i].end_offset, lengths[k])
+            tokens[i].start_offset = start
+            tokens[i].end_offset = end
+        }
+    }
+    if explain {
+        trace.stages.push(tokens.clone())
+    }
+    for f in c.filters {
+        tokens = f.apply(tokens)
+        if explain {
+            trace.stages.push(unmarked(tokens))
+        }
+    }
+    unmarked(tokens)
+}
+
+fn named(defs: Vec<(str, seeker_core.JsonVal)>, name: str) -> Option<seeker_core.JsonVal> {
+    for d in defs {
+        if d.0 == name {
+            return .Some(d.1.clone())
+        }
+    }
+    .None
+}
+
+/// A component given by name or inline object: its label, type and parameters.
+fn component(spec: seeker_core.JsonVal, defs: Vec<(str, seeker_core.JsonVal)>) -> (str, str, seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    match spec {
+        .Str { val } => {
+            if named(defs, val) is .Some(def) {
+                return (val.clone(), p_str(def, "type", val), def.clone())
+            }
+            (val.clone(), val.clone(), seeker_core.json_obj([]))
+        },
+        .Object { .. } => {
+            let kind = p_str(spec, "type", "")
+            (kind.clone(), kind.clone(), spec.clone())
+        },
+        _ => fail seeker_core.SeekerError.bad_request("analysis components must be names or objects"),
+    }
+}
+
+/// Builds a chain from specs; labels of the parts are appended to `labels`.
+fn AnalyzerRegistry.chain(reg: AnalyzerRegistry, char_specs: Vec<seeker_core.JsonVal>, tokenizer_spec: seeker_core.JsonVal, filter_specs: Vec<seeker_core.JsonVal>, mut labels: Vec<str>) -> Chain fails { seeker_core.SeekerError } {
+    if char_specs.len() > 32 || filter_specs.len() > 64 {
+        fail seeker_core.SeekerError.bad_request("too many analysis components")
+    }
+    let chars: Vec<CharFilter> = []
+    for spec in char_specs {
+        let (label, kind, p) = component(spec, reg.char_filters)?
+        labels.push(label.clone())
+        chars.push(build_char_filter(kind, p)?)
+    }
+    let (label, kind, p) = component(tokenizer_spec, reg.tokenizers)?
+    labels.push(label.clone())
+    let tokenizer = build_tokenizer(kind, p)?
+    let filters: Vec<TokenFilter> = []
+    for spec in filter_specs {
+        let (name, filter_kind, params) = component(spec, reg.token_filters)?
+        labels.push(name.clone())
+        let built = build_filter(filter_kind, params, tokenizer, filters)?
+        filters.push(move built)
+    }
+    Chain { chars, tokenizer, filters }
+}
+
+fn specs(names: Vec<str>) -> Vec<seeker_core.JsonVal> {
+    let out: Vec<seeker_core.JsonVal> = []
+    for n in names {
+        out.push(seeker_core.json_str(n))
+    }
+    out
+}
+
+fn stop_filter(p: seeker_core.JsonVal, fallback: str, mut filters: Vec<TokenFilter>) fails { seeker_core.SeekerError } {
+    let words = stopword_list(p, fallback)?
+    if !words.is_empty() {
+        filters.push(TokenFilter.Stop { words: word_set(words, false), fold: false })
+    }
+}
+
+/// A built-in analyzer type configured by `p`, or `.None` for an unknown type.
+fn builtin(kind: str, p: seeker_core.JsonVal) -> Option<Chain> fails { seeker_core.SeekerError } {
+    let filters: Vec<TokenFilter> = []
+    let tokenizer: Tokenizer = match kind {
+        "standard" => {
+            filters.push(TokenFilter.Lowercase)
+            stop_filter(p, "_none_", mut filters)?
+            build_tokenizer("standard", p)?
+        },
+        "simple" => .Lowercase,
+        "whitespace" => .Whitespace { max_len: 255 },
+        "keyword" => .Keyword,
+        "stop" => {
+            stop_filter(p, "_english_", mut filters)?
+            .Lowercase
+        },
+        "pattern" => {
+            if p_bool(p, "lowercase", true) {
+                filters.push(TokenFilter.Lowercase)
+            }
+            stop_filter(p, "_none_", mut filters)?
+            build_tokenizer("pattern", p)?
+        },
+        "english" => {
+            filters.push(TokenFilter.Possessive)
+            filters.push(TokenFilter.Lowercase)
+            stop_filter(p, "_english_", mut filters)?
+            filters.push(TokenFilter.StemExclusion { words: word_set(p_list(p, "stem_exclusion"), true) })
+            .Standard { max_len: 255 }
+        },
+        "snowball" => {
+            filters.push(TokenFilter.Lowercase)
+            stop_filter(p, "_english_", mut filters)?
+            filters.push(stemmer_for(p_str(p, "language", "english"))?)
+            .Standard { max_len: 255 }
+        },
+        "fingerprint" => {
+            filters.push(TokenFilter.Lowercase)
+            filters.push(TokenFilter.AsciiFolding { preserve: false })
+            stop_filter(p, "_none_", mut filters)?
+            filters.push(TokenFilter.Fingerprint { separator: p_str(p, "separator", " "), max_size: p_u64(p, "max_output_size", 255)? })
+            .Standard { max_len: 255 }
+        },
+        _ => return .None,
+    }
+    .Some(Chain { chars: [], tokenizer, filters })
+}
+
+fn normalizer_filter(kind: str) -> bool {
+    match kind {
+        "lowercase" | "uppercase" | "asciifolding" | "trim" | "elision" | "pattern_replace" | "reverse" | "truncate" | "icu_folding" | "icu_normalizer" => true,
+        _ => false,
+    }
+}
+
+/// The built-in analyzers and the `lowercase` normalizer.
+pub fn AnalyzerRegistry.new() -> AnalyzerRegistry {
+    let reg = AnalyzerRegistry { analyzers: Map.new(), normalizers: Map.new(), tokenizers: [], char_filters: [], token_filters: [] }
+    for name in ["standard", "simple", "whitespace", "stop", "keyword", "pattern", "english", "fingerprint", "snowball"] {
+        let made = try builtin(name, seeker_core.json_obj([]))
+        if made is .Ok(found) {
+            if found is .Some(chain) {
+                reg.analyzers.insert(name.clone(), chain.clone())
+            }
+        }
+    }
+    reg.normalizers.insert("lowercase", Chain { chars: [], tokenizer: .Keyword, filters: [TokenFilter.Lowercase] })
+    reg
+}
+
+/// Built-ins plus the analyzers and normalizers of an index's `analysis` settings.
+pub fn AnalyzerRegistry.from_settings(s: seeker_core.AnalysisSettings) -> AnalyzerRegistry fails { seeker_core.SeekerError } {
+    let reg = AnalyzerRegistry.new()
+    reg.tokenizers = s.tokenizers.clone()
+    reg.char_filters = s.char_filters.clone()
+    reg.token_filters = s.token_filters.clone()
+    for d in s.analyzers {
+        let labels: Vec<str> = []
+        if d.analyzer_type == "custom" {
+            if d.tokenizer.is_empty() {
+                fail seeker_core.SeekerError.bad_request("analyzer [${d.name}] must specify a tokenizer")
+            }
+            let chain = reg.chain(specs(d.char_filters), seeker_core.json_str(d.tokenizer), specs(d.filters), mut labels)?
+            reg.analyzers.insert(d.name.clone(), move chain)
+        } else {
+            let made = builtin(d.analyzer_type, d.params)?
+            let .Some(chain) = made else {
+                fail seeker_core.SeekerError.bad_request("unknown analyzer type [${d.analyzer_type}] for [${d.name}]")
+            }
+            reg.analyzers.insert(d.name.clone(), chain.clone())
+        }
+    }
+    for d in s.normalizers {
+        if !d.tokenizer.is_empty() {
+            fail seeker_core.SeekerError.bad_request("normalizer [${d.name}] cannot have a tokenizer")
+        }
+        for f in d.filters {
+            let (_, kind, _) = component(seeker_core.json_str(f), reg.token_filters)?
+            if !normalizer_filter(kind) {
+                fail seeker_core.SeekerError.bad_request("normalizer [${d.name}] cannot use filter [$f]")
+            }
+        }
+        let labels: Vec<str> = []
+        let chain = reg.chain(specs(d.char_filters), seeker_core.json_str("keyword"), specs(d.filters), mut labels)?
+        reg.normalizers.insert(d.name.clone(), move chain)
+    }
+    reg
+}
+
+impl seeker_core.TextAnalyzer for AnalyzerRegistry {
+    /// Unknown analyzer names fall back to `standard`.
+    fn analyze(a: Self, analyzer_name: str, text: str) -> Vec<seeker_core.Token> {
+        if a.analyzers.get_view(analyzer_name) is .Some(chain) {
+            return chain.run(text)
+        }
+        if a.analyzers.get_view("standard") is .Some(standard) {
+            return standard.run(text)
+        }
+        []
+    }
+
+    /// Unknown normalizer names leave the text unchanged.
+    fn normalize(a: Self, normalizer_name: str, text: str) -> str {
+        if a.normalizers.get_view(normalizer_name) is .Some(chain) {
+            let tokens = chain.run(text)
+            if tokens.is_empty() {
+                return ""
+            }
+            return tokens[0].term.clone()
+        }
+        text.clone()
+    }
+}
+
+/// Gap between the positions of consecutive values of a `text` array.
+const VALUE_POSITION_GAP: u64 = 100
+
+/// Most tokens one `_analyze` call may return.
+const MAX_ANALYZE_TOKENS: u64 = 10000
+
+/// Most bytes of text one `_analyze` call may take.
+const MAX_ANALYZE_BYTES: u64 = 1048576
+
+fn tokens_json(tokens: Vec<seeker_core.Token>) -> seeker_core.JsonVal {
+    let out: Vec<seeker_core.JsonVal> = []
+    for t in tokens {
+        let fields: Vec<(str, seeker_core.JsonVal)> = []
+        fields.push(("token", seeker_core.json_str(t.term)))
+        fields.push(("start_offset", seeker_core.json_int(t.start_offset.to_i64())))
+        fields.push(("end_offset", seeker_core.json_int(t.end_offset.to_i64())))
+        fields.push(("type", seeker_core.json_str(t.token_type)))
+        fields.push(("position", seeker_core.json_int(t.position.to_i64())))
+        if t.position_length > 1 {
+            fields.push(("positionLength", seeker_core.json_int(t.position_length.to_i64())))
+        }
+        out.push(seeker_core.json_obj(move fields))
+    }
+    seeker_core.json_arr(move out)
+}
+
+/// Appends one value's tokens after those of earlier values.
+fn append_shifted(mut into: Vec<seeker_core.Token>, tokens: Vec<seeker_core.Token>, offset: u64, position: u64) {
+    for t in tokens {
+        let moved = t.clone()
+        moved.start_offset += offset
+        moved.end_offset += offset
+        moved.position += position
+        into.push(move moved)
+    }
+}
+
+fn spec_list(body: seeker_core.JsonVal, key: str) -> Vec<seeker_core.JsonVal> {
+    let .Some(v) = body.get(key) else { return [] }
+    match v {
+        .Array { items } => items.clone(),
+        _ => [v.clone()],
+    }
+}
+
+fn text_values(body: seeker_core.JsonVal) -> Vec<str> fails { seeker_core.SeekerError } {
+    let out: Vec<str> = []
+    let total: u64 = 0
+    for v in spec_list(body, "text") {
+        let .Some(s) = v.as_str() else { fail seeker_core.SeekerError.bad_request("[text] must be a string or an array of strings") }
+        total += s.len()
+        out.push(s.clone())
+    }
+    if out.is_empty() {
+        fail seeker_core.SeekerError.bad_request("text is missing")
+    }
+    if total > MAX_ANALYZE_BYTES || out.len() > MAX_ANALYZE_TOKENS {
+        fail seeker_core.SeekerError.bad_request("[text] is too large for _analyze")
+    }
+    out
+}
+
+/// The body of `/_analyze`. Offsets are byte offsets.
+pub fn AnalyzerRegistry.analyze_request(reg: AnalyzerRegistry, body: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let texts = text_values(body)?
+    let explain = p_bool(body, "explain", false)
+    let custom = body.get("tokenizer") is .Some(_) || body.get("filter") is .Some(_) || body.get("char_filter") is .Some(_)
+    let name = p_str(body, "analyzer", "")
+    let normalizer = p_str(body, "normalizer", "")
+    if custom && (!name.is_empty() || !normalizer.is_empty()) {
+        fail seeker_core.SeekerError.bad_request("cannot combine [analyzer] or [normalizer] with tokenizer or filters")
+    }
+    let used: str = if !normalizer.is_empty() { normalizer.clone() } else if name.is_empty() { "standard" } else { name.clone() }
+    let labels: Vec<str> = []
+    let chain: Chain = if custom {
+        let tokenizer_spec = body.get("tokenizer") ?? seeker_core.json_str("keyword")
+        reg.chain(spec_list(body, "char_filter"), tokenizer_spec, spec_list(body, "filter"), mut labels)?
+    } else if !normalizer.is_empty() {
+        let found = reg.normalizers.lookup(used)
+        let .Some(c) = found else { fail seeker_core.SeekerError.bad_request("failed to find normalizer under [$used]") }
+        c.clone()
+    } else {
+        let found = reg.analyzers.lookup(used)
+        let .Some(c) = found else { fail seeker_core.SeekerError.bad_request("failed to find global analyzer [$used]") }
+        c.clone()
+    }
+    let tokens: Vec<seeker_core.Token> = []
+    let stages: Vec<Vec<seeker_core.Token>> = []
+    let filtered: Vec<Vec<seeker_core.JsonVal>> = []
+    let offset: u64 = 0
+    let position: u64 = 0
+    for text in texts {
+        let trace = Trace { filtered: [], stages: [] }
+        let found = chain.run_traced(text, explain && custom, mut trace)
+        if tokens.len() + found.len() > MAX_ANALYZE_TOKENS {
+            fail seeker_core.SeekerError.bad_request("the number of tokens produced by _analyze has exceeded $MAX_ANALYZE_TOKENS")
+        }
+        let last: u64 = 0
+        for t in found {
+            if t.position + t.position_length > last {
+                last = t.position + t.position_length
+            }
+        }
+        for i in 0..trace.stages.len() {
+            if i == stages.len() {
+                stages.push([])
+            }
+            append_shifted(mut stages[i], trace.stages[i], offset, position)
+        }
+        for i in 0..trace.filtered.len() {
+            if i == filtered.len() {
+                filtered.push([])
+            }
+            filtered[i].push(seeker_core.json_str(trace.filtered[i]))
+        }
+        append_shifted(mut tokens, found, offset, position)
+        offset += text.len() + 1
+        position += last + VALUE_POSITION_GAP
+    }
+    if !explain {
+        return seeker_core.json_obj([("tokens", tokens_json(tokens))])
+    }
+    let detail: Vec<(str, seeker_core.JsonVal)> = []
+    detail.push(("custom_analyzer", seeker_core.json_bool(custom)))
+    if !custom {
+        detail.push(("analyzer", seeker_core.json_obj([("name", seeker_core.json_str(used)), ("tokens", tokens_json(tokens))])))
+        return seeker_core.json_obj([("detail", seeker_core.json_obj(move detail))])
+    }
+    let char_count = chain.chars.len()
+    let char_list: Vec<seeker_core.JsonVal> = []
+    for i in 0..char_count {
+        let texts_out = filtered.get_cloned(i) ?? []
+        char_list.push(seeker_core.json_obj([("name", seeker_core.json_str(labels[i])), ("filtered_text", seeker_core.json_arr(move texts_out))]))
+    }
+    if !char_list.is_empty() {
+        detail.push(("charfilters", seeker_core.json_arr(move char_list)))
+    }
+    let filter_list: Vec<seeker_core.JsonVal> = []
+    for i in 0..stages.len() {
+        let stage = seeker_core.json_obj([("name", seeker_core.json_str(labels[char_count + i])), ("tokens", tokens_json(stages[i]))])
+        if i == 0 {
+            detail.push(("tokenizer", move stage))
+        } else {
+            filter_list.push(move stage)
+        }
+    }
+    if !filter_list.is_empty() {
+        detail.push(("tokenfilters", seeker_core.json_arr(move filter_list)))
+    }
+    seeker_core.json_obj([("detail", seeker_core.json_obj(move detail))])
+}
