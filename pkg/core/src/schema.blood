@@ -86,7 +86,10 @@ pub struct DynamicTemplate {
 
 pub struct IndexMapping {
     pub dynamic: DynamicMode,
+    /// True when the mapping body named `dynamic`; `merge` keeps the old value otherwise.
+    pub dynamic_set: bool,
     pub source_enabled: bool,
+    pub source_set: bool,
     pub source_includes: Vec<str>,
     pub source_excludes: Vec<str>,
     pub properties: Vec<FieldMapping>,
@@ -267,15 +270,18 @@ priv fn bool_of(v: JsonVal, key: str, fallback: bool) -> bool {
 /// A number, also accepted as a numeric string.
 priv fn number_of(v: JsonVal, key: str, fallback: f64) -> f64 fails { SeekerError } {
     let .Some(x) = v.get(key) else { return fallback }
-    if x.as_f64() is .Some(n) {
-        return n
+    let parsed: Option<f64> = match x.as_f64() {
+        .Some(n) => .Some(n),
+        .None => {
+            let text = x.as_str() ?? ""
+            try std.num.parse_f64(text)
+        },
     }
-    let text = x.as_str() ?? ""
-    try {
-        std.num.parse_f64(text)?
-    } catch {
-        std.Malformed { .. } => fail SeekerError.bad_request("failed to parse setting [$key] as a number"),
+    let .Some(n) = parsed else { fail SeekerError.bad_request("failed to parse [$key] as a number") }
+    if !std.f64.is_finite(n) || n < 0.0 {
+        fail SeekerError.bad_request("[$key] must be a finite, non-negative number")
     }
+    n
 }
 
 /// A string or an array of strings.
@@ -422,7 +428,7 @@ pub fn FieldMapping.to_json(f: FieldMapping) -> JsonVal {
 
 /// An empty dynamic mapping that keeps `_source`.
 pub fn IndexMapping.new() -> IndexMapping {
-    IndexMapping { dynamic: .True, source_enabled: true, source_includes: [], source_excludes: [], properties: [], dynamic_templates: [] }
+    IndexMapping { dynamic: .True, dynamic_set: false, source_enabled: true, source_set: false, source_includes: [], source_excludes: [], properties: [], dynamic_templates: [] }
 }
 
 /// Parses the body of `mappings`.
@@ -430,6 +436,7 @@ pub fn IndexMapping.from_json(v: JsonVal) -> IndexMapping fails { SeekerError } 
     let m = IndexMapping.new()
     if v.get("dynamic") is .Some(dynamic) {
         let word = dynamic.as_str() ?? dynamic.to_json()
+        m.dynamic_set = true
         m.dynamic = match word {
             "true" | "runtime" => .True,
             "false" => .False,
@@ -437,6 +444,7 @@ pub fn IndexMapping.from_json(v: JsonVal) -> IndexMapping fails { SeekerError } 
             _ => fail SeekerError.mapper_error("unknown dynamic mode [$word]"),
         }
     }
+    m.source_set = v.get("_source") is .Some(_)
     let source = v.get("_source") ?? json_obj([])
     m.source_enabled = bool_of(source, "enabled", true)
     m.source_includes = strings_of(source, "includes")
@@ -524,13 +532,15 @@ priv fn find_field(fields: Vec<FieldMapping>, dotted: str) -> Option<FieldMappin
 pub fn IndexMapping.merge(mut m: IndexMapping, other: IndexMapping) fails { SeekerError } {
     let properties = merge_fields(m.properties, other.properties)?
     m.properties = properties
-    m.dynamic = other.dynamic
-    m.source_enabled = other.source_enabled
-    if !other.source_includes.is_empty() {
-        m.source_includes = other.source_includes.clone()
+    if other.dynamic_set || other.dynamic != .True {
+        m.dynamic = other.dynamic
+        m.dynamic_set = true
     }
-    if !other.source_excludes.is_empty() {
+    if other.source_set || !other.source_enabled || !other.source_includes.is_empty() || !other.source_excludes.is_empty() {
+        m.source_enabled = other.source_enabled
+        m.source_includes = other.source_includes.clone()
         m.source_excludes = other.source_excludes.clone()
+        m.source_set = true
     }
     if !other.dynamic_templates.is_empty() {
         m.dynamic_templates = other.dynamic_templates.clone()
@@ -644,12 +654,12 @@ pub fn IndexSettings.from_json(v: JsonVal) -> IndexSettings fails { SeekerError 
         if e.0 == "index" {
             let inner = e.1.as_object() ?? []
             for i in inner {
-                expand_into(mut flat, i.0, i.1)
+                expand_into(mut flat, i.0, i.1)?
             }
         } else if e.0.starts_with("index.") {
-            expand_into(mut flat, e.0[6..e.0.len()].clone(), e.1)
+            expand_into(mut flat, e.0[6..e.0.len()].clone(), e.1)?
         } else {
-            expand_into(mut flat, e.0, e.1)
+            expand_into(mut flat, e.0, e.1)?
         }
     }
     let s = IndexSettings.default()
@@ -682,7 +692,10 @@ pub fn IndexSettings.from_json(v: JsonVal) -> IndexSettings fails { SeekerError 
     s
 }
 
-priv fn expand_into(mut flat: JsonVal, key: str, value: JsonVal) {
+priv fn expand_into(mut flat: JsonVal, key: str, value: JsonVal) fails { SeekerError } {
+    if key.split(".").len() > 32 {
+        fail SeekerError.bad_request("setting key is nested too deeply")
+    }
     let patch = json_obj([])
     patch.set_path(key, value.clone())
     flat = JsonVal.deep_merge(flat, patch)

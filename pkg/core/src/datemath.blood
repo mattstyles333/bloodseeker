@@ -4,9 +4,29 @@ priv const SECOND_MS: i64 = 1000
 priv const MINUTE_MS: i64 = 60000
 priv const HOUR_MS: i64 = 3600000
 priv const DAY_MS: i64 = 86400000
+/// Dates and intervals are limited to about 12,700 years either side of 1970, so arithmetic cannot overflow.
+priv const LIMIT_MS: i64 = 400000000000000
 
 priv fn bad_date(s: str) -> SeekerError {
     SeekerError.parse_error("failed to parse date field [$s]")
+}
+
+priv fn in_range(ms: i64) -> bool {
+    ms >= 0 - LIMIT_MS && ms <= LIMIT_MS
+}
+
+priv fn checked_ms(ms: i64) -> i64 fails { SeekerError } {
+    if !in_range(ms) {
+        fail SeekerError.parse_error("date is out of range")
+    }
+    ms
+}
+
+/// Largest count of `unit` that stays within `LIMIT_MS`.
+priv fn max_count(unit: str) -> i64 {
+    let months = unit_months(unit)
+    let size = if months > 0 { months * 31 * DAY_MS } else { unit_ms(unit) }
+    LIMIT_MS / size
 }
 
 priv fn floor_div(a: i64, b: i64) -> i64 {
@@ -114,10 +134,11 @@ priv fn parse_offset_ms(s: str) -> Option<i64> {
 priv fn parse_parts(s: str) -> Parsed fails { SeekerError } {
     if is_epoch_millis(s) {
         try {
-            return Parsed { ms: std.num.parse_i64(s)?, unit: "ms" }
+            return Parsed { ms: checked_ms(std.num.parse_i64(s)?)?, unit: "ms" }
         } catch {
             std.Malformed { .. } => fail bad_date(s),
             std.Overflow { .. } => fail bad_date(s),
+            _ => ?,
         }
     }
     let at: u64 = 0
@@ -193,8 +214,9 @@ pub fn parse_epoch_ms(s: str) -> i64 fails { SeekerError } {
 
 /// `yyyy-MM-ddTHH:mm:ss.SSSZ`, the Elasticsearch default.
 pub fn format_iso_utc(epoch_ms: i64) -> str {
-    let days = floor_div(epoch_ms, DAY_MS)
-    let rest = epoch_ms - days * DAY_MS
+    let ms = clamped(epoch_ms)
+    let days = floor_div(ms, DAY_MS)
+    let rest = ms - days * DAY_MS
     let (year, month, day) = civil_of(days)
     let out = ""
     if year < 0 {
@@ -217,6 +239,10 @@ pub fn format_iso_utc(epoch_ms: i64) -> str {
     push_padded(mut out, rest % SECOND_MS, 3)
     out.push("Z")
     out
+}
+
+priv fn clamped(ms: i64) -> i64 {
+    if ms > LIMIT_MS { LIMIT_MS } else if ms < 0 - LIMIT_MS { 0 - LIMIT_MS } else { ms }
 }
 
 priv fn push_padded(mut out: str, v: i64, width: u64) {
@@ -289,7 +315,7 @@ pub fn eval_date_math(expr: str, now_ms: i64, round_up: bool) -> i64 fails { See
     let at: u64 = 0
     let value: i64 = 0
     if expr.starts_with("now") {
-        value = now_ms
+        value = checked_ms(now_ms)?
         at = 3
     } else {
         match try expr.find("||") {
@@ -321,6 +347,9 @@ pub fn eval_date_math(expr: str, now_ms: i64, round_up: bool) -> i64 fails { See
         if !(unit == "y" || unit == "M" || unit == "w" || unit == "d" || unit == "h" || unit == "H" || unit == "m" || unit == "s") {
             fail bad_date(expr)
         }
+        if n > max_count(unit) {
+            fail bad_date(expr)
+        }
         if op == '+' {
             value = add_unit(value, n, unit)
         } else if op == '-' {
@@ -330,6 +359,7 @@ pub fn eval_date_math(expr: str, now_ms: i64, round_up: bool) -> i64 fails { See
         } else {
             fail bad_date(expr)
         }
+        value = checked_ms(value)?
     }
     value
 }
@@ -353,7 +383,7 @@ priv fn parse_interval(s: str) -> (i64, str) fails { SeekerError } {
     let at: u64 = 0
     let n = try { digits(s, mut at, 9)? } catch { SeekerError { .. } => 0 }
     let unit = s[at..s.len()].clone()
-    if n <= 0 || (unit_ms(unit) == 0 && unit_months(unit) == 0) {
+    if n <= 0 || (unit_ms(unit) == 0 && unit_months(unit) == 0) || n > max_count(unit) {
         fail SeekerError.parse_error("failed to parse interval [$s]")
     }
     (n, unit)
@@ -375,7 +405,10 @@ pub fn parse_interval_ms(s: str) -> i64 fails { SeekerError } {
 /// `ms`..`w`, and are rejected for `M`, `q` and `y`.
 pub fn bucket_floor_ms(epoch_ms: i64, calendar_or_fixed: str, tz_offset_ms: i64) -> i64 fails { SeekerError } {
     let (n, unit) = parse_interval(calendar_or_fixed)?
-    let local = epoch_ms + tz_offset_ms
+    if tz_offset_ms < 0 - DAY_MS || tz_offset_ms > DAY_MS {
+        fail SeekerError.parse_error("time zone offset is out of range")
+    }
+    let local = checked_ms(epoch_ms)? + tz_offset_ms
     if n == 1 {
         return floor_unit(local, unit) - tz_offset_ms
     }
@@ -431,7 +464,7 @@ pub fn tz_offset_ms_for(tz: str, epoch_ms: i64) -> i64 {
     }
     let .Some(zone) = zone_of(tz) else { return 0 }
     let standard = zone.0 * MINUTE_MS
-    let (year, _, _) = civil_of(floor_div(epoch_ms, DAY_MS))
+    let (year, _, _) = civil_of(floor_div(clamped(epoch_ms), DAY_MS))
     let summer = match zone.1 {
         .Fixed => false,
         .Europe => epoch_ms >= sunday(year, 3, 0) * DAY_MS + HOUR_MS && epoch_ms < sunday(year, 10, 0) * DAY_MS + HOUR_MS,
