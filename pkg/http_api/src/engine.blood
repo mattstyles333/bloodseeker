@@ -135,9 +135,14 @@ pub fn BloodseekerEngine.save_meta(e: BloodseekerEngine, i: u64) needs { std.sys
 pub fn BloodseekerEngine.merged_mapping(e: BloodseekerEngine, i: u64) -> seeker_core.IndexMapping {
     let out = e.indices[i].mapping.clone()
     for s in 0..e.indices[i].shards.len() {
-        let view = e.indices[i].shards[s].shard.view(e.indices[i].analyzer.clone())
+        // A view copies every segment, so the cached one answers while it is current.
+        let found = if !e.indices[i].shards[s].dirty && !e.indices[i].shards[s].reader.is_empty() {
+            e.indices[i].shards[s].reader[0].view.mapping()
+        } else {
+            e.indices[i].shards[s].shard.view(e.indices[i].analyzer.clone()).mapping()
+        }
         // A dynamic field that clashes with the declared mapping keeps the declared type.
-        if try { seeker_core.IndexMapping.merge(mut out, view.mapping())? } is .Err(_) {
+        if try { seeker_core.IndexMapping.merge(mut out, found)? } is .Err(_) {
             continue
         }
     }
@@ -435,6 +440,26 @@ pub fn BloodseekerEngine.new_id(mut e: BloodseekerEngine) -> str needs { std.sys
     seeker_core.sha256_hex(std.bytes.of_str("${e.config.node_id}/${now_ms()}/${e.id_counter}"))[0..20].clone()
 }
 
+/// Leaves batch mode on every shard and syncs what was buffered. Nothing written in the
+/// batch is durable unless this succeeds, so it must run before any reply.
+pub fn BloodseekerEngine.end_batch(mut e: BloodseekerEngine) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    e.batching = false
+    let failed: Option<seeker_core.SeekerError> = .None
+    for i in 0..e.indices.len() {
+        for s in 0..e.indices[i].shards.len() {
+            e.indices[i].shards[s].shard.set_bulk_mode(false)
+            // One shard failing must not leave the others unsynced.
+            let synced: Result<(), seeker_core.SeekerError> = try e.indices[i].shards[s].shard.flush_wal()
+            if synced is .Err(err) {
+                failed = .Some(err.clone())
+            }
+        }
+    }
+    if failed is .Some(err) {
+        fail err.clone()
+    }
+}
+
 /// The concrete write index for `name`, created on first use.
 pub fn BloodseekerEngine.write_index(mut e: BloodseekerEngine, name: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let target = seeker_ingest.resolve_write_target(e.cm.cluster, name)?
@@ -519,6 +544,7 @@ pub fn BloodseekerEngine.index_document(mut e: BloodseekerEngine, a: WriteArgs, 
         old = .Some(prev.doc_id)
     }
     let analyzer = e.indices[i].analyzer.clone()
+    e.indices[i].shards[s].shard.set_bulk_mode(e.batching)
     let outcome = e.indices[i].shards[s].shard.index_doc(analyzer, id, a.routing, doc, op, a.if_seq_no, a.if_primary_term, a.version, a.version_type)?
     e.indices[i].shards[s].dirty = true
     for g in 0..e.indices[i].shards[s].graphs.len() {
@@ -549,6 +575,7 @@ pub fn BloodseekerEngine.delete_document(mut e: BloodseekerEngine, a: WriteArgs)
     if e.indices[i].shards[s].shard.get_doc(a.id) is .Some(prev) {
         old = .Some(prev.doc_id)
     }
+    e.indices[i].shards[s].shard.set_bulk_mode(e.batching)
     let outcome = e.indices[i].shards[s].shard.delete_doc(a.id, a.if_seq_no, a.if_primary_term)?
     e.indices[i].shards[s].dirty = true
     for g in 0..e.indices[i].shards[s].graphs.len() {
