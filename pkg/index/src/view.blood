@@ -226,171 +226,255 @@ fn similarity_score(kind: seeker_core.VectorSimilarity, q: [f32], v: Vec<f32>) -
     }
 }
 
-impl<A: seeker_core.TextAnalyzer> seeker_core.ShardReader for ShardView<A> {
-    fn index_name(r: ShardView<A>) -> str { r.shard.index_name.clone() }
+/// A fallback batch column over decoded values.
+fn mixed_col(move off: Vec<u32>, move vals: Vec<seeker_core.DocValue>) -> seeker_core.TypedCol {
+    if vals.is_empty() { .Empty } else { .Mixed { off, vals } }
+}
 
-    fn mapping(r: ShardView<A>) -> seeker_core.IndexMapping { r.shard.mapping.clone() }
+pub fn Shard.r_index_name(s: Shard) -> str { s.index_name.clone() }
 
-    fn settings(r: ShardView<A>) -> seeker_core.IndexSettings { r.shard.settings.clone() }
+pub fn Shard.r_mapping(s: Shard) -> seeker_core.IndexMapping { s.mapping.clone() }
 
-    fn doc_count(r: ShardView<A>) -> u64 {
-        let n: u64 = 0
-        for i in 0..r.shard.segments.len() {
-            n += r.shard.segments[i].live_count()
-        }
-        n
+pub fn Shard.r_settings(s: Shard) -> seeker_core.IndexSettings { s.settings.clone() }
+
+pub fn Shard.r_doc_count(s: Shard) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.segments.len() {
+        n += s.segments[i].live_count()
     }
+    n
+}
 
-    /// Exclusive upper bound of the shard's `doc_id`s.
-    fn max_doc_id(r: ShardView<A>) -> u32 { r.shard.next_doc_id }
+/// Exclusive upper bound of the shard's `doc_id`s.
+pub fn Shard.r_max_doc_id(s: Shard) -> u32 { s.next_doc_id }
 
-    fn is_live(r: ShardView<A>, doc_id: u32) -> bool { r.shard.locate(doc_id) is .Some(_) }
+pub fn Shard.r_is_live(s: Shard, doc_id: u32) -> bool { s.locate(doc_id) is .Some(_) }
 
-    fn live_doc_ids(r: ShardView<A>) -> Vec<u32> {
-        let out: Vec<u32> = []
-        for i in 0..r.shard.segments.len() {
-            for j in 0..r.shard.segments[i].docs.len() {
-                let id = r.shard.segments[i].docs[j].doc_id
-                if r.shard.segments[i].live.contains(id.to_u64()) {
-                    out.push(id)
+pub fn Shard.r_live_doc_ids(s: Shard) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..s.segments.len() {
+        for j in 0..s.segments[i].docs.len() {
+            let id = s.segments[i].docs[j].doc_id
+            if s.segments[i].live.contains(id.to_u64()) {
+                out.push(id)
+            }
+        }
+    }
+    sorted_unique(move out)
+}
+
+pub fn Shard.r_doc_by_id(s: Shard, doc_id: u32) -> Option<seeker_core.DocRecord> {
+    let .Some(at) = s.locate(doc_id) else { return .None }
+    .Some(s.record(s.segments[at.0].docs[at.1]))
+}
+
+pub fn Shard.r_doc_id_for_external_id(s: Shard, ext_id: str) -> Option<u32> {
+    for i in 0..s.segments.len() {
+        if s.segments[i].find_live(ext_id) is .Some(at) {
+            return .Some(s.segments[i].docs[at].doc_id)
+        }
+    }
+    .None
+}
+
+pub fn Shard.r_postings(s: Shard, field: str, term: str) -> Vec<seeker_core.PostingHit> { s.live_postings(field, term) }
+
+/// Live documents of a term, ascending, without decoding positions or offsets.
+pub fn Shard.r_postings_docs(s: Shard, field: str, term: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..s.segments.len() {
+        let .Some(f) = s.segments[i].field_at.lookup(field) else { continue }
+        let .Some(t) = s.segments[i].fields[f].find_term(term) else { continue }
+        for d in s.segments[i].fields[f].term_docs(t) {
+            if s.segments[i].live.contains(d.0.to_u64()) {
+                out.push(d.0)
+            }
+        }
+    }
+    sorted_unique(move out)
+}
+
+pub fn Shard.r_terms_with_prefix(s: Shard, field: str, prefix: str) -> Vec<str> { s.live_terms(field, prefix) }
+
+pub fn Shard.r_all_terms(s: Shard, field: str) -> Vec<str> { s.live_terms(field, "") }
+
+pub fn Shard.r_term_stats(s: Shard, field: str, term: str) -> seeker_core.TermStats { s.live_stats(field, term) }
+
+pub fn Shard.r_field_length(s: Shard, field: str, doc_id: u32) -> u32 {
+    let .Some(at) = s.locate(doc_id) else { return 0 }
+    let .Some(f) = s.segments[at.0].field_at.lookup(field) else { return 0 }
+    s.segments[at.0].fields[f].length_of(doc_id)
+}
+
+pub fn Shard.r_avg_field_length(s: Shard, field: str) -> f64 {
+    let total: u64 = 0
+    let docs: u64 = 0
+    for i in 0..s.segments.len() {
+        let .Some(f) = s.segments[i].field_at.lookup(field) else { continue }
+        for j in 0..s.segments[i].fields[f].len_doc_id.len() {
+            if s.segments[i].live.contains(s.segments[i].fields[f].len_doc_id[j].to_u64()) {
+                total += s.segments[i].fields[f].len_val[j].to_u64()
+                docs += 1
+            }
+        }
+    }
+    if docs == 0 { 0.0 } else { total.to_f64() / docs.to_f64() }
+}
+
+pub fn Shard.r_doc_values(s: Shard, field: str, doc_id: u32) -> Vec<seeker_core.DocValue> {
+    let .Some(at) = s.locate(doc_id) else { return [] }
+    let .Some(f) = s.segments[at.0].field_at.lookup(field) else { return [] }
+    s.segments[at.0].fields[f].values_of(doc_id)
+}
+
+pub fn Shard.r_doc_values_batch(s: Shard, field: str, doc_ids: [u32]) -> seeker_core.TypedCol {
+    let off: Vec<u32> = [0]
+    let vals: Vec<seeker_core.DocValue> = []
+    for i in 0..doc_ids.len() {
+        for v in s.r_doc_values(field, doc_ids[i]) {
+            vals.push(v.clone())
+        }
+        off.push(vals.len().to_u32())
+    }
+    mixed_col(move off, move vals)
+}
+
+pub fn Shard.r_has_nested_columns(s: Shard, path: str) -> bool {
+    s.mapping.lookup_field(path) is .Some(f) && f.field_type == .Nested
+}
+
+pub fn Shard.r_nested_elem_count(s: Shard, path: str, doc_id: u32) -> u32 {
+    let .Some(at) = s.locate(doc_id) else { return 0 }
+    let .Some(t) = s.segments[at.0].nested_at.lookup(path) else { return 0 }
+    s.segments[at.0].nested_tables[t].count(doc_id)
+}
+
+pub fn Shard.r_nested_elem_values(s: Shard, path: str, doc_id: u32, elem_idx: u32, field: str) -> Vec<seeker_core.DocValue> {
+    let .Some(at) = s.locate(doc_id) else { return [] }
+    let .Some(t) = s.segments[at.0].nested_at.lookup(path) else { return [] }
+    s.segments[at.0].nested_tables[t].values(doc_id, elem_idx, field)
+}
+
+pub fn Shard.r_nested_batch(s: Shard, path: str, fields: [str], doc_ids: [u32]) -> seeker_core.NestedBatch {
+    let doc_elem_off: Vec<u32> = [0]
+    let total: u32 = 0
+    for i in 0..doc_ids.len() {
+        total += s.r_nested_elem_count(path, doc_ids[i])
+        doc_elem_off.push(total)
+    }
+    let cols: Vec<seeker_core.TypedCol> = []
+    for c in 0..fields.len() {
+        let off: Vec<u32> = [0]
+        let vals: Vec<seeker_core.DocValue> = []
+        for i in 0..doc_ids.len() {
+            for e in 0..doc_elem_off[i + 1] - doc_elem_off[i] {
+                for v in s.r_nested_elem_values(path, doc_ids[i], e, fields[c]) {
+                    vals.push(v.clone())
                 }
+                off.push(vals.len().to_u32())
             }
         }
-        sorted_unique(move out)
+        cols.push(mixed_col(move off, move vals))
     }
+    seeker_core.NestedBatch { doc_elem_off, cols }
+}
 
-    fn doc_by_id(r: ShardView<A>, doc_id: u32) -> Option<seeker_core.DocRecord> {
-        let .Some(at) = r.shard.locate(doc_id) else { return .None }
-        .Some(r.shard.record(r.shard.segments[at.0].docs[at.1]))
-    }
+pub fn Shard.r_range_i64(s: Shard, field: str, lo: Option<i64>, lo_inc: bool, hi: Option<i64>, hi_inc: bool) -> Vec<u32> {
+    s.ints_in(field, lo, lo_inc, hi, hi_inc)
+}
 
-    fn doc_id_for_external_id(r: ShardView<A>, ext_id: str) -> Option<u32> {
-        for i in 0..r.shard.segments.len() {
-            if r.shard.segments[i].find_live(ext_id) is .Some(at) {
-                return .Some(r.shard.segments[i].docs[at].doc_id)
+pub fn Shard.r_range_f64(s: Shard, field: str, lo: Option<f64>, lo_inc: bool, hi: Option<f64>, hi_inc: bool) -> Vec<u32> {
+    s.floats_in(field, lo, lo_inc, hi, hi_inc)
+}
+
+pub fn Shard.r_field_exists_docs(s: Shard, field: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..s.segments.len() {
+        let .Some(f) = s.segments[i].field_at.lookup(field) else { continue }
+        for id in s.segments[i].fields[f].exists {
+            if s.segments[i].live.contains(id.to_u64()) {
+                out.push(id)
             }
         }
-        .None
     }
+    sorted_unique(move out)
+}
 
-    fn postings(r: ShardView<A>, field: str, term: str) -> Vec<seeker_core.PostingHit> { r.shard.live_postings(field, term) }
-
-    fn terms_with_prefix(r: ShardView<A>, field: str, prefix: str) -> Vec<str> { r.shard.live_terms(field, prefix) }
-
-    fn all_terms(r: ShardView<A>, field: str) -> Vec<str> { r.shard.live_terms(field, "") }
-
-    fn term_stats(r: ShardView<A>, field: str, term: str) -> seeker_core.TermStats { r.shard.live_stats(field, term) }
-
-    fn field_length(r: ShardView<A>, field: str, doc_id: u32) -> u32 {
-        let .Some(at) = r.shard.locate(doc_id) else { return 0 }
-        let .Some(f) = r.shard.segments[at.0].field_at.lookup(field) else { return 0 }
-        r.shard.segments[at.0].fields[f].length_of(doc_id)
+pub fn Shard.r_knn_search(s: Shard, field: str, query_vec: [f32], k: u64, ef: u64, allowed_docs: Option<Vec<u32>>) -> Vec<seeker_core.KnnHit> {
+    // Exact scan, so `ef` has nothing to tune.
+    let _ = ef
+    let kind: seeker_core.VectorSimilarity = .Cosine
+    if s.mapping.lookup_field(field) is .Some(f) {
+        kind = f.vector_similarity
     }
-
-    fn avg_field_length(r: ShardView<A>, field: str) -> f64 {
-        let total: u64 = 0
-        let docs: u64 = 0
-        for i in 0..r.shard.segments.len() {
-            let .Some(f) = r.shard.segments[i].field_at.lookup(field) else { continue }
-            for j in 0..r.shard.segments[i].fields[f].len_doc_id.len() {
-                if r.shard.segments[i].live.contains(r.shard.segments[i].fields[f].len_doc_id[j].to_u64()) {
-                    total += r.shard.segments[i].fields[f].len_val[j].to_u64()
-                    docs += 1
-                }
-            }
+    let allowed: Option<Set<u32>> = .None
+    if allowed_docs is .Some(ids) {
+        let set: Set<u32> = Set.new()
+        for id in ids {
+            let _ = set.insert(id)
         }
-        if docs == 0 { 0.0 } else { total.to_f64() / docs.to_f64() }
+        allowed = .Some(set)
     }
-
-    fn doc_values(r: ShardView<A>, field: str, doc_id: u32) -> Vec<seeker_core.DocValue> {
-        let .Some(at) = r.shard.locate(doc_id) else { return [] }
-        let .Some(f) = r.shard.segments[at.0].field_at.lookup(field) else { return [] }
-        r.shard.segments[at.0].fields[f].values_of(doc_id)
-    }
-
-    fn has_nested_columns(r: ShardView<A>, path: str) -> bool {
-        r.shard.mapping.lookup_field(path) is .Some(f) && f.field_type == .Nested
-    }
-
-    fn nested_elem_count(r: ShardView<A>, path: str, doc_id: u32) -> u32 {
-        let .Some(at) = r.shard.locate(doc_id) else { return 0 }
-        let .Some(t) = r.shard.segments[at.0].nested_at.lookup(path) else { return 0 }
-        r.shard.segments[at.0].nested_tables[t].count(doc_id)
-    }
-
-    fn nested_elem_values(r: ShardView<A>, path: str, doc_id: u32, elem_idx: u32, field: str) -> Vec<seeker_core.DocValue> {
-        let .Some(at) = r.shard.locate(doc_id) else { return [] }
-        let .Some(t) = r.shard.segments[at.0].nested_at.lookup(path) else { return [] }
-        r.shard.segments[at.0].nested_tables[t].values(doc_id, elem_idx, field)
-    }
-
-    fn range_i64(r: ShardView<A>, field: str, lo: Option<i64>, lo_inc: bool, hi: Option<i64>, hi_inc: bool) -> Vec<u32> {
-        r.shard.ints_in(field, lo, lo_inc, hi, hi_inc)
-    }
-
-    fn range_f64(r: ShardView<A>, field: str, lo: Option<f64>, lo_inc: bool, hi: Option<f64>, hi_inc: bool) -> Vec<u32> {
-        r.shard.floats_in(field, lo, lo_inc, hi, hi_inc)
-    }
-
-    fn field_exists_docs(r: ShardView<A>, field: str) -> Vec<u32> {
-        let out: Vec<u32> = []
-        for i in 0..r.shard.segments.len() {
-            let .Some(f) = r.shard.segments[i].field_at.lookup(field) else { continue }
-            for id in r.shard.segments[i].fields[f].exists {
-                if r.shard.segments[i].live.contains(id.to_u64()) {
-                    out.push(id)
-                }
-            }
-        }
-        sorted_unique(move out)
-    }
-
-    fn knn_search(r: ShardView<A>, field: str, query_vec: [f32], k: u64, ef: u64, allowed_docs: Option<Vec<u32>>) -> Vec<seeker_core.KnnHit> {
-        // Exact scan, so `ef` has nothing to tune.
-        let _ = ef
-        let kind: seeker_core.VectorSimilarity = .Cosine
-        if r.shard.mapping.lookup_field(field) is .Some(f) {
-            kind = f.vector_similarity
-        }
-        let allowed: Option<Set<u32>> = .None
-        if allowed_docs is .Some(ids) {
-            let set: Set<u32> = Set.new()
-            for id in ids {
-                let _ = set.insert(id)
-            }
-            allowed = .Some(set)
-        }
-        let out: Vec<seeker_core.KnnHit> = []
-        for entry in r.shard.vector_entries(field) {
-            if allowed is .Some(set) {
-                if !set.contains(entry.0) {
-                    continue
-                }
-            }
-            if entry.1.len() != query_vec.len() {
+    let out: Vec<seeker_core.KnnHit> = []
+    for entry in s.vector_entries(field) {
+        if allowed is .Some(set) {
+            if !set.contains(entry.0) {
                 continue
             }
-            out.push(seeker_core.KnnHit { doc_id: entry.0, score: similarity_score(kind, query_vec, entry.1) })
         }
-        out.sort_by { a, b =>
-            if a.score > b.score || (a.score == b.score && a.doc_id < b.doc_id) { .Less } else if a.doc_id == b.doc_id { .Equal } else { .Greater }
+        if entry.1.len() != query_vec.len() {
+            continue
         }
-        out.slice(0, std.num.min(k, out.len()))
+        out.push(seeker_core.KnnHit { doc_id: entry.0, score: similarity_score(kind, query_vec, entry.1) })
     }
+    out.sort_by { a, b =>
+        if a.score > b.score || (a.score == b.score && a.doc_id < b.doc_id) { .Less } else if a.doc_id == b.doc_id { .Equal } else { .Greater }
+    }
+    out.slice(0, std.num.min(k, out.len()))
+}
 
-    fn analyze_field(r: ShardView<A>, field: str, text: str, for_search: bool) -> Vec<seeker_core.Token> {
-        let analyzer = "standard"
-        if r.shard.mapping.lookup_field(field) is .Some(f) {
-            if f.field_type != .Text {
-                let term = if f.normalizer.is_empty() { text.clone() } else { r.analyzer.normalize(f.normalizer, text) }
-                return [seeker_core.Token { term, start_offset: 0, end_offset: text.len(), position: 0, position_length: 1, token_type: "word" }]
-            }
-            if for_search && !f.search_analyzer.is_empty() {
-                analyzer = f.search_analyzer.clone()
-            } else if !f.analyzer.is_empty() {
-                analyzer = f.analyzer.clone()
-            }
+pub fn Shard.r_analyze_field<A: seeker_core.TextAnalyzer>(s: Shard, analyzer: A, field: str, text: str, for_search: bool) -> Vec<seeker_core.Token> {
+    let name = "standard"
+    if s.mapping.lookup_field(field) is .Some(f) {
+        if f.field_type != .Text {
+            let term = if f.normalizer.is_empty() { text.clone() } else { analyzer.normalize(f.normalizer, text) }
+            return [seeker_core.Token { term, start_offset: 0, end_offset: text.len(), position: 0, position_length: 1, token_type: "word" }]
         }
-        r.analyzer.analyze(analyzer, text)
+        if for_search && !f.search_analyzer.is_empty() {
+            name = f.search_analyzer.clone()
+        } else if !f.analyzer.is_empty() {
+            name = f.analyzer.clone()
+        }
     }
+    analyzer.analyze(name, text)
+}
+
+impl<A: seeker_core.TextAnalyzer> seeker_core.ShardReader for ShardView<A> {
+    fn index_name(r: ShardView<A>) -> str { r.shard.r_index_name() }
+    fn mapping(r: ShardView<A>) -> seeker_core.IndexMapping { r.shard.r_mapping() }
+    fn settings(r: ShardView<A>) -> seeker_core.IndexSettings { r.shard.r_settings() }
+    fn doc_count(r: ShardView<A>) -> u64 { r.shard.r_doc_count() }
+    fn max_doc_id(r: ShardView<A>) -> u32 { r.shard.r_max_doc_id() }
+    fn is_live(r: ShardView<A>, doc_id: u32) -> bool { r.shard.r_is_live(doc_id) }
+    fn live_doc_ids(r: ShardView<A>) -> Vec<u32> { r.shard.r_live_doc_ids() }
+    fn doc_by_id(r: ShardView<A>, doc_id: u32) -> Option<seeker_core.DocRecord> { r.shard.r_doc_by_id(doc_id) }
+    fn doc_id_for_external_id(r: ShardView<A>, ext_id: str) -> Option<u32> { r.shard.r_doc_id_for_external_id(ext_id) }
+    fn postings(r: ShardView<A>, field: str, term: str) -> Vec<seeker_core.PostingHit> { r.shard.r_postings(field, term) }
+    fn postings_docs(r: ShardView<A>, field: str, term: str) -> Vec<u32> { r.shard.r_postings_docs(field, term) }
+    fn terms_with_prefix(r: ShardView<A>, field: str, prefix: str) -> Vec<str> { r.shard.r_terms_with_prefix(field, prefix) }
+    fn all_terms(r: ShardView<A>, field: str) -> Vec<str> { r.shard.r_all_terms(field) }
+    fn term_stats(r: ShardView<A>, field: str, term: str) -> seeker_core.TermStats { r.shard.r_term_stats(field, term) }
+    fn field_length(r: ShardView<A>, field: str, doc_id: u32) -> u32 { r.shard.r_field_length(field, doc_id) }
+    fn avg_field_length(r: ShardView<A>, field: str) -> f64 { r.shard.r_avg_field_length(field) }
+    fn doc_values(r: ShardView<A>, field: str, doc_id: u32) -> Vec<seeker_core.DocValue> { r.shard.r_doc_values(field, doc_id) }
+    fn doc_values_batch(r: ShardView<A>, field: str, doc_ids: [u32]) -> seeker_core.TypedCol { r.shard.r_doc_values_batch(field, doc_ids) }
+    fn has_nested_columns(r: ShardView<A>, path: str) -> bool { r.shard.r_has_nested_columns(path) }
+    fn nested_elem_count(r: ShardView<A>, path: str, doc_id: u32) -> u32 { r.shard.r_nested_elem_count(path, doc_id) }
+    fn nested_elem_values(r: ShardView<A>, path: str, doc_id: u32, elem_idx: u32, field: str) -> Vec<seeker_core.DocValue> { r.shard.r_nested_elem_values(path, doc_id, elem_idx, field) }
+    fn nested_batch(r: ShardView<A>, path: str, fields: [str], doc_ids: [u32]) -> seeker_core.NestedBatch { r.shard.r_nested_batch(path, fields, doc_ids) }
+    fn range_i64(r: ShardView<A>, field: str, lo: Option<i64>, lo_inc: bool, hi: Option<i64>, hi_inc: bool) -> Vec<u32> { r.shard.r_range_i64(field, lo, lo_inc, hi, hi_inc) }
+    fn range_f64(r: ShardView<A>, field: str, lo: Option<f64>, lo_inc: bool, hi: Option<f64>, hi_inc: bool) -> Vec<u32> { r.shard.r_range_f64(field, lo, lo_inc, hi, hi_inc) }
+    fn field_exists_docs(r: ShardView<A>, field: str) -> Vec<u32> { r.shard.r_field_exists_docs(field) }
+    fn knn_search(r: ShardView<A>, field: str, query_vec: [f32], k: u64, ef: u64, allowed_docs: Option<Vec<u32>>) -> Vec<seeker_core.KnnHit> { r.shard.r_knn_search(field, query_vec, k, ef, allowed_docs) }
+    fn analyze_field(r: ShardView<A>, field: str, text: str, for_search: bool) -> Vec<seeker_core.Token> { r.shard.r_analyze_field(r.analyzer, field, text, for_search) }
 }

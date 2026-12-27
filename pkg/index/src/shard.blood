@@ -27,6 +27,39 @@ struct Current {
     pub primary_term: u64,
 }
 
+/// A mapping's field table, built once and shared by every document of a batch.
+pub struct PreparedFieldTable {
+    table: Map<str, seeker_core.FieldMapping>,
+}
+
+pub fn build_field_table(mapping: seeker_core.IndexMapping) -> PreparedFieldTable {
+    PreparedFieldTable { table: field_table(mapping) }
+}
+
+/// One bulk document analyzed and compressed away from its shard.
+pub struct PreparedBulkDoc {
+    pub parsed: ParsedDoc,
+    /// The mapping has to grow first: discard this and use `index_doc`.
+    pub needs_dynamic: bool,
+    pub source_json: str,
+    pub source_lz4: Vec<u8>,
+}
+
+/// Parses, analyzes and compresses a document without touching a shard. Also returns the
+/// parsed source, for `index_doc` when `needs_dynamic` is set.
+pub fn prepare_bulk_doc<A: seeker_core.TextAnalyzer>(mapping: seeker_core.IndexMapping, table: PreparedFieldTable, analyzer: A, raw_json: [u8]) -> (seeker_core.JsonVal, PreparedBulkDoc) fails { seeker_core.SeekerError } {
+    let source = seeker_core.JsonVal.parse_bytes(raw_json)?
+    if source.as_object() is .None {
+        fail seeker_core.SeekerError.mapper_error("document must be a JSON object")
+    }
+    let added: Vec<seeker_core.IndexMapping> = []
+    let parsed = parse_document(mapping, table.table, mut added, analyzer, source)?
+    // `parse_bytes` validated the UTF-8, so nothing is lost here.
+    let source_json = std.text.from_utf8_lossy(raw_json)
+    let source_lz4 = lz4.compress_frame(raw_json)
+    (source, PreparedBulkDoc { parsed, needs_dynamic: !added.is_empty(), source_json, source_lz4 })
+}
+
 /// One shard: immutable segments, an in-memory write buffer and its translog.
 pub struct Shard {
     dir: str,
@@ -186,6 +219,12 @@ fn Shard.clear_live(mut s: Shard, id: str) {
 
 /// Applies an already durable record to memory.
 fn Shard.apply(mut s: Shard, op: WalOp, move parsed: Option<ParsedDoc>) {
+    let source: Vec<u8> = if op.delete { [] } else { lz4.compress_frame(std.bytes.of_str(op.source).view_of()) }
+    s.apply_compressed(op, move source, move parsed)
+}
+
+/// `apply` with `op.source` already compressed.
+fn Shard.apply_compressed(mut s: Shard, op: WalOp, move source: Vec<u8>, move parsed: Option<ParsedDoc>) {
     s.clear_live(op.id)
     if op.seq_no >= s.next_seq_no {
         s.next_seq_no = op.seq_no + 1
@@ -201,7 +240,6 @@ fn Shard.apply(mut s: Shard, op: WalOp, move parsed: Option<ParsedDoc>) {
     if op.doc_id >= s.next_doc_id {
         s.next_doc_id = op.doc_id + 1
     }
-    let source = lz4.compress_frame(std.bytes.of_str(op.source).view_of())
     s.buffer_at.insert(op.id.clone(), s.buffer.len())
     s.buffer.push(BufferedDoc {
         doc: StoredDoc { doc_id: op.doc_id, id: op.id.clone(), routing: op.routing.clone(), version: op.version, seq_no: op.seq_no, primary_term: op.primary_term, source },
@@ -322,6 +360,21 @@ pub fn Shard.index_doc<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A, i
 pub fn Shard.index_doc_parsed(mut s: Shard, id: str, routing: str, source: seeker_core.JsonVal, move parsed: ParsedDoc, op_type: str, if_seq_no: Option<u64>, if_primary_term: Option<u64>, ext_version: Option<u64>, version_type: str) -> WriteOutcome needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let next = s.next_write(id, op_type, if_seq_no, if_primary_term, ext_version, version_type)?
     s.write_parsed(id, routing, source, move parsed, [], next.0, next.1)?
+}
+
+/// `index_doc` for a document from `prepare_bulk_doc`, neither serializing nor compressing
+/// it again. Refuses one that `needs_dynamic`. The caller must not change the mapping of
+/// existing fields between the two calls.
+pub fn Shard.index_doc_prepared(mut s: Shard, id: str, routing: str, move prepared: PreparedBulkDoc, op_type: str, if_seq_no: Option<u64>, if_primary_term: Option<u64>, ext_version: Option<u64>, version_type: str) -> WriteOutcome needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    if prepared.needs_dynamic {
+        fail seeker_core.SeekerError.internal("document needs dynamic fields; use index_doc")
+    }
+    let next = s.next_write(id, op_type, if_seq_no, if_primary_term, ext_version, version_type)?
+    let op = WalOp { delete: false, doc_id: s.next_doc_id, id: id.clone(), routing: routing.clone(), version: next.0, seq_no: s.next_seq_no, primary_term: s.primary_term, source: prepared.source_json.clone() }
+    s.log(op)?
+    s.apply_compressed(op, prepared.source_lz4.clone(), .Some(prepared.parsed.clone()))
+    let result = if next.1 { "updated" } else { "created" }
+    WriteOutcome { created: !next.1, result: result.clone(), id: id.clone(), version: next.0, seq_no: op.seq_no, primary_term: op.primary_term, doc_id: op.doc_id }
 }
 
 /// Analyzes a document without touching a shard, so a batch can be prepared in parallel.
@@ -476,6 +529,12 @@ pub fn Shard.get_doc(s: Shard, id: str) -> Option<seeker_core.DocRecord> {
         }
     }
     .None
+}
+
+/// The `doc_id` of a live `_id`, refreshed or not, without reading its source.
+pub fn Shard.live_doc_id(s: Shard, id: str) -> Option<u32> {
+    let .Some(c) = s.current(id) else { return .None }
+    if c.live { .Some(c.doc_id) } else { .None }
 }
 
 pub fn Shard.exists_doc(s: Shard, id: str) -> bool {
