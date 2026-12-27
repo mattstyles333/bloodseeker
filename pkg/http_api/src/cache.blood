@@ -57,7 +57,7 @@ priv fn part(mut key: str, text: str) {
 }
 
 /// The cache key of a request, or `None` when its reply must not be cached or reused.
-priv fn BloodseekerEngine.cache_key(e: BloodseekerEngine, endpoint: str, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<str> {
+fn BloodseekerEngine.cache_key(e: BloodseekerEngine, endpoint: str, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<str> {
     if param(q, "request_cache") == .Some("false") || param(q, "scroll") is .Some(_) {
         return .None
     }
@@ -147,6 +147,10 @@ pub fn BloodseekerEngine.search_reply(mut e: BloodseekerEngine, expr: str, body:
     out
 }
 
+fn count_json(total: u64, shards: u32) -> HttpResponseData {
+    ok(jo([("count", ju(total)), ("_shards", jo([("total", ju(shards.to_u64())), ("successful", ju(shards.to_u64())), ("skipped", ji(0)), ("failed", ji(0))]))]))
+}
+
 /// `_count` through the request cache.
 pub fn BloodseekerEngine.count_reply(mut e: BloodseekerEngine, expr: str, body: [u8], q: Vec<(str, str)>) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let key = e.cache_key("count", expr, body, q)
@@ -154,7 +158,7 @@ pub fn BloodseekerEngine.count_reply(mut e: BloodseekerEngine, expr: str, body: 
         return json_reply(move found)
     }
     let (total, shards) = e.count(expr, parse_body(body)?, q)?
-    let out = ok(jo([("count", ju(total)), ("_shards", jo([("total", ju(shards.to_u64())), ("successful", ju(shards.to_u64())), ("skipped", ji(0)), ("failed", ji(0))]))]))
+    let out = count_json(total, shards)
     e.remember(key, out.body)
     out
 }

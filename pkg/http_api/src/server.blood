@@ -283,7 +283,26 @@ priv fn replicate_to(peers: Vec<str>, ops: Vec<seeker_core.JsonVal>) needs { std
     }
 }
 
-priv fn serve_connection(move conn: std.os.Fd, shared: std.sync.Shared<std.sync.Mutex<BloodseekerEngine>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+/// Reads share the engine; everything else, and a read that finds unrefreshed writes, takes it alone.
+priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, request: Inbound, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if is_concurrent_read(request.call) {
+        let found: Option<HttpResponseData> = .None
+        let snap = gate_acquire_read(gate)
+        std.sync.Shared.with(snap, { e => found = e.execute_read(aux, request, body) })
+        gate_release_read(gate, move snap)
+        if found is .Some(out) {
+            return out.clone()
+        }
+    }
+    let engine = gate_acquire_write(gate)
+    std.sync.Shared.with_mutex(aux, { mut a => a.swap(mut engine) })
+    let out = engine.execute(request, body)
+    std.sync.Shared.with_mutex(aux, { mut a => a.swap(mut engine) })
+    gate_release_write(gate, move engine)
+    out
+}
+
+priv fn serve_connection(move conn: std.os.Fd, gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let buf: Vec<u8> = []
     loop {
         match read_request(conn, mut buf, max_body) {
@@ -295,12 +314,9 @@ priv fn serve_connection(move conn: std.os.Fd, shared: std.sync.Shared<std.sync.
                 break
             },
             .Ready { req } => {
-                // Only engine work holds the lock: (de)compression and reshaping run beside it.
+                // Only engine work holds the gate: (de)compression and reshaping run beside it.
                 let request = decode_request(req.method, req.path, req.query, req.headers, req.body.view_of(), max_body)
-                let out = reply(500, "application/json", "")
-                std.sync.Shared.with_mutex(shared, { mut e => {
-                    out = e.execute(request, req.body.view_of())
-                } })
+                let out = answer(gate, aux, request, req.body.view_of())
                 finish(mut out, request.call)
                 if !send_reply(conn, out, req.keep_alive, req.method == "HEAD") || !req.keep_alive {
                     break
@@ -317,66 +333,75 @@ priv fn pause(ms: i64) needs { std.tasks.Tasks } {
     }
 }
 
-priv fn accept_loop(listener: std.os.Fd, shared: std.sync.Shared<std.sync.Mutex<BloodseekerEngine>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+priv fn accept_loop(listener: std.os.Fd, gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     while true {
         let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
         match accepted {
-            .Ok(conn) => serve_connection(move conn, shared, max_body),
+            .Ok(conn) => serve_connection(move conn, gate, aux, max_body),
             .Err(_) => pause(50),
         }
     }
 }
 
 /// Sixty-four accept loops, one task each.
-priv fn workers4(listener: std.os.Fd, shared: std.sync.Shared<std.sync.Mutex<BloodseekerEngine>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+priv fn workers4(listener: std.os.Fd, gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     scope {
-        let a = fork { accept_loop(listener, shared, max_body) }
-        let b = fork { accept_loop(listener, shared, max_body) }
-        let c = fork { accept_loop(listener, shared, max_body) }
-        accept_loop(listener, shared, max_body)
+        let a = fork { accept_loop(listener, gate, aux, max_body) }
+        let b = fork { accept_loop(listener, gate, aux, max_body) }
+        let c = fork { accept_loop(listener, gate, aux, max_body) }
+        accept_loop(listener, gate, aux, max_body)
         std.tasks.Task.join_ok(move a)
         std.tasks.Task.join_ok(move b)
         std.tasks.Task.join_ok(move c)
     }
 }
 
-priv fn workers16(listener: std.os.Fd, shared: std.sync.Shared<std.sync.Mutex<BloodseekerEngine>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+priv fn workers16(listener: std.os.Fd, gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     scope {
-        let a = fork { workers4(listener, shared, max_body) }
-        let b = fork { workers4(listener, shared, max_body) }
-        let c = fork { workers4(listener, shared, max_body) }
-        workers4(listener, shared, max_body)
+        let a = fork { workers4(listener, gate, aux, max_body) }
+        let b = fork { workers4(listener, gate, aux, max_body) }
+        let c = fork { workers4(listener, gate, aux, max_body) }
+        workers4(listener, gate, aux, max_body)
         std.tasks.Task.join_ok(move a)
         std.tasks.Task.join_ok(move b)
         std.tasks.Task.join_ok(move c)
     }
 }
 
-priv fn workers64(listener: std.os.Fd, shared: std.sync.Shared<std.sync.Mutex<BloodseekerEngine>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+priv fn workers64(listener: std.os.Fd, gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     scope {
-        let a = fork { workers16(listener, shared, max_body) }
-        let b = fork { workers16(listener, shared, max_body) }
-        let c = fork { workers16(listener, shared, max_body) }
-        workers16(listener, shared, max_body)
+        let a = fork { workers16(listener, gate, aux, max_body) }
+        let b = fork { workers16(listener, gate, aux, max_body) }
+        let c = fork { workers16(listener, gate, aux, max_body) }
+        workers16(listener, gate, aux, max_body)
         std.tasks.Task.join_ok(move a)
         std.tasks.Task.join_ok(move b)
         std.tasks.Task.join_ok(move c)
     }
+}
+
+/// Runs `f` with the engine taken exclusively.
+priv fn with_engine(gate: std.sync.Shared<std.sync.Mutex<GateState>>, f: |mut BloodseekerEngine| -> () from { f }) {
+    let engine = gate_acquire_write(gate)
+    f(mut engine)
+    gate_release_write(gate, move engine)
 }
 
 /// Raft heartbeats and elections for a node with peers. Network calls run outside the lock.
-priv fn cluster_loop(shared: std.sync.Shared<std.sync.Mutex<BloodseekerEngine>>) needs { std.sys.Host, std.tasks.Tasks } {
+priv fn cluster_loop(gate: std.sync.Shared<std.sync.Mutex<GateState>>) needs { std.sys.Host, std.tasks.Tasks } {
     let client = seeker_cluster.TransportClient.new(1000)
     let peers: Vec<str> = []
     let me: Vec<seeker_core.NodeInfo> = []
-    std.sync.Shared.with_mutex(shared, { mut e => {
+    let snap = gate_acquire_read(gate)
+    std.sync.Shared.with(snap, { e =>
         peers = e.cm.raft.peers.clone()
         for n in e.cm.cluster.nodes {
             if n.node_id == e.config.node_id {
                 me.push(n.clone())
             }
         }
-    } })
+    })
+    gate_release_read(gate, move snap)
     if peers.is_empty() {
         return
     }
@@ -400,15 +425,19 @@ priv fn cluster_loop(shared: std.sync.Shared<std.sync.Mutex<BloodseekerEngine>>)
             }
         }
         let ops: Vec<seeker_core.JsonVal> = []
-        std.sync.Shared.with_mutex(shared, { mut e => {
-            ops = std.mem.take(mut e.outbox)
-        } })
+        let snap = gate_acquire_read(gate)
+        let queued = false
+        std.sync.Shared.with(snap, { e => queued = !e.outbox.is_empty() })
+        gate_release_read(gate, move snap)
+        if queued {
+            with_engine(gate, { mut e => ops = std.mem.take(mut e.outbox) })
+        }
         if !ops.is_empty() {
             replicate_to(peers, ops)
         }
         let beats: Vec<(str, seeker_cluster.AppendReq)> = []
         let votes: Vec<(str, seeker_cluster.VoteReq)> = []
-        std.sync.Shared.with_mutex(shared, { mut e => {
+        with_engine(gate, { mut e => {
             if e.cm.raft.is_leader() {
                 beats = e.cm.raft.build_heartbeats()
             } else {
@@ -433,7 +462,7 @@ priv fn cluster_loop(shared: std.sync.Shared<std.sync.Mutex<BloodseekerEngine>>)
         for beat in beats {
             let answered: Result<seeker_cluster.AppendResp, seeker_core.SeekerError> = try client.raft_append(beat.0, beat.1)
             if answered is .Ok(resp) {
-                std.sync.Shared.with_mutex(shared, { mut e => {
+                with_engine(gate, { mut e => {
                     let applied = try e.cm.raft_append_reply(beat.0, resp.clone())
                     if applied is .Err(err) {
                         std.sys.Stdio.eprintln("bloodseeker: heartbeat reply failed: ${err.reason}")
@@ -444,7 +473,7 @@ priv fn cluster_loop(shared: std.sync.Shared<std.sync.Mutex<BloodseekerEngine>>)
         for vote in votes {
             let answered: Result<seeker_cluster.VoteResp, seeker_core.SeekerError> = try client.raft_vote(vote.0, vote.1)
             if answered is .Ok(resp) {
-                std.sync.Shared.with_mutex(shared, { mut e => {
+                with_engine(gate, { mut e => {
                     let won: Result<bool, seeker_core.SeekerError> = try e.cm.raft_vote_reply(vote.0, resp.clone())
                     if won is .Ok(yes) {
                         if yes {
@@ -483,6 +512,14 @@ pub fn serve_node(config: seeker_core.NodeConfig) -> u8 needs { std.sys.Host, st
             return 1
         },
     }
+    let spare = try cache.Cache.new<str, Vec<u8>>(cache.Config { max_entries: 10000, max_weight: 67108864 })
+    let empty = match move spare {
+        .Ok(c) => move c,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("bloodseeker: cannot create the request cache")
+            return 1
+        },
+    }
     let listening: Result<std.os.Fd, std.sys.IoError> = try bind(config.http_host, config.http_port)
     let listener = match listening {
         .Ok(fd) => fd,
@@ -492,15 +529,18 @@ pub fn serve_node(config: seeker_core.NodeConfig) -> u8 needs { std.sys.Host, st
         },
     }
     let max_body = config.max_body_bytes
-    let shared = std.sync.Shared.new_mutex(move engine)
+    let req_cache = std.mem.replace(mut engine.req_cache, empty)
+    let gate = gate_new(move engine)
+    let aux = std.sync.Shared.new_mutex(AuxState { req_cache: move req_cache, latency: Latency.new(), request_total: 0, search_total: 0, cache_hits: 0, cache_misses: 0 })
     std.sys.Stdio.eprintln("bloodseeker: listening on http://${config.http_host}:${config.http_port}")
     scope {
-        let serving = fork { workers64(listener, shared, max_body) }
+        let serving = fork { workers64(listener, gate, aux, max_body) }
         // Peer traffic stays on this thread: the HTTP client is not shareable between tasks.
-        cluster_loop(shared)
+        cluster_loop(gate)
         std.tasks.Task.join_ok(move serving)
     }
     std.sys.Net.close_quiet(move listener)
-    std.sync.Shared.release_mutex(move shared)
+    gate_release(move gate)
+    std.sync.Shared.release_mutex(move aux)
     0
 }

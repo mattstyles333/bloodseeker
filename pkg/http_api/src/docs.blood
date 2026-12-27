@@ -1,7 +1,7 @@
 namespace seeker_http
 
 /// The non-blank lines of an NDJSON body, trimmed, borrowed from `text`.
-priv fn lines_of(text: str) -> Vec<view str> {
+fn lines_of(text: str) -> Vec<view str> {
     let out: Vec<view str> = []
     for line in text.split_views("\n") {
         let trimmed = std.text.trim_view(line)
@@ -278,7 +278,7 @@ pub fn BloodseekerEngine.bulk_item(mut e: BloodseekerEngine, verb: str, a: Write
     e.index_document(a, doc)?
 }
 
-pub fn BloodseekerEngine.mget(mut e: BloodseekerEngine, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.mget(e: BloodseekerEngine, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let wanted: Vec<seeker_core.JsonVal> = []
     if body.get("docs") is .Some(docs) {
         wanted = docs.as_array() ?? []
@@ -310,45 +310,61 @@ pub fn BloodseekerEngine.mget(mut e: BloodseekerEngine, default_index: str, body
 pub fn BloodseekerEngine.msearch(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let body_text = std.text.from_utf8_lossy(body)
     let lines = lines_of(body_text)
+    let params = msearch_params(q)
     let responses: Vec<seeker_core.JsonVal> = []
     let at: u64 = 0
     while at + 1 < lines.len() {
         let header = seeker_core.JsonVal.parse_bytes(lines[at])?
         let text = lines[at + 1]
         at += 2
-        let index: str = default_index.clone()
-        if header.get("index") is .Some(v) {
-            if v.as_array() is .Some(list) {
-                let names: Vec<str> = []
-                for n in list {
-                    names.push(n.as_str() ?? "")
-                }
-                index = std.text.join(names, ",")
-            } else {
-                index = v.as_str() ?? ""
-            }
-        }
-        let params: Vec<(str, str)> = []
-        for p in q {
-            if p.0 != "filter_path" && p.0 != "scroll" {
-                params.push(p.clone())
-            }
-        }
+        let index = msearch_index(header, default_index)
         let result: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.one_search(index, text, params)
         match result {
-            .Ok(v) => {
-                let item = v.clone()
-                item.set_field("status", ji(200))
-                responses.push(move item)
-            },
-            .Err(err) => {
-                let item = seeker_core.SeekerError.to_es_json(err)
-                item.set_field("status", ju(err.status.to_u64()))
-                responses.push(move item)
-            },
+            .Ok(v) => responses.push(msearch_item(.Ok(v.clone()))),
+            .Err(err) => responses.push(msearch_item(.Err(err.clone()))),
         }
     }
     jo([("took", ji(0)), ("responses", ja(move responses))])
+}
+
+/// The index expression of one `_msearch` header line.
+fn msearch_index(header: seeker_core.JsonVal, default_index: str) -> str {
+    let .Some(v) = header.get("index") else { return default_index.clone() }
+    if v.as_array() is .Some(list) {
+        let names: Vec<str> = []
+        for n in list {
+            names.push(n.as_str() ?? "")
+        }
+        return std.text.join(names, ",")
+    }
+    v.as_str() ?? ""
+}
+
+/// The URL parameters each `_msearch` line inherits.
+fn msearch_params(q: Vec<(str, str)>) -> Vec<(str, str)> {
+    let params: Vec<(str, str)> = []
+    for p in q {
+        if p.0 != "filter_path" && p.0 != "scroll" {
+            params.push(p.clone())
+        }
+    }
+    params
+}
+
+/// One `_msearch` response item with its status.
+fn msearch_item(result: Result<seeker_core.JsonVal, seeker_core.SeekerError>) -> seeker_core.JsonVal {
+    match result {
+        .Ok(v) => {
+            let item = v.clone()
+            item.set_field("status", ji(200))
+            item
+        },
+        .Err(err) => {
+            let item = seeker_core.SeekerError.to_es_json(err)
+            item.set_field("status", ju(err.status.to_u64()))
+            item
+        },
+    }
 }
 
 pub fn BloodseekerEngine.one_search(mut e: BloodseekerEngine, index: str, text: str, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {

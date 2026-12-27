@@ -1,0 +1,288 @@
+namespace seeker_http
+
+/// Requests that can run beside each other: they change no index, cursor or cluster state.
+/// Anything not named here takes the engine exclusively.
+fn is_concurrent_read(c: Call) -> bool {
+    let get = c.method == "GET" || c.method == "HEAD"
+    let query = get || c.method == "POST"
+    let n = c.segs.len()
+    if n == 0 {
+        return get
+    }
+    let first = c.segs[0].clone()
+    let second: str = if n > 1 { c.segs[1].clone() } else { "" }
+    if first.starts_with("_") {
+        return match first {
+            "_search" | "_count" | "_msearch" | "_mget" | "_analyze" => query && n == 1 && param(c.q, "scroll") is .None,
+            "_mapping" | "_settings" | "_alias" | "_aliases" | "_stats" | "_cat" | "_nodes" | "_ui" => get,
+            "_cluster" => get && (second == "health" || second == "state"),
+            _ => false,
+        }
+    }
+    match second {
+        "" => get,
+        "_search" | "_count" | "_msearch" | "_mget" | "_analyze" | "_knn_search" => query && n == 2 && param(c.q, "scroll") is .None,
+        "_doc" | "_source" => get && n == 3,
+        "_mapping" | "_mappings" | "_settings" | "_stats" | "_alias" | "_aliases" => get,
+        _ => false,
+    }
+}
+
+/// `None` means the request needs the engine exclusively after all.
+fn BloodseekerEngine.execute_read(e: BloodseekerEngine, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, r: Inbound, body: [u8]) -> Option<HttpResponseData> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let result: Result<Option<HttpResponseData>, seeker_core.SeekerError> = if r.early is .Some(err) {
+        .Ok(.Some(error_reply(err)))
+    } else if r.unpacked is .Some(bytes) {
+        try e.route_read(aux, r.call, bytes.view_of())
+    } else {
+        try e.route_read(aux, r.call, body)
+    }
+    let out = match move result {
+        .Ok(found) => found,
+        .Err(err) => Option.Some(error_reply(err)),
+    }
+    if out is .Some(_) {
+        std.sync.Shared.with_mutex(aux, { mut a => a.request_total += 1 })
+    }
+    move out
+}
+
+priv fn BloodseekerEngine.route_read(e: BloodseekerEngine, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, c: Call, body: [u8]) -> Option<HttpResponseData> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let first: str = if c.segs.len() > 0 { c.segs[0].clone() } else { "" }
+    let second: str = if c.segs.len() > 1 { c.segs[1].clone() } else { "" }
+    let third: str = if c.segs.len() > 2 { c.segs[2].clone() } else { "" }
+    if e.sec.enabled {
+        let (action, index) = action_of(c)
+        let _ = e.sec.check(header_of(c.headers, "authorization"), action, index, now_ms())?
+    }
+    if c.segs.is_empty() {
+        return .Some(ok(banner(e)))
+    }
+    if first.starts_with("_") {
+        let out = match first {
+            "_search" => return e.search_read(aux, "", body, c.q)?,
+            "_count" => return e.count_read(aux, "", body, c.q)?,
+            "_msearch" => return e.msearch_read(aux, "", body, c.q)?,
+            "_mget" => ok(e.mget("", parse_body(body)?, c.q)?),
+            "_analyze" => ok(e.analyze("", parse_body(body)?)?),
+            "_mapping" => ok(e.mapping_json("")?),
+            "_settings" => ok(e.settings_json("", second)?),
+            "_alias" => ok(e.aliases_json("", second)?),
+            "_aliases" => ok(e.aliases_json("", "")?),
+            "_stats" => ok(e.stats_json("")?),
+            "_cat" => e.cat(c)?,
+            "_nodes" => ok(nodes_info(e)),
+            "_ui" => reply(200, "text/html; charset=utf-8", console_page()),
+            "_cluster" => {
+                if second == "health" {
+                    let names: Vec<str> = if third.is_empty() { [] } else { e.resolve(third)? }
+                    ok(e.cm.cluster_health_json(names.view_of()))
+                } else {
+                    ok(e.cm.cluster_state_json(third))
+                }
+            },
+            _ => return .None,
+        }
+        return .Some(move out)
+    }
+    let target = first.clone()
+    let out = match second {
+        "" => {
+            if c.method == "HEAD" {
+                let found: Option<Vec<str>> = try e.resolve(target)
+                let names = found ?? []
+                exists(!names.is_empty())
+            } else {
+                ok(e.index_json(target)?)
+            }
+        },
+        "_search" => return e.search_read(aux, target, body, c.q)?,
+        "_count" => return e.count_read(aux, target, body, c.q)?,
+        "_msearch" => return e.msearch_read(aux, target, body, c.q)?,
+        "_knn_search" => {
+            let request = knn_request(parse_body(body)?)
+            let req = search_request(request, c.q)?
+            let .Some(resp) = e.run_search_read(aux, target, request, req)? else { return .None }
+            json_reply(seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0))
+        },
+        "_mget" => ok(e.mget(target, parse_body(body)?, c.q)?),
+        "_analyze" => ok(e.analyze(target, parse_body(body)?)?),
+        "_doc" => {
+            let i = e.single(target)?
+            let filter = search_request(jobj0(), c.q)?.source_filter
+            let (doc, status) = e.doc_json(i, third, param(c.q, "routing") ?? "", filter)
+            if c.method == "HEAD" { exists(status == 200) } else { coded(status, doc) }
+        },
+        "_source" => {
+            let i = e.single(target)?
+            let found = e.get_record(i, third, param(c.q, "routing") ?? "")
+            if c.method == "HEAD" {
+                exists(found is .Some(_))
+            } else {
+                let .Some(d) = found else { fail seeker_core.SeekerError.doc_missing(target, third) }
+                ok(d.source)
+            }
+        },
+        "_mapping" | "_mappings" => ok(e.mapping_json(target)?),
+        "_settings" => ok(e.settings_json(target, third)?),
+        "_stats" => ok(e.stats_json(target)?),
+        "_alias" | "_aliases" => {
+            let found = e.aliases_json(target, third)?
+            let empty = fields_of(found).is_empty() && !third.is_empty()
+            if c.method == "HEAD" {
+                exists(!empty)
+            } else if empty {
+                coded(404, jo([("error", js("alias [$third] missing")), ("status", ji(404))]))
+            } else {
+                ok(found)
+            }
+        },
+        _ => return .None,
+    }
+    .Some(move out)
+}
+
+/// Runs a search without changing the engine, every shard in parallel. `None` when a shard has
+/// writes to refresh first.
+fn BloodseekerEngine.search_readonly(e: BloodseekerEngine, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, expr: str, req: seeker_core.SearchRequest) -> Option<seeker_core.SearchResponse> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let started = std.sys.Clock.now()
+    let now = now_ms()
+    let names = e.search_names(expr, req)?
+    for name in names {
+        let i = e.need(name)?
+        if e.indices[i].closed {
+            continue
+        }
+        for s in 0..e.indices[i].shards.len() {
+            if e.indices[i].shards[s].dirty {
+                return .None
+            }
+        }
+    }
+    let specs = seeker_agg.parse_aggs(req.aggs)?
+    let has_aggs = !fields_of(req.aggs).is_empty()
+    let (locals, targets) = e.search_targets(expr, req, names)?
+    let outs: Vec<ShardOut> = []
+    if targets.len() > 1 {
+        let ran = std.tasks.par_map(targets.view_of(), { t =>
+            let done: Result<ShardOut, seeker_core.SeekerError> = try e.search_shard(t, locals[t.0], specs, has_aggs, now)
+            let slot: Option<Result<ShardOut, seeker_core.SeekerError>> = .Some(move done)
+            move slot
+        })
+        for k in 0..ran.len() {
+            let .Some(done) = std.mem.replace(mut ran[k], .None) else { continue }
+            match move done {
+                .Ok(out) => outs.push(move out),
+                .Err(err) => fail err.clone(),
+            }
+        }
+    } else {
+        for t in targets {
+            outs.push(e.search_shard(t, locals[t.0], specs, has_aggs, now)?)
+        }
+    }
+    let merged = finish_search(req, names.len(), specs, has_aggs, move outs)?
+    merged.took_ms = (std.sys.Clock.now() - started) / 1_000_000
+    std.sync.Shared.with_mutex(aux, { mut a => a.search_total += 1 })
+    .Some(move merged)
+}
+
+/// `run_search` without scroll or point-in-time, which need the engine exclusively.
+priv fn BloodseekerEngine.run_search_read(e: BloodseekerEngine, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest) -> Option<seeker_core.SearchResponse> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    if req.pit_id is .Some(_) {
+        return .None
+    }
+    let .Some(rank) = req.rank else { return e.search_readonly(aux, expr, req)? }
+    let plan = rrf_plan(body, req, rank)
+    let lists: Vec<Vec<seeker_core.SearchHit>> = []
+    for one in plan.requests {
+        let .Some(found) = e.search_readonly(aux, expr, one)? else { return .None }
+        lists.push(found.hits.clone())
+    }
+    .Some(rrf_reply(req, plan, lists))
+}
+
+priv fn cached_read(aux: std.sync.Shared<std.sync.Mutex<AuxState>>, key: Option<str>) -> Option<Vec<u8>> {
+    let .Some(k) = key else { return .None }
+    std.sync.Shared.with_mutex(aux, { mut a =>
+        let found = a.req_cache.get(k)
+        if found is .Some(_) {
+            a.cache_hits += 1
+        }
+        found
+    })
+}
+
+/// Counts the miss and, when the reply is worth keeping, stores it.
+priv fn remember_read(aux: std.sync.Shared<std.sync.Mutex<AuxState>>, key: Option<str>, body: Vec<u8>, keep: bool) {
+    let .Some(k) = key else { return }
+    std.sync.Shared.with_mutex(aux, { mut a =>
+        a.cache_misses += 1
+        if keep {
+            let weight = k.len() + body.len()
+            let _ = a.req_cache.put_weighted(k.clone(), body.clone(), weight)
+        }
+    })
+}
+
+priv fn BloodseekerEngine.search_read(e: BloodseekerEngine, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let started = std.sys.Clock.now()
+    let key = e.cache_key("search", expr, body, q)
+    if cached_read(aux, key) is .Some(found) {
+        let us = (std.sys.Clock.now() - started) / 1000
+        std.sync.Shared.with_mutex(aux, { mut a =>
+            a.search_total += 1
+            a.latency.record(us)
+        })
+        return .Some(json_reply(move found))
+    }
+    let parsed = parse_body(body)?
+    let req = search_request(parsed, q)?
+    let .Some(resp) = e.run_search_read(aux, expr, parsed, req)? else { return .None }
+    let out = json_reply(seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0))
+    remember_read(aux, key, out.body, req.size <= 1000)
+    let us = (std.sys.Clock.now() - started) / 1000
+    std.sync.Shared.with_mutex(aux, { mut a => a.latency.record(us) })
+    .Some(move out)
+}
+
+priv fn BloodseekerEngine.count_read(e: BloodseekerEngine, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let key = e.cache_key("count", expr, body, q)
+    if cached_read(aux, key) is .Some(found) {
+        return .Some(json_reply(move found))
+    }
+    let req = count_request(parse_body(body)?, q)?
+    let .Some(resp) = e.search_readonly(aux, expr, req)? else { return .None }
+    let out = count_json(resp.total_hits, resp.shards.total)
+    remember_read(aux, key, out.body, true)
+    .Some(move out)
+}
+
+priv fn BloodseekerEngine.msearch_read(e: BloodseekerEngine, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, default_index: str, body: [u8], q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let body_text = std.text.from_utf8_lossy(body)
+    let lines = lines_of(body_text)
+    let params = msearch_params(q)
+    let responses: Vec<seeker_core.JsonVal> = []
+    let at: u64 = 0
+    while at + 1 < lines.len() {
+        let index = msearch_index(seeker_core.JsonVal.parse_bytes(lines[at])?, default_index)
+        let text = lines[at + 1]
+        at += 2
+        let result: Result<Option<seeker_core.JsonVal>, seeker_core.SeekerError> = try e.one_search_read(aux, index, text, params)
+        match result {
+            .Ok(found) => {
+                let .Some(v) = found else { return .None }
+                responses.push(msearch_item(.Ok(v.clone())))
+            },
+            .Err(err) => responses.push(msearch_item(.Err(err.clone()))),
+        }
+    }
+    .Some(ok(jo([("took", ji(0)), ("responses", ja(move responses))])))
+}
+
+priv fn BloodseekerEngine.one_search_read(e: BloodseekerEngine, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, index: str, text: str, q: Vec<(str, str)>) -> Option<seeker_core.JsonVal> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let body = seeker_core.JsonVal.parse(text)?
+    let req = search_request(body, q)?
+    let .Some(resp) = e.run_search_read(aux, index, body, req)? else { return .None }
+    .Some(search_json(resp, req.track_total_hits))
+}

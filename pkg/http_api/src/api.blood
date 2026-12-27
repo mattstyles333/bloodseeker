@@ -42,7 +42,7 @@ priv fn one_of(x: str, list: [str]) -> bool {
 
 priv fn writes(method: str) -> bool { method == "PUT" || method == "POST" }
 
-priv fn banner(e: BloodseekerEngine) -> seeker_core.JsonVal {
+fn banner(e: BloodseekerEngine) -> seeker_core.JsonVal {
     jo([
         ("name", js(e.config.node_name)),
         ("cluster_name", js(e.config.cluster_name)),
@@ -60,7 +60,7 @@ priv fn banner(e: BloodseekerEngine) -> seeker_core.JsonVal {
     ])
 }
 
-priv fn nodes_info(e: BloodseekerEngine) -> seeker_core.JsonVal {
+fn nodes_info(e: BloodseekerEngine) -> seeker_core.JsonVal {
     let nodes: Vec<(str, seeker_core.JsonVal)> = []
     for n in e.cm.cluster.nodes {
         let plugins: Vec<seeker_core.JsonVal> = []
@@ -85,7 +85,7 @@ priv fn nodes_info(e: BloodseekerEngine) -> seeker_core.JsonVal {
     jo([("_nodes", jo([("total", ju(nodes.len())), ("successful", ju(nodes.len())), ("failed", ji(0))])), ("cluster_name", js(e.config.cluster_name)), ("nodes", jo(move nodes))])
 }
 
-priv fn action_of(c: Call) -> (str, str) {
+fn action_of(c: Call) -> (str, str) {
     let first = seg(c, 0)
     let read = c.method == "GET" || c.method == "HEAD"
     if first == "_security" {
@@ -210,6 +210,19 @@ pub fn BloodseekerEngine.route(mut e: BloodseekerEngine, c: Call, body: [u8]) ->
     }
 }
 
+/// A `_knn_search` body as a `_search` body.
+fn knn_request(move request: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    let knn = request.get("knn") ?? jobj0()
+    if request.get("filter") is .Some(filter) {
+        request.set_field("knn", filtered_knn(knn, filter))
+        let _ = request.remove_field("filter")
+    }
+    if request.get("size") is .None {
+        request.set_field("size", knn.get("k") ?? ji(10))
+    }
+    request
+}
+
 /// ANDs a `_knn_search` top-level filter into each `knn` clause, keeping the clause's own filter.
 priv fn filtered_knn(knn: seeker_core.JsonVal, filter: seeker_core.JsonVal) -> seeker_core.JsonVal {
     if knn.as_array() is .Some(clauses) {
@@ -257,7 +270,7 @@ priv fn push_clauses(mut all: Vec<seeker_core.JsonVal>, filter: seeker_core.Json
     all.push(filter.clone())
 }
 
-priv fn exists(found: bool) -> HttpResponseData {
+fn exists(found: bool) -> HttpResponseData {
     reply(if found { 200 } else { 404 }, "application/json", "")
 }
 
@@ -340,15 +353,7 @@ pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u
         "_search" => e.search_reply(target, body, c.q)?,
         "_msearch" => ok(e.msearch(target, body, c.q)?),
         "_knn_search" => {
-            let request = parse_body(body)?
-            let knn = request.get("knn") ?? jobj0()
-            if request.get("filter") is .Some(filter) {
-                request.set_field("knn", filtered_knn(knn, filter))
-                let _ = request.remove_field("filter")
-            }
-            if request.get("size") is .None {
-                request.set_field("size", knn.get("k") ?? ji(10))
-            }
+            let request = knn_request(parse_body(body)?)
             let (bytes, _) = e.search_api_bytes(target, request, c.q)?
             json_reply(move bytes)
         },
