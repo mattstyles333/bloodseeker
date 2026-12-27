@@ -1,0 +1,683 @@
+namespace seeker_agg
+
+priv const HLL_PRECISION: u8 = 14
+priv const SKETCH_SEED: u64 = 4242
+priv const KLL_K: u16 = 200
+/// Percentile values are kept exactly up to this many, then summarised in a KLL sketch.
+priv const EXACT_VALUES: u64 = 10000
+
+priv fn sketch_error() -> seeker_core.SeekerError {
+    seeker_core.SeekerError.internal("corrupt or incompatible aggregation sketch state")
+}
+
+priv fn accumulate_metric<R: seeker_core.ShardReader>(r: R, spec: AggSpec, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if spec.kind == "weighted_avg" {
+        return accumulate_weighted(r, spec, docs)?
+    }
+    let f = field_of(r, spec.params)?
+    match spec.kind {
+        "geo_bounds" | "geo_centroid" => accumulate_geo(r, f, docs)?,
+        "string_stats" => accumulate_strings(r, f, docs)?,
+        "cardinality" => accumulate_cardinality(r, spec, f, docs)?,
+        "percentiles" | "percentile_ranks" | "median_absolute_deviation" | "boxplot" => accumulate_values(r, f, docs)?,
+        _ => accumulate_stats(r, spec, f, docs)?,
+    }
+}
+
+priv fn accumulate_stats<R: seeker_core.ShardReader>(r: R, spec: AggSpec, f: Field, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let count: u64 = 0
+    let n: u64 = 0
+    let sum: Vec<f64> = []
+    let squares: Vec<f64> = []
+    let lo: Option<f64> = .None
+    let hi: Option<f64> = .None
+    if spec.kind == "rate" && f.name.is_empty() {
+        count = docs.len()
+        add_exact(mut sum, count.to_f64())
+    } else {
+        for d in docs {
+            let found: Vec<f64> = []
+            if scores(spec) {
+                found.push(d.score)
+                count += 1
+            } else {
+                found = numbers(r, d, f)?
+                count += values(r, d, f)?.len()
+            }
+            for x in found {
+                n += 1
+                add_exact(mut sum, x)
+                add_product(mut squares, x, x)
+                lo = .Some(std.f64.min(lo ?? x, x))
+                hi = .Some(std.f64.max(hi ?? x, x))
+            }
+        }
+    }
+    let out: Vec<(str, seeker_core.JsonVal)> = [("c", jint(count)), ("n", jint(n)), ("s", floats_json(sum)), ("q", floats_json(squares)), ("d", seeker_core.json_bool(is_date(f)))]
+    if lo is .Some(x) {
+        out.push(("lo", jf(x)))
+    }
+    if hi is .Some(x) {
+        out.push(("hi", jf(x)))
+    }
+    seeker_core.json_obj(move out)
+}
+
+priv fn accumulate_weighted<R: seeker_core.ShardReader>(r: R, spec: AggSpec, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let value = field_of(r, get_or_null(spec.params, "value"))?
+    let weight = field_of(r, get_or_null(spec.params, "weight"))?
+    let weighted: Vec<f64> = []
+    let weights: Vec<f64> = []
+    let n: u64 = 0
+    for d in docs {
+        let ws = numbers(r, d, weight)?
+        if ws.len() > 1 {
+            fail bad("[weighted_avg] found more than one weight for a document")
+        }
+        if ws.is_empty() {
+            continue
+        }
+        for x in numbers(r, d, value)? {
+            n += 1
+            add_product(mut weighted, x, ws[0])
+            add_exact(mut weights, ws[0])
+        }
+    }
+    seeker_core.json_obj([("n", jint(n)), ("s", floats_json(weighted)), ("w", floats_json(weights))])
+}
+
+priv fn accumulate_geo<R: seeker_core.ShardReader>(r: R, f: Field, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let n: u64 = 0
+    let lat: Vec<f64> = []
+    let lon: Vec<f64> = []
+    let top = -90.0
+    let bottom = 90.0
+    let left = 180.0
+    let right = -180.0
+    for d in docs {
+        for v in values(r, d, f)? {
+            let found: Option<seeker_core.GeoPoint> = match v {
+                .Geo { pt } => .Some(pt),
+                .Str { val } => .Some(seeker_core.parse_geo_point(seeker_core.json_str(val))?),
+                _ => .None,
+            }
+            let .Some(pt) = found else { continue }
+            n += 1
+            add_exact(mut lat, pt.lat)
+            add_exact(mut lon, pt.lon)
+            top = std.f64.max(top, pt.lat)
+            bottom = std.f64.min(bottom, pt.lat)
+            left = std.f64.min(left, pt.lon)
+            right = std.f64.max(right, pt.lon)
+        }
+    }
+    seeker_core.json_obj([("n", jint(n)), ("lat", floats_json(lat)), ("lon", floats_json(lon)), ("top", jf(top)), ("bottom", jf(bottom)), ("left", jf(left)), ("right", jf(right))])
+}
+
+priv fn counts_json(counts: Map<str, u64>) -> seeker_core.JsonVal {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for k in counts.keys_view() {
+        out.push((k.clone(), jint(counts.lookup(k) ?? 0)))
+    }
+    seeker_core.json_obj(move out)
+}
+
+priv fn accumulate_strings<R: seeker_core.ShardReader>(r: R, f: Field, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let n: u64 = 0
+    let total: u64 = 0
+    let shortest: u64 = 0
+    let longest: u64 = 0
+    let chars: Map<str, u64> = Map.new()
+    for d in docs {
+        for v in values(r, d, f)? {
+            let found: Option<str> = match v {
+                .Str { val } => .Some(val.clone()),
+                _ => .None,
+            }
+            let .Some(text) = found else { continue }
+            let len: u64 = 0
+            let at: u64 = 0
+            while at < text.len() {
+                let end = at + 1
+                while !text.is_char_boundary(end) {
+                    end += 1
+                }
+                let one = text[at..end].clone()
+                chars.insert(one.clone(), (chars.lookup(one) ?? 0) + 1)
+                len += 1
+                at = end
+            }
+            shortest = if n == 0 { len } else { std.num.min(shortest, len) }
+            longest = std.num.max(longest, len)
+            total += len
+            n += 1
+        }
+    }
+    seeker_core.json_obj([("n", jint(n)), ("len", jint(total)), ("min", jint(shortest)), ("max", jint(longest)), ("f", counts_json(chars))])
+}
+
+priv fn precision_threshold(spec: AggSpec) -> u64 {
+    std.num.min(p_u64(spec.params, "precision_threshold", 3000), 40000)
+}
+
+priv fn new_hll() -> sketch.HyperLogLog fails { seeker_core.SeekerError } {
+    try { sketch.HyperLogLog.new(HLL_PRECISION, SKETCH_SEED)? } catch { _ => fail sketch_error() }
+}
+
+/// The exact set while small, else a HyperLogLog of everything.
+priv fn cardinality_state(seen: Set<str>, move hll: Option<sketch.HyperLogLog>, threshold: u64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if hll is .None && seen.len() <= threshold {
+        let out: Vec<seeker_core.JsonVal> = []
+        for s in seen.items_view() {
+            out.push(seeker_core.json_str(s))
+        }
+        return seeker_core.json_obj([("v", seeker_core.json_arr(move out))])
+    }
+    let h = match move hll {
+        .Some(h) => h,
+        .None => new_hll()?,
+    }
+    for s in seen.items_view() {
+        h.add_bytes(std.bytes.of_str(s))
+    }
+    seeker_core.json_obj([("h", seeker_core.json_str(std.enc.hex_str(h.to_bytes())))])
+}
+
+priv fn accumulate_cardinality<R: seeker_core.ShardReader>(r: R, spec: AggSpec, f: Field, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let seen: Set<str> = Set.new()
+    for d in docs {
+        for k in keys(r, d, f)? {
+            let _ = seen.insert(k.to_json())
+        }
+    }
+    cardinality_state(seen, .None, precision_threshold(spec))?
+}
+
+priv fn hex_bytes(s: str) -> Vec<u8> fails { seeker_core.SeekerError } {
+    try { std.enc.hex_decode_vec(s)? } catch { std.Malformed { .. } => fail sketch_error() }
+}
+
+priv fn decode_hll(s: str) -> sketch.HyperLogLog fails { seeker_core.SeekerError } {
+    let bytes = hex_bytes(s)?
+    try { sketch.HyperLogLog.from_bytes(bytes)? } catch { _ => fail sketch_error() }
+}
+
+priv fn merge_cardinality(spec: AggSpec, states: [seeker_core.JsonVal]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let seen: Set<str> = Set.new()
+    let merged: Option<sketch.HyperLogLog> = .None
+    for s in states {
+        for v in p_arr(s, "v") {
+            let _ = seen.insert(v.as_str() ?? "")
+        }
+        if s.get("h") is .Some(h) {
+            let next = decode_hll(h.as_str() ?? "")?
+            match move merged {
+                .Some(prev) => {
+                    try { next.merge(prev)? } catch { _ => fail sketch_error() }
+                },
+                .None => {},
+            }
+            merged = .Some(next)
+        }
+    }
+    cardinality_state(seen, move merged, precision_threshold(spec))?
+}
+
+priv fn new_kll() -> sketch.Kll fails { seeker_core.SeekerError } {
+    try { sketch.Kll.new(KLL_K, SKETCH_SEED)? } catch { _ => fail sketch_error() }
+}
+
+priv fn values_state(move xs: Vec<f64>, move kll: Option<sketch.Kll>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    sort_f64s(mut xs)
+    if kll is .None && xs.len() <= EXACT_VALUES {
+        return seeker_core.json_obj([("x", floats_json(xs))])
+    }
+    let k = match move kll {
+        .Some(k) => k,
+        .None => new_kll()?,
+    }
+    try { k.add_slice(xs)? } catch { _ => fail sketch_error() }
+    seeker_core.json_obj([("k", seeker_core.json_str(std.enc.hex_str(k.to_bytes())))])
+}
+
+priv fn accumulate_values<R: seeker_core.ShardReader>(r: R, f: Field, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let xs: Vec<f64> = []
+    for d in docs {
+        for x in numbers(r, d, f)? {
+            xs.push(x)
+        }
+    }
+    values_state(move xs, .None)?
+}
+
+priv fn decode_kll(s: str) -> sketch.Kll fails { seeker_core.SeekerError } {
+    let bytes = hex_bytes(s)?
+    try { sketch.Kll.from_bytes(bytes)? } catch { _ => fail sketch_error() }
+}
+
+priv fn merge_values(states: [seeker_core.JsonVal]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let xs: Vec<f64> = []
+    let merged: Option<sketch.Kll> = .None
+    for s in states {
+        for x in floats_of(s, "x") {
+            xs.push(x)
+        }
+        if s.get("k") is .Some(h) {
+            let next = decode_kll(h.as_str() ?? "")?
+            match move merged {
+                .Some(prev) => {
+                    try { next.merge(prev)? } catch { _ => fail sketch_error() }
+                },
+                .None => {},
+            }
+            merged = .Some(next)
+        }
+    }
+    values_state(move xs, move merged)?
+}
+
+/// Linear interpolation over sorted values.
+priv fn quantile_of(xs: [f64], q: f64) -> f64 {
+    if xs.is_empty() {
+        return 0.0
+    }
+    let pos = std.f64.clamp(q, 0.0, 1.0) * (xs.len() - 1).to_f64()
+    let at = std.f64.floor(pos).to_u64()
+    if at + 1 >= xs.len() {
+        return xs[xs.len() - 1]
+    }
+    xs[at] + (xs[at + 1] - xs[at]) * (pos - at.to_f64())
+}
+
+priv fn number_label(x: f64) -> str {
+    let out = ""
+    std.text.push_f64_shortest(mut out, x)
+    if !out.contains(".") && !out.contains("e") {
+        out.push(".0")
+    }
+    out
+}
+
+priv fn keyed_values(params: seeker_core.JsonVal, pairs: [(f64, seeker_core.JsonVal)]) -> seeker_core.JsonVal {
+    if p_bool(params, "keyed", true) {
+        let out: Vec<(str, seeker_core.JsonVal)> = []
+        for p in pairs {
+            out.push((number_label(p.0), p.1.clone()))
+        }
+        return seeker_core.json_obj([("values", seeker_core.json_obj(move out))])
+    }
+    let out: Vec<seeker_core.JsonVal> = []
+    for p in pairs {
+        out.push(seeker_core.json_obj([("key", jf(p.0)), ("value", p.1.clone())]))
+    }
+    seeker_core.json_obj([("values", seeker_core.json_arr(move out))])
+}
+
+priv fn percents_of(params: seeker_core.JsonVal) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for v in p_arr(params, "percents") {
+        if num_of(v) is .Some(x) {
+            out.push(x)
+        }
+    }
+    if out.is_empty() {
+        out = [1.0, 5.0, 25.0, 50.0, 75.0, 95.0, 99.0]
+    }
+    out
+}
+
+/// The exact values, or evenly spaced quantiles of the sketch standing in for them.
+priv fn sample_of(state: seeker_core.JsonVal) -> Vec<f64> fails { seeker_core.SeekerError } {
+    let .Some(h) = state.get("k") else { return floats_of(state, "x") }
+    let k = decode_kll(h.as_str() ?? "")?
+    let qs: Vec<f64> = []
+    for i in 0..=2000u64 {
+        qs.push(i.to_f64() / 2000.0)
+    }
+    try { k.quantiles(qs)? } catch { _ => fail sketch_error() }
+}
+
+priv fn finalize_values(spec: AggSpec, state: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let xs = sample_of(state)?
+    let empty = xs.is_empty()
+    match spec.kind {
+        "percentiles" => {
+            let pairs: Vec<(f64, seeker_core.JsonVal)> = []
+            for p in percents_of(spec.params) {
+                pairs.push((p, if empty { seeker_core.json_null() } else { jf(quantile_of(xs, p / 100.0)) }))
+            }
+            keyed_values(spec.params, pairs)
+        },
+        "percentile_ranks" => {
+            let pairs: Vec<(f64, seeker_core.JsonVal)> = []
+            for v in p_arr(spec.params, "values") {
+                let target = num_of(v) ?? 0.0
+                let below: u64 = 0
+                for x in xs {
+                    if x <= target {
+                        below += 1
+                    }
+                }
+                pairs.push((target, if empty { seeker_core.json_null() } else { jf(below.to_f64() * 100.0 / xs.len().to_f64()) }))
+            }
+            keyed_values(spec.params, pairs)
+        },
+        "median_absolute_deviation" => {
+            let median = quantile_of(xs, 0.5)
+            let deviations: Vec<f64> = []
+            for x in xs {
+                deviations.push(std.f64.abs(x - median))
+            }
+            sort_f64s(mut deviations)
+            seeker_core.json_obj([("value", if empty { seeker_core.json_null() } else { jf(quantile_of(deviations, 0.5)) })])
+        },
+        _ => boxplot(xs),
+    }
+}
+
+priv fn boxplot(xs: [f64]) -> seeker_core.JsonVal {
+    let empty = xs.is_empty()
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    let names = ["min", "q1", "q2", "q3", "max"]
+    for i in 0..5u64 {
+        out.push((names[i].clone(), if empty { seeker_core.json_null() } else { jf(quantile_of(xs, i.to_f64() / 4.0)) }))
+    }
+    let lower = seeker_core.json_null()
+    let upper = seeker_core.json_null()
+    if !empty {
+        let q1 = quantile_of(xs, 0.25)
+        let q3 = quantile_of(xs, 0.75)
+        let reach = 1.5 * (q3 - q1)
+        let low = xs[xs.len() - 1]
+        let high = xs[0]
+        for x in xs {
+            if x >= q1 - reach {
+                low = std.f64.min(low, x)
+            }
+            if x <= q3 + reach {
+                high = std.f64.max(high, x)
+            }
+        }
+        lower = jf(low)
+        upper = jf(high)
+    }
+    out.push(("lower", lower))
+    out.push(("upper", upper))
+    seeker_core.json_obj(move out)
+}
+
+priv fn merge_metric(spec: AggSpec, family: Family, states: [seeker_core.JsonVal]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    match family {
+        .Cardinality => merge_cardinality(spec, states)?,
+        .Values => merge_values(states)?,
+        .TopHits => merge_top_hits(spec, states),
+        .Weighted => merge_weighted(states),
+        .Geo => merge_geo(states),
+        .Strings => merge_strings(states),
+        _ => merge_stats(states),
+    }
+}
+
+priv fn sum_u(states: [seeker_core.JsonVal], key: str) -> u64 {
+    let out: u64 = 0
+    for s in states {
+        out += u_of(s, key)
+    }
+    out
+}
+
+priv fn merge_weighted(states: [seeker_core.JsonVal]) -> seeker_core.JsonVal {
+    seeker_core.json_obj([("n", jint(sum_u(states, "n"))), ("s", floats_json(merge_exact(states, "s"))), ("w", floats_json(merge_exact(states, "w")))])
+}
+
+/// The smallest (`sign` 1) or largest (`sign` -1) number stored under `key`.
+priv fn extreme(states: [seeker_core.JsonVal], key: str, sign: f64) -> Option<f64> {
+    let out: Option<f64> = .None
+    for s in states {
+        if p_opt_f64(s, key) is .Some(x) {
+            if out is .Some(prev) && prev * sign <= x * sign {
+                continue
+            }
+            out = .Some(x)
+        }
+    }
+    out
+}
+
+priv fn merge_stats(states: [seeker_core.JsonVal]) -> seeker_core.JsonVal {
+    let date = false
+    for s in states {
+        date = date || p_bool(s, "d", false)
+    }
+    let out: Vec<(str, seeker_core.JsonVal)> = [("c", jint(sum_u(states, "c"))), ("n", jint(sum_u(states, "n"))), ("s", floats_json(merge_exact(states, "s"))), ("q", floats_json(merge_exact(states, "q"))), ("d", seeker_core.json_bool(date))]
+    if extreme(states, "lo", 1.0) is .Some(x) {
+        out.push(("lo", jf(x)))
+    }
+    if extreme(states, "hi", -1.0) is .Some(x) {
+        out.push(("hi", jf(x)))
+    }
+    seeker_core.json_obj(move out)
+}
+
+priv fn merge_geo(states: [seeker_core.JsonVal]) -> seeker_core.JsonVal {
+    seeker_core.json_obj([
+        ("n", jint(sum_u(states, "n"))),
+        ("lat", floats_json(merge_exact(states, "lat"))),
+        ("lon", floats_json(merge_exact(states, "lon"))),
+        ("top", jf(extreme(states, "top", -1.0) ?? -90.0)),
+        ("bottom", jf(extreme(states, "bottom", 1.0) ?? 90.0)),
+        ("left", jf(extreme(states, "left", 1.0) ?? 180.0)),
+        ("right", jf(extreme(states, "right", -1.0) ?? -180.0)),
+    ])
+}
+
+priv fn merge_strings(states: [seeker_core.JsonVal]) -> seeker_core.JsonVal {
+    let n: u64 = 0
+    let total: u64 = 0
+    let shortest: u64 = 0
+    let longest: u64 = 0
+    let chars: Map<str, u64> = Map.new()
+    for s in states {
+        let here = u_of(s, "n")
+        if here == 0 {
+            continue
+        }
+        shortest = if n == 0 { u_of(s, "min") } else { std.num.min(shortest, u_of(s, "min")) }
+        longest = std.num.max(longest, u_of(s, "max"))
+        total += u_of(s, "len")
+        n += here
+        let freq = get_or_null(s, "f")
+        for f in p_obj(freq) {
+            chars.insert(f.0.clone(), (chars.lookup(f.0) ?? 0) + u_of(freq, f.0))
+        }
+    }
+    seeker_core.json_obj([("n", jint(n)), ("len", jint(total)), ("min", jint(shortest)), ("max", jint(longest)), ("f", counts_json(chars))])
+}
+
+/// `value` plus, for date fields, `value_as_string`.
+priv fn value_result(x: Option<f64>, date: bool) -> seeker_core.JsonVal {
+    let .Some(v) = x else { return seeker_core.json_obj([("value", seeker_core.json_null())]) }
+    let out: Vec<(str, seeker_core.JsonVal)> = [("value", jf(v))]
+    if date {
+        out.push(("value_as_string", seeker_core.json_str(seeker_core.format_iso_utc(v.to_i64()))))
+    }
+    seeker_core.json_obj(move out)
+}
+
+/// Population variance, exact before the final rounding: `(n * sum(x^2) - sum(x)^2) / n^2`.
+priv fn variance_of(state: seeker_core.JsonVal, n: u64) -> f64 {
+    let sum = floats_of(state, "s")
+    let nf = n.to_f64()
+    let acc: Vec<f64> = []
+    for q in floats_of(state, "q") {
+        add_product(mut acc, q, nf)
+    }
+    for a in sum {
+        for b in sum {
+            add_product(mut acc, 0.0 - a, b)
+        }
+    }
+    std.f64.max(round_exact(acc) / (nf * nf), 0.0)
+}
+
+priv fn num_or_null(x: Option<f64>) -> seeker_core.JsonVal {
+    let .Some(v) = x else { return seeker_core.json_null() }
+    jf(v)
+}
+
+priv fn when(some: bool, x: f64) -> seeker_core.JsonVal {
+    if some { jf(x) } else { seeker_core.json_null() }
+}
+
+priv fn extended_fields(n: u64, variance: f64, avg: f64, sigma: f64) -> Vec<(str, seeker_core.JsonVal)> {
+    let some = n > 0
+    let sampled = n > 1
+    let sampling = if sampled { variance * n.to_f64() / (n - 1).to_f64() } else { 0.0 }
+    let dev = std.f64.sqrt(variance)
+    let dev_sampling = std.f64.sqrt(sampling)
+    let bounds = seeker_core.json_obj([
+        ("upper", when(some, avg + sigma * dev)),
+        ("lower", when(some, avg - sigma * dev)),
+        ("upper_population", when(some, avg + sigma * dev)),
+        ("lower_population", when(some, avg - sigma * dev)),
+        ("upper_sampling", when(sampled, avg + sigma * dev_sampling)),
+        ("lower_sampling", when(sampled, avg - sigma * dev_sampling)),
+    ])
+    [
+        ("variance", when(some, variance)),
+        ("variance_population", when(some, variance)),
+        ("variance_sampling", when(sampled, sampling)),
+        ("std_deviation", when(some, dev)),
+        ("std_deviation_population", when(some, dev)),
+        ("std_deviation_sampling", when(sampled, dev_sampling)),
+        ("std_deviation_bounds", bounds),
+    ]
+}
+
+priv fn stats_fields(count: u64, lo: Option<f64>, hi: Option<f64>, sum: f64) -> Vec<(str, seeker_core.JsonVal)> {
+    let avg = when(count > 0, sum / count.to_f64())
+    [("count", jint(count)), ("min", num_or_null(lo)), ("max", num_or_null(hi)), ("avg", avg), ("sum", jf(sum))]
+}
+
+/// Renders one metric; `bucket_ms` and `bucket_months` describe the enclosing date bucket for `rate`.
+priv fn finalize_metric(spec: AggSpec, family: Family, state: seeker_core.JsonVal, bucket_ms: i64, bucket_months: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    match family {
+        .Cardinality => finalize_cardinality(state)?,
+        .Values => finalize_values(spec, state)?,
+        .TopHits => finalize_top_hits(spec, state),
+        .Weighted => {
+            let weights = round_exact(floats_of(state, "w"))
+            let some = u_of(state, "n") > 0 && weights != 0.0
+            value_result(if some { .Some(round_exact(floats_of(state, "s")) / weights) } else { .None }, false)
+        },
+        .Geo => finalize_geo(spec, state),
+        .Strings => finalize_strings(spec, state),
+        _ => finalize_stats(spec, state, bucket_ms, bucket_months)?,
+    }
+}
+
+priv fn finalize_cardinality(state: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let .Some(h) = state.get("h") else { return seeker_core.json_obj([("value", jint(p_arr(state, "v").len()))]) }
+    // The register-only estimator: the streaming one depends on insertion order.
+    let estimate = decode_hll(h.as_str() ?? "")?.estimate_ertl()
+    seeker_core.json_obj([("value", seeker_core.json_int(std.f64.round(estimate).to_i64()))])
+}
+
+priv fn finalize_stats(spec: AggSpec, state: seeker_core.JsonVal, bucket_ms: i64, bucket_months: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let n = u_of(state, "n")
+    let sum = round_exact(floats_of(state, "s"))
+    let lo = p_opt_f64(state, "lo")
+    let hi = p_opt_f64(state, "hi")
+    let date = p_bool(state, "d", false)
+    match spec.kind {
+        "sum" => value_result(.Some(sum), false),
+        "value_count" => seeker_core.json_obj([("value", jint(u_of(state, "c")))]),
+        "min" => value_result(lo, date),
+        "max" => value_result(hi, date),
+        "avg" => value_result(if n > 0 { .Some(sum / n.to_f64()) } else { .None }, date),
+        "stats" => seeker_core.json_obj(stats_fields(n, lo, hi, sum)),
+        "extended_stats" => {
+            let out = stats_fields(n, lo, hi, sum)
+            out.push(("sum_of_squares", when(n > 0, round_exact(floats_of(state, "q")))))
+            let variance = if n > 0 { variance_of(state, n) } else { 0.0 }
+            let avg = if n > 0 { sum / n.to_f64() } else { 0.0 }
+            for f in extended_fields(n, variance, avg, p_f64(spec.params, "sigma", 2.0)) {
+                out.push((f.0.clone(), f.1.clone()))
+            }
+            seeker_core.json_obj(move out)
+        },
+        _ => rate(spec, state, sum, bucket_ms, bucket_months)?,
+    }
+}
+
+priv fn rate(spec: AggSpec, state: seeker_core.JsonVal, sum: f64, bucket_ms: i64, bucket_months: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let total = if p_str(spec.params, "mode", "sum") == "value_count" { u_of(state, "c").to_f64() } else { sum }
+    let unit = p_str(spec.params, "unit", "")
+    if unit.is_empty() || bucket_ms <= 0 {
+        return value_result(.Some(total), false)
+    }
+    let unit_ms = seeker_core.parse_interval_ms(unit)?
+    let months = interval_months(unit)
+    let ratio = if months > 0 && bucket_months > 0 {
+        months.to_f64() / bucket_months.to_f64()
+    } else {
+        unit_ms.to_f64() / bucket_ms.to_f64()
+    }
+    value_result(.Some(total * ratio), false)
+}
+
+priv fn point_json(lat: f64, lon: f64) -> seeker_core.JsonVal {
+    seeker_core.json_obj([("lat", jf(lat)), ("lon", jf(lon))])
+}
+
+priv fn finalize_geo(spec: AggSpec, state: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    let n = u_of(state, "n")
+    if spec.kind == "geo_centroid" {
+        let out: Vec<(str, seeker_core.JsonVal)> = [("count", jint(n))]
+        if n > 0 {
+            out.push(("location", point_json(round_exact(floats_of(state, "lat")) / n.to_f64(), round_exact(floats_of(state, "lon")) / n.to_f64())))
+        }
+        return seeker_core.json_obj(move out)
+    }
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    if n > 0 {
+        out.push(("bounds", seeker_core.json_obj([
+            ("top_left", point_json(p_f64(state, "top", 0.0), p_f64(state, "left", 0.0))),
+            ("bottom_right", point_json(p_f64(state, "bottom", 0.0), p_f64(state, "right", 0.0))),
+        ])))
+    }
+    seeker_core.json_obj(move out)
+}
+
+priv fn count_or_null(some: bool, x: u64) -> seeker_core.JsonVal {
+    if some { jint(x) } else { seeker_core.json_null() }
+}
+
+priv fn finalize_strings(spec: AggSpec, state: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    let n = u_of(state, "n")
+    let total = u_of(state, "len")
+    let entropy = 0.0
+    let distribution: Vec<(str, seeker_core.JsonVal)> = []
+    let chars = p_obj(get_or_null(state, "f"))
+    chars.sort_by({ (a: (str, seeker_core.JsonVal), b: (str, seeker_core.JsonVal)) -> Ordering =>
+        let o = flip(cmp_json(a.1, b.1))
+        if o is .Equal { std.text.cmp(a.0, b.0) } else { o }
+    })
+    for c in chars {
+        let p = (c.1.as_f64() ?? 0.0) / total.to_f64()
+        entropy -= p * std.f64.log2(p)
+        distribution.push((c.0.clone(), jf(p)))
+    }
+    let some = n > 0
+    let out: Vec<(str, seeker_core.JsonVal)> = [
+        ("count", jint(n)),
+        ("min_length", count_or_null(some, u_of(state, "min"))),
+        ("max_length", count_or_null(some, u_of(state, "max"))),
+        ("avg_length", when(some, total.to_f64() / n.to_f64())),
+        ("entropy", when(some, entropy)),
+    ]
+    if p_bool(spec.params, "show_distribution", false) {
+        out.push(("distribution", seeker_core.json_obj(move distribution)))
+    }
+    seeker_core.json_obj(move out)
+}

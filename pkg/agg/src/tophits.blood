@@ -1,0 +1,221 @@
+namespace seeker_agg
+
+/// `(field, ascending)` pairs; the default is `_score` descending.
+priv fn sort_keys(params: seeker_core.JsonVal) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    if params.get("sort") is .Some(sort) {
+        let items = sort.as_array() ?? [sort.clone()]
+        for item in items {
+            if item.as_str() is .Some(name) {
+                out.push((name.clone(), name != "_score"))
+                continue
+            }
+            for f in p_obj(item) {
+                let order = f.1.as_str() ?? p_str(f.1, "order", if f.0 == "_score" { "desc" } else { "asc" })
+                out.push((f.0.clone(), order != "desc"))
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(("_score", false))
+    }
+    out
+}
+
+/// Orders hit entries by their sort values (missing last), then external id.
+priv fn cmp_hits(order: [(str, bool)], a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> Ordering {
+    let xs = p_arr(a, "o")
+    let ys = p_arr(b, "o")
+    for i in 0..order.len() {
+        let x = xs.get_cloned(i) ?? seeker_core.json_null()
+        let y = ys.get_cloned(i) ?? seeker_core.json_null()
+        if x.is_null() || y.is_null() {
+            if x.is_null() != y.is_null() {
+                return if x.is_null() { .Greater } else { .Less }
+            }
+            continue
+        }
+        let o = cmp_json(x, y)
+        if !(o is .Equal) {
+            return if order[i].1 { o } else { flip(o) }
+        }
+    }
+    std.text.cmp(p_str(a, "id", ""), p_str(b, "id", ""))
+}
+
+priv fn hit_json<R: seeker_core.ShardReader>(r: R, spec: AggSpec, d: Doc, entry: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> {
+    let .Some(record) = r.doc_by_id(d.id) else { return .None }
+    let source = if d.path.is_empty() { record.source.clone() } else { d.obj.clone() }
+    let hit: Vec<(str, seeker_core.JsonVal)> = [("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(record.id)), ("_score", jf(d.score))]
+    if filter_source(source, spec.params) is .Some(kept) {
+        hit.push(("_source", kept.clone()))
+    }
+    if spec.params.get("sort") is .Some(_) {
+        hit.push(("sort", get_or_null(entry, "o")))
+    }
+    .Some(seeker_core.json_obj(move hit))
+}
+
+priv fn accumulate_top_hits<R: seeker_core.ShardReader>(r: R, spec: AggSpec, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let order = sort_keys(spec.params)
+    let entries: Vec<seeker_core.JsonVal> = []
+    for i in 0..docs.len() {
+        let d = docs[i].clone()
+        let sorts: Vec<seeker_core.JsonVal> = []
+        for key in order {
+            if key.0 == "_score" {
+                sorts.push(jf(d.score))
+            } else if key.0 == "_doc" {
+                sorts.push(jint(d.id.to_u64()))
+            } else {
+                let f = named_field(r, key.0)?
+                let ks = keys(r, d, f)?
+                ks.sort_by({ (a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> Ordering => cmp_json(a, b) })
+                let at: u64 = if key.1 || ks.is_empty() { 0 } else { ks.len() - 1 }
+                sorts.push(ks.get_cloned(at) ?? seeker_core.json_null())
+            }
+        }
+        let id = ""
+        if r.doc_by_id(d.id) is .Some(record) {
+            id = record.id.clone()
+        }
+        entries.push(seeker_core.json_obj([("o", seeker_core.json_arr(move sorts)), ("id", seeker_core.json_str(id)), ("i", jint(i)), ("score", jf(d.score))]))
+    }
+    let total = entries.len()
+    entries.sort_by({ (a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> Ordering => cmp_hits(order, a, b) })
+    let keep = p_u64(spec.params, "from", 0) + p_u64(spec.params, "size", 3)
+    let hits: Vec<seeker_core.JsonVal> = []
+    for i in 0..std.num.min(keep, total) {
+        let entry = entries[i].clone()
+        let d = docs[u_of(entry, "i")].clone()
+        if hit_json(r, spec, d, entry) is .Some(hit) {
+            entry.set_field("hit", hit.clone())
+        }
+        hits.push(entry)
+    }
+    seeker_core.json_obj([("n", jint(total)), ("h", seeker_core.json_arr(move hits))])
+}
+
+priv fn merge_top_hits(spec: AggSpec, states: [seeker_core.JsonVal]) -> seeker_core.JsonVal {
+    let order = sort_keys(spec.params)
+    let hits: Vec<seeker_core.JsonVal> = []
+    for s in states {
+        for h in p_arr(s, "h") {
+            hits.push(h.clone())
+        }
+    }
+    hits.sort_by({ (a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> Ordering => cmp_hits(order, a, b) })
+    let keep = p_u64(spec.params, "from", 0) + p_u64(spec.params, "size", 3)
+    let top = hits.slice(0, std.num.min(keep, hits.len()))
+    seeker_core.json_obj([("n", jint(sum_u(states, "n"))), ("h", seeker_core.json_arr(move top))])
+}
+
+priv fn finalize_top_hits(spec: AggSpec, state: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    let entries = p_arr(state, "h")
+    let from = p_u64(spec.params, "from", 0)
+    let hits: Vec<seeker_core.JsonVal> = []
+    let max: Option<f64> = .None
+    for i in 0..entries.len() {
+        let score = p_f64(entries[i], "score", 0.0)
+        max = .Some(std.f64.max(max ?? score, score))
+        if i >= from {
+            hits.push(get_or_null(entries[i], "hit"))
+        }
+    }
+    seeker_core.json_obj([("hits", seeker_core.json_obj([
+        ("total", seeker_core.json_obj([("value", jint(u_of(state, "n"))), ("relation", seeker_core.json_str("eq"))])),
+        ("max_score", num_or_null(max)),
+        ("hits", seeker_core.json_arr(move hits)),
+    ]))])
+}
+
+priv fn pattern_list(v: seeker_core.JsonVal) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.as_str() is .Some(s) {
+        out.push(s.clone())
+    }
+    for item in v.as_array() ?? [] {
+        if item.as_str() is .Some(s) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// `*` wildcard match over bytes.
+priv fn wildcard(pattern: str, text: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    let star: Option<u64> = .None
+    let resume: u64 = 0
+    while t < text.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            star = .Some(p)
+            resume = t
+            p += 1
+        } else if p < pattern.len() && pattern.byte(p) == text.byte(t) {
+            p += 1
+            t += 1
+        } else if star is .Some(at) {
+            p = at + 1
+            resume += 1
+            t = resume
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' {
+        p += 1
+    }
+    p == pattern.len()
+}
+
+priv fn any_wildcard(patterns: [str], path: str) -> bool {
+    for pattern in patterns {
+        if wildcard(pattern, path) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn prune_source(v: seeker_core.JsonVal, prefix: str, includes: [str], excludes: [str], inside: bool) -> seeker_core.JsonVal {
+    if v.as_array() is .Some(items) {
+        let out: Vec<seeker_core.JsonVal> = []
+        for item in items {
+            out.push(prune_source(item, prefix, includes, excludes, inside))
+        }
+        return seeker_core.json_arr(move out)
+    }
+    let .Some(fields) = v.as_object() else { return v.clone() }
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for f in fields {
+        let path = if prefix.is_empty() { f.0.clone() } else { "$prefix.${f.0}" }
+        if any_wildcard(excludes, path) {
+            continue
+        }
+        let included = inside || includes.is_empty() || any_wildcard(includes, path)
+        let child = prune_source(f.1, path, includes, excludes, included)
+        let parent_of_match = child.as_object() is .Some(kids) && !kids.is_empty()
+        if included || parent_of_match {
+            out.push((f.0.clone(), child))
+        }
+    }
+    seeker_core.json_obj(move out)
+}
+
+priv fn filter_source(source: seeker_core.JsonVal, params: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> {
+    let .Some(filter) = params.get("_source") else { return .Some(source.clone()) }
+    if filter.as_bool() is .Some(keep) {
+        return if keep { .Some(source.clone()) } else { .None }
+    }
+    let includes = pattern_list(filter)
+    let excludes: Vec<str> = []
+    if filter.get("includes") is .Some(x) {
+        includes = pattern_list(x)
+    }
+    if filter.get("excludes") is .Some(x) {
+        excludes = pattern_list(x)
+    }
+    .Some(prune_source(source, "", includes, excludes, false))
+}

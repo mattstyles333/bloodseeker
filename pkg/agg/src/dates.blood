@@ -1,0 +1,118 @@
+namespace seeker_agg
+
+priv fn date_interval(params: seeker_core.JsonVal) -> str {
+    for key in ["calendar_interval", "fixed_interval", "interval"] {
+        if params.get(key) is .Some(v) {
+            return v.as_str() ?? ""
+        }
+    }
+    ""
+}
+
+/// Calendar months in one bucket of the interval, or 0 for fixed-length intervals.
+priv fn interval_months(interval: str) -> i64 {
+    match interval {
+        "month" | "1M" => 1,
+        "quarter" | "1q" => 3,
+        "year" | "1y" => 12,
+        _ => 0,
+    }
+}
+
+/// `+6h` / `-1d` in milliseconds.
+priv fn offset_ms(params: seeker_core.JsonVal) -> i64 fails { seeker_core.SeekerError } {
+    let text = p_str(params, "offset", "")
+    if text.is_empty() {
+        return 0
+    }
+    let negative = text.starts_with("-")
+    let start: u64 = if negative || text.starts_with("+") { 1 } else { 0 }
+    let ms = seeker_core.parse_interval_ms(text[text.floor_char_boundary(start)..text.len()].clone())?
+    if negative { 0 - ms } else { ms }
+}
+
+/// UTC start of the bucket holding `ms` in zone `tz`, correct across DST changes.
+priv fn floor_in_zone(ms: i64, interval: str, tz: str, offset: i64) -> i64 fails { seeker_core.SeekerError } {
+    let at = ms - offset
+    let off = seeker_core.tz_offset_ms_for(tz, at)
+    let start = seeker_core.bucket_floor_ms(at, interval, off)?
+    let start_off = seeker_core.tz_offset_ms_for(tz, start)
+    if start_off != off {
+        let moved = start + off - start_off
+        if seeker_core.tz_offset_ms_for(tz, moved) == start_off {
+            start = moved
+        }
+    }
+    start + offset
+}
+
+/// Start of the bucket after the one starting at `start`.
+priv fn next_start(start: i64, interval: str, tz: str, offset: i64) -> i64 fails { seeker_core.SeekerError } {
+    let size = seeker_core.parse_interval_ms(interval)?
+    let next = floor_in_zone(start + size + size / 2, interval, tz, offset)?
+    if next > start { next } else { start + size }
+}
+
+priv fn two_digits(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// Formats epoch ms in a zone using `yyyy MM dd HH mm ss SSS`, `'quoted'` text, or `epoch_millis`/`epoch_second`.
+priv fn format_date(ms: i64, format: str, tz: str) -> str {
+    if format == "epoch_millis" {
+        return "$ms"
+    }
+    if format == "epoch_second" {
+        return "${ms / 1000}"
+    }
+    let off = seeker_core.tz_offset_ms_for(tz, ms)
+    let iso = seeker_core.format_iso_utc(ms + off)
+    let zone = "Z"
+    if off != 0 {
+        let minutes = if off < 0 { (0 - off) / 60000 } else { off / 60000 }
+        let sign = if off < 0 { "-" } else { "+" }
+        zone = "$sign${two_digits(minutes / 60)}:${two_digits(minutes % 60)}"
+    }
+    if iso.len() != 24 {
+        return iso
+    }
+    if format.is_empty() || format.starts_with("strict_date_optional_time") {
+        return "${iso[0..23]}$zone"
+    }
+    let tokens = [("yyyy", 0u64, 4u64), ("MM", 5, 7), ("dd", 8, 10), ("HH", 11, 13), ("mm", 14, 16), ("ss", 17, 19), ("SSS", 20, 23), ("yy", 2, 4), ("XXX", 24, 24)]
+    let out = ""
+    let at: u64 = 0
+    let quoted = false
+    while at < format.len() {
+        let end = at + 1
+        while !format.is_char_boundary(end) {
+            end += 1
+        }
+        if format.byte(at) == '\'' {
+            quoted = !quoted
+            at = end
+            continue
+        }
+        let used: u64 = 0
+        if !quoted {
+            let rest = format[at..format.len()].clone()
+            for t in tokens {
+                if rest.starts_with(t.0) {
+                    if t.1 == 24 {
+                        out.push(zone)
+                    } else {
+                        out.push(iso[t.1..t.2])
+                    }
+                    used = t.0.len()
+                    break
+                }
+            }
+        }
+        if used == 0 {
+            out.push(format[at..end])
+            used = end - at
+        }
+        at += used
+    }
+    out
+}

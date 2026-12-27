@@ -1,0 +1,461 @@
+namespace seeker_agg
+
+priv fn is_sibling(kind: str) -> bool {
+    match kind {
+        "avg_bucket" | "sum_bucket" | "min_bucket" | "max_bucket" | "stats_bucket" | "extended_stats_bucket" | "percentiles_bucket" => true,
+        _ => false,
+    }
+}
+
+/// The number at a `buckets_path` relative to one bucket: `_count`, `_key`, `a>b.prop`, `p[99]`.
+priv fn resolve(bucket: seeker_core.JsonVal, path: str) -> Option<f64> {
+    let parts = path.split(">")
+    let cur = bucket.clone()
+    for i in 0..parts.len() {
+        let seg = parts[i].trim().clone()
+        let last = i + 1 == parts.len()
+        if seg == "_count" {
+            return p_opt_f64(cur, "doc_count")
+        }
+        if seg == "_key" {
+            return p_opt_f64(cur, "key")
+        }
+        if seg == "_bucket_count" {
+            return .Some(p_arr(cur, "buckets").len().to_f64())
+        }
+        if cur.get(seg) is .Some(child) {
+            if !last {
+                cur = child.clone()
+                continue
+            }
+            if child.as_f64() is .Some(x) {
+                return .Some(x)
+            }
+            if child.get("value") is .Some(v) {
+                return v.as_f64()
+            }
+            return p_opt_f64(child, "doc_count")
+        }
+        let (name, prop) = split_property(seg)
+        let .Some(metric) = cur.get(name) else { return .None }
+        return property(metric, prop)
+    }
+    .None
+}
+
+priv fn split_property(seg: str) -> (str, str) {
+    let at_at: Option<u64> = try seg.find("[")
+    if at_at is .Some(at) {
+        let raw: str = seg[at + 1..seg.len()].clone()
+        let inner: str = raw.replace("]", "")
+        return (seg[0..at].clone(), inner.replace("'", "").clone())
+    }
+    let at_at: Option<u64> = try seg.find(".")
+    if at_at is .Some(at) {
+        return (seg[0..at].clone(), seg[at + 1..seg.len()].clone())
+    }
+    (seg.clone(), "")
+}
+
+priv fn property(metric: seeker_core.JsonVal, prop: str) -> Option<f64> {
+    if prop.is_empty() {
+        return .None
+    }
+    if metric.get_path(prop) is .Some(v) {
+        return v.as_f64()
+    }
+    let .Some(values) = metric.get("values") else { return .None }
+    if values.get(prop) is .Some(v) {
+        return v.as_f64()
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(prop)
+    let .Some(x) = parsed else { return .None }
+    let .Some(v) = values.get(number_label(x)) else { return .None }
+    v.as_f64()
+}
+
+/// The buckets named by the head of a sibling path, and the rest of the path within each.
+priv fn sibling_series(level: seeker_core.JsonVal, path: str) -> (Vec<(str, seeker_core.JsonVal)>, str) fails { seeker_core.SeekerError } {
+    let parts = path.split(">")
+    let cur = level.clone()
+    for i in 0..parts.len() {
+        let seg = parts[i].trim().clone()
+        let .Some(child) = cur.get(seg) else { break }
+        if child.get("buckets") is .Some(buckets) {
+            let rest: Vec<str> = []
+            for j in i + 1..parts.len() {
+                rest.push(parts[j].clone())
+            }
+            let out: Vec<(str, seeker_core.JsonVal)> = []
+            for b in buckets.as_array() ?? [] {
+                let key = get_or_null(b, "key")
+                out.push((p_str(b, "key_as_string", key.as_str() ?? key.to_json()), b.clone()))
+            }
+            for f in p_obj(buckets) {
+                out.push((f.0.clone(), f.1.clone()))
+            }
+            let tail = if rest.is_empty() { "_count" } else { std.text.join(rest, ">") }
+            return (out, tail)
+        }
+        cur = child.clone()
+    }
+    fail bad("buckets_path [$path] does not name a multi-bucket aggregation")
+}
+
+priv fn sibling_pipeline(spec: AggSpec, level: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let (buckets, tail) = sibling_series(level, p_str(spec.params, "buckets_path", ""))?
+    let zeros = p_str(spec.params, "gap_policy", "skip") == "insert_zeros"
+    let xs: Vec<f64> = []
+    let labels: Vec<str> = []
+    for b in buckets {
+        let found = resolve(b.1, tail)
+        if found is .Some(x) {
+            xs.push(x)
+            labels.push(b.0.clone())
+        } else if zeros {
+            xs.push(0.0)
+            labels.push(b.0.clone())
+        }
+    }
+    let exact: Vec<f64> = []
+    let squares: Vec<f64> = []
+    let lo: Option<f64> = .None
+    let hi: Option<f64> = .None
+    for x in xs {
+        add_exact(mut exact, x)
+        add_product(mut squares, x, x)
+        lo = .Some(std.f64.min(lo ?? x, x))
+        hi = .Some(std.f64.max(hi ?? x, x))
+    }
+    let n = xs.len()
+    let sum = round_exact(exact)
+    let avg: Option<f64> = if n > 0 { .Some(sum / n.to_f64()) } else { .None }
+    match spec.kind {
+        "avg_bucket" => seeker_core.json_obj([("value", num_or_null(avg))]),
+        "sum_bucket" => seeker_core.json_obj([("value", jf(sum))]),
+        "min_bucket" => extreme_bucket(lo, xs, labels),
+        "max_bucket" => extreme_bucket(hi, xs, labels),
+        "stats_bucket" => seeker_core.json_obj(stats_fields(n, lo, hi, sum)),
+        "extended_stats_bucket" => {
+            let out = stats_fields(n, lo, hi, sum)
+            out.push(("sum_of_squares", when(n > 0, round_exact(squares))))
+            let state = seeker_core.json_obj([("s", floats_json(exact)), ("q", floats_json(squares))])
+            let variance = if n > 0 { variance_of(state, n) } else { 0.0 }
+            for f in extended_fields(n, variance, avg ?? 0.0, p_f64(spec.params, "sigma", 2.0)) {
+                out.push((f.0.clone(), f.1.clone()))
+            }
+            seeker_core.json_obj(move out)
+        },
+        _ => {
+            sort_f64s(mut xs)
+            let pairs: Vec<(f64, seeker_core.JsonVal)> = []
+            for p in percents_of(spec.params) {
+                // Nearest rank: percentiles of buckets are actual bucket values.
+                let value = seeker_core.json_null()
+                if n > 0 {
+                    let rank = std.f64.round(std.f64.clamp(p / 100.0, 0.0, 1.0) * (n - 1).to_f64()).to_u64()
+                    value = jf(xs[rank])
+                }
+                pairs.push((p, value))
+            }
+            keyed_values(spec.params, pairs)
+        },
+    }
+}
+
+priv fn extreme_bucket(best: Option<f64>, xs: [f64], labels: [str]) -> seeker_core.JsonVal {
+    let keys: Vec<seeker_core.JsonVal> = []
+    if best is .Some(x) {
+        for i in 0..xs.len() {
+            if xs[i] == x {
+                keys.push(seeker_core.json_str(labels[i]))
+            }
+        }
+    }
+    seeker_core.json_obj([("value", num_or_null(best)), ("keys", seeker_core.json_arr(move keys))])
+}
+
+/// The gap-aware value of `path` for every bucket.
+priv fn series(buckets: [seeker_core.JsonVal], path: str, gap_policy: str) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = []
+    for b in buckets {
+        let found = resolve(b, path)
+        if found is .None && gap_policy == "insert_zeros" {
+            out.push(.Some(0.0))
+        } else {
+            out.push(found)
+        }
+    }
+    out
+}
+
+/// Applies parent pipelines, in declaration order, to the buckets of one aggregation.
+priv fn parent_pipelines(subs: [AggSpec], move buckets: Vec<seeker_core.JsonVal>) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let out = buckets
+    for spec in subs {
+        let .Some(family) = family_of(spec.kind) else { continue }
+        if !(family is .Pipeline) || is_sibling(spec.kind) {
+            continue
+        }
+        if spec.kind == "bucket_sort" {
+            out = bucket_sort(spec, move out)
+        } else if spec.kind == "bucket_selector" || spec.kind == "bucket_script" {
+            out = bucket_script(spec, move out)?
+        } else {
+            window_pipeline(spec, mut out)?
+        }
+    }
+    out
+}
+
+priv fn bucket_sort(spec: AggSpec, move buckets: Vec<seeker_core.JsonVal>) -> Vec<seeker_core.JsonVal> {
+    let sorts = p_arr(spec.params, "sort")
+    if sorts.is_empty() && spec.params.get("sort") is .Some(one) {
+        sorts.push(one.clone())
+    }
+    let order: Vec<(str, bool)> = []
+    for item in sorts {
+        if item.as_str() is .Some(path) {
+            order.push((path.clone(), true))
+            continue
+        }
+        for f in p_obj(item) {
+            order.push((f.0.clone(), (f.1.as_str() ?? p_str(f.1, "order", "asc")) != "desc"))
+        }
+    }
+    let all = buckets
+    if !order.is_empty() {
+        sort_buckets(mut all, order)
+    }
+    let from = std.num.min(p_u64(spec.params, "from", 0), all.len())
+    let size = std.num.min(p_u64(spec.params, "size", all.len()), all.len() - from)
+    all.slice(from, from + size)
+}
+
+priv fn script_source(params: seeker_core.JsonVal) -> str {
+    let script = get_or_null(params, "script")
+    script.as_str() ?? p_str(script, "source", p_str(script, "inline", ""))
+}
+
+/// `bucket_script` adds a value; `bucket_selector` keeps only buckets whose script is true.
+priv fn bucket_script(spec: AggSpec, move buckets: Vec<seeker_core.JsonVal>) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let paths = get_or_null(spec.params, "buckets_path")
+    let named: Vec<(str, str)> = []
+    if paths.as_str() is .Some(p) {
+        named.push(("_value", p.clone()))
+    }
+    for f in p_obj(paths) {
+        named.push((f.0.clone(), f.1.as_str() ?? ""))
+    }
+    let gap = p_str(spec.params, "gap_policy", "skip")
+    let selecting = spec.kind == "bucket_selector"
+    let source = script_source(spec.params)
+    let params = get_or_null(get_or_null(spec.params, "script"), "params")
+    let out: Vec<seeker_core.JsonVal> = []
+    for b in buckets {
+        let vars: Map<str, f64> = Map.new()
+        for p in p_obj(params) {
+            if p.1.as_f64() is .Some(x) {
+                vars.insert(p.0.clone(), x)
+            }
+        }
+        let complete = true
+        for n in named {
+            let found = resolve(b, n.1)
+            if found is .Some(x) {
+                vars.insert(n.0.clone(), x)
+            } else if gap == "insert_zeros" {
+                vars.insert(n.0.clone(), 0.0)
+            } else {
+                complete = false
+            }
+        }
+        let bucket = b.clone()
+        if !complete {
+            out.push(bucket)
+            continue
+        }
+        let value = eval_script(source, vars)?
+        if selecting {
+            if value != 0.0 {
+                out.push(bucket)
+            }
+        } else {
+            bucket.set_field(spec.name, seeker_core.json_obj([("value", jf(value))]))
+            out.push(bucket)
+        }
+    }
+    out
+}
+
+/// `derivative`, `cumulative_sum`, `serial_diff`, `moving_avg`, `moving_fn` and `normalize`.
+priv fn window_pipeline(spec: AggSpec, mut buckets: Vec<seeker_core.JsonVal>) fails { seeker_core.SeekerError } {
+    let path = p_str(spec.params, "buckets_path", "")
+    let gap = p_str(spec.params, "gap_policy", "skip")
+    let xs = series(buckets, path, gap)
+    let present: Vec<f64> = []
+    for x in xs {
+        if x is .Some(v) {
+            present.push(v)
+        }
+    }
+    let history: Vec<f64> = []
+    let running: Vec<f64> = []
+    let previous: Option<f64> = .None
+    let previous_key = 0.0
+    let lag = std.num.max(p_u64(spec.params, "lag", 1), 1)
+    let window = std.num.max(p_u64(spec.params, "window", 5), 1)
+    let unit = p_str(spec.params, "unit", "")
+    for i in 0..buckets.len() {
+        let value: Option<f64> = .None
+        let extra: Option<f64> = .None
+        match spec.kind {
+            "cumulative_sum" => {
+                add_exact(mut running, xs[i] ?? 0.0)
+                value = .Some(round_exact(running))
+            },
+            "derivative" => {
+                let key = p_f64(buckets[i], "key", 0.0)
+                if xs[i] is .Some(x) && previous is .Some(before) {
+                    value = .Some(x - before)
+                    if !unit.is_empty() && key != previous_key {
+                        let per = seeker_core.parse_interval_ms(unit)?.to_f64()
+                        extra = .Some((x - before) / ((key - previous_key) / per))
+                    }
+                }
+                if xs[i] is .Some(x) {
+                    previous = .Some(x)
+                    previous_key = key
+                }
+            },
+            "serial_diff" => {
+                if i >= lag && xs[i] is .Some(x) && xs[i - lag] is .Some(before) {
+                    value = .Some(x - before)
+                }
+            },
+            "moving_avg" => {
+                if !history.is_empty() {
+                    let from = history.len() - std.num.min(window, history.len())
+                    value = .Some(moving("unweightedAvg", history.slice(from, history.len()), 0.3))
+                }
+            },
+            "moving_fn" => value = moving_fn(spec, xs, i, window)?,
+            _ => {
+                if xs[i] is .Some(x) {
+                    value = .Some(normalized(p_str(spec.params, "method", "percent_of_sum"), x, present)?)
+                }
+            },
+        }
+        if xs[i] is .Some(x) {
+            history.push(x)
+        }
+        if value is .Some(v) {
+            let result: Vec<(str, seeker_core.JsonVal)> = [("value", jf(v))]
+            if extra is .Some(per) {
+                result.push(("normalized_value", jf(per)))
+            }
+            buckets[i].set_field(spec.name, seeker_core.json_obj(move result))
+        }
+    }
+}
+
+priv fn moving_fn(spec: AggSpec, xs: [Option<f64>], at: u64, window: u64) -> Option<f64> fails { seeker_core.SeekerError } {
+    let source = script_source(spec.params)
+    let name = ""
+    for candidate in ["linearWeightedAvg", "unweightedAvg", "stdDev", "ewma", "max", "min", "sum"] {
+        if source.contains("MovingFunctions.$candidate(") {
+            name = candidate.clone()
+            break
+        }
+    }
+    if name.is_empty() {
+        fail bad("unsupported moving_fn script [$source]")
+    }
+    // The window ends just before this bucket, moved right by `shift`.
+    let shift = p_u64(spec.params, "shift", 0)
+    let end = std.num.min(at + shift, xs.len())
+    let start = if end > window { end - window } else { 0 }
+    let values: Vec<f64> = []
+    for i in start..end {
+        if xs[i] is .Some(x) {
+            values.push(x)
+        }
+    }
+    if values.is_empty() {
+        return .None
+    }
+    let alpha = 0.3
+    let values_at: Option<u64> = try source.find("values,")
+    if name == "ewma" && values_at is .Some(found) {
+        let raw: str = source[found + 7..source.len()].clone()
+        let tail: str = raw.replace(")", "")
+        let parsed: Option<f64> = try std.num.parse_f64(tail.trim())
+        alpha = parsed ?? alpha
+    }
+    .Some(moving(name, values, alpha))
+}
+
+/// A `MovingFunctions` reducer over a non-empty window.
+priv fn moving(name: str, values: [f64], alpha: f64) -> f64 {
+    let sum = 0.0
+    let weighted = 0.0
+    let weights = 0.0
+    let lo = values[0]
+    let hi = values[0]
+    let smoothed = values[0]
+    for i in 0..values.len() {
+        let x = values[i]
+        sum += x
+        weighted += x * (i + 1).to_f64()
+        weights += (i + 1).to_f64()
+        lo = std.f64.min(lo, x)
+        hi = std.f64.max(hi, x)
+        if i > 0 {
+            smoothed = alpha * x + (1.0 - alpha) * smoothed
+        }
+    }
+    let mean = sum / values.len().to_f64()
+    match name {
+        "max" => hi,
+        "min" => lo,
+        "sum" => sum,
+        "linearWeightedAvg" => weighted / weights,
+        "ewma" => smoothed,
+        "stdDev" => {
+            let spread = 0.0
+            for x in values {
+                spread += (x - mean) * (x - mean)
+            }
+            std.f64.sqrt(spread / values.len().to_f64())
+        },
+        _ => mean,
+    }
+}
+
+priv fn normalized(method: str, x: f64, all: [f64]) -> f64 fails { seeker_core.SeekerError } {
+    let sum = 0.0
+    let lo = x
+    let hi = x
+    for v in all {
+        sum += v
+        lo = std.f64.min(lo, v)
+        hi = std.f64.max(hi, v)
+    }
+    let mean = sum / all.len().to_f64()
+    let spread = 0.0
+    let exps = 0.0
+    for v in all {
+        spread += (v - mean) * (v - mean)
+        exps += std.f64.exp(v - hi)
+    }
+    let range = hi - lo
+    match method {
+        "percent_of_sum" => x / sum,
+        "rescale_0_1" => (x - lo) / range,
+        "rescale_0_100" => (x - lo) / range * 100.0,
+        "mean" => (x - mean) / range,
+        "z-score" => (x - mean) / std.f64.sqrt(spread / all.len().to_f64()),
+        "softmax" => std.f64.exp(x - hi) / exps,
+        _ => fail bad("unknown normalize method [$method]"),
+    }
+}

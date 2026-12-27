@@ -1,0 +1,302 @@
+namespace seeker_agg
+
+priv fn keep_docs(docs: [Doc], ids: Set<str>, wanted: bool) -> Vec<Doc> {
+    let out: Vec<Doc> = []
+    for d in docs {
+        if ids.contains(ident(d)) == wanted {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+priv fn all_docs(docs: [Doc]) -> Vec<Doc> {
+    let out: Vec<Doc> = []
+    for d in docs {
+        out.push(d.clone())
+    }
+    out
+}
+
+priv fn id_set(docs: [Doc]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for d in docs {
+        let _ = out.insert(ident(d))
+    }
+    out
+}
+
+priv fn clauses(body: seeker_core.JsonVal, key: str) -> Vec<seeker_core.JsonVal> {
+    let empty: Vec<seeker_core.JsonVal> = []
+    let .Some(v) = body.get(key) else { return empty }
+    v.as_array() ?? [v.clone()]
+}
+
+/// The contexts matching a filter query: term(s), range, exists, ids, match, bool, nested, match_all/none.
+priv fn filter_docs<R: seeker_core.ShardReader>(r: R, query: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
+    let entries = p_obj(query)
+    if entries.len() != 1 {
+        fail parse_fail("a filter must have exactly one query type")
+    }
+    let kind = entries[0].0.clone()
+    let body = entries[0].1.clone()
+    match kind {
+        "match_all" => all_docs(docs),
+        "match_none" => [],
+        "bool" => filter_bool(r, body, docs, now_ms)?,
+        "ids" => filter_ids(r, body, docs),
+        "nested" => filter_nested(r, body, docs, now_ms)?,
+        "constant_score" => filter_docs(r, get_or_null(body, "filter"), docs, now_ms)?,
+        "exists" => filter_exists(r, body, docs)?,
+        "term" | "terms" | "range" | "match" => filter_field(r, kind, body, docs, now_ms)?,
+        _ => fail parse_fail("unsupported filter query [$kind] in aggregation"),
+    }
+}
+
+priv fn filter_ids<R: seeker_core.ShardReader>(r: R, body: seeker_core.JsonVal, docs: [Doc]) -> Vec<Doc> {
+    let ids: Set<u32> = Set.new()
+    for v in p_arr(body, "values") {
+        if r.doc_id_for_external_id(v.as_str() ?? "") is .Some(id) {
+            let _ = ids.insert(id)
+        }
+    }
+    let out: Vec<Doc> = []
+    for d in docs {
+        if ids.contains(d.id) {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+/// Keeps a context when one single element at `path` matches the inner query.
+priv fn filter_nested<R: seeker_core.ShardReader>(r: R, body: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
+    let path = p_str(body, "path", "")
+    let .Some(query) = body.get("query") else { fail parse_fail("[nested] requires [path] and [query]") }
+    if path.is_empty() {
+        fail parse_fail("[nested] requires [path] and [query]")
+    }
+    let out: Vec<Doc> = []
+    for d in docs {
+        let elements = children(r, d, path)
+        if !filter_docs(r, query, elements, now_ms)?.is_empty() {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+priv fn filter_exists<R: seeker_core.ShardReader>(r: R, body: seeker_core.JsonVal, docs: [Doc]) -> Vec<Doc> fails { seeker_core.SeekerError } {
+    let f = field_of(r, body)?
+    let ids: Set<u32> = Set.new()
+    for id in r.field_exists_docs(f.name) {
+        let _ = ids.insert(id)
+    }
+    let out: Vec<Doc> = []
+    for d in docs {
+        if (d.path.is_empty() && ids.contains(d.id)) || !values(r, d, f)?.is_empty() {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+priv fn filter_field<R: seeker_core.ShardReader>(r: R, kind: str, body: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
+    let fields: Vec<(str, seeker_core.JsonVal)> = []
+    for e in p_obj(body) {
+        if e.0 != "boost" && e.0 != "_name" {
+            fields.push((e.0.clone(), e.1.clone()))
+        }
+    }
+    if fields.len() != 1 {
+        fail parse_fail("[$kind] filter needs exactly one field")
+    }
+    let f = named_field(r, fields[0].0)?
+    let arg = fields[0].1.clone()
+    if kind == "range" {
+        return filter_range(r, f, arg, docs, now_ms)?
+    }
+    if kind == "match" {
+        return filter_match(r, f, arg, docs)
+    }
+    let wanted: Vec<seeker_core.JsonVal> = []
+    if kind == "terms" {
+        wanted = arg.as_array() ?? []
+    } else if arg.get("value") is .Some(v) {
+        wanted.push(v.clone())
+    } else {
+        wanted.push(arg.clone())
+    }
+    filter_terms(r, f, wanted, docs)?
+}
+
+priv fn filter_bool<R: seeker_core.ShardReader>(r: R, body: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
+    let out = all_docs(docs)
+    let required = clauses(body, "must")
+    for c in clauses(body, "filter") {
+        required.push(c.clone())
+    }
+    for c in required {
+        out = filter_docs(r, c, out, now_ms)?
+    }
+    for c in clauses(body, "must_not") {
+        let matched = filter_docs(r, c, out, now_ms)?
+        let ids = id_set(matched)
+        out = keep_docs(out, ids, false)
+    }
+    let should = clauses(body, "should")
+    let minimum = p_u64(body, "minimum_should_match", if required.is_empty() && !should.is_empty() { 1 } else { 0 })
+    if minimum > 0 {
+        let hits: Map<str, u64> = Map.new()
+        for c in should {
+            let matched = filter_docs(r, c, out, now_ms)?
+            let once = id_set(matched)
+            for id in once.items_view() {
+                hits.insert(id.clone(), (hits.lookup(id) ?? 0) + 1)
+            }
+        }
+        let ids: Set<str> = Set.new()
+        for d in out {
+            let id = ident(d)
+            if (hits.lookup(id) ?? 0) >= minimum {
+                let _ = ids.insert(id)
+            }
+        }
+        out = keep_docs(out, ids, true)
+    }
+    out
+}
+
+/// Doc-value equality, falling back to the inverted index for fields without doc values.
+priv fn filter_terms<R: seeker_core.ShardReader>(r: R, f: Field, wanted: [seeker_core.JsonVal], docs: [Doc]) -> Vec<Doc> fails { seeker_core.SeekerError } {
+    let targets: Set<str> = Set.new()
+    let posted: Set<u32> = Set.new()
+    for w in wanted {
+        if convert(f.ftype, w)? is .Some(v) {
+            let _ = targets.insert(key_of(f, v).to_json())
+        }
+        let term = w.as_str() ?? w.to_json()
+        for hit in r.postings(f.name, term) {
+            let _ = posted.insert(hit.doc_id)
+        }
+    }
+    let out: Vec<Doc> = []
+    for d in docs {
+        let ks = keys(r, d, f)?
+        let found = false
+        for k in ks {
+            found = found || targets.contains(k.to_json())
+        }
+        if found || (ks.is_empty() && d.path.is_empty() && posted.contains(d.id)) {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+/// `minimum_should_match` as a count or a percentage of the query terms; at least one.
+priv fn should_match(arg: seeker_core.JsonVal, total: u64) -> u64 {
+    let text = p_str(arg, "minimum_should_match", "")
+    let wanted = if text.ends_with("%") {
+        let number: str = text.replace("%", "")
+        let parsed: Option<f64> = try std.num.parse_f64(number)
+        let share = std.f64.clamp(parsed ?? 0.0, -100.0, 100.0)
+        let part = std.f64.floor(std.f64.abs(share) * total.to_f64() / 100.0).to_u64()
+        if share < 0.0 { total - std.num.min(part, total) } else { part }
+    } else {
+        p_u64(arg, "minimum_should_match", 1)
+    }
+    std.num.max(wanted, 1)
+}
+
+priv fn filter_match<R: seeker_core.ShardReader>(r: R, f: Field, arg: seeker_core.JsonVal, docs: [Doc]) -> Vec<Doc> {
+    let text = arg.as_str() ?? p_str(arg, "query", "")
+    let all = p_str(arg, "operator", "or") == "and"
+    let terms: Set<str> = Set.new()
+    for t in r.analyze_field(f.name, text, true) {
+        let _ = terms.insert(t.term.clone())
+    }
+    let counts: Map<u32, u64> = Map.new()
+    for term in terms.items_view() {
+        for hit in r.postings(f.name, term) {
+            counts.insert(hit.doc_id, (counts.lookup(hit.doc_id) ?? 0) + 1)
+        }
+    }
+    let needed: u64 = if all { terms.len() } else { should_match(arg, terms.len()) }
+    let out: Vec<Doc> = []
+    for d in docs {
+        if !d.path.is_empty() {
+            // Nested elements have no postings of their own: analyze their values.
+            let present: Set<str> = Set.new()
+            let leaves: Vec<seeker_core.JsonVal> = []
+            let prefix = "${d.path}."
+            if f.name.starts_with(prefix) {
+                collect_leaves(d.obj, f.name[prefix.len()..f.name.len()].clone(), mut leaves)
+            }
+            for leaf in leaves {
+                if leaf.as_str() is .Some(value) {
+                    for t in r.analyze_field(f.name, value, false) {
+                        let _ = present.insert(t.term.clone())
+                    }
+                }
+            }
+            let found: u64 = 0
+            for term in terms.items_view() {
+                if present.contains(term) {
+                    found += 1
+                }
+            }
+            if needed > 0 && found >= needed {
+                out.push(d.clone())
+            }
+        } else if needed > 0 && (counts.lookup(d.id) ?? 0) >= needed {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+priv struct Bound {
+    key: seeker_core.JsonVal,
+    inclusive: bool,
+}
+
+priv fn bound_of(f: Field, arg: seeker_core.JsonVal, open: str, closed: str, upper: bool, now_ms: i64) -> Option<Bound> fails { seeker_core.SeekerError } {
+    let inclusive = arg.get(closed) is .Some(_)
+    let found = arg.get(if inclusive { closed } else { open })
+    let .Some(v) = found else { return .None }
+    if v.is_null() {
+        return .None
+    }
+    if is_date(f) && v.as_str() is .Some(s) {
+        // `lte` and `gt` round up to the end of the period.
+        let up = if inclusive { upper } else { !upper }
+        return .Some(Bound { key: seeker_core.json_int(seeker_core.eval_date_math(s, now_ms, up)?), inclusive })
+    }
+    let .Some(x) = convert(f.ftype, v)? else { return .None }
+    .Some(Bound { key: key_of(f, x), inclusive })
+}
+
+priv fn within(k: seeker_core.JsonVal, bound: Option<Bound>, side: Ordering) -> bool {
+    let .Some(b) = bound else { return true }
+    let o = cmp_json(k, b.key)
+    if o is .Equal {
+        return b.inclusive
+    }
+    (o is .Greater) == (side is .Greater)
+}
+
+priv fn filter_range<R: seeker_core.ShardReader>(r: R, f: Field, arg: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
+    let lo = bound_of(f, arg, "gt", "gte", false, now_ms)?
+    let hi = bound_of(f, arg, "lt", "lte", true, now_ms)?
+    let out: Vec<Doc> = []
+    for d in docs {
+        for k in keys(r, d, f)? {
+            if within(k, lo, .Greater) && within(k, hi, .Less) {
+                out.push(d.clone())
+                break
+            }
+        }
+    }
+    out
+}

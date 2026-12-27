@@ -1,0 +1,90 @@
+namespace seeker_agg
+
+priv fn root_doc(id: u32, score: f64) -> Doc {
+    Doc { id, score, path: "", elem: "", obj: seeker_core.json_null(), up: [] }
+}
+
+/// Unique per parent document and nested element.
+priv fn ident(d: Doc) -> str {
+    "${d.id}#${d.elem}"
+}
+
+/// The elements at nested `path` under one context, each keeping its own parent and ancestors.
+priv fn children<R: seeker_core.ShardReader>(r: R, d: Doc, path: str) -> Vec<Doc> {
+    let out: Vec<Doc> = []
+    if d.path == path {
+        out.push(d.clone())
+        return out
+    }
+    let prefix = "${d.path}."
+    let base = d.clone()
+    let rel = path.clone()
+    if !d.path.is_empty() && path.starts_with(prefix) {
+        rel = path[prefix.len()..path.len()].clone()
+    } else if !d.path.is_empty() {
+        base = root_doc(d.id, d.score)
+    }
+    let source = base.obj.clone()
+    if base.path.is_empty() {
+        let .Some(record) = r.doc_by_id(d.id) else { return out }
+        source = record.source.clone()
+    }
+    let found: Vec<seeker_core.JsonVal> = []
+    collect_leaves(source, rel, mut found)
+    let chain: Vec<Doc> = []
+    for a in base.up {
+        chain.push(a.clone())
+    }
+    if !base.path.is_empty() {
+        let ancestor = base.clone()
+        ancestor.up = []
+        chain.push(ancestor)
+    }
+    let at: u64 = 0
+    for element in found {
+        if element.as_object() is .Some(_) {
+            let up: Vec<Doc> = []
+            for a in chain {
+                up.push(a.clone())
+            }
+            out.push(Doc { id: d.id, score: d.score, path: path.clone(), elem: "${base.elem}/$path:$at", obj: element.clone(), up })
+        }
+        at += 1
+    }
+    out
+}
+
+priv fn nested_docs<R: seeker_core.ShardReader>(r: R, docs: [Doc], path: str) -> Vec<Doc> {
+    let out: Vec<Doc> = []
+    for d in docs {
+        for child in children(r, d, path) {
+            out.push(child.clone())
+        }
+    }
+    out
+}
+
+/// Back from nested elements to the distinct parent documents, or to ancestors at `path`.
+priv fn reverse_docs(docs: [Doc], path: str) -> Vec<Doc> {
+    let out: Vec<Doc> = []
+    let seen: Set<str> = Set.new()
+    for d in docs {
+        let target = root_doc(d.id, d.score)
+        if !path.is_empty() {
+            for a in d.up {
+                if a.path == path {
+                    target = a.clone()
+                    for b in d.up {
+                        if b.path.len() < path.len() {
+                            target.up.push(b.clone())
+                        }
+                    }
+                }
+            }
+        }
+        if seen.insert(ident(target)) {
+            out.push(target)
+        }
+    }
+    out
+}
