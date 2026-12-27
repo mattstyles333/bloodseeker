@@ -1,0 +1,96 @@
+namespace seeker_index
+
+fn io_fail(what: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.io_error("i/o failure: $what")
+}
+
+fn make_dir(path: str) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { .. } => fail io_fail("create $path"),
+    }
+}
+
+fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail io_fail("read $path"),
+    }
+}
+
+/// Atomic, synced replacement of a file and its directory entry.
+fn write_file(path: str, data: [u8]) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    try {
+        std.sys.Fs.write_durable(path, data, .Stable)?
+    } catch {
+        std.sys.IoError { .. } => fail io_fail("write $path"),
+    }
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail io_fail("stat $path"),
+    }
+}
+
+fn list_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let out: Vec<str> = []
+    try {
+        for entry in std.sys.Fs.list(dir)? {
+            out.push(entry.name.clone())
+        }
+    } catch {
+        std.sys.IoError { .. } => fail io_fail("list $dir"),
+    }
+    out
+}
+
+/// Best effort: a leftover file is never referenced again.
+fn try_remove(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn append_file(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    written?
+}
+
+fn truncate_file(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    let cut: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.truncate(fd, len)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    cut?
+}
+
+/// The number in a name such as `translog-7.wal`.
+fn name_number(name: str, prefix: str, suffix: str) -> Option<u64> {
+    if name.len() <= prefix.len() + suffix.len() || !name.starts_with(prefix) || !name.ends_with(suffix) {
+        return .None
+    }
+    let digits = name[prefix.len()..name.len() - suffix.len()].clone()
+    let parsed: Option<u64> = try std.num.parse_u64(digits)
+    parsed
+}
+
+fn wal_path(dir: str, gen: u64) -> str { "$dir/translog-$gen.wal" }
+
+fn segment_path(dir: str, seg_id: u64) -> str { "$dir/seg-$seg_id.bsk" }
+
+fn manifest_path(dir: str, gen: u64) -> str { "$dir/segments_$gen" }

@@ -1,0 +1,314 @@
+namespace seeker_index
+
+const BKD_BLOCK: u64 = 512
+
+fn corrupt(what: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.io_error("corrupt $what")
+}
+
+fn put_n(mut b: std.bytes.Bytes, n: u64) {
+    seeker_core.put_uvarint(mut b, n)
+}
+
+fn get_n(src: [u8], mut pos: u64) -> u64 fails { seeker_core.SeekerError } {
+    seeker_core.get_uvarint(src, mut pos)?
+}
+
+fn get_doc_id(src: [u8], mut pos: u64) -> u32 fails { seeker_core.SeekerError } {
+    let v = get_n(src, mut pos)?
+    if v > 0xFFFFFFFF {
+        fail corrupt("doc id")
+    }
+    v.to_u32()
+}
+
+fn put_stored(mut b: std.bytes.Bytes, d: StoredDoc) {
+    put_n(mut b, d.doc_id.to_u64())
+    seeker_core.put_str(mut b, d.id)
+    seeker_core.put_str(mut b, d.routing)
+    put_n(mut b, d.version)
+    put_n(mut b, d.seq_no)
+    put_n(mut b, d.primary_term)
+    seeker_core.put_bytes(mut b, d.source.view_of())
+}
+
+fn get_stored(src: [u8], mut pos: u64) -> StoredDoc fails { seeker_core.SeekerError } {
+    let doc_id = get_doc_id(src, mut pos)?
+    let id = seeker_core.get_str(src, mut pos)?
+    let routing = seeker_core.get_str(src, mut pos)?
+    let version = get_n(src, mut pos)?
+    let seq_no = get_n(src, mut pos)?
+    let primary_term = get_n(src, mut pos)?
+    let source = seeker_core.get_bytes(src, mut pos)?
+    StoredDoc { doc_id, id, routing, version, seq_no, primary_term, source }
+}
+
+fn put_value(mut b: std.bytes.Bytes, v: seeker_core.DocValue) {
+    match v {
+        .Missing => b.push_byte(0),
+        .Int { val } => {
+            b.push_byte(1)
+            seeker_core.put_svarint(mut b, val)
+        },
+        .Float { val } => {
+            b.push_byte(2)
+            seeker_core.put_f64_le(mut b, val)
+        },
+        .Str { val } => {
+            b.push_byte(3)
+            seeker_core.put_str(mut b, val)
+        },
+        .Bool { val } => {
+            b.push_byte(4)
+            b.push_byte(if val { 1 } else { 0 })
+        },
+        .Geo { pt } => {
+            b.push_byte(5)
+            seeker_core.put_f64_le(mut b, pt.lat)
+            seeker_core.put_f64_le(mut b, pt.lon)
+        },
+        .Ip { hi, lo } => {
+            b.push_byte(6)
+            seeker_core.put_u64_le(mut b, hi)
+            seeker_core.put_u64_le(mut b, lo)
+        },
+        .Bytes { data } => {
+            b.push_byte(7)
+            seeker_core.put_bytes(mut b, data.view_of())
+        },
+    }
+}
+
+fn get_value(src: [u8], mut pos: u64) -> seeker_core.DocValue fails { seeker_core.SeekerError } {
+    let tag = get_n(src, mut pos)?
+    match tag {
+        0 => .Missing,
+        1 => .Int { val: seeker_core.get_svarint(src, mut pos)? },
+        2 => .Float { val: seeker_core.get_f64_le(src, mut pos)? },
+        3 => .Str { val: seeker_core.get_str(src, mut pos)? },
+        4 => .Bool { val: get_n(src, mut pos)? == 1 },
+        5 => {
+            let lat = seeker_core.get_f64_le(src, mut pos)?
+            let lon = seeker_core.get_f64_le(src, mut pos)?
+            .Geo { pt: seeker_core.GeoPoint { lat, lon } }
+        },
+        6 => {
+            let hi = seeker_core.get_u64_le(src, mut pos)?
+            let lo = seeker_core.get_u64_le(src, mut pos)?
+            .Ip { hi, lo }
+        },
+        7 => .Bytes { data: seeker_core.get_bytes(src, mut pos)? },
+        _ => fail corrupt("doc value"),
+    }
+}
+
+/// Doc ids as a count followed by deltas.
+fn put_ids(mut b: std.bytes.Bytes, ids: Vec<u32>) {
+    put_n(mut b, ids.len())
+    seeker_core.encode_delta_u32(ids.view_of(), mut b)
+}
+
+fn get_ids(src: [u8], mut pos: u64) -> Vec<u32> fails { seeker_core.SeekerError } {
+    let n = get_n(src, mut pos)?
+    seeker_core.decode_delta_u32(src, n, mut pos)?
+}
+
+fn put_field(mut b: std.bytes.Bytes, f: FieldIndex) {
+    seeker_core.put_str(mut b, f.name)
+    put_ids(mut b, f.exists)
+    put_n(mut b, f.terms.len())
+    for t in 0..f.terms.len() {
+        seeker_core.put_str(mut b, f.terms[t])
+        let ids: Vec<u32> = []
+        for hit in f.postings[t] {
+            ids.push(hit.doc_id)
+        }
+        put_ids(mut b, ids)
+        for hit in f.postings[t] {
+            put_n(mut b, hit.tf.to_u64())
+            seeker_core.put_uvarint(mut b, hit.positions.len())
+            seeker_core.encode_delta_u32(hit.positions.view_of(), mut b)
+            put_n(mut b, hit.offsets.len())
+            for o in hit.offsets {
+                put_n(mut b, o.0)
+                put_n(mut b, o.1)
+            }
+        }
+    }
+    for id in f.exists {
+        let length = f.lengths.lookup(id) ?? 0
+        put_n(mut b, length.to_u64())
+        let values = f.values.lookup(id) ?? []
+        put_n(mut b, values.len())
+        for v in values {
+            put_value(mut b, v)
+        }
+    }
+    // BKD leaf blocks: each carries its minimum and maximum ahead of the sorted points.
+    put_n(mut b, f.ints.len())
+    for i in 0..f.ints.len() {
+        if i % BKD_BLOCK == 0 {
+            let last = std.num.min(i + BKD_BLOCK, f.ints.len()) - 1
+            seeker_core.put_svarint(mut b, f.ints[i].0)
+            seeker_core.put_svarint(mut b, f.ints[last].0)
+        }
+        seeker_core.put_svarint(mut b, f.ints[i].0)
+        put_n(mut b, f.ints[i].1.to_u64())
+    }
+    put_n(mut b, f.floats.len())
+    for i in 0..f.floats.len() {
+        if i % BKD_BLOCK == 0 {
+            let last = std.num.min(i + BKD_BLOCK, f.floats.len()) - 1
+            seeker_core.put_f64_le(mut b, f.floats[i].0)
+            seeker_core.put_f64_le(mut b, f.floats[last].0)
+        }
+        seeker_core.put_f64_le(mut b, f.floats[i].0)
+        put_n(mut b, f.floats[i].1.to_u64())
+    }
+    put_ids(mut b, f.vector_docs)
+    for v in f.vectors {
+        put_n(mut b, v.len())
+        for x in v {
+            seeker_core.put_u32_le(mut b, std.f32.to_bits(x))
+        }
+    }
+}
+
+fn get_field(src: [u8], mut pos: u64) -> FieldIndex fails { seeker_core.SeekerError } {
+    let f = FieldIndex.new(seeker_core.get_str(src, mut pos)?)
+    f.exists = get_ids(src, mut pos)?
+    let terms = get_n(src, mut pos)?
+    for t in 0..terms {
+        let term = seeker_core.get_str(src, mut pos)?
+        let ids = get_ids(src, mut pos)?
+        let hits: Vec<seeker_core.PostingHit> = []
+        for doc_id in ids {
+            let tf = get_doc_id(src, mut pos)?
+            let count = get_n(src, mut pos)?
+            let positions = seeker_core.decode_delta_u32(src, count, mut pos)?
+            let offsets: Vec<(u64, u64)> = []
+            let n = get_n(src, mut pos)?
+            for _ in 0..n {
+                let start = get_n(src, mut pos)?
+                let end = get_n(src, mut pos)?
+                offsets.push((start, end))
+            }
+            hits.push(seeker_core.PostingHit { doc_id, tf, positions, offsets })
+        }
+        f.term_at.insert(term.clone(), t)
+        f.terms.push(term)
+        f.postings.push(hits)
+    }
+    for id in f.exists {
+        let length = get_doc_id(src, mut pos)?
+        if length > 0 {
+            f.lengths.insert(id, length)
+        }
+        let n = get_n(src, mut pos)?
+        let values: Vec<seeker_core.DocValue> = []
+        for _ in 0..n {
+            values.push(get_value(src, mut pos)?)
+        }
+        if n > 0 {
+            f.values.insert(id, values)
+        }
+    }
+    let ints = get_n(src, mut pos)?
+    for i in 0..ints {
+        if i % BKD_BLOCK == 0 {
+            let _ = seeker_core.get_svarint(src, mut pos)?
+            let _ = seeker_core.get_svarint(src, mut pos)?
+        }
+        let v = seeker_core.get_svarint(src, mut pos)?
+        f.ints.push((v, get_doc_id(src, mut pos)?))
+    }
+    let floats = get_n(src, mut pos)?
+    for i in 0..floats {
+        if i % BKD_BLOCK == 0 {
+            let _ = seeker_core.get_f64_le(src, mut pos)?
+            let _ = seeker_core.get_f64_le(src, mut pos)?
+        }
+        let v = seeker_core.get_f64_le(src, mut pos)?
+        f.floats.push((v, get_doc_id(src, mut pos)?))
+    }
+    f.vector_docs = get_ids(src, mut pos)?
+    for _ in 0..f.vector_docs.len() {
+        let dims = get_n(src, mut pos)?
+        let v: Vec<f32> = []
+        for _ in 0..dims {
+            v.push(std.f32.from_bits(seeker_core.get_u32_le(src, mut pos)?))
+        }
+        f.vectors.push(v)
+    }
+    f
+}
+
+/// Appends the CRC32C of everything written so far.
+fn seal_bytes(move b: std.bytes.Bytes) -> Vec<u8> {
+    let crc = seeker_core.crc32c(b.view_of())
+    b.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The length of the body once magic and trailing CRC32C check out.
+fn checked_body(data: [u8], magic: str, what: str) -> u64 fails { seeker_core.SeekerError } {
+    if data.len() < magic.len() + 4 {
+        fail corrupt(what)
+    }
+    for i in 0..magic.len() {
+        if data[i] != magic.byte(i) {
+            fail corrupt(what)
+        }
+    }
+    let end = data.len() - 4
+    let pos = end
+    let want = seeker_core.get_u32_le(data, mut pos)?
+    if seeker_core.crc32c(data[0..end]) != want {
+        fail corrupt(what)
+    }
+    end
+}
+
+/// The `BSK1` file image. Live docs are kept in the commit manifest, not here.
+fn encode_segment(s: Segment) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("BSK1")
+    put_n(mut b, s.seg_id)
+    put_n(mut b, s.docs.len())
+    for d in s.docs {
+        put_stored(mut b, d)
+    }
+    seeker_core.put_bytes(mut b, s.bloom.to_bytes().view_of())
+    put_n(mut b, s.fields.len())
+    for f in s.fields {
+        put_field(mut b, f)
+    }
+    seal_bytes(move b)
+}
+
+fn decode_segment(data: [u8]) -> Segment fails { seeker_core.SeekerError } {
+    let end = checked_body(data, "BSK1", "segment")?
+    let src = data[0..end]
+    let pos: u64 = 4
+    let seg_id = get_n(src, mut pos)?
+    let count = get_n(src, mut pos)?
+    let s = Segment.empty(seg_id, count)?
+    for _ in 0..count {
+        s.add_doc(get_stored(src, mut pos)?)
+    }
+    let bloom = seeker_core.get_bytes(src, mut pos)?
+    s.bloom = try {
+        sketch.Bloom.from_bytes(bloom.view_of())?
+    } catch {
+        _ => fail corrupt("segment bloom filter"),
+    }
+    let fields = get_n(src, mut pos)?
+    for _ in 0..fields {
+        let f = get_field(src, mut pos)?
+        s.field_at.insert(f.name.clone(), s.fields.len())
+        s.fields.push(f)
+    }
+    s.committed = true
+    s.size_bytes = data.len()
+    s
+}
