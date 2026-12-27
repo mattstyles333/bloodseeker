@@ -21,6 +21,9 @@ pub struct IndexState {
     pub vec_fields: Vec<(str, seeker_core.FieldMapping)>,
     /// Bumped by every change a search could see; part of the request cache key.
     pub gen: u64,
+    /// Bumped when the mapping or settings are changed by request, which outdates documents
+    /// analyzed ahead of the write.
+    pub schema: u64,
 }
 
 pub fn ShardSlot.close(move s: ShardSlot) {
@@ -33,7 +36,7 @@ priv fn close_slots(move slots: Vec<ShardSlot>) {
 }
 
 pub fn IndexState.close(move i: IndexState) {
-    let IndexState { name: _, uuid: _, created_ms: _, settings: _, mapping: _, analyzer: _, shards, closed: _, vec_fields: _, gen: _ } = move i
+    let IndexState { name: _, uuid: _, created_ms: _, settings: _, mapping: _, analyzer: _, shards, closed: _, vec_fields: _, gen: _, schema: _ } = move i
     close_slots(move shards)
 }
 
@@ -330,6 +333,7 @@ pub fn BloodseekerEngine.load_index(mut e: BloodseekerEngine, name: str) -> bool
         closed: (meta.get("closed") ?? jb(false)).as_bool() ?? false,
         vec_fields: [],
         gen: 0,
+        schema: 0,
     })
     e.alias_gen += 1
     e.rebuild_graphs(e.indices.len() - 1, true)?
@@ -404,7 +408,7 @@ pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body:
     let replicas = settings.number_of_replicas
     let vec_fields: Vec<(str, seeker_core.FieldMapping)> = []
     vector_fields(mapping.properties, "", mut vec_fields)
-    e.indices.push_linear(IndexState { name: name.clone(), uuid, created_ms: now, settings: move settings, mapping: move mapping, analyzer: move analyzer, shards: move shards, closed: false, vec_fields: move vec_fields, gen: 0 })
+    e.indices.push_linear(IndexState { name: name.clone(), uuid, created_ms: now, settings: move settings, mapping: move mapping, analyzer: move analyzer, shards: move shards, closed: false, vec_fields: move vec_fields, gen: 0, schema: 0 })
     e.alias_gen += 1
     e.cm.allocate_index_shards(name, num_shards, replicas)
     let aliases = fields_of(body.get("aliases") ?? jobj0())
@@ -481,8 +485,12 @@ pub fn BloodseekerEngine.flush_index(mut e: BloodseekerEngine, i: u64) needs { s
 }
 
 fn shard_of(e: BloodseekerEngine, i: u64, id: str, routing: str) -> u64 {
+    shard_at(e.indices[i].shards.len(), id, routing)
+}
+
+fn shard_at(shards: u64, id: str, routing: str) -> u64 {
     let key: str = if routing.is_empty() { id.clone() } else { routing.clone() }
-    let n = e.indices[i].shards.len().to_u32()
+    let n = shards.to_u32()
     seeker_core.shard_for_routing(key, n, n).to_u64()
 }
 

@@ -33,6 +33,15 @@ fn Latency.record(mut h: Latency, us: u64) {
     }
 }
 
+/// Moves `from`'s samples into `h`.
+fn Latency.absorb(mut h: Latency, mut from: Latency) {
+    h.count += std.mem.replace(mut from.count, 0)
+    h.sum_us += std.mem.replace(mut from.sum_us, 0)
+    for i in 0..h.buckets.len() {
+        h.buckets[i] += std.mem.replace(mut from.buckets[i], 0)
+    }
+}
+
 fn Latency.render(h: Latency, mut out: str) {
     let name = "bloodseeker_search_duration_seconds"
     out.push("# TYPE $name histogram\n")
@@ -47,17 +56,18 @@ fn Latency.render(h: Latency, mut out: str) {
 }
 
 /// Text whose answer depends on the clock or on chance.
-priv fn volatile_text(text: str) -> bool {
+fn volatile_text(text: str) -> bool {
     text.contains("now") || text.contains("random_score") || text.contains("script_score") || text.contains("function_score") || text.contains("\"pit\"")
 }
 
-priv fn part(mut key: str, text: str) {
+fn cache_part(mut key: str, text: str) {
     key.push("${text.len()}:")
     key.push(text)
 }
 
-/// The cache key of a request, or `None` when its reply must not be cached or reused.
-fn BloodseekerEngine.cache_key(e: BloodseekerEngine, endpoint: str, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<str> {
+/// The parts of a cache key that need no index: the text before the generations and the body
+/// after them. `None` when the reply must not be cached or reused.
+fn cache_prefix(endpoint: str, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<(str, str)> {
     if param(q, "request_cache") == .Some("false") || param(q, "scroll") is .Some(_) {
         return .None
     }
@@ -72,19 +82,26 @@ fn BloodseekerEngine.cache_key(e: BloodseekerEngine, endpoint: str, expr: str, b
             return .None
         }
         let pair = ""
-        part(mut pair, p.0)
-        part(mut pair, p.1)
+        cache_part(mut pair, p.0)
+        cache_part(mut pair, p.1)
         params.push(move pair)
     }
     params.sort()
+    let key = ""
+    cache_part(mut key, endpoint)
+    cache_part(mut key, expr)
+    for p in params {
+        cache_part(mut key, p)
+    }
+    .Some((move key, raw.clone()))
+}
+
+/// The cache key of a request, or `None` when its reply must not be cached or reused.
+fn BloodseekerEngine.cache_key(e: BloodseekerEngine, endpoint: str, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<str> {
+    let .Some(base) = cache_prefix(endpoint, expr, body, q) else { return .None }
     let resolved: Option<Vec<str>> = try e.resolve(expr)
     let .Some(names) = resolved else { return .None }
-    let key = ""
-    part(mut key, endpoint)
-    part(mut key, expr)
-    for p in params {
-        part(mut key, p)
-    }
+    let key = base.0.clone()
     key.push("#${e.alias_gen}")
     for name in names {
         let .Some(i) = e.find(name) else { return .None }
@@ -94,17 +111,17 @@ fn BloodseekerEngine.cache_key(e: BloodseekerEngine, endpoint: str, expr: str, b
                 return .None
             }
         }
-        part(mut key, name)
+        cache_part(mut key, name)
         key.push("@${e.indices[i].gen}/${e.indices[i].closed}")
-        if alias_filter(e, expr, name) is .Some(f) {
+        if alias_filter(e.cm.cluster.aliases, expr, name) is .Some(f) {
             let filter = f.to_json()
             if volatile_text(filter) {
                 return .None
             }
-            part(mut key, filter)
+            cache_part(mut key, filter)
         }
     }
-    part(mut key, raw)
+    cache_part(mut key, base.1)
     .Some(move key)
 }
 

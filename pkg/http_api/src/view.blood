@@ -1,0 +1,429 @@
+namespace seeker_http
+
+/// One shard as of the last publish: immutable, and read without any lock on the engine.
+struct PublishedShard {
+    pub snap: seeker_index.ShardSnapshot,
+    pub graphs: Vec<(str, seeker_vector.HnswIndex)>,
+    /// The index's one analyzer.
+    pub analyzer: std.sync.Shared<seeker_analysis.AnalyzerRegistry>,
+    pub filter_cache: std.sync.Shared<std.sync.Mutex<FilterBitsetCache>>,
+}
+
+/// An index's searchable state.
+struct PublishedIndex {
+    pub uuid: str,
+    pub gen: u64,
+    pub schema: u64,
+    pub closed: bool,
+    /// Taken with every write refreshed; only such a snapshot may stand for its generation.
+    pub clean: bool,
+    pub settings: seeker_core.IndexSettings,
+    pub mapping: seeker_core.IndexMapping,
+    pub analyzer: std.sync.Shared<seeker_analysis.AnalyzerRegistry>,
+    pub shards: Vec<PublishedShard>,
+}
+
+/// What readers and bulk preparation know about one index.
+struct ViewIndex {
+    pub name: str,
+    pub uuid: str,
+    pub gen: u64,
+    pub schema: u64,
+    pub closed: bool,
+    /// Writes are waiting for a refresh.
+    pub dirty: bool,
+    /// Plain bulk writes may be analyzed ahead of the engine lock.
+    pub plain: bool,
+    pub window: u64,
+    /// The write mapping of each shard, newer than `published` while dirty.
+    pub shard_mappings: Vec<seeker_core.IndexMapping>,
+    /// Set by a reader that was served older data than the writes.
+    pub wanted: std.sync.Shared<std.sync.Atomic<bool>>,
+    pub published: std.sync.Shared<PublishedIndex>,
+}
+
+/// The catalog as of the last publish.
+struct View {
+    pub cluster: seeker_core.ClusterState,
+    pub alias_gen: u64,
+    pub indices: Vec<std.sync.Shared<ViewIndex>>,
+}
+
+/// The swap point between the writer and the readers; locked only to take or replace a handle.
+struct Hub {
+    pub view: Option<std.sync.Shared<View>>,
+}
+
+priv fn PublishedShard.close(move s: PublishedShard) {
+    let PublishedShard { snap, graphs: _, analyzer, filter_cache } = move s
+    seeker_index.ShardSnapshot.close(move snap)
+    std.sync.Shared.release(move analyzer)
+    std.sync.Shared.release_mutex(move filter_cache)
+}
+
+priv fn PublishedIndex.close(move p: PublishedIndex) {
+    let PublishedIndex { uuid: _, gen: _, schema: _, closed: _, clean: _, settings: _, mapping: _, analyzer, shards } = move p
+    std.sync.Shared.release(move analyzer)
+    std.Vec.drain_with(move shards, { move s => PublishedShard.close(move s) })
+}
+
+priv fn ViewIndex.close(move x: ViewIndex) {
+    let ViewIndex { name: _, uuid: _, gen: _, schema: _, closed: _, dirty: _, plain: _, window: _, shard_mappings: _, wanted, published } = move x
+    std.sync.Shared.release_atomic(move wanted)
+    std.sync.Shared.release_with(move published, { move p => PublishedIndex.close(move p) })
+}
+
+priv fn View.close(move v: View) {
+    let View { cluster: _, alias_gen: _, indices } = move v
+    std.Vec.drain_with(move indices, { move x => std.sync.Shared.release_with(move x, { move i => ViewIndex.close(move i) }) })
+}
+
+fn release_view(move view: std.sync.Shared<View>) {
+    std.sync.Shared.release_with(move view, { move v => View.close(move v) })
+}
+
+priv fn drop_view(move slot: Option<std.sync.Shared<View>>) {
+    match move slot {
+        .Some(v) => release_view(move v),
+        .None => {},
+    }
+}
+
+fn hub_new() -> std.sync.Shared<std.sync.Mutex<Hub>> {
+    std.sync.Shared.new_mutex(Hub { view: .None })
+}
+
+fn hub_release(move hub: std.sync.Shared<std.sync.Mutex<Hub>>) {
+    std.sync.Shared.release_mutex_with(move hub, { move h =>
+        let Hub { view } = move h
+        drop_view(move view)
+    })
+}
+
+/// A handle on the current view; give it back with `release_view`.
+fn hub_view(hub: std.sync.Shared<std.sync.Mutex<Hub>>) -> Option<std.sync.Shared<View>> {
+    std.sync.Shared.with_mutex(hub, { mut h => if h.view is .Some(v) { .Some(std.sync.Shared.share(v)) } else { .None } })
+}
+
+/// Position of a concrete index in the view.
+fn View.find(v: View, name: str) -> Option<u64> {
+    for i in 0..v.indices.len() {
+        let same = false
+        std.sync.Shared.with(v.indices[i], { x => same = x.name == name })
+        if same {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `BloodseekerEngine.resolve` over the view.
+fn View.resolve(v: View, expr: str) -> Vec<str> fails { seeker_core.SeekerError } {
+    let pattern = if expr == "_all" || expr == "*" { "" } else { expr.clone() }
+    let names: Vec<str> = []
+    for n in seeker_ingest.resolve_indices(v.cluster, pattern) {
+        if v.find(n) is .Some(_) {
+            names.push(n.clone())
+        }
+    }
+    if names.is_empty() && !pattern.is_empty() && !pattern.contains("*") && !pattern.contains(",") {
+        fail seeker_core.SeekerError.index_not_found(pattern)
+    }
+    names
+}
+
+fn View.need(v: View, name: str) -> u64 fails { seeker_core.SeekerError } {
+    let .Some(i) = v.find(name) else { fail seeker_core.SeekerError.index_not_found(name) }
+    i
+}
+
+fn View.single(v: View, expr: str) -> u64 fails { seeker_core.SeekerError } {
+    let names = v.resolve(expr)?
+    if names.len() != 1 {
+        fail bad("[$expr] must resolve to exactly one index")
+    }
+    v.need(names[0])?
+}
+
+priv fn index_dirty(e: BloodseekerEngine, i: u64) -> bool {
+    for s in 0..e.indices[i].shards.len() {
+        if e.indices[i].shards[s].dirty {
+            return true
+        }
+    }
+    false
+}
+
+priv fn published_of(e: BloodseekerEngine, i: u64, move analyzer: std.sync.Shared<seeker_analysis.AnalyzerRegistry>, clean: bool) -> PublishedIndex {
+    let shards: Vec<PublishedShard> = Vec.new_linear()
+    for s in 0..e.indices[i].shards.len() {
+        shards.push_linear(PublishedShard {
+            snap: e.indices[i].shards[s].shard.snapshot(),
+            graphs: e.indices[i].shards[s].graphs.clone(),
+            analyzer: std.sync.Shared.share(analyzer),
+            filter_cache: std.sync.Shared.new_mutex(FilterBitsetCache.new()),
+        })
+    }
+    PublishedIndex {
+        uuid: e.indices[i].uuid.clone(),
+        gen: e.indices[i].gen,
+        schema: e.indices[i].schema,
+        closed: e.indices[i].closed,
+        clean,
+        settings: e.indices[i].settings.clone(),
+        mapping: e.merged_mapping(i),
+        analyzer: move analyzer,
+        shards: move shards,
+    }
+}
+
+priv fn unused_published(move slot: Option<std.sync.Shared<PublishedIndex>>) {
+    match move slot {
+        .Some(h) => std.sync.Shared.release_with(move h, { move p => PublishedIndex.close(move p) }),
+        .None => {},
+    }
+}
+
+priv fn unused_analyzer(move slot: Option<std.sync.Shared<seeker_analysis.AnalyzerRegistry>>) {
+    match move slot {
+        .Some(h) => std.sync.Shared.release(move h),
+        .None => {},
+    }
+}
+
+priv fn unused_view(move slot: Option<std.sync.Shared<ViewIndex>>) {
+    match move slot {
+        .Some(h) => std.sync.Shared.release_with(move h, { move i => ViewIndex.close(move i) }),
+        .None => {},
+    }
+}
+
+priv fn unused_flag(move slot: Option<std.sync.Shared<std.sync.Atomic<bool>>>) {
+    match move slot {
+        .Some(h) => std.sync.Shared.release_atomic(move h),
+        .None => {},
+    }
+}
+
+/// The entry for index `i`, sharing everything unchanged since `old`.
+priv fn entry_of(e: BloodseekerEngine, i: u64, v: View) -> std.sync.Shared<ViewIndex> {
+    let dirty = index_dirty(e, i)
+    let gen = e.indices[i].gen
+    let uuid = e.indices[i].uuid.clone()
+    let schema = e.indices[i].schema
+    let closed = e.indices[i].closed
+    let kept: Option<std.sync.Shared<ViewIndex>> = .None
+    let published: Option<std.sync.Shared<PublishedIndex>> = .None
+    let analyzer: Option<std.sync.Shared<seeker_analysis.AnalyzerRegistry>> = .None
+    let wanted: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    if v.find(e.indices[i].name) is .Some(at) {
+        std.sync.Shared.with(v.indices[at], { x =>
+            if x.uuid == uuid {
+                if x.gen == gen && x.dirty == dirty && x.closed == closed && x.schema == schema {
+                    unused_view(std.mem.replace(mut kept, .Some(std.sync.Shared.share(v.indices[at]))))
+                } else {
+                    unused_flag(std.mem.replace(mut wanted, .Some(std.sync.Shared.share(x.wanted))))
+                    std.sync.Shared.with(x.published, { p =>
+                        // A dirty index keeps serving its last snapshot.
+                        if dirty || (p.clean && p.gen == gen && p.closed == closed) {
+                            unused_published(std.mem.replace(mut published, .Some(std.sync.Shared.share(x.published))))
+                        } else if p.schema == schema {
+                            unused_analyzer(std.mem.replace(mut analyzer, .Some(std.sync.Shared.share(p.analyzer))))
+                        }
+                    })
+                }
+            }
+        })
+    }
+    match move kept {
+        .Some(same) => {
+            unused_published(move published)
+            unused_analyzer(move analyzer)
+            unused_flag(move wanted)
+            return move same
+        },
+        .None => {},
+    }
+    let snapshot = match move published {
+        .Some(p) => {
+            unused_analyzer(move analyzer)
+            move p
+        },
+        .None => {
+            let shared = match move analyzer {
+                .Some(a) => move a,
+                .None => std.sync.Shared.new(e.indices[i].analyzer.clone()),
+            }
+            std.sync.Shared.new(published_of(e, i, move shared, !dirty))
+        },
+    }
+    let flag = match move wanted {
+        .Some(w) => move w,
+        .None => std.sync.Shared.new(std.sync.Atomic.new(false)),
+    }
+    if !dirty {
+        std.sync.Shared.with(flag, { f => f.store(false, std.sync.Ordering.Release) })
+    }
+    let mappings: Vec<seeker_core.IndexMapping> = []
+    for s in 0..e.indices[i].shards.len() {
+        mappings.push(e.indices[i].shards[s].shard.current_mapping())
+    }
+    let fallback = sget(e.indices[i].settings.extra, "default_pipeline")
+    let plain = !closed && !e.indices[i].settings.write_blocked && !e.indices[i].settings.read_only && e.indices[i].vec_fields.is_empty() && (fallback.is_empty() || fallback == "_none")
+    std.sync.Shared.new(ViewIndex {
+        name: e.indices[i].name.clone(),
+        uuid: move uuid,
+        gen,
+        schema,
+        closed,
+        dirty,
+        plain,
+        window: e.indices[i].settings.max_result_window,
+        shard_mappings: move mappings,
+        wanted: move flag,
+        published: move snapshot,
+    })
+}
+
+/// Makes the engine's state visible to readers. Runs while the writer still holds the engine,
+/// so a reply is never sent before what it acknowledges is published.
+fn BloodseekerEngine.publish(mut e: BloodseekerEngine, hub: std.sync.Shared<std.sync.Mutex<Hub>>) needs { std.sys.Fs } {
+    // Every read is authorized by the engine, so there is nothing to publish.
+    if e.sec.enabled {
+        return
+    }
+    // The first publish compares against an empty view.
+    let old = match move hub_view(hub) {
+        .Some(v) => move v,
+        .None => std.sync.Shared.new(View { cluster: e.cm.cluster.clone(), alias_gen: e.alias_gen, indices: Vec.new_linear() }),
+    }
+    // An index a reader found stale is refreshed now, which bounds how stale it gets under load.
+    std.sync.Shared.with(old, { v =>
+            for k in 0..v.indices.len() {
+                let name = ""
+                std.sync.Shared.with(v.indices[k], { x =>
+                    std.sync.Shared.with(x.wanted, { w =>
+                        if w.load(std.sync.Ordering.Acquire) {
+                            name = x.name.clone()
+                        }
+                    })
+                })
+                if !name.is_empty() {
+                    if e.find(name) is .Some(i) {
+                        // A failed refresh leaves it dirty, and the next search reports the fault.
+                        if try { e.prepare(i)? } is .Err(_) {
+                            continue
+                        }
+                    }
+                }
+            }
+    })
+    let indices: Vec<std.sync.Shared<ViewIndex>> = Vec.new_linear()
+    for i in 0..e.indices.len() {
+        std.sync.Shared.with(old, { v => indices.push_linear(entry_of(e, i, v)) })
+    }
+    let next = std.sync.Shared.new(View { cluster: e.cm.cluster.clone(), alias_gen: e.alias_gen, indices: move indices })
+    let gone = std.sync.Shared.with_mutex(hub, { mut h => std.mem.replace(mut h.view, .Some(move next)) })
+    drop_view(move gone)
+    release_view(move old)
+}
+
+/// Prepares a bulk body's documents before the engine is taken, so other writers and this
+/// request's own analysis do not wait on each other. Indexed by action; empty slots are
+/// prepared by the engine.
+fn prepare_ahead(view: std.sync.Shared<View>, default_index: str, body: [u8], q: Vec<(str, str)>) -> Vec<Option<Ready>> needs { std.tasks.Tasks } {
+    let text = std.text.from_utf8_lossy(body)
+    let lines = lines_of(text)
+    let ops: Vec<BulkOp> = []
+    // A faulty line is reported by the engine, after the actions before it.
+    let parsed: Result<(), seeker_core.SeekerError> = try parse_actions(default_index, lines, q, mut ops)
+    let _ = parsed is .Ok(_)
+    let slots: Vec<Option<Ready>> = []
+    while slots.len() < ops.len() {
+        slots.push(.None)
+    }
+    std.sync.Shared.with(view, { v =>
+        for i in 0..v.indices.len() {
+            std.sync.Shared.with(v.indices[i], { x =>
+                if x.plain {
+                    let todo: Vec<Todo> = []
+                    let shards = x.shard_mappings.len()
+                    for k in 0..ops.len() {
+                        let a = ops[k].args.clone()
+                        if !is_document(ops[k]) || (!a.pipeline.is_empty() && a.pipeline != "_none") || a.id.len() > 512 {
+                            continue
+                        }
+                        // With several shards the mapping depends on an id not yet generated.
+                        if a.id.is_empty() && shards > 1 {
+                            continue
+                        }
+                        let resolved: Option<str> = try seeker_ingest.resolve_write_target(v.cluster, a.index)
+                        let .Some(target) = resolved else { continue }
+                        if target != x.name {
+                            continue
+                        }
+                        let shard = if shards > 1 { shard_at(shards, a.id, a.routing) } else { 0 }
+                        todo.push(Todo { op: k, shard, id: a.id.clone(), source: std.bytes.of_str(lines[ops[k].source_at]) })
+                    }
+                    if todo.len() >= 4 {
+                        std.sync.Shared.with(x.published, { p =>
+                            if p.schema == x.schema {
+                                std.sync.Shared.with(p.analyzer, { a => prepare_all(x.shard_mappings, a, x.uuid, x.schema, todo, mut slots) })
+                            }
+                        })
+                    }
+                }
+            })
+        }
+    })
+    slots
+}
+
+/// Reads the snapshot; filter bitsets are cached for this generation.
+impl seeker_core.ShardReader for PublishedShard {
+    fn index_name(r: PublishedShard) -> str { r.snap.r_index_name() }
+    fn mapping(r: PublishedShard) -> seeker_core.IndexMapping { r.snap.r_mapping() }
+    fn settings(r: PublishedShard) -> seeker_core.IndexSettings { r.snap.r_settings() }
+    fn doc_count(r: PublishedShard) -> u64 { r.snap.r_doc_count() }
+    fn max_doc_id(r: PublishedShard) -> u32 { r.snap.r_max_doc_id() }
+    fn is_live(r: PublishedShard, doc_id: u32) -> bool { r.snap.r_is_live(doc_id) }
+    fn live_doc_ids(r: PublishedShard) -> Vec<u32> { r.snap.r_live_doc_ids() }
+    fn doc_by_id(r: PublishedShard, doc_id: u32) -> Option<seeker_core.DocRecord> { r.snap.r_doc_by_id(doc_id) }
+    fn doc_raw(r: PublishedShard, doc_id: u32) -> Option<(seeker_core.DocMeta, Option<Vec<u8>>)> { r.snap.r_doc_raw(doc_id) }
+    fn doc_id_for_external_id(r: PublishedShard, ext_id: str) -> Option<u32> { r.snap.r_doc_id_for_external_id(ext_id) }
+    fn postings(r: PublishedShard, field: str, term: str) -> Vec<seeker_core.PostingHit> { r.snap.r_postings(field, term) }
+    fn postings_docs(r: PublishedShard, field: str, term: str) -> Vec<u32> { r.snap.r_postings_docs(field, term) }
+    fn terms_with_prefix(r: PublishedShard, field: str, prefix: str) -> Vec<str> { r.snap.r_terms_with_prefix(field, prefix) }
+    fn all_terms(r: PublishedShard, field: str) -> Vec<str> { r.snap.r_all_terms(field) }
+    fn term_stats(r: PublishedShard, field: str, term: str) -> seeker_core.TermStats { r.snap.r_term_stats(field, term) }
+    fn field_length(r: PublishedShard, field: str, doc_id: u32) -> u32 { r.snap.r_field_length(field, doc_id) }
+    fn avg_field_length(r: PublishedShard, field: str) -> f64 { r.snap.r_avg_field_length(field) }
+    fn doc_values(r: PublishedShard, field: str, doc_id: u32) -> Vec<seeker_core.DocValue> { r.snap.r_doc_values(field, doc_id) }
+    fn doc_values_batch(r: PublishedShard, field: str, doc_ids: [u32]) -> seeker_core.TypedCol { r.snap.r_doc_values_batch(field, doc_ids) }
+    fn has_nested_columns(r: PublishedShard, path: str) -> bool { r.snap.r_has_nested_columns(path) }
+    fn nested_elem_count(r: PublishedShard, path: str, doc_id: u32) -> u32 { r.snap.r_nested_elem_count(path, doc_id) }
+    fn nested_elem_values(r: PublishedShard, path: str, doc_id: u32, elem_idx: u32, field: str) -> Vec<seeker_core.DocValue> { r.snap.r_nested_elem_values(path, doc_id, elem_idx, field) }
+    fn nested_batch(r: PublishedShard, path: str, fields: [str], doc_ids: [u32]) -> seeker_core.NestedBatch { r.snap.r_nested_batch(path, fields, doc_ids) }
+    fn range_i64(r: PublishedShard, field: str, lo: Option<i64>, lo_inc: bool, hi: Option<i64>, hi_inc: bool) -> Vec<u32> { r.snap.r_range_i64(field, seeker_index.RangeI64 { lo, lo_inc, hi, hi_inc }) }
+    fn range_f64(r: PublishedShard, field: str, lo: Option<f64>, lo_inc: bool, hi: Option<f64>, hi_inc: bool) -> Vec<u32> { r.snap.r_range_f64(field, seeker_index.RangeF64 { lo, lo_inc, hi, hi_inc }) }
+    fn field_exists_docs(r: PublishedShard, field: str) -> Vec<u32> { r.snap.r_field_exists_docs(field) }
+    fn knn_search(r: PublishedShard, field: str, query_vec: [f32], k: u64, ef: u64, allowed_docs: Option<Vec<u32>>) -> Vec<seeker_core.KnnHit> {
+        for i in 0..r.graphs.len() {
+            if r.graphs[i].0 == field {
+                return r.graphs[i].1.search(query_vec, k, ef, allowed_docs)
+            }
+        }
+        r.snap.r_knn_search(field, query_vec, k, ef, allowed_docs)
+    }
+    fn analyze_field(r: PublishedShard, field: str, text: str, for_search: bool) -> Vec<seeker_core.Token> {
+        let out: Vec<seeker_core.Token> = []
+        std.sync.Shared.with(r.analyzer, { a => out = r.snap.r_analyze_field(a, field, text, for_search) })
+        out
+    }
+    fn filter_cache_get(r: PublishedShard, key: str) -> Option<Vec<u64>> {
+        std.sync.Shared.with_mutex(r.filter_cache, { mut c => c.get(key) })
+    }
+    fn filter_cache_put(r: PublishedShard, key: str, bits: Vec<u64>) {
+        std.sync.Shared.with_mutex(r.filter_cache, { mut c => c.put(key, bits.clone()) })
+    }
+}

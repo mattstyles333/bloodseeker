@@ -283,8 +283,29 @@ priv fn replicate_to(peers: Vec<str>, ops: Vec<seeker_core.JsonVal>) needs { std
     }
 }
 
-/// Reads share the engine; everything else, and a read that finds unrefreshed writes, takes it alone.
-priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, request: Inbound, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+/// Searches and other view reads take no lock on the engine. Other reads share it; writes, and
+/// a read that finds unrefreshed writes while it is free, take it alone.
+priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, hub: std.sync.Shared<std.sync.Mutex<Hub>>, request: Inbound, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let ahead: Vec<Option<Ready>> = []
+    if hub_view(hub) is .Some(view) {
+        let ctx = ReadContext { busy: gate_busy(gate), aux: std.sync.Shared.share(aux) }
+        let found = answer_from_view(view, ctx, request, body)
+        let ReadContext { busy: _, aux: held } = move ctx
+        std.sync.Shared.release_mutex(move held)
+        if found is .None && request.early is .None && request.call.segs.len() > 0 && request.call.segs.len() <= 2 && request.call.segs[request.call.segs.len() - 1] == "_bulk" {
+            let target: str = if request.call.segs.len() == 2 { request.call.segs[0].clone() } else { "" }
+            if request.unpacked is .Some(bytes) {
+                ahead = prepare_ahead(view, target, bytes.view_of(), request.call.q)
+            } else {
+                ahead = prepare_ahead(view, target, body, request.call.q)
+            }
+        }
+        // Released before the engine is waited for, so that old snapshots are not pinned.
+        release_view(move view)
+        if found is .Some(out) {
+            return out.clone()
+        }
+    }
     if is_concurrent_read(request.call) {
         let found: Option<HttpResponseData> = .None
         let snap = gate_acquire_read(gate)
@@ -296,13 +317,17 @@ priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.S
     }
     let engine = gate_acquire_write(gate)
     std.sync.Shared.with_mutex(aux, { mut a => a.swap(mut engine) })
+    engine.ahead = move ahead
     let out = engine.execute(request, body)
-    std.sync.Shared.with_mutex(aux, { mut a => a.swap(mut engine) })
+    engine.ahead = []
+    std.sync.Shared.with_mutex(aux, { mut a => a.give_back(mut engine) })
+    // Before the gate opens, so that a reply never precedes what it acknowledges.
+    engine.publish(hub)
     gate_release_write(gate, move engine)
     out
 }
 
-priv fn serve_connection(move conn: std.os.Fd, gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+priv fn serve_connection(move conn: std.os.Fd, gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, hub: std.sync.Shared<std.sync.Mutex<Hub>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let buf: Vec<u8> = []
     loop {
         match read_request(conn, mut buf, max_body) {
@@ -316,7 +341,7 @@ priv fn serve_connection(move conn: std.os.Fd, gate: std.sync.Shared<std.sync.Mu
             .Ready { req } => {
                 // Only engine work holds the gate: (de)compression and reshaping run beside it.
                 let request = decode_request(req.method, req.path, req.query, req.headers, req.body.view_of(), max_body)
-                let out = answer(gate, aux, request, req.body.view_of())
+                let out = answer(gate, aux, hub, request, req.body.view_of())
                 finish(mut out, request.call)
                 if !send_reply(conn, out, req.keep_alive, req.method == "HEAD") || !req.keep_alive {
                     break
@@ -333,47 +358,47 @@ priv fn pause(ms: i64) needs { std.tasks.Tasks } {
     }
 }
 
-priv fn accept_loop(listener: std.os.Fd, gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+priv fn accept_loop(listener: std.os.Fd, gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, hub: std.sync.Shared<std.sync.Mutex<Hub>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     while true {
         let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
         match accepted {
-            .Ok(conn) => serve_connection(move conn, gate, aux, max_body),
+            .Ok(conn) => serve_connection(move conn, gate, aux, hub, max_body),
             .Err(_) => pause(50),
         }
     }
 }
 
 /// Sixty-four accept loops, one task each.
-priv fn workers4(listener: std.os.Fd, gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+priv fn workers4(listener: std.os.Fd, gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, hub: std.sync.Shared<std.sync.Mutex<Hub>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     scope {
-        let a = fork { accept_loop(listener, gate, aux, max_body) }
-        let b = fork { accept_loop(listener, gate, aux, max_body) }
-        let c = fork { accept_loop(listener, gate, aux, max_body) }
-        accept_loop(listener, gate, aux, max_body)
+        let a = fork { accept_loop(listener, gate, aux, hub, max_body) }
+        let b = fork { accept_loop(listener, gate, aux, hub, max_body) }
+        let c = fork { accept_loop(listener, gate, aux, hub, max_body) }
+        accept_loop(listener, gate, aux, hub, max_body)
         std.tasks.Task.join_ok(move a)
         std.tasks.Task.join_ok(move b)
         std.tasks.Task.join_ok(move c)
     }
 }
 
-priv fn workers16(listener: std.os.Fd, gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+priv fn workers16(listener: std.os.Fd, gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, hub: std.sync.Shared<std.sync.Mutex<Hub>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     scope {
-        let a = fork { workers4(listener, gate, aux, max_body) }
-        let b = fork { workers4(listener, gate, aux, max_body) }
-        let c = fork { workers4(listener, gate, aux, max_body) }
-        workers4(listener, gate, aux, max_body)
+        let a = fork { workers4(listener, gate, aux, hub, max_body) }
+        let b = fork { workers4(listener, gate, aux, hub, max_body) }
+        let c = fork { workers4(listener, gate, aux, hub, max_body) }
+        workers4(listener, gate, aux, hub, max_body)
         std.tasks.Task.join_ok(move a)
         std.tasks.Task.join_ok(move b)
         std.tasks.Task.join_ok(move c)
     }
 }
 
-priv fn workers64(listener: std.os.Fd, gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+priv fn workers64(listener: std.os.Fd, gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, hub: std.sync.Shared<std.sync.Mutex<Hub>>, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     scope {
-        let a = fork { workers16(listener, gate, aux, max_body) }
-        let b = fork { workers16(listener, gate, aux, max_body) }
-        let c = fork { workers16(listener, gate, aux, max_body) }
-        workers16(listener, gate, aux, max_body)
+        let a = fork { workers16(listener, gate, aux, hub, max_body) }
+        let b = fork { workers16(listener, gate, aux, hub, max_body) }
+        let c = fork { workers16(listener, gate, aux, hub, max_body) }
+        workers16(listener, gate, aux, hub, max_body)
         std.tasks.Task.join_ok(move a)
         std.tasks.Task.join_ok(move b)
         std.tasks.Task.join_ok(move c)
@@ -531,18 +556,21 @@ pub fn serve_node(config: seeker_core.NodeConfig) -> u8 needs { std.sys.Host, st
         },
     }
     let max_body = config.max_body_bytes
+    let hub = hub_new()
+    engine.publish(hub)
     let req_cache = std.mem.replace(mut engine.req_cache, empty)
     let gate = gate_new(move engine)
     let aux = std.sync.Shared.new_mutex(AuxState { req_cache: move req_cache, latency: Latency.new(), request_total: 0, search_total: 0, cache_hits: 0, cache_misses: 0 })
     std.sys.Stdio.eprintln("bloodseeker: listening on http://${config.http_host}:${config.http_port}")
     scope {
-        let serving = fork { workers64(listener, gate, aux, max_body) }
+        let serving = fork { workers64(listener, gate, aux, hub, max_body) }
         // Peer traffic stays on this thread: the HTTP client is not shareable between tasks.
         cluster_loop(gate)
         std.tasks.Task.join_ok(move serving)
     }
     std.sys.Net.close_quiet(move listener)
     gate_release(move gate)
+    hub_release(move hub)
     std.sync.Shared.release_mutex(move aux)
     0
 }

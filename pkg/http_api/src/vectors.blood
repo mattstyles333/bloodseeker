@@ -1,0 +1,188 @@
+namespace seeker_http
+
+/// Gap between the values of an array field, as Elasticsearch's `position_increment_gap`.
+const VALUE_GAP: u64 = 100
+
+/// One term's occurrences in an inline document.
+struct TermSeen {
+    pub term: str,
+    pub tokens: Vec<seeker_core.JsonVal>,
+}
+
+priv fn asked(body: seeker_core.JsonVal, q: Vec<(str, str)>, key: str, fallback: bool) -> bool {
+    if body.get(key) is .Some(v) {
+        return v.as_bool() ?? fallback
+    }
+    if param(q, key) is .Some(v) {
+        return v != "false"
+    }
+    fallback
+}
+
+priv fn texts_of(v: seeker_core.JsonVal) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.as_str() is .Some(s) {
+        out.push(s.clone())
+    }
+    for item in v.as_array() ?? [] {
+        if item.as_str() is .Some(s) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// The text behind `field`: the dotted path itself, else the root a multi-field is built from.
+priv fn inline_value(doc: seeker_core.JsonVal, field: str) -> Vec<str> {
+    if doc.get(field) is .Some(v) {
+        return texts_of(v)
+    }
+    if doc.get_path(field) is .Some(v) {
+        return texts_of(v)
+    }
+    let end = field.len()
+    while end > 0 && field.byte(end - 1) != '.' {
+        end -= 1
+    }
+    if end < 2 {
+        return []
+    }
+    let root: str = field[0..end - 1].clone()
+    if doc.get(root) is .Some(v) {
+        return texts_of(v)
+    }
+    if doc.get_path(root) is .Some(v) {
+        return texts_of(v)
+    }
+    []
+}
+
+priv fn wanted_fields(body: seeker_core.JsonVal, q: Vec<(str, str)>, doc: seeker_core.JsonVal) -> Vec<str> {
+    let out: Vec<str> = []
+    if body.get("fields") is .Some(list) {
+        for f in list.as_array() ?? [] {
+            out.push(f.as_str() ?? "")
+        }
+    } else if param(q, "fields") is .Some(spec) {
+        for f in spec.split(",") {
+            out.push(f.clone())
+        }
+    } else {
+        for f in fields_of(doc) {
+            if !texts_of(f.1).is_empty() {
+                out.push(f.0.clone())
+            }
+        }
+    }
+    out
+}
+
+/// `(doc_count, sum_doc_freq, sum_ttf)` of a field in one shard, kept in the shard's filter cache.
+priv fn field_totals<R: ?Discard + seeker_core.ShardReader>(shard: R, field: str) -> Vec<u64> {
+    let key = "\x01field_stats:$field"
+    if shard.filter_cache_get(key) is .Some(found) {
+        return found.clone()
+    }
+    let docs: Set<u32> = Set.new()
+    let df: u64 = 0
+    let ttf: u64 = 0
+    for term in shard.all_terms(field) {
+        let stats = shard.term_stats(field, term)
+        df += stats.df
+        ttf += stats.ttf
+        for d in shard.postings_docs(field, term) {
+            let _ = docs.insert(d)
+        }
+    }
+    let out: Vec<u64> = [docs.len(), df, ttf]
+    shard.filter_cache_put(key, out.clone())
+    out
+}
+
+priv fn seen_in<R: ?Discard + seeker_core.ShardReader>(shard: R, field: str, texts: Vec<str>) -> Vec<TermSeen> {
+    let seen: Vec<TermSeen> = []
+    let at: Map<str, u64> = Map.new()
+    let position_base: u64 = 0
+    let offset_base: u64 = 0
+    for text in texts {
+        let last: u64 = 0
+        for t in shard.analyze_field(field, text, false) {
+            let slot = if at.lookup(t.term) is .Some(i) {
+                i
+            } else {
+                at.insert(t.term.clone(), seen.len())
+                seen.push(TermSeen { term: t.term.clone(), tokens: [] })
+                seen.len() - 1
+            }
+            seen[slot].tokens.push(jo([("position", ju(position_base + t.position)), ("start_offset", ju(offset_base + t.start_offset)), ("end_offset", ju(offset_base + t.end_offset))]))
+            last = std.num.max(last, t.position)
+        }
+        position_base += last + 1 + VALUE_GAP
+        offset_base += text.len() + 1
+    }
+    seen.sort_by({ a, b => a.term.cmp(b.term) })
+    seen
+}
+
+/// `_termvectors` of an inline `doc`: analyzed, never indexed, with statistics from the index.
+fn artificial_vectors<R: ?Discard + seeker_core.ShardReader>(shards: [R], index: str, doc: seeker_core.JsonVal, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal {
+    let term_statistics = asked(body, q, "term_statistics", false)
+    let field_statistics = asked(body, q, "field_statistics", true)
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for field in wanted_fields(body, q, doc) {
+        let texts = inline_value(doc, field)
+        if texts.is_empty() || shards.len() == 0 {
+            continue
+        }
+        let terms: Vec<(str, seeker_core.JsonVal)> = []
+        for one in seen_in(shards[0], field, texts) {
+            let entry = jo([("term_freq", ju(one.tokens.len())), ("tokens", ja(one.tokens.clone()))])
+            if term_statistics {
+                let df: u64 = 0
+                let ttf: u64 = 0
+                for s in 0..shards.len() {
+                    let stats = shards[s].term_stats(field, one.term)
+                    df += stats.df
+                    ttf += stats.ttf
+                }
+                entry.set_field("doc_freq", ju(df))
+                entry.set_field("ttf", ju(ttf))
+            }
+            terms.push((one.term.clone(), move entry))
+        }
+        if terms.is_empty() {
+            continue
+        }
+        let block = jo([("terms", jo(move terms))])
+        if field_statistics {
+            let docs: u64 = 0
+            let df: u64 = 0
+            let ttf: u64 = 0
+            for s in 0..shards.len() {
+                let totals = field_totals(shards[s], field)
+                docs += totals[0]
+                df += totals[1]
+                ttf += totals[2]
+            }
+            block.set_field("field_statistics", jo([("doc_count", ju(docs)), ("sum_doc_freq", ju(df)), ("sum_ttf", ju(ttf))]))
+        }
+        out.push((field.clone(), move block))
+    }
+    jo([("_index", js(index)), ("found", jb(true)), ("term_vectors", jo(move out))])
+}
+
+/// The `_mtermvectors` request as one body per document.
+fn mtermvector_specs(body: seeker_core.JsonVal) -> Vec<seeker_core.JsonVal> {
+    let wanted: Vec<seeker_core.JsonVal> = []
+    if body.get("docs") is .Some(docs) {
+        wanted = docs.as_array() ?? []
+    } else if body.get("ids") is .Some(ids) {
+        let shared = body.get("parameters") ?? jobj0()
+        for id in ids.as_array() ?? [] {
+            let spec = shared.clone()
+            spec.set_field("_id", id.clone())
+            wanted.push(move spec)
+        }
+    }
+    wanted
+}

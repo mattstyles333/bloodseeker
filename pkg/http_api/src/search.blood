@@ -47,13 +47,13 @@ pub fn search_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_c
     req
 }
 
-fn alias_filter(e: BloodseekerEngine, expr: str, index: str) -> Option<seeker_core.JsonVal> {
+fn alias_filter(defs: Vec<seeker_core.AliasDef>, expr: str, index: str) -> Option<seeker_core.JsonVal> {
     let filters: Vec<seeker_core.JsonVal> = []
     for part in expr.split(",") {
         if part == index {
             return .None
         }
-        for a in e.cm.cluster.aliases {
+        for a in defs {
             if a.index == index && a.alias == part {
                 let .Some(f) = a.filter else { return .None }
                 filters.push(f.clone())
@@ -85,20 +85,26 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
         if e.indices[i].closed {
             continue
         }
-        let local = req.clone()
-        local.indices = [name.clone()]
-        local.from = 0
-        local.size = if req.size > std.u64.MAX - req.from { std.u64.MAX } else { req.from + req.size }
-        if alias_filter(e, expr, name) is .Some(f) {
-            // Alias filters narrow the query itself, so aggregations see them too.
-            local.query = jo([("bool", jo([("must", ja([local.query.clone()])), ("filter", ja([f.clone()]))]))])
-        }
+        let local = local_request(e.cm.cluster.aliases, expr, name, req)
         for s in 0..e.indices[i].shards.len() {
             targets.push((locals.len(), i, s))
         }
         locals.push(move local)
     }
     (move locals, move targets)
+}
+
+/// The request one index's shards run: its own window, and the alias filter if it has one.
+fn local_request(aliases: Vec<seeker_core.AliasDef>, expr: str, name: str, req: seeker_core.SearchRequest) -> seeker_core.SearchRequest {
+    let local = req.clone()
+    local.indices = [name.clone()]
+    local.from = 0
+    local.size = if req.size > std.u64.MAX - req.from { std.u64.MAX } else { req.from + req.size }
+    if alias_filter(aliases, expr, name) is .Some(f) {
+        // Alias filters narrow the query itself, so aggregations see them too.
+        local.query = jo([("bool", jo([("must", ja([local.query.clone()])), ("filter", ja([f.clone()]))]))])
+    }
+    local
 }
 
 /// What one shard contributes to a search.
@@ -109,14 +115,18 @@ struct ShardOut {
 }
 
 fn BloodseekerEngine.search_shard(e: BloodseekerEngine, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> ShardOut fails { seeker_core.SeekerError } {
-    let out = seeker_query.execute_search(e.indices[t.1].shards[t.2], local, now)?
+    search_reader(e.indices[t.1].shards[t.2], local, specs, has_aggs, now)?
+}
+
+fn search_reader<R: ?Discard + seeker_core.ShardReader>(reader: R, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> ShardOut fails { seeker_core.SeekerError } {
+    let out = seeker_query.execute_search(reader, local, now)?
     let aggs: Vec<seeker_agg.ShardAggState> = []
     if has_aggs {
         let matched: Vec<(u32, f64)> = []
         for d in out.matched_docs {
             matched.push((d.doc_id, d.score))
         }
-        aggs.push(seeker_agg.accumulate_shard(e.indices[t.1].shards[t.2], specs, matched.view_of(), now)?)
+        aggs.push(seeker_agg.accumulate_shard(reader, specs, matched.view_of(), now)?)
     }
     let resp = seeker_core.SearchResponse.new(1)
     resp.total_hits = out.total_hits

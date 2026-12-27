@@ -170,54 +170,96 @@ priv fn BloodseekerEngine.bulk_one(mut e: BloodseekerEngine, op: BulkOp, lines: 
     add_item(mut out, op, result)
 }
 
-/// Writes `ops[from..to]`, all aimed at index `i`: parsing, analysis and compression run on
-/// every core, then the writes are applied in request order.
-priv fn BloodseekerEngine.bulk_run(mut e: BloodseekerEngine, i: u64, ops: Vec<BulkOp>, from: u64, to: u64, lines: Vec<view str>, mut out: BulkReply) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let mappings: Vec<seeker_core.IndexMapping> = []
+/// A bulk document parsed and analyzed before its turn to be written.
+struct Ready {
+    pub uuid: str,
+    pub schema: u64,
+    /// Empty when the id is still to be generated.
+    pub id: str,
+    pub doc: seeker_core.JsonVal,
+    pub prepared: seeker_index.PreparedBulkDoc,
+}
+
+/// One document waiting to be prepared.
+struct Todo {
+    pub op: u64,
+    pub shard: u64,
+    pub id: str,
+    pub source: Vec<u8>,
+}
+
+/// Parses, analyzes and compresses the documents on every core. A rejected one gets no slot, so
+/// that it takes the one-by-one path for its exact error.
+fn prepare_all<A: seeker_core.TextAnalyzer>(mappings: Vec<seeker_core.IndexMapping>, analyzer: A, uuid: str, schema: u64, todo: Vec<Todo>, mut slots: Vec<Option<Ready>>) needs { std.tasks.Tasks } {
     let tables: Vec<seeker_index.PreparedFieldTable> = []
-    for s in 0..e.indices[i].shards.len() {
-        let mapping = e.indices[i].shards[s].shard.current_mapping()
-        tables.push(seeker_index.build_field_table(mapping))
-        mappings.push(move mapping)
+    for m in mappings {
+        tables.push(seeker_index.build_field_table(m))
     }
-    let analyzer = e.indices[i].analyzer.clone()
-    let ids: Vec<str> = []
-    let sources: Vec<(u64, Vec<u8>)> = []
-    for k in from..to {
-        let id = if ops[k].args.id.is_empty() { e.new_id() } else { ops[k].args.id.clone() }
-        sources.push((shard_of(e, i, id, ops[k].args.routing), std.bytes.of_str(lines[ops[k].source_at])))
-        ids.push(move id)
-    }
-    let ready = std.tasks.par_map(sources.view_of(), { r =>
-        let done: Result<(seeker_core.JsonVal, seeker_index.PreparedBulkDoc), seeker_core.SeekerError> = try seeker_index.prepare_bulk_doc(mappings[r.0], tables[r.0], analyzer, r.1.view_of())
-        let slot: Option<Result<(seeker_core.JsonVal, seeker_index.PreparedBulkDoc), seeker_core.SeekerError>> = .Some(move done)
+    let done = std.tasks.par_map(todo.view_of(), { t =>
+        let one: Result<(seeker_core.JsonVal, seeker_index.PreparedBulkDoc), seeker_core.SeekerError> = try seeker_index.prepare_bulk_doc(mappings[t.shard], tables[t.shard], analyzer, t.source.view_of())
+        let slot: Option<Result<(seeker_core.JsonVal, seeker_index.PreparedBulkDoc), seeker_core.SeekerError>> = .Some(move one)
         move slot
     })
-    let name = e.indices[i].name.clone()
-    for k in from..to {
-        let at = k - from
-        let taken = std.mem.replace(mut ready[at], .None)
-        // A rejected or oversized document takes the one-by-one path for its exact error.
-        let .Some(parsed) = taken else { continue }
-        match move parsed {
-            .Err(_) => e.bulk_one(ops[k], lines, mut out),
+    for n in 0..done.len() {
+        let .Some(one) = std.mem.replace(mut done[n], .None) else { continue }
+        match move one {
             .Ok(pair) => {
-                if ids[at].len() > 512 {
-                    e.bulk_one(ops[k], lines, mut out)
-                } else if pair.1.needs_dynamic {
-                    let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.index_document(ops[k].args, pair.0)
-                    add_item(mut out, ops[k], result)
-                } else {
-                    let (doc, prepared) = move pair
-                    let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.commit_prepared(i, sources[at].0, ids[at], ops[k].args, move prepared)
-                    if result is .Ok(_) && e.replicates() {
-                        e.replicate_index(name, ids[at], ops[k].args.routing, doc)
-                    }
-                    add_item(mut out, ops[k], result)
-                }
+                let (doc, prepared) = move pair
+                slots[todo[n].op] = .Some(Ready { uuid: uuid.clone(), schema, id: todo[n].id.clone(), doc: move doc, prepared: move prepared })
             },
+            .Err(_) => {},
         }
     }
+}
+
+priv fn is_document(op: BulkOp) -> bool {
+    op.broken is .None && (op.verb == "index" || op.verb == "create")
+}
+
+/// Whether the slot holds work that may still be written to index `i` as it is.
+priv fn BloodseekerEngine.usable(e: BloodseekerEngine, i: u64, slot: Option<Ready>) -> bool {
+    let .Some(r) = slot else { return false }
+    !r.prepared.needs_dynamic && r.uuid == e.indices[i].uuid && r.schema == e.indices[i].schema
+}
+
+/// Prepares every later document of the same target that has no usable slot yet.
+priv fn BloodseekerEngine.prepare_rest(mut e: BloodseekerEngine, i: u64, ops: Vec<BulkOp>, after: u64, lines: Vec<view str>, mut slots: Vec<Option<Ready>>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let todo: Vec<Todo> = []
+    for j in after + 1..ops.len() {
+        if !is_document(ops[j]) || ops[j].args.index != ops[after].args.index || e.usable(i, slots[j]) {
+            continue
+        }
+        let .Some(_) = e.bulk_target(ops[j]) else { continue }
+        slots[j] = .None
+        let id = if ops[j].args.id.is_empty() { e.new_id() } else { ops[j].args.id.clone() }
+        todo.push(Todo { op: j, shard: shard_of(e, i, id, ops[j].args.routing), id: move id, source: std.bytes.of_str(lines[ops[j].source_at]) })
+    }
+    if todo.is_empty() {
+        return
+    }
+    let mappings: Vec<seeker_core.IndexMapping> = []
+    for s in 0..e.indices[i].shards.len() {
+        mappings.push(e.indices[i].shards[s].shard.current_mapping())
+    }
+    let analyzer = e.indices[i].analyzer.clone()
+    prepare_all(mappings, analyzer, e.indices[i].uuid, e.indices[i].schema, todo, mut slots)
+}
+
+/// Writes a prepared document; one that brings new fields is indexed the ordinary way.
+priv fn BloodseekerEngine.apply_ready(mut e: BloodseekerEngine, i: u64, op: BulkOp, move ready: Ready, mut out: BulkReply) needs { std.sys.Fs, std.sys.Clock } {
+    let Ready { uuid: _, schema: _, id: chosen, doc, prepared } = move ready
+    if prepared.needs_dynamic {
+        let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.index_document(op.args, doc)
+        add_item(mut out, op, result)
+        return
+    }
+    let id = if !chosen.is_empty() { move chosen } else if op.args.id.is_empty() { e.new_id() } else { op.args.id.clone() }
+    let s = shard_of(e, i, id, op.args.routing)
+    let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.commit_prepared(i, s, id, op.args, move prepared)
+    if result is .Ok(_) && e.replicates() {
+        e.replicate_index(e.indices[i].name, id, op.args.routing, doc)
+    }
+    add_item(mut out, op, result)
 }
 
 priv fn BloodseekerEngine.commit_prepared(mut e: BloodseekerEngine, i: u64, s: u64, id: str, a: WriteArgs, move prepared: seeker_index.PreparedBulkDoc) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
@@ -231,28 +273,49 @@ priv fn BloodseekerEngine.commit_prepared(mut e: BloodseekerEngine, i: u64, s: u
     (write_json(e.indices[i].name, outcome), status)
 }
 
+/// Applies every action in request order. A target with several documents has them prepared on
+/// every core, after its first one has had the chance to create the index and its fields.
 priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, default_index: str, lines: Vec<view str>, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let ops: Vec<BulkOp> = []
     let parsed: Result<(), seeker_core.SeekerError> = try parse_actions(default_index, lines, q, mut ops)
     let out = BulkReply { items: [], errors: false }
-    let k: u64 = 0
-    while k < ops.len() {
-        let end = k + 1
-        if e.bulk_target(ops[k]) is .Some(i) {
-            while end < ops.len() && ops[end].args.index == ops[k].args.index && e.bulk_target(ops[end]) is .Some(_) {
-                end += 1
-            }
-            // A handful of documents is not worth handing to other threads.
-            if end - k >= 4 {
-                e.bulk_run(i, ops, k, end, lines, mut out)
-                k = end
-                continue
+    let slots: Vec<Option<Ready>> = std.mem.replace(mut e.ahead, [])
+    while slots.len() < ops.len() {
+        slots.push(.None)
+    }
+    let documents: Map<str, u64> = Map.new()
+    for k in 0..ops.len() {
+        if is_document(ops[k]) {
+            let seen = documents.lookup(ops[k].args.index) ?? 0
+            documents.insert(ops[k].args.index.clone(), seen + 1)
+        }
+    }
+    let warmed: Set<str> = Set.new()
+    for k in 0..ops.len() {
+        // A handful of documents is not worth handing to other threads.
+        let many = is_document(ops[k]) && (documents.lookup(ops[k].args.index) ?? 0) >= 4
+        let done = false
+        if many {
+            if e.bulk_target(ops[k]) is .Some(i) {
+                if e.usable(i, slots[k]) || warmed.contains(ops[k].args.index) {
+                    if std.mem.replace(mut slots[k], .None) is .Some(r) {
+                        if r.uuid == e.indices[i].uuid && r.schema == e.indices[i].schema && r.id.len() <= 512 && ops[k].args.id.len() <= 512 {
+                            e.apply_ready(i, ops[k], move r, mut out)
+                            done = true
+                        }
+                    }
+                }
             }
         }
-        for j in k..end {
-            e.bulk_one(ops[j], lines, mut out)
+        if !done {
+            e.bulk_one(ops[k], lines, mut out)
         }
-        k = end
+        if many && !warmed.contains(ops[k].args.index) {
+            if e.bulk_target(ops[k]) is .Some(i) {
+                let _ = warmed.insert(ops[k].args.index.clone())
+                e.prepare_rest(i, ops, k, lines, mut slots)
+            }
+        }
     }
     // The actions before a faulty line are applied first, then the request fails.
     if parsed is .Err(err) {
@@ -429,9 +492,15 @@ pub fn BloodseekerEngine.explain(mut e: BloodseekerEngine, target: str, id: str,
     jo([("_index", js(name)), ("_id", js(id)), ("matched", jb(false))])
 }
 
-pub fn BloodseekerEngine.termvectors(mut e: BloodseekerEngine, target: str, id: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.termvectors(mut e: BloodseekerEngine, target: str, id: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let started = std.sys.Clock.now()
     let i = e.single(target)?
     e.prepare(i)?
+    if body.get("doc") is .Some(doc) {
+        let out = artificial_vectors(e.indices[i].shards.view_of(), e.indices[i].name, doc, body, q)
+        out.set_field("took", ju(((std.sys.Clock.now() - started) / 1_000_000)))
+        return out
+    }
     let fields: Vec<str> = []
     if body.get("fields") is .Some(list) {
         for f in list.as_array() ?? [] {
@@ -450,21 +519,10 @@ pub fn BloodseekerEngine.termvectors(mut e: BloodseekerEngine, target: str, id: 
     jo([("_index", js(e.indices[i].name)), ("_id", js(id)), ("found", jb(false))])
 }
 
-pub fn BloodseekerEngine.mtermvectors(mut e: BloodseekerEngine, default_index: str, body: seeker_core.JsonVal) -> seeker_core.JsonVal needs { std.sys.Fs } fails { seeker_core.SeekerError } {
-    let wanted: Vec<seeker_core.JsonVal> = []
-    if body.get("docs") is .Some(docs) {
-        wanted = docs.as_array() ?? []
-    } else if body.get("ids") is .Some(ids) {
-        let shared = body.get("parameters") ?? jobj0()
-        for id in ids.as_array() ?? [] {
-            let spec = shared.clone()
-            spec.set_field("_id", id.clone())
-            wanted.push(move spec)
-        }
-    }
+pub fn BloodseekerEngine.mtermvectors(mut e: BloodseekerEngine, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let docs: Vec<seeker_core.JsonVal> = []
-    for w in wanted {
-        docs.push(e.termvectors(meta_text(w, "_index", default_index), sget(w, "_id"), w, [])?)
+    for w in mtermvector_specs(body) {
+        docs.push(e.termvectors(meta_text(w, "_index", default_index), sget(w, "_id"), w, q)?)
     }
     jo([("docs", ja(move docs))])
 }
@@ -475,10 +533,16 @@ pub fn BloodseekerEngine.analyze(e: BloodseekerEngine, target: str, body: seeker
         return seeker_analysis.AnalyzerRegistry.analyze_request(seeker_analysis.AnalyzerRegistry.new(), body)?
     }
     let i = e.single(target)?
+    let request = analyze_request_for(e.merged_mapping(i), body)
+    seeker_analysis.AnalyzerRegistry.analyze_request(e.indices[i].analyzer, request)?
+}
+
+/// An `_analyze` body with `field` replaced by that field's analyzer.
+fn analyze_request_for(mapping: seeker_core.IndexMapping, body: seeker_core.JsonVal) -> seeker_core.JsonVal {
     let request = body.clone()
     let field = sget(body, "field")
     if !field.is_empty() {
-        if e.merged_mapping(i).lookup_field(field) is .Some(f) {
+        if mapping.lookup_field(field) is .Some(f) {
             if f.field_type == .Keyword {
                 request.set_field("analyzer", js("keyword"))
             } else if !f.analyzer.is_empty() {
@@ -487,5 +551,5 @@ pub fn BloodseekerEngine.analyze(e: BloodseekerEngine, target: str, body: seeker
         }
         let _ = request.remove_field("field")
     }
-    seeker_analysis.AnalyzerRegistry.analyze_request(e.indices[i].analyzer, request)?
+    request
 }

@@ -148,7 +148,7 @@ pub fn BloodseekerEngine.route(mut e: BloodseekerEngine, c: Call, body: [u8]) ->
         "_bulk" => ok(e.bulk("", body, c.q)?),
         "_mget" => ok(e.mget("", parse_body(body)?, c.q)?),
         "_count" => e.count_reply("", body, c.q)?,
-        "_mtermvectors" => ok(e.mtermvectors("", parse_body(body)?)?),
+        "_mtermvectors" => ok(e.mtermvectors("", parse_body(body)?, c.q)?),
         "_pit" => {
             if c.method != "DELETE" {
                 fail not_allowed()
@@ -156,7 +156,11 @@ pub fn BloodseekerEngine.route(mut e: BloodseekerEngine, c: Call, body: [u8]) ->
             e.close_pit(body)?
         },
         "_analyze" => ok(e.analyze("", parse_body(body)?)?),
-        "_reindex" => ok(e.reindex(parse_body(body)?)?),
+        "_reindex" => {
+            let out = e.reindex(parse_body(body)?)?
+            e.after_write("", c.q)?
+            ok(out)
+        },
         "_aliases" => {
             if !writes(c.method) {
                 return ok(e.aliases_json("", "")?)
@@ -360,7 +364,7 @@ pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u
         "_count" => e.count_reply(target, body, c.q)?,
         "_explain" => ok(e.explain(target, id, parse_body(body)?, c.q)?),
         "_termvectors" => ok(e.termvectors(target, id, parse_body(body)?, c.q)?),
-        "_mtermvectors" => ok(e.mtermvectors(target, parse_body(body)?)?),
+        "_mtermvectors" => ok(e.mtermvectors(target, parse_body(body)?, c.q)?),
         "_pit" => {
             let keep = seeker_core.parse_interval_ms(param(c.q, "keep_alive") ?? "1m")?
             let names = e.resolve(target)?
