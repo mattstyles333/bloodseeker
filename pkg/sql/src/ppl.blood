@@ -1,0 +1,334 @@
+namespace seeker_sql
+
+priv const PPL_SIZE: u64 = 10000
+
+priv struct PplState {
+    plan: SqlPlan,
+    filters: Vec<seeker_core.JsonVal>,
+    sorts: Vec<seeker_core.JsonVal>,
+    groups: Vec<Expr>,
+    /// Set once a command changes rows client-side, so later filters cannot move into the DSL.
+    local: bool,
+    size: u64,
+}
+
+priv fn at_pipe(p: Parser) -> bool { p.done() || p.is_next("|") }
+
+/// Field names, comma or space separated, up to the next pipe or `by`.
+priv fn name_list(mut p: Parser) -> Vec<str> fails { seeker_core.SeekerError } {
+    let out: Vec<str> = []
+    loop {
+        out.push(p.index_name()?)
+        if !p.accept(",") && (at_pipe(p) || p.is_next("by")) {
+            break
+        }
+    }
+    out
+}
+
+priv fn add_filter(mut s: PplState, mut p: Parser) fails { seeker_core.SeekerError } {
+    let start = p.pos()
+    let e = parse_expr(mut p)?
+    if s.local {
+        s.plan.post_evals.push(("__where__", p.src[start..p.prev_end()].clone()))
+    } else {
+        s.filters.push(to_dsl(e)?)
+    }
+}
+
+priv fn need_server_side(s: PplState, command: str) fails { seeker_core.SeekerError } {
+    if s.local || s.plan.is_agg {
+        fail perr("[$command] is not supported after a command that reshapes rows")
+    }
+}
+
+priv fn add_group(mut s: PplState, move e: Expr, alias: str) {
+    let name = canon(e)
+    s.groups.push(e)
+    s.plan.group_fields.push(name.clone())
+    if alias != name {
+        s.plan.post_renames.push((name, alias.clone()))
+    }
+}
+
+/// Switches the plan to bucket rows with the columns `names`.
+priv fn start_agg(mut s: PplState, names: Vec<str>) {
+    for r in s.plan.post_renames {
+        let from = r.0.clone()
+        let to = r.1.clone()
+        s.plan.post_evals.push(("__rename__", "$from\n$to"))
+    }
+    s.plan.post_evals.push(("__keep__", std.text.join(names, "\n")))
+    for n in names {
+        s.plan.columns.push((n.clone(), ""))
+    }
+    s.plan.is_agg = true
+    s.local = true
+}
+
+priv fn stats_command(mut p: Parser, mut s: PplState) fails { seeker_core.SeekerError } {
+    need_server_side(s, "stats")?
+    let names: Vec<str> = []
+    loop {
+        let start = p.pos()
+        let e = if p.is_next("count") && !p.peek_is(1, "(") {
+            p.advance()
+            call("count", [])
+        } else {
+            parse_primary(mut p)?
+        }
+        if !is_agg_call(e) {
+            let found = canon(e)
+            fail perr("[$found] is not a supported aggregation")
+        }
+        let alias: str = p.src[start..p.prev_end()].clone()
+        if p.accept("as") {
+            alias = p.name()?
+        }
+        add_metric(mut s.plan, e, alias)?
+        names.push(alias)
+        if !p.accept(",") {
+            break
+        }
+    }
+    if p.accept("by") {
+        loop {
+            let e = parse_primary(mut p)?
+            let alias = canon(e)
+            if p.accept("as") {
+                alias = p.name()?
+            }
+            add_group(mut s, move e, alias)
+            names.push(alias)
+            if !p.accept(",") {
+                break
+            }
+        }
+    }
+    start_agg(mut s, names)
+}
+
+priv fn top_command(mut p: Parser, mut s: PplState, rare: bool) fails { seeker_core.SeekerError } {
+    need_server_side(s, "top/rare")?
+    let n: u64 = 10
+    if p.kind() == .Number {
+        n = p.count()?
+    }
+    let targets = name_list(mut p)?
+    let by: Vec<str> = []
+    if p.accept("by") {
+        by = name_list(mut p)?
+    }
+    let columns: Vec<str> = by.clone()
+    for name in by {
+        add_group(mut s, field(name), name)
+    }
+    for name in targets {
+        add_group(mut s, field(name), name)
+        columns.push(name.clone())
+    }
+    add_metric(mut s.plan, call("count", []), "count")?
+    columns.push("count")
+    start_agg(mut s, columns)
+    s.plan.post_evals.push(("__sort__", if rare { "+count" } else { "-count" }))
+    let keys = std.text.join(by, ",")
+    s.plan.post_evals.push(("__head__", "$n|0|$keys"))
+}
+
+priv fn head(mut s: PplState, n: u64, from: u64) {
+    if !s.local {
+        s.size = std.num.min(s.size, n + from)
+    }
+    s.plan.limit = .Some(n)
+    s.plan.offset = from
+    s.plan.post_evals.push(("__head__", "$n|$from|"))
+    s.local = true
+}
+
+priv fn sort_command(mut p: Parser, mut s: PplState) fails { seeker_core.SeekerError } {
+    let limit: Option<u64> = .None
+    if p.kind() == .Number {
+        limit = .Some(p.count()?)
+    }
+    let lines: Vec<str> = []
+    let clauses: Vec<seeker_core.JsonVal> = []
+    loop {
+        let desc = p.accept("-")
+        if !desc {
+            p.accept("+")
+        }
+        let name = p.name()?
+        if (name == "auto" || name == "str" || name == "ip" || name == "num") && p.accept("(") {
+            name = p.name()?
+            p.expect(")")?
+        }
+        if p.accept("desc") {
+            desc = true
+        } else {
+            p.accept("asc")
+        }
+        let sign = if desc { "-" } else { "+" }
+        lines.push("$sign$name")
+        clauses.push(sort_clause(name, desc))
+        if !p.accept(",") {
+            break
+        }
+    }
+    if s.local {
+        s.plan.post_evals.push(("__sort__", std.text.join(lines, "\n")))
+    } else {
+        s.sorts = clauses
+    }
+    if limit is .Some(n) {
+        head(mut s, n, 0)
+    }
+}
+
+priv fn eval_command(mut p: Parser, mut s: PplState) fails { seeker_core.SeekerError } {
+    loop {
+        let target = p.name()?
+        p.expect("=")?
+        let start = p.pos()
+        let _checked = parse_expr(mut p)?
+        s.plan.post_evals.push((target, p.src[start..p.prev_end()].clone()))
+        if !p.accept(",") {
+            break
+        }
+    }
+    s.local = true
+}
+
+priv fn rename_command(mut p: Parser, mut s: PplState) fails { seeker_core.SeekerError } {
+    loop {
+        let from = p.index_name()?
+        p.expect("as")?
+        let to = p.index_name()?
+        s.plan.post_renames.push((from.clone(), to.clone()))
+        s.plan.post_evals.push(("__rename__", "$from\n$to"))
+        if !p.accept(",") {
+            break
+        }
+    }
+    s.local = true
+}
+
+priv fn parse_command(mut p: Parser, mut s: PplState) fails { seeker_core.SeekerError } {
+    let source = p.name()?
+    if p.kind() != .Text {
+        fail p.unexpected("a quoted pattern")
+    }
+    // Keep the pattern's backslashes: take it from the source, not the unescaped token.
+    let start = p.pos()
+    p.advance()
+    let pattern: str = p.src[start + 1..p.prev_end() - 1].clone()
+    let _checked = regex_compile(pattern)?
+    s.plan.post_evals.push(("__parse__", "$source\n$pattern"))
+    s.local = true
+}
+
+priv fn dedup_command(mut p: Parser, mut s: PplState) fails { seeker_core.SeekerError } {
+    if p.kind() == .Number {
+        if p.count()? != 1 {
+            fail perr("dedup supports keeping one row per key")
+        }
+    }
+    let names = name_list(mut p)?
+    for n in names {
+        s.plan.dedup_fields.push(n.clone())
+    }
+    s.plan.post_evals.push(("__dedup__", std.text.join(names, "\n")))
+    s.local = true
+}
+
+priv fn head_command(mut p: Parser, mut s: PplState) fails { seeker_core.SeekerError } {
+    let n: u64 = 10
+    if p.kind() == .Number {
+        n = p.count()?
+    }
+    let from: u64 = 0
+    if p.accept("from") {
+        from = p.count()?
+    }
+    head(mut s, n, from)
+}
+
+priv fn ppl_command(mut p: Parser, mut s: PplState) fails { seeker_core.SeekerError } {
+    if p.accept("where") {
+        add_filter(mut s, mut p)?
+    } else if p.accept("fields") {
+        let drop = p.accept("-")
+        if !drop {
+            p.accept("+")
+        }
+        let names = std.text.join(name_list(mut p)?, "\n")
+        s.plan.post_evals.push((if drop { "__drop__" } else { "__keep__" }, names))
+    } else if p.accept("stats") {
+        stats_command(mut p, mut s)?
+    } else if p.accept("sort") {
+        sort_command(mut p, mut s)?
+    } else if p.accept("head") {
+        head_command(mut p, mut s)?
+    } else if p.accept("dedup") {
+        dedup_command(mut p, mut s)?
+    } else if p.accept("eval") {
+        eval_command(mut p, mut s)?
+    } else if p.accept("rename") {
+        rename_command(mut p, mut s)?
+    } else if p.accept("top") {
+        top_command(mut p, mut s, false)?
+    } else if p.accept("rare") {
+        top_command(mut p, mut s, true)?
+    } else if p.accept("parse") {
+        parse_command(mut p, mut s)?
+    } else {
+        fail p.unexpected("a PPL command")
+    }
+}
+
+/// Translates a PPL pipeline. Commands the DSL cannot express run over the returned rows.
+pub fn translate_ppl(ppl: str) -> SqlPlan fails { seeker_core.SeekerError } {
+    let p = parser(ppl, .Ppl)?
+    p.accept("search")
+    p.expect("source")?
+    p.expect("=")?
+    let s = PplState { plan: empty_plan(), filters: [], sorts: [], groups: [], local: false, size: PPL_SIZE }
+    s.plan.target_index = p.index_name()?
+    while p.accept(",") {
+        let more = p.index_name()?
+        s.plan.target_index.push(",")
+        s.plan.target_index.push(more)
+    }
+    if !at_pipe(p) {
+        add_filter(mut s, mut p)?
+    }
+    while p.accept("|") {
+        ppl_command(mut p, mut s)?
+    }
+    if !p.done() {
+        fail p.unexpected("[|]")
+    }
+    let query = if s.filters.is_empty() { match_all() } else if s.filters.len() == 1 { s.filters[0].clone() } else { bool_query("must", s.filters.clone()) }
+    let body: Vec<(str, seeker_core.JsonVal)> = [("query", query)]
+    if s.plan.is_agg {
+        body.push(("size", seeker_core.json_int(0)))
+        body.push(("track_total_hits", seeker_core.json_bool(true)))
+        let aggs = build_aggs(s.plan, s.groups)?
+        body.push(("aggs", move aggs))
+    } else {
+        body.push(("size", seeker_core.json_int(s.size.to_i64())))
+        if !s.sorts.is_empty() {
+            body.push(("sort", seeker_core.json_arr(s.sorts.clone())))
+        }
+        let kept = ""
+        for op in s.plan.post_evals {
+            if op.0 == "__keep__" {
+                kept = op.1.clone()
+            }
+        }
+        if !kept.is_empty() {
+            s.plan.columns = columns_of(kept.split("\n"), "")
+        }
+    }
+    s.plan.dsl_body = seeker_core.json_obj(move body)
+    s.plan.clone()
+}

@@ -1,0 +1,230 @@
+namespace seeker_sql
+
+priv const BUCKET_SIZE: i64 = 10000
+
+priv fn agg_func(name: str) -> str {
+    if name == "count" || name == "sum" || name == "avg" || name == "min" || name == "max" || name == "distinct_count" {
+        name.clone()
+    } else if name == "dc" || name == "cardinality" {
+        "distinct_count"
+    } else if name == "percentile" || name == "percentile_approx" {
+        "percentile"
+    } else {
+        ""
+    }
+}
+
+priv fn is_agg_call(e: Expr) -> bool { e.op == "call" && !agg_func(e.name).is_empty() }
+
+priv fn has_agg(e: Expr) -> bool {
+    if is_agg_call(e) {
+        return true
+    }
+    for a in e.args {
+        if has_agg(a) {
+            return true
+        }
+    }
+    false
+}
+
+/// Registers one aggregate call as `(alias, func, field)` unless the alias exists.
+priv fn add_metric(mut plan: SqlPlan, e: Expr, alias: str) fails { seeker_core.SeekerError } {
+    for m in plan.agg_aliases {
+        if m.0 == alias {
+            return
+        }
+    }
+    let func = agg_func(e.name)
+    let target: str = if e.args.is_empty() || (e.args[0].op == "lit" && func == "count") { "*" } else { field_arg(e.args[0])? }
+    if target == "*" && func != "count" {
+        fail perr("[${e.name}] needs a field")
+    }
+    if func == "percentile" {
+        need_args(e, 2)?
+        let p = lit_arg(e.args[1])?
+        if p.as_f64().is_none() {
+            fail perr("percentile needs a numeric percent")
+        }
+        let percent = scalar_text(p)
+        target = "$target|$percent"
+    }
+    plan.agg_aliases.push((alias.clone(), func, target))
+}
+
+priv fn add_all_metrics(mut plan: SqlPlan, e: Expr) fails { seeker_core.SeekerError } {
+    if is_agg_call(e) {
+        let key = canon(e)
+        add_metric(mut plan, e, key)?
+        return
+    }
+    for a in e.args {
+        add_all_metrics(mut plan, a)?
+    }
+}
+
+/// Row keys the raw call may be referred to by, derived from `(func, field)`.
+priv fn metric_keys(func: str, target: str) -> Vec<str> {
+    let parts = target.split("|")
+    let name = parts[0].clone()
+    if func == "percentile" {
+        let p = parts[parts.len() - 1].clone()
+        return ["percentile($name,$p)", "percentile_approx($name,$p)"]
+    }
+    if func == "distinct_count" {
+        return ["distinct_count($name)", "dc($name)", "cardinality($name)"]
+    }
+    if func == "count" && name == "*" {
+        return ["count(*)", "count()", "count(1)"]
+    }
+    ["$func($name)"]
+}
+
+priv fn metric_dsl(func: str, target: str) -> Option<seeker_core.JsonVal> {
+    if func == "count" && target == "*" {
+        return .None
+    }
+    let parts = target.split("|")
+    let body: Vec<(str, seeker_core.JsonVal)> = [("field", seeker_core.json_str(parts[0]))]
+    let kind: str = if func == "count" {
+        "value_count"
+    } else if func == "distinct_count" {
+        "cardinality"
+    } else if func == "percentile" {
+        body.push(("percents", seeker_core.json_arr([number_value(parts[parts.len() - 1])])))
+        "percentiles"
+    } else {
+        func.clone()
+    }
+    .Some(obj1(kind, seeker_core.json_obj(move body)))
+}
+
+/// The bucket aggregation for one group key: a field, `histogram(f,i)` or `span(f,i)`.
+priv fn group_dsl(e: Expr) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if e.op == "field" {
+        return obj1("terms", seeker_core.json_obj([("field", seeker_core.json_str(e.name)), ("size", seeker_core.json_int(BUCKET_SIZE))]))
+    }
+    if !(e.op == "call" && (e.name == "histogram" || e.name == "span" || e.name == "date_histogram")) {
+        let found = canon(e)
+        fail perr("cannot group by [$found]")
+    }
+    need_args(e, 2)?
+    let name = field_arg(e.args[0])?
+    // `span(f, 1h)` lexes the duration as a bare word.
+    let interval: seeker_core.JsonVal = if e.args[1].op == "field" { seeker_core.json_str(e.args[1].name) } else { lit_arg(e.args[1])? }
+    if interval.as_f64() is .Some(n) {
+        if n <= 0.0 {
+            fail perr("histogram interval must be positive")
+        }
+        return obj1("histogram", seeker_core.json_obj([("field", seeker_core.json_str(name)), ("interval", interval.clone())]))
+    }
+    let text = scalar_text(interval)
+    let calendar = text == "1w" || text == "1M" || text == "1q" || text == "1y" || text == "month" || text == "year" || text == "week" || text == "quarter" || text == "day"
+    let key = if calendar { "calendar_interval" } else { "fixed_interval" }
+    obj1("date_histogram", seeker_core.json_obj([("field", seeker_core.json_str(name)), (key, move interval)]))
+}
+
+/// Nests one bucket aggregation per group key (`g0`, `g1`, ..) around the metrics (`m0`, ..).
+priv fn build_aggs(plan: SqlPlan, groups: Vec<Expr>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let inner: Vec<(str, seeker_core.JsonVal)> = []
+    for i in 0..plan.agg_aliases.len() {
+        if metric_dsl(plan.agg_aliases[i].1, plan.agg_aliases[i].2) is .Some(body) {
+            inner.push(("m$i", body.clone()))
+        }
+    }
+    let nested = !inner.is_empty()
+    let aggs = seeker_core.json_obj(move inner)
+    let g = groups.len()
+    while g > 0 {
+        g -= 1
+        let bucket = group_dsl(groups[g])?
+        if nested {
+            bucket.set_field("aggs", aggs.clone())
+        }
+        aggs = obj1("g$g", move bucket)
+        nested = true
+    }
+    aggs
+}
+
+priv fn metric_value(plan: SqlPlan, i: u64, holder: seeker_core.JsonVal, doc_count: i64) -> seeker_core.JsonVal {
+    let func = plan.agg_aliases[i].1.clone()
+    if func == "count" && plan.agg_aliases[i].2 == "*" {
+        return seeker_core.json_int(doc_count)
+    }
+    let .Some(found) = holder.get("m$i") else { return seeker_core.json_null() }
+    if found.get("value") is .Some(v) {
+        if (func == "count" || func == "distinct_count") && v.as_i64() is .Some(n) {
+            return seeker_core.json_int(n)
+        }
+        return v.clone()
+    }
+    let .Some(values) = found.get("values") else { return seeker_core.json_null() }
+    match values {
+        .Object { fields } => {
+            for f in fields {
+                if !f.0.ends_with("_as_string") {
+                    return f.1.clone()
+                }
+            }
+            seeker_core.json_null()
+        },
+        .Array { items } => {
+            if items.is_empty() {
+                return seeker_core.json_null()
+            }
+            items[0].get("value") ?? seeker_core.json_null()
+        },
+        _ => seeker_core.json_null(),
+    }
+}
+
+priv fn leaf_row(plan: SqlPlan, holder: seeker_core.JsonVal, doc_count: i64, keys: Vec<seeker_core.JsonVal>) -> seeker_core.JsonVal {
+    let row: Vec<(str, seeker_core.JsonVal)> = []
+    for i in 0..keys.len() {
+        row.push((plan.group_fields[i].clone(), keys[i].clone()))
+    }
+    for i in 0..plan.agg_aliases.len() {
+        let value = metric_value(plan, i, holder, doc_count)
+        row.push((plan.agg_aliases[i].0.clone(), value.clone()))
+        for key in metric_keys(plan.agg_aliases[i].1, plan.agg_aliases[i].2) {
+            if key != plan.agg_aliases[i].0 {
+                row.push((key.clone(), value.clone()))
+            }
+        }
+    }
+    seeker_core.json_obj(move row)
+}
+
+/// Walks the nested buckets, emitting one row object per leaf bucket.
+priv fn flatten_buckets(plan: SqlPlan, holder: seeker_core.JsonVal, doc_count: i64, keys: Vec<seeker_core.JsonVal>, mut rows: Vec<seeker_core.JsonVal>) {
+    let depth = keys.len()
+    if depth == plan.group_fields.len() {
+        rows.push(leaf_row(plan, holder, doc_count, keys))
+        return
+    }
+    let .Some(group) = holder.get("g$depth") else { return }
+    let .Some(found) = group.get("buckets") else { return }
+    let .Some(buckets) = found.as_array() else { return }
+    for bucket in buckets {
+        let key = bucket.get("key_as_string") ?? (bucket.get("key") ?? seeker_core.json_null())
+        let count: i64 = 0
+        if bucket.get("doc_count") is .Some(c) {
+            count = c.as_i64() ?? 0
+        }
+        let next = keys.clone()
+        next.push(move key)
+        flatten_buckets(plan, bucket, count, next, mut rows)
+    }
+}
+
+priv fn agg_rows(plan: SqlPlan, resp: seeker_core.SearchResponse) -> Vec<seeker_core.JsonVal> {
+    let rows: Vec<seeker_core.JsonVal> = []
+    let aggs: seeker_core.JsonVal = seeker_core.json_obj([])
+    if resp.aggregations is .Some(found) {
+        aggs = found.clone()
+    }
+    let keys: Vec<seeker_core.JsonVal> = []
+    flatten_buckets(plan, aggs, resp.total_hits.to_i64(), keys, mut rows)
+    rows
+}

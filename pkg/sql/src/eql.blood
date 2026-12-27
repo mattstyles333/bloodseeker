@@ -1,0 +1,317 @@
+namespace seeker_sql
+
+priv const EQL_SIZE: i64 = 10000
+
+priv fn parse_keys(mut p: Parser) -> Vec<str> fails { seeker_core.SeekerError } {
+    let out: Vec<str> = []
+    if p.accept("by") {
+        loop {
+            out.push(p.name()?)
+            if !p.accept(",") {
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_maxspan(mut p: Parser, current: i64) -> i64 fails { seeker_core.SeekerError } {
+    if !p.accept("with") {
+        return current
+    }
+    p.expect("maxspan")?
+    p.expect("=")?
+    let text = p.advance()
+    seeker_core.parse_interval_ms(text)?
+}
+
+priv fn category_dsl(category: str, condition: Expr) -> seeker_core.JsonVal {
+    let filter = loose_dsl(condition)
+    if category == "any" {
+        return filter
+    }
+    bool_query("must", [value_query("term", "event.category", seeker_core.json_str(category), false), filter])
+}
+
+/// `category where condition`, keeping the condition's source text.
+priv fn event_clause(mut p: Parser) -> EqlStep fails { seeker_core.SeekerError } {
+    let category = p.name()?
+    p.expect("where")?
+    let start = p.pos()
+    let condition = parse_expr(mut p)?
+    EqlStep {
+        event_category: category.clone(),
+        condition: p.src[start..p.prev_end()].clone(),
+        join_keys: [],
+        dsl: category_dsl(category, condition),
+        is_until: false,
+    }
+}
+
+/// `[event] [by keys]`, with the sequence-wide keys first.
+priv fn bracketed(mut p: Parser, shared: Vec<str>) -> EqlStep fails { seeker_core.SeekerError } {
+    p.expect("[")?
+    let step = event_clause(mut p)?
+    p.expect("]")?
+    let keys: Vec<str> = shared.clone()
+    for k in parse_keys(mut p)? {
+        keys.push(k.clone())
+    }
+    step.join_keys = keys
+    step
+}
+
+/// `| head N` / `| tail N` stages, in order, as `(is_tail, n)`.
+priv fn parse_pipes(mut p: Parser) -> Vec<(bool, u64)> fails { seeker_core.SeekerError } {
+    let out: Vec<(bool, u64)> = []
+    while p.accept("|") {
+        let tail = p.accept("tail")
+        if !tail {
+            p.expect("head")?
+        }
+        out.push((tail, p.count()?))
+    }
+    if !p.done() {
+        fail p.unexpected("end of query")
+    }
+    out
+}
+
+priv fn parse_sequence(mut p: Parser, mut steps: Vec<EqlStep>) -> i64 fails { seeker_core.SeekerError } {
+    let maxspan = parse_maxspan(mut p, -1)?
+    let shared = parse_keys(mut p)?
+    maxspan = parse_maxspan(mut p, maxspan)?
+    while p.is_next("[") {
+        steps.push(bracketed(mut p, shared)?)
+    }
+    if steps.len() < 2 {
+        fail perr("a sequence needs at least two events")
+    }
+    if p.accept("until") {
+        let step = bracketed(mut p, shared)?
+        step.is_until = true
+        steps.push(step)
+    }
+    for s in steps {
+        if s.join_keys.len() != steps[0].join_keys.len() {
+            fail perr("every sequence event needs the same number of join keys")
+        }
+    }
+    maxspan
+}
+
+/// Parses an EQL event or `sequence` query.
+pub fn parse_eql(eql: str) -> EqlPlan fails { seeker_core.SeekerError } {
+    let p = parser(eql, .Eql)?
+    let steps: Vec<EqlStep> = []
+    let maxspan: i64 = -1
+    let sequence = p.accept("sequence")
+    let category = ""
+    if sequence {
+        maxspan = parse_sequence(mut p, mut steps)?
+    } else {
+        let step = event_clause(mut p)?
+        category = step.event_category.clone()
+        steps.push(step)
+    }
+    let _pipes = parse_pipes(mut p)?
+    let clauses: Vec<seeker_core.JsonVal> = []
+    for s in steps {
+        clauses.push(s.dsl.clone())
+    }
+    let query = if clauses.len() == 1 { clauses[0].clone() } else { bool_query("should", move clauses) }
+    let body = seeker_core.json_obj([
+        ("query", query),
+        ("sort", seeker_core.json_arr([sort_clause("@timestamp", false)])),
+        ("size", seeker_core.json_int(EQL_SIZE)),
+    ])
+    EqlPlan { event_category: category, is_sequence: sequence, maxspan_ms: maxspan, dsl_body: body, raw_query: eql.clone(), sequence_steps: steps }
+}
+
+priv fn source_of(hit: seeker_core.SearchHit) -> seeker_core.JsonVal {
+    if hit.source is .Some(s) {
+        return s.clone()
+    }
+    seeker_core.json_obj([])
+}
+
+priv fn timestamp_ms(source: seeker_core.JsonVal) -> i64 {
+    let .Some(v) = source.get_path("@timestamp") else { return 0 }
+    if v.as_i64() is .Some(n) {
+        return n
+    }
+    let .Some(text) = v.as_str() else { return 0 }
+    let parsed: Option<i64> = try seeker_core.parse_epoch_ms(text)
+    parsed ?? 0
+}
+
+priv fn category_matches(category: str, source: seeker_core.JsonVal) -> bool {
+    if category == "any" {
+        return true
+    }
+    let .Some(v) = source.get_path("event.category") else { return false }
+    for item in any_item(v) {
+        if scalar_text(item) == category {
+            return true
+        }
+    }
+    false
+}
+
+/// The event's join key values, or `.None` when any of them is missing.
+priv fn join_values(keys: Vec<str>, source: seeker_core.JsonVal) -> Option<Vec<seeker_core.JsonVal>> {
+    let out: Vec<seeker_core.JsonVal> = []
+    for k in keys {
+        let .Some(v) = source.get_path(k) else { return .None }
+        if v is .Null {
+            return .None
+        }
+        out.push(v.clone())
+    }
+    .Some(out)
+}
+
+priv struct Partial {
+    start_ms: i64,
+    events: Vec<u64>,
+}
+
+priv struct Sequence {
+    keys: Vec<seeker_core.JsonVal>,
+    events: Vec<u64>,
+}
+
+/// Moves the partial sequences forward with one event that matched stage `n`.
+priv fn advance_stage(plan: EqlPlan, n: u64, i: u64, at_ms: i64, source: seeker_core.JsonVal, mut partials: Vec<Map<str, Partial>>, mut done: Vec<Sequence>) {
+    let .Some(values) = join_values(plan.sequence_steps[n].join_keys, source) else { return }
+    let key = seeker_core.json_arr(values.clone()).to_json()
+    if plan.sequence_steps[n].is_until {
+        for s in 0..partials.len() {
+            let _gone: Option<Partial> = partials[s].remove(key)
+        }
+        return
+    }
+    if n == 0 {
+        partials[0].insert(key, Partial { start_ms: at_ms, events: [i] })
+        return
+    }
+    let .Some(partial) = partials[n - 1].remove(key) else { return }
+    if plan.maxspan_ms >= 0 && at_ms - partial.start_ms > plan.maxspan_ms {
+        return
+    }
+    let chain: Vec<u64> = partial.events.clone()
+    chain.push(i)
+    if n + 1 == partials.len() {
+        done.push(Sequence { keys: values, events: chain })
+    } else {
+        partials[n].insert(key, Partial { start_ms: partial.start_ms, events: chain })
+    }
+}
+
+priv fn event_json(hit: seeker_core.SearchHit) -> seeker_core.JsonVal {
+    seeker_core.json_obj([("_index", seeker_core.json_str(hit.index)), ("_id", seeker_core.json_str(hit.id)), ("_source", source_of(hit))])
+}
+
+/// The result positions left after the query's `head`/`tail` pipes.
+priv fn piped(raw: str, count: u64) -> (u64, u64) {
+    let from: u64 = 0
+    let to = count
+    let lexed: Option<Vec<Tok>> = try lex(raw, .Eql)
+    let .Some(toks) = lexed else { return (from, to) }
+    for i in 0..toks.len() {
+        if toks[i].kind == .Sym && toks[i].text == "|" && i + 2 < toks.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(toks[i + 2].text)
+            if parsed is .Some(limit) {
+                let n = std.num.min(limit, to - from)
+                if lower(toks[i + 1].text) == "tail" {
+                    from = to - n
+                } else {
+                    to = from + n
+                }
+            }
+        }
+    }
+    (from, to)
+}
+
+priv fn condition_of(text: str) -> Expr fails { seeker_core.SeekerError } {
+    let p = parser(text, .Eql)?
+    parse_expr(mut p)?
+}
+
+/// Runs the query over `hits` in `@timestamp` order and returns the EQL response body.
+/// Each join key and stage holds its latest partial sequence; `maxspan` is inclusive.
+pub fn eval_eql(plan: EqlPlan, hits: [seeker_core.SearchHit]) -> seeker_core.JsonVal {
+    let conditions: Vec<Expr> = []
+    for s in plan.sequence_steps {
+        let parsed: Option<Expr> = try condition_of(s.condition)
+        match parsed {
+            .Some(e) => conditions.push(e.clone()),
+            .None => conditions.push(lit(seeker_core.json_bool(false))),
+        }
+    }
+    let times: Vec<i64> = []
+    let order: Vec<u64> = []
+    for i in 0..hits.len() {
+        times.push(timestamp_ms(source_of(hits[i])))
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        if times[a] < times[b] || (times[a] == times[b] && a < b) {
+            .Less
+        } else if a == b {
+            .Equal
+        } else {
+            .Greater
+        }
+    }
+
+    let partials: Vec<Map<str, Partial>> = []
+    for s in plan.sequence_steps {
+        if !s.is_until {
+            partials.push(Map.new())
+        }
+    }
+    let events: Vec<u64> = []
+    let sequences: Vec<Sequence> = []
+    for i in order {
+        let source = source_of(hits[i])
+        // Later stages first, so one event never fills two stages of one sequence.
+        let n = plan.sequence_steps.len()
+        while n > 0 {
+            n -= 1
+            if !category_matches(plan.sequence_steps[n].event_category, source) || !matches(conditions[n], source) {
+                continue
+            }
+            if plan.is_sequence {
+                advance_stage(plan, n, i, times[i], source, mut partials, mut sequences)
+            } else {
+                events.push(i)
+            }
+        }
+    }
+
+    let count = if plan.is_sequence { sequences.len() } else { events.len() }
+    let (from, to) = piped(plan.raw_query, count)
+    let out: Vec<seeker_core.JsonVal> = []
+    for r in from..to {
+        if plan.is_sequence {
+            let chain: Vec<seeker_core.JsonVal> = []
+            for i in sequences[r].events {
+                chain.push(event_json(hits[i]))
+            }
+            out.push(seeker_core.json_obj([("join_keys", seeker_core.json_arr(sequences[r].keys.clone())), ("events", seeker_core.json_arr(move chain))]))
+        } else {
+            out.push(event_json(hits[events[r]]))
+        }
+    }
+    let total = seeker_core.json_obj([("value", seeker_core.json_int(count.to_i64())), ("relation", seeker_core.json_str("eq"))])
+    let kind = if plan.is_sequence { "sequences" } else { "events" }
+    seeker_core.json_obj([
+        ("is_partial", seeker_core.json_bool(false)),
+        ("is_running", seeker_core.json_bool(false)),
+        ("took", seeker_core.json_int(0)),
+        ("timed_out", seeker_core.json_bool(false)),
+        ("hits", seeker_core.json_obj([("total", total), (kind, seeker_core.json_arr(move out))])),
+    ])
+}

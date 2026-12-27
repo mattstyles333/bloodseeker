@@ -1,0 +1,345 @@
+namespace seeker_sql
+
+priv struct SelectItem {
+    expr: Expr,
+    alias: str,
+}
+
+priv struct OrderKey {
+    expr: Expr,
+    desc: bool,
+}
+
+priv fn is_clause(p: Parser) -> bool {
+    p.is_next("from") || p.is_next("where") || p.is_next("group") || p.is_next("having") || p.is_next("order") || p.is_next("limit") || p.is_next("offset")
+}
+
+priv fn finish(mut p: Parser) fails { seeker_core.SeekerError } {
+    while p.accept(";") {
+    }
+    if !p.done() {
+        fail p.unexpected("end of query")
+    }
+}
+
+priv fn columns_of(names: Vec<str>, kind: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for n in names {
+        out.push((n.clone(), kind.clone()))
+    }
+    out
+}
+
+priv fn meta_statement(mut p: Parser) -> SqlPlan fails { seeker_core.SeekerError } {
+    let plan = empty_plan()
+    if p.accept("describe") || p.accept("desc") {
+        plan.meta_cmd = "describe"
+        plan.target_index = p.index_name()?
+        plan.columns = columns_of(["column", "type", "mapping"], "keyword")
+    } else {
+        p.expect("show")?
+        if p.accept("tables") {
+            plan.meta_cmd = "show_tables"
+            plan.columns = columns_of(["name", "type", "kind"], "keyword")
+            if p.accept("like") {
+                if p.kind() != .Text {
+                    fail p.unexpected("a quoted pattern")
+                }
+                plan.target_index = p.advance()
+            }
+        } else if p.accept("functions") {
+            plan.meta_cmd = "show_functions"
+            plan.columns = columns_of(["name", "type"], "keyword")
+        } else {
+            fail p.unexpected("TABLES or FUNCTIONS")
+        }
+    }
+    finish(mut p)?
+    plan
+}
+
+/// The expression a select alias or 1-based position stands for in GROUP BY and ORDER BY.
+priv fn resolve_alias(e: Expr, items: Vec<SelectItem>) -> Expr {
+    if e.op == "field" {
+        for it in items {
+            if it.alias == e.name {
+                return it.expr.clone()
+            }
+        }
+    }
+    if e.op == "lit" && e.val.as_i64() is .Some(n) {
+        if n >= 1 && n.to_u64() <= items.len() {
+            return items[n.to_u64() - 1].expr.clone()
+        }
+    }
+    e.clone()
+}
+
+priv fn output_name(it: SelectItem) -> str {
+    if it.alias.is_empty() { canon(it.expr) } else { it.alias.clone() }
+}
+
+priv fn sort_clause(name: str, desc: bool) -> seeker_core.JsonVal {
+    obj1(name, obj1("order", seeker_core.json_str(if desc { "desc" } else { "asc" })))
+}
+
+priv fn parse_select_list(mut p: Parser, mut items: Vec<SelectItem>) -> bool fails { seeker_core.SeekerError } {
+    let star = false
+    loop {
+        if p.accept("*") {
+            star = true
+        } else {
+            let e = parse_expr(mut p)?
+            let alias = ""
+            if p.accept("as") {
+                alias = p.name()?
+            } else if (p.kind() == .Word && !is_clause(p)) || p.kind() == .Quoted {
+                alias = p.advance()
+            }
+            items.push(SelectItem { expr: e, alias })
+        }
+        if !p.accept(",") {
+            break
+        }
+    }
+    star
+}
+
+priv fn parse_order(mut p: Parser, mut order: Vec<OrderKey>) fails { seeker_core.SeekerError } {
+    if !p.accept("order") {
+        return
+    }
+    p.expect("by")?
+    loop {
+        let e = parse_expr(mut p)?
+        let desc = p.accept("desc")
+        if !desc {
+            p.accept("asc")
+        }
+        if p.accept("nulls") && !p.accept("first") {
+            p.expect("last")?
+        }
+        order.push(OrderKey { expr: e, desc })
+        if !p.accept(",") {
+            break
+        }
+    }
+}
+
+priv fn parse_limit(mut p: Parser, mut plan: SqlPlan) fails { seeker_core.SeekerError } {
+    if p.accept("limit") {
+        let first = p.count()?
+        if p.accept(",") {
+            plan.offset = first
+            plan.limit = .Some(p.count()?)
+        } else {
+            plan.limit = .Some(first)
+        }
+    }
+    if p.accept("offset") {
+        plan.offset = p.count()?
+    }
+}
+
+priv fn metric_type(func: str) -> str {
+    if func == "count" || func == "distinct_count" {
+        "long"
+    } else if func == "avg" || func == "percentile" {
+        "double"
+    } else {
+        ""
+    }
+}
+
+priv fn aggregate_query(mut plan: SqlPlan, items: Vec<SelectItem>, names: Vec<str>, groups: Vec<Expr>, having: Option<Expr>, order: Vec<OrderKey>, mut body: Vec<(str, seeker_core.JsonVal)>) fails { seeker_core.SeekerError } {
+    plan.is_agg = true
+    for g in groups {
+        plan.group_fields.push(canon(g))
+    }
+    for i in 0..items.len() {
+        if is_agg_call(items[i].expr) {
+            add_metric(mut plan, items[i].expr, names[i])?
+            plan.columns.push((names[i].clone(), metric_type(agg_func(items[i].expr.name))))
+            continue
+        }
+        let key = canon(items[i].expr)
+        if !plan.group_fields.contains(key) && !has_agg(items[i].expr) && items[i].expr.op != "lit" {
+            fail perr("column [$key] must appear in GROUP BY or an aggregate")
+        }
+        add_all_metrics(mut plan, items[i].expr)?
+        if key != names[i] {
+            plan.post_evals.push((names[i].clone(), sql_text(items[i].expr)))
+        }
+        plan.columns.push((names[i].clone(), ""))
+    }
+    if having is .Some(h) {
+        add_all_metrics(mut plan, h)?
+    }
+    let sorts: Vec<str> = []
+    for k in order {
+        let e = resolve_alias(k.expr, items)
+        add_all_metrics(mut plan, e)?
+        let key = canon(k.expr)
+        let column: str = if names.contains(key) { key.clone() } else { canon(e) }
+        let sign = if k.desc { "-" } else { "+" }
+        sorts.push("$sign$column")
+    }
+    if !sorts.is_empty() {
+        plan.post_evals.push(("__sort__", std.text.join(sorts, "\n")))
+    }
+    body.push(("size", seeker_core.json_int(0)))
+    body.push(("track_total_hits", seeker_core.json_bool(true)))
+    let aggs = build_aggs(plan, groups)?
+    body.push(("aggs", move aggs))
+}
+
+priv fn row_query(mut plan: SqlPlan, items: Vec<SelectItem>, names: Vec<str>, order: Vec<OrderKey>, fetch_size: u64, mut body: Vec<(str, seeker_core.JsonVal)>) fails { seeker_core.SeekerError } {
+    for i in 0..items.len() {
+        let source = canon(items[i].expr)
+        if items[i].expr.op != "field" {
+            plan.post_evals.push((names[i].clone(), sql_text(items[i].expr)))
+        } else if source != names[i] {
+            plan.post_renames.push((source.clone(), names[i].clone()))
+            let target = names[i].clone()
+            plan.post_evals.push(("__copy__", "$source\n$target"))
+        }
+        plan.columns.push((names[i].clone(), ""))
+    }
+    let size = match plan.limit {
+        .Some(n) => n,
+        .None => if fetch_size == 0 { 1000u64 } else { fetch_size },
+    }
+    body.push(("from", seeker_core.json_int(plan.offset.to_i64())))
+    body.push(("size", seeker_core.json_int(size.to_i64())))
+    let sorts: Vec<seeker_core.JsonVal> = []
+    for k in order {
+        sorts.push(sort_clause(field_arg(resolve_alias(k.expr, items))?, k.desc))
+    }
+    if !sorts.is_empty() {
+        body.push(("sort", seeker_core.json_arr(move sorts)))
+    }
+}
+
+/// Translates one SQL statement. `fetch_size` caps a query with no `LIMIT` (0 means 1000).
+pub fn translate_sql(sql: str, fetch_size: u64) -> SqlPlan fails { seeker_core.SeekerError } {
+    let p = parser(sql, .Sql)?
+    if p.is_next("show") || p.is_next("describe") || p.is_next("desc") {
+        return meta_statement(mut p)?
+    }
+    p.expect("select")?
+    let plan = empty_plan()
+    plan.distinct = p.accept("distinct")
+    let items: Vec<SelectItem> = []
+    let star = parse_select_list(mut p, mut items)?
+    p.expect("from")?
+    plan.target_index = p.index_name()?
+
+    let query = match_all()
+    if p.accept("where") {
+        let filter = parse_expr(mut p)?
+        query = to_dsl(filter)?
+    }
+    let groups: Vec<Expr> = []
+    if p.accept("group") {
+        p.expect("by")?
+        loop {
+            let g = parse_expr(mut p)?
+            groups.push(resolve_alias(g, items))
+            if !p.accept(",") {
+                break
+            }
+        }
+    }
+    let having: Option<Expr> = .None
+    if p.accept("having") {
+        let start = p.pos()
+        having = .Some(parse_expr(mut p)?)
+        plan.having_expr = p.src[start..p.prev_end()].clone()
+    }
+    let order: Vec<OrderKey> = []
+    parse_order(mut p, mut order)?
+    parse_limit(mut p, mut plan)?
+    finish(mut p)?
+
+    let aggregated = !groups.is_empty() || having.is_some()
+    for it in items {
+        if has_agg(it.expr) {
+            aggregated = true
+        }
+    }
+    if plan.distinct && !aggregated && !star {
+        for it in items {
+            groups.push(it.expr.clone())
+        }
+        aggregated = true
+    }
+    if star && aggregated {
+        fail perr("SELECT * cannot be combined with aggregation")
+    }
+
+    let names: Vec<str> = []
+    for it in items {
+        names.push(output_name(it))
+    }
+    let body: Vec<(str, seeker_core.JsonVal)> = [("query", query)]
+    if aggregated {
+        aggregate_query(mut plan, items, names, groups, having, order, mut body)?
+    } else {
+        row_query(mut plan, items, names, order, fetch_size, mut body)?
+    }
+    if star {
+        // Columns come from the returned documents.
+        plan.columns = []
+    } else {
+        plan.post_evals.push(("__keep__", std.text.join(names, "\n")))
+    }
+    plan.dsl_body = seeker_core.json_obj(move body)
+    plan
+}
+
+priv fn quoted(s: str) -> str {
+    let doubled = s.replace("'", "''")
+    "'$doubled'"
+}
+
+/// Re-parseable SQL text for an expression.
+priv fn sql_text(e: Expr) -> str {
+    if e.op == "lit" {
+        return if e.val is .Str { .. } { quoted(scalar_text(e.val)) } else { e.val.to_json() }
+    }
+    if e.op == "field" {
+        if e.name == "*" {
+            return "*"
+        }
+        let escaped = e.name.replace("`", "``")
+        return "`$escaped`"
+    }
+    let parts: Vec<str> = []
+    for a in e.args {
+        parts.push(sql_text(a))
+    }
+    if e.op == "call" {
+        let joined = std.text.join(parts, ",")
+        return if e.name == "distinct_count" { "count(distinct $joined)" } else { "${e.name}($joined)" }
+    }
+    if e.op == "not" {
+        return "(NOT ${parts[0]})"
+    }
+    if e.op == "isnull" {
+        return "(${parts[0]} IS NULL)"
+    }
+    if e.op == "between" {
+        return "(${parts[0]} BETWEEN ${parts[1]} AND ${parts[2]})"
+    }
+    if e.op == "in" || e.op == "iin" {
+        let rest: Vec<str> = []
+        for i in 1..parts.len() {
+            rest.push(parts[i].clone())
+        }
+        let list = std.text.join(rest, ",")
+        return "(${parts[0]} IN ($list))"
+    }
+    let word: str = if e.op == "regex" { "rlike" } else { e.op.clone() }
+    let joined = std.text.join(parts, " $word ")
+    "($joined)"
+}
