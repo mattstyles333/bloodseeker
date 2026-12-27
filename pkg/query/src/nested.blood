@@ -1,0 +1,396 @@
+namespace seeker_query
+
+/// Records kept per search; past this a document is simply loaded again.
+const RECORD_CACHE: u64 = 20000
+
+/// The record of `doc`, moved out of the per-search cache or loaded; give it back with `keep_record`.
+priv fn take_record<R: seeker_core.ShardReader>(r: R, doc: u32, mut ctx: Ctx) -> Option<seeker_core.DocRecord> {
+    if ctx.records.remove(doc) is .Some(record) {
+        return .Some(move record)
+    }
+    r.doc_by_id(doc)
+}
+
+priv fn keep_record(move record: seeker_core.DocRecord, mut ctx: Ctx) {
+    if ctx.records.len() < RECORD_CACHE {
+        ctx.records.insert(record.doc_id, move record)
+    }
+}
+
+priv fn set_of(docs: Vec<u32>) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    for d in docs {
+        let _ = out.insert(d)
+    }
+    out
+}
+
+priv fn docs_of(hits: Vec<Hit>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for h in hits {
+        out.push(h.doc)
+    }
+    out
+}
+
+/// The members of `a` that are also in `b`, in `a`'s order.
+priv fn both_in(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let keep = set_of(b)
+    let out: Vec<u32> = []
+    for d in a {
+        if keep.contains(d) {
+            out.push(d)
+        }
+    }
+    out
+}
+
+priv fn narrowed(within: Option<Set<u32>>, docs: Vec<u32>) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    for d in docs {
+        if within is .Some(w) && !w.contains(d) {
+            continue
+        }
+        let _ = out.insert(d)
+    }
+    out
+}
+
+priv fn copied_into(fields: Vec<seeker_core.FieldMapping>, target: str) -> bool {
+    for f in fields {
+        for c in f.copy_to {
+            if c == target {
+                return true
+            }
+        }
+        if copied_into(f.properties, target) || copied_into(f.sub_fields, target) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the index holds exactly what `_source` says about `field`, not just a superset.
+priv fn index_is_exact(m: seeker_core.IndexMapping, f: seeker_core.FieldMapping, field: str) -> bool {
+    m.source_enabled && m.source_includes.is_empty() && m.source_excludes.is_empty() && f.null_value is .None && !copied_into(m.properties, field)
+}
+
+/// The mapping of a `field` under `path` that can answer from the index.
+priv fn indexed_under(path: str, field: str, exact: bool, ctx: Ctx) -> Option<seeker_core.FieldMapping> {
+    if !field.starts_with("$path.") {
+        return .None
+    }
+    let .Some(f) = ctx.mapping.lookup_field(field) else { return .None }
+    if !f.index || (exact && !index_is_exact(ctx.mapping, f, field)) {
+        return .None
+    }
+    .Some(move f)
+}
+
+priv fn is_integer_type(t: seeker_core.FieldType) -> bool {
+    t == .Long || t == .Integer || t == .Short || t == .Byte
+}
+
+/// A finite number small enough for `f64` and `i64` to agree on it.
+priv fn index_number(v: seeker_core.JsonVal) -> Option<f64> {
+    let .Some(n) = num_of(v) else { return .None }
+    if std.f64.is_finite(n) && n < 9.0e15 && n > -9.0e15 { .Some(n) } else { .None }
+}
+
+priv fn term_docs<R: seeker_core.ShardReader>(r: R, path: str, field: str, value: seeker_core.JsonVal, exact: bool, ctx: Ctx) -> Option<Vec<u32>> {
+    let .Some(f) = indexed_under(path, field, exact, ctx) else { return .None }
+    let kind = f.field_type
+    let text = scalar_text(value)
+    let out: Vec<u32> = []
+    if kind == .Keyword || kind == .Boolean {
+        if kind == .Keyword && (!f.normalizer.is_empty() || (f.ignore_above > 0 && text.len() > f.ignore_above)) {
+            return .None
+        }
+        if kind == .Boolean && text != "true" && text != "false" {
+            return .None
+        }
+        let posts = r.postings(field, text)
+        for p in posts {
+            out.push(p.doc_id)
+        }
+    } else if is_integer_type(kind) {
+        let .Some(n) = index_number(value) else { return .None }
+        // The index truncates fractions toward zero, so truncate the wanted value too.
+        let whole = n.to_i64()
+        if !exact || whole.to_f64() == n {
+            out = r.range_i64(field, .Some(whole), true, .Some(whole), true)
+        }
+    } else if kind == .Double || kind == .Float {
+        let .Some(n) = index_number(value) else { return .None }
+        out = r.range_f64(field, .Some(n), true, .Some(n), true)
+    } else {
+        return .None
+    }
+    .Some(move out)
+}
+
+priv fn range_docs<R: seeker_core.ShardReader>(r: R, q: Query, path: str, exact: bool, ctx: Ctx) -> Option<Vec<u32>> {
+    let .Range { field, gt, gte, lt, lte, .. } = q else { return .None }
+    // Without bounds, or with two on one side, leave it to the element test.
+    if (gt is .None && gte is .None && lt is .None && lte is .None) || (gt is .Some(_) && gte is .Some(_)) || (lt is .Some(_) && lte is .Some(_)) {
+        return .None
+    }
+    let .Some(f) = indexed_under(path, field, exact, ctx) else { return .None }
+    let lo: Option<f64> = .None
+    let lo_inc = true
+    if gte is .Some(b) {
+        let .Some(n) = index_number(b) else { return .None }
+        lo = .Some(n)
+    }
+    if gt is .Some(b) {
+        let .Some(n) = index_number(b) else { return .None }
+        lo = .Some(n)
+        lo_inc = false
+    }
+    let hi: Option<f64> = .None
+    let hi_inc = true
+    if lte is .Some(b) {
+        let .Some(n) = index_number(b) else { return .None }
+        hi = .Some(n)
+    }
+    if lt is .Some(b) {
+        let .Some(n) = index_number(b) else { return .None }
+        hi = .Some(n)
+        hi_inc = false
+    }
+    if f.field_type == .Double || f.field_type == .Float {
+        return .Some(r.range_f64(field, lo, lo_inc, hi, hi_inc))
+    }
+    if !is_integer_type(f.field_type) {
+        return .None
+    }
+    let low: Option<i64> = .None
+    let high: Option<i64> = .None
+    if exact {
+        if lo is .Some(n) {
+            low = .Some(if lo_inc { std.f64.ceil(n).to_i64() } else { std.f64.floor(n).to_i64() })
+        }
+        if hi is .Some(n) {
+            high = .Some(if hi_inc { std.f64.floor(n).to_i64() } else { std.f64.ceil(n).to_i64() })
+        }
+        return .Some(r.range_i64(field, low, lo_inc, high, hi_inc))
+    }
+    // Truncation is monotonic: a source value inside the bounds is indexed inside the truncated, inclusive ones.
+    if lo is .Some(n) {
+        low = .Some(n.to_i64())
+    }
+    if hi is .Some(n) {
+        high = .Some(n.to_i64())
+    }
+    .Some(r.range_i64(field, low, true, high, true))
+}
+
+/// Documents the index gives for one `term`, `terms` or `range` under `path`. With `exact`
+/// these are the matches; without it they are a superset of them.
+priv fn leaf_docs<R: seeker_core.ShardReader>(r: R, q: Query, path: str, exact: bool, ctx: Ctx) -> Option<Vec<u32>> {
+    match q {
+        .Term { field, value, ci, .. } => if ci { .None } else { term_docs(r, path, field, value, exact, ctx) },
+        .Terms { field, values, .. } => {
+            let seen: Set<u32> = Set.new()
+            let out: Vec<u32> = []
+            for v in values {
+                let .Some(docs) = term_docs(r, path, field, v, exact, ctx) else { return .None }
+                for d in docs {
+                    if seen.insert(d) {
+                        out.push(d)
+                    }
+                }
+            }
+            .Some(move out)
+        },
+        .Range { .. } => range_docs(r, q, path, exact, ctx),
+        _ => .None,
+    }
+}
+
+/// A superset of the documents with an element at `path` matching `q`; `.None` when the
+/// index cannot narrow it. `must_not` never narrows: another element may still match.
+/// `exists`, `prefix` and `wildcard` never narrow either, as a missing multi-field reads its parent.
+priv fn nested_candidates<R: seeker_core.ShardReader>(r: R, q: Query, path: str, ctx: Ctx) -> Option<Vec<u32>> {
+    match q {
+        .Term { .. } | .Terms { .. } => leaf_docs(r, q, path, false, ctx),
+        .Range { .. } => leaf_docs(r, q, path, false, ctx),
+        .MatchNone => {
+            let none: Vec<u32> = []
+            .Some(move none)
+        },
+        .ConstantScore { filter, .. } => nested_candidates(r, filter[0], path, ctx),
+        .Named { inner, .. } => nested_candidates(r, inner[0], path, ctx),
+        .Wrapper { inner } => nested_candidates(r, inner[0], path, ctx),
+        .Bool { must, filter, should, msm, .. } => {
+            let acc: Option<Vec<u32>> = .None
+            for c in must {
+                if nested_candidates(r, c, path, ctx) is .Some(docs) {
+                    acc = .Some(if acc is .Some(a) { both_in(a, docs) } else { docs.clone() })
+                }
+            }
+            for c in filter {
+                if nested_candidates(r, c, path, ctx) is .Some(docs) {
+                    acc = .Some(if acc is .Some(a) { both_in(a, docs) } else { docs.clone() })
+                }
+            }
+            let need: u64 = if !msm.is_empty() {
+                min_match(msm, should.len())
+            } else if must.is_empty() && filter.is_empty() && !should.is_empty() {
+                1
+            } else {
+                0
+            }
+            if need == 0 || should.is_empty() {
+                return acc
+            }
+            let seen: Set<u32> = Set.new()
+            let any: Vec<u32> = []
+            for c in should {
+                let .Some(docs) = nested_candidates(r, c, path, ctx) else { return acc }
+                for d in docs {
+                    if seen.insert(d) {
+                        any.push(d)
+                    }
+                }
+            }
+            .Some(if acc is .Some(a) { both_in(a, any) } else { move any })
+        },
+        _ => .None,
+    }
+}
+
+/// The only predicate of a nested query and the score every element matching it gets.
+priv fn single_leaf(q: Query) -> Option<(Query, f64)> {
+    match q {
+        .Term { boost, .. } | .Terms { boost, .. } => .Some((q.clone(), boost)),
+        .Range { boost, .. } => .Some((q.clone(), boost)),
+        .ConstantScore { filter, boost } => {
+            let .Some((leaf, _)) = single_leaf(filter[0]) else { return .None }
+            .Some((leaf.clone(), boost))
+        },
+        .Named { inner, .. } => single_leaf(inner[0]),
+        .Wrapper { inner } => single_leaf(inner[0]),
+        .Bool { must, filter, should, must_not, msm, boost } => {
+            if !should.is_empty() || !must_not.is_empty() || !msm.is_empty() || must.len() + filter.len() != 1 {
+                return .None
+            }
+            if must.is_empty() {
+                let .Some((leaf, _)) = single_leaf(filter[0]) else { return .None }
+                return .Some((leaf.clone(), 0.0))
+            }
+            let .Some((leaf, score)) = single_leaf(must[0]) else { return .None }
+            .Some((leaf.clone(), score * boost))
+        },
+        _ => .None,
+    }
+}
+
+/// A `nested` query over the shard, or over `within` only.
+priv fn nested_hits<R: seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let .Nested { path, query, score_mode, boost, .. } = q else { return [] }
+    let found: Vec<Hit> = []
+    // One predicate cannot be split across elements, so the index alone decides. `sum` counts elements.
+    if (score_mode == "none" || score_mode == "avg" || score_mode == "max" || score_mode == "min") && single_leaf(query[0]) is .Some(single) {
+        if leaf_docs(r, single.0, path, true, ctx) is .Some(docs) {
+            let score = if score_mode == "none" { 0.0 } else { single.1 }
+            for d in docs {
+                if within is .Some(w) && !w.contains(d) {
+                    continue
+                }
+                found.push(Hit { doc: d, score: score * boost })
+            }
+            return found
+        }
+    }
+    let candidates = nested_candidates(r, query[0], path, ctx) ?? r.live_doc_ids()
+    for d in candidates {
+        if within is .Some(w) && !w.contains(d) {
+            continue
+        }
+        let .Some(record) = take_record(r, d, mut ctx) else { continue }
+        let matches = nested_matches(r, record.source, path, query[0], mut ctx)?
+        if !matches.is_empty() {
+            found.push(Hit { doc: d, score: nested_score(score_mode, matches) * boost })
+        }
+        keep_record(move record, mut ctx)
+    }
+    found
+}
+
+priv fn script_hits<R: seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let .Script { source, params, boost } = q else { return [] }
+    let program = parse_script(source)?
+    let found: Vec<Hit> = []
+    let live = r.live_doc_ids()
+    for d in live {
+        if within is .Some(w) && !w.contains(d) {
+            continue
+        }
+        let .Some(record) = take_record(r, d, mut ctx) else { continue }
+        let (result, _) = run_script(program, record.source, params, 0.0)?
+        if truth(result) {
+            found.push(Hit { doc: d, score: boost })
+        }
+        keep_record(move record, mut ctx)
+    }
+    found
+}
+
+priv fn has_named(q: Query) -> bool {
+    if q is .Named { .. } {
+        return true
+    }
+    let children = sub_queries(q)
+    for c in children {
+        if has_named(c.1) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn reads_source(q: Query) -> bool {
+    if q is .Nested { .. } || q is .Script { .. } {
+        return true
+    }
+    let children = sub_queries(q)
+    for c in children {
+        if reads_source(c.1) {
+            return true
+        }
+    }
+    false
+}
+
+/// Clauses worth running last, over the documents the cheap ones left. A clause holding a
+/// `_name` is never narrowed, so `matched_queries` stays complete.
+priv fn is_deferred(q: Query) -> bool {
+    (q is .Nested { .. } || q is .Script { .. } || q is .Bool { .. } || q is .ConstantScore { .. }) && reads_source(q) && !has_named(q)
+}
+
+/// `eval`, keeping only documents in `within` and reading no other `_source` where it can.
+priv fn eval_within<R: seeker_core.ShardReader>(r: R, q: Query, within: Set<u32>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let found: Vec<Hit> = match q {
+        .Nested { .. } => nested_hits(r, q, .Some(within.clone()), mut ctx)?,
+        .Script { .. } => script_hits(r, q, .Some(within.clone()), mut ctx)?,
+        .Bool { .. } => bool_hits(r, q, .Some(within.clone()), mut ctx)?,
+        .ConstantScore { filter, boost } => rescored(eval_within(r, filter[0], within, mut ctx)?, boost),
+        _ => eval(r, q, mut ctx)?,
+    }
+    let out: Vec<Hit> = []
+    for h in found {
+        if within.contains(h.doc) && r.is_live(h.doc) {
+            out.push(h)
+        }
+    }
+    by_doc(mut out)
+    out
+}
+
+priv fn eval_clause<R: seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    if within is .Some(w) && is_deferred(q) {
+        return eval_within(r, q, w, mut ctx)?
+    }
+    eval(r, q, mut ctx)?
+}
