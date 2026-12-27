@@ -23,7 +23,7 @@ priv fn decay_curve(kind: str, distance: f64, scale: f64, offset: f64, decay: f6
     }
 }
 
-priv fn decay_value<R: ?Discard + seeker_core.ShardReader>(r: R, kind: str, body: seeker_core.JsonVal, doc: u32, ctx: Ctx) -> f64 fails { seeker_core.SeekerError } {
+priv fn decay_value<R: ?Discard + seeker_core.ShardReader>(r: R, kind: str, body: seeker_core.JsonVal, doc: u32, mut ctx: Ctx) -> f64 fails { seeker_core.SeekerError } {
     let (field, options) = decay_target(body)?
     let values = field_values(r, field, doc)
     if values.is_empty() {
@@ -33,7 +33,7 @@ priv fn decay_value<R: ?Discard + seeker_core.ShardReader>(r: R, kind: str, body
     if !(decay > 0.0 && decay < 1.0) {
         fail bad("decay must be between 0 and 1")
     }
-    let ftype = field_type(ctx.mapping, field)
+    let ftype = field_type(r, field, mut ctx)
     let distance: f64 = 0.0
     let scale: f64 = 0.0
     let offset: f64 = 0.0
@@ -114,11 +114,11 @@ priv fn random_value<R: ?Discard + seeker_core.ShardReader>(r: R, body: seeker_c
     (hash + 2147483648).to_f64() / 4294967296.0
 }
 
-priv fn function_value<R: ?Discard + seeker_core.ShardReader>(r: R, f: ScoreFunction, doc: u32, score: f64, ctx: Ctx) -> f64 fails { seeker_core.SeekerError } {
+priv fn function_value<R: ?Discard + seeker_core.ShardReader>(r: R, f: ScoreFunction, doc: u32, score: f64, mut ctx: Ctx) -> f64 fails { seeker_core.SeekerError } {
     match f.kind {
         "field_value_factor" => factor_value(r, f.body, doc)?,
         "random_score" => random_value(r, f.body, doc),
-        "gauss" | "linear" | "exp" => decay_value(r, f.kind, f.body, doc, ctx)?,
+        "gauss" | "linear" | "exp" => decay_value(r, f.kind, f.body, doc, mut ctx)?,
         "script_score" => {
             let (source, params) = script_source(f.body.get("script") ?? seeker_core.json_str("0"))
             let (result, _) = eval_painless(source, source_of(r, doc), params, score)?
@@ -148,7 +148,7 @@ priv fn function_score<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mu
                 continue
             }
             let weight = functions[i].weight ?? 1.0
-            values.push(function_value(r, functions[i], h.doc, h.score, ctx)? * weight)
+            values.push(function_value(r, functions[i], h.doc, h.score, mut ctx)? * weight)
             weights += weight
         }
         let factor: f64 = 1.0

@@ -77,32 +77,18 @@ priv fn narrowed(within: Option<Set<u32>>, docs: Vec<u32>) -> Set<u32> {
     out
 }
 
-priv fn copied_into(fields: Vec<seeker_core.FieldMapping>, target: str) -> bool {
-    for f in fields {
-        for c in f.copy_to {
-            if c == target {
-                return true
-            }
-        }
-        if copied_into(f.properties, target) || copied_into(f.sub_fields, target) {
-            return true
-        }
-    }
-    false
-}
-
 /// Whether the index holds exactly what `_source` says about `field`, not just a superset.
-priv fn index_is_exact(m: seeker_core.IndexMapping, f: seeker_core.FieldMapping, field: str) -> bool {
-    m.source_enabled && m.source_includes.is_empty() && m.source_excludes.is_empty() && f.null_value is .None && !copied_into(m.properties, field)
+priv fn index_is_exact<R: ?Discard + seeker_core.ShardReader>(r: R, f: seeker_core.FieldMapping, field: str, mut ctx: Ctx) -> bool {
+    ctx.source_unfiltered && f.null_value is .None && !r.has_copy_to(field)
 }
 
 /// The mapping of a `field` under `path` that can answer from the index.
-priv fn indexed_under(path: str, field: str, exact: bool, ctx: Ctx) -> Option<seeker_core.FieldMapping> {
+priv fn indexed_under<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, field: str, exact: bool, mut ctx: Ctx) -> Option<seeker_core.FieldMapping> {
     if !field.starts_with("$path.") {
         return .None
     }
-    let .Some(f) = ctx.mapping.lookup_field(field) else { return .None }
-    if !f.index || (exact && !index_is_exact(ctx.mapping, f, field)) {
+    let .Some(f) = field_of(r, field, mut ctx) else { return .None }
+    if !f.index || (exact && !index_is_exact(r, f, field, mut ctx)) {
         return .None
     }
     .Some(move f)
@@ -118,8 +104,8 @@ priv fn index_number(v: seeker_core.JsonVal) -> Option<f64> {
     if std.f64.is_finite(n) && n < 9.0e15 && n > -9.0e15 { .Some(n) } else { .None }
 }
 
-priv fn term_docs<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, field: str, value: seeker_core.JsonVal, exact: bool, ctx: Ctx) -> Option<Vec<u32>> {
-    let .Some(f) = indexed_under(path, field, exact, ctx) else { return .None }
+priv fn term_docs<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, field: str, value: seeker_core.JsonVal, exact: bool, mut ctx: Ctx) -> Option<Vec<u32>> {
+    let .Some(f) = indexed_under(r, path, field, exact, mut ctx) else { return .None }
     let kind = f.field_type
     let text = scalar_text(value)
     let out: Vec<u32> = []
@@ -131,7 +117,7 @@ priv fn term_docs<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, field:
         if kind == .Boolean && text != "true" && text != "false" {
             return .None
         }
-        out = r.postings_docs(field, if kind == .Keyword { keyword_term(r, field, text, ctx) } else { text.clone() })
+        out = r.postings_docs(field, if kind == .Keyword { keyword_term(r, field, text, mut ctx) } else { text.clone() })
     } else if is_integer_type(kind) {
         let .Some(n) = index_number(value) else { return .None }
         // The index truncates fractions toward zero, so truncate the wanted value too.
@@ -148,13 +134,13 @@ priv fn term_docs<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, field:
     .Some(move out)
 }
 
-priv fn range_docs<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, path: str, exact: bool, ctx: Ctx) -> Option<Vec<u32>> {
+priv fn range_docs<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, path: str, exact: bool, mut ctx: Ctx) -> Option<Vec<u32>> {
     let .Range { field, gt, gte, lt, lte, .. } = q else { return .None }
     // Without bounds, or with two on one side, leave it to the element test.
     if (gt is .None && gte is .None && lt is .None && lte is .None) || (gt is .Some(_) && gte is .Some(_)) || (lt is .Some(_) && lte is .Some(_)) {
         return .None
     }
-    let .Some(f) = indexed_under(path, field, exact, ctx) else { return .None }
+    let .Some(f) = indexed_under(r, path, field, exact, mut ctx) else { return .None }
     let lo: Option<f64> = .None
     let lo_inc = true
     if gte is .Some(b) {
@@ -206,14 +192,14 @@ priv fn range_docs<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, path: 
 
 /// Documents the index gives for one `term`, `terms` or `range` under `path`. With `exact`
 /// these are the matches; without it they are a superset of them.
-priv fn leaf_docs<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, path: str, exact: bool, ctx: Ctx) -> Option<Vec<u32>> {
+priv fn leaf_docs<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, path: str, exact: bool, mut ctx: Ctx) -> Option<Vec<u32>> {
     match q {
-        .Term { field, value, ci, .. } => if ci { .None } else { term_docs(r, path, field, value, exact, ctx) },
+        .Term { field, value, ci, .. } => if ci { .None } else { term_docs(r, path, field, value, exact, mut ctx) },
         .Terms { field, values, .. } => {
             let seen: Set<u32> = Set.new()
             let out: Vec<u32> = []
             for v in values {
-                let .Some(docs) = term_docs(r, path, field, v, exact, ctx) else { return .None }
+                let .Some(docs) = term_docs(r, path, field, v, exact, mut ctx) else { return .None }
                 for d in docs {
                     if seen.insert(d) {
                         out.push(d)
@@ -223,7 +209,7 @@ priv fn leaf_docs<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, path: s
             out.sort()
             .Some(move out)
         },
-        .Range { .. } => range_docs(r, q, path, exact, ctx),
+        .Range { .. } => range_docs(r, q, path, exact, mut ctx),
         _ => .None,
     }
 }
@@ -231,26 +217,26 @@ priv fn leaf_docs<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, path: s
 /// A superset of the documents with an element at `path` matching `q`; `.None` when the
 /// index cannot narrow it. `must_not` never narrows: another element may still match.
 /// `exists`, `prefix` and `wildcard` never narrow either, as a missing multi-field reads its parent.
-priv fn nested_candidates<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, path: str, ctx: Ctx) -> Option<Vec<u32>> {
+priv fn nested_candidates<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, path: str, mut ctx: Ctx) -> Option<Vec<u32>> {
     match q {
-        .Term { .. } | .Terms { .. } => leaf_docs(r, q, path, false, ctx),
-        .Range { .. } => leaf_docs(r, q, path, false, ctx),
+        .Term { .. } | .Terms { .. } => leaf_docs(r, q, path, false, mut ctx),
+        .Range { .. } => leaf_docs(r, q, path, false, mut ctx),
         .MatchNone => {
             let none: Vec<u32> = []
             .Some(move none)
         },
-        .ConstantScore { filter, .. } => nested_candidates(r, filter[0], path, ctx),
-        .Named { inner, .. } => nested_candidates(r, inner[0], path, ctx),
-        .Wrapper { inner } => nested_candidates(r, inner[0], path, ctx),
+        .ConstantScore { filter, .. } => nested_candidates(r, filter[0], path, mut ctx),
+        .Named { inner, .. } => nested_candidates(r, inner[0], path, mut ctx),
+        .Wrapper { inner } => nested_candidates(r, inner[0], path, mut ctx),
         .Bool { must, filter, should, msm, .. } => {
             let acc: Option<Vec<u32>> = .None
             for c in must {
-                if nested_candidates(r, c, path, ctx) is .Some(docs) {
+                if nested_candidates(r, c, path, mut ctx) is .Some(docs) {
                     acc = .Some(if acc is .Some(a) { both_in(a, docs) } else { docs.clone() })
                 }
             }
             for c in filter {
-                if nested_candidates(r, c, path, ctx) is .Some(docs) {
+                if nested_candidates(r, c, path, mut ctx) is .Some(docs) {
                     acc = .Some(if acc is .Some(a) { both_in(a, docs) } else { docs.clone() })
                 }
             }
@@ -267,7 +253,7 @@ priv fn nested_candidates<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query,
             let seen: Set<u32> = Set.new()
             let any: Vec<u32> = []
             for c in should {
-                let .Some(docs) = nested_candidates(r, c, path, ctx) else { return acc }
+                let .Some(docs) = nested_candidates(r, c, path, mut ctx) else { return acc }
                 for d in docs {
                     if seen.insert(d) {
                         any.push(d)
@@ -318,12 +304,12 @@ priv fn nested_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, withi
     }
     let found: Vec<Hit> = []
     // Nothing is under a path the mapping lacks.
-    if ctx.mapping.lookup_field(path) is .Some(_) {
+    if field_of(r, path, mut ctx) is .Some(_) {
         // One predicate cannot be split across elements, so the index alone decides. `sum` counts elements.
         let decided: Option<Vec<u32>> = .None
         let leaf_score: f64 = 0.0
         if (score_mode == "none" || score_mode == "avg" || score_mode == "max" || score_mode == "min") && single_leaf(query[0]) is .Some(single) {
-            decided = leaf_docs(r, single.0, path, true, ctx)
+            decided = leaf_docs(r, single.0, path, true, mut ctx)
             leaf_score = if score_mode == "none" { 0.0 } else { single.1 }
         }
         if decided is .Some(docs) {
@@ -338,7 +324,7 @@ priv fn nested_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, withi
                 }
             }
         } else {
-            let candidates = nested_candidates(r, query[0], path, ctx) ?? r.live_doc_ids()
+            let candidates = nested_candidates(r, query[0], path, mut ctx) ?? r.live_doc_ids()
             let docs: Vec<u32> = []
             for d in candidates {
                 if within is .Some(w) && !w.contains(d) {
@@ -349,8 +335,8 @@ priv fn nested_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, withi
             // `inner_hits` needs the element JSON later, so it keeps the `_source` path.
             if docs.is_empty() {
                 found = []
-            } else if inner_hits is .None && r.has_nested_columns(path) && can_eval_columnar(path, query[0], ctx) {
-                found = batch_nested_hits(r, path, query[0], docs, score_mode, boost, ctx, mut marks)?
+            } else if inner_hits is .None && r.has_nested_columns(path) && can_eval_columnar(r, path, query[0], mut ctx) {
+                found = batch_nested_hits(r, path, query[0], docs, score_mode, boost, mut ctx, mut marks)?
             } else {
                 for d in docs {
                     let .Some(record) = take_record(r, d, mut ctx) else { continue }

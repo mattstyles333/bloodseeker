@@ -1,13 +1,29 @@
 namespace seeker_query
 
-priv fn field_type(m: seeker_core.IndexMapping, field: str) -> Option<seeker_core.FieldType> {
-    let .Some(f) = m.lookup_field(field) else { return .None }
-    .Some(f.field_type)
+/// Loads `field`'s mapping into the per-search cache.
+priv fn cache_field<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, mut ctx: Ctx) {
+    if !ctx.fields.contains(field) {
+        ctx.fields.insert(field.clone(), r.field_mapping(field))
+    }
+}
+
+priv fn field_of<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, mut ctx: Ctx) -> Option<seeker_core.FieldMapping> {
+    cache_field(r, field, mut ctx)
+    ctx.fields.lookup(field) ?? .None
+}
+
+priv fn field_type<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, mut ctx: Ctx) -> Option<seeker_core.FieldType> {
+    cache_field(r, field, mut ctx)
+    if ctx.fields.get_view(field) is .Some(found) && found is .Some(f) {
+        return .Some(f.field_type)
+    }
+    .None
 }
 
 /// Follows a field alias.
-priv fn real_field(m: seeker_core.IndexMapping, field: str) -> str {
-    if m.lookup_field(field) is .Some(f) && f.field_type == .Alias && !f.alias_path.is_empty() {
+priv fn real_field<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, mut ctx: Ctx) -> str {
+    cache_field(r, field, mut ctx)
+    if ctx.fields.get_view(field) is .Some(found) && found is .Some(f) && f.field_type == .Alias && !f.alias_path.is_empty() {
         return f.alias_path.clone()
     }
     field.clone()
@@ -36,10 +52,21 @@ priv fn collect_fields(fields: Vec<seeker_core.FieldMapping>, prefix: str, patte
 }
 
 /// The mapped fields a name or wildcard pattern stands for.
-priv fn expand_fields(m: seeker_core.IndexMapping, pattern: str) -> Vec<str> {
+priv fn expand_fields<R: ?Discard + seeker_core.ShardReader>(r: R, pattern: str, mut ctx: Ctx) -> Vec<str> {
     if !pattern.contains("*") {
-        return [real_field(m, pattern)]
+        return [real_field(r, pattern, mut ctx)]
     }
+    if ctx.full_mapping is .None {
+        ctx.full_mapping = .Some(r.mapping())
+    }
+    if ctx.full_mapping is .Some(m) {
+        return matching_fields(m, pattern)
+    }
+    []
+}
+
+/// The fields of `m` a wildcard pattern stands for.
+priv fn matching_fields(m: seeker_core.IndexMapping, pattern: str) -> Vec<str> {
     let out: Vec<str> = []
     collect_fields(m.properties, "", pattern, mut out)
     out
