@@ -22,18 +22,52 @@ fn Stem.ends(s: Stem, suffix: str) -> bool {
 
 /// The longest of the space-separated suffixes that ends the word, or "".
 fn Stem.longest(s: Stem, list: str) -> str {
-    let best = ""
-    for x in list.split(" ") {
-        if x.len() > best.len() && s.ends(x) {
-            best = x.clone()
+    let bytes: [u8] = list
+    let n = s.w.len()
+    let best_lo: u64 = 0
+    let best_len: u64 = 0
+    let lo: u64 = 0
+    for hi in 0..=bytes.len() {
+        if hi < bytes.len() && bytes[hi] != ' ' {
+            continue
+        }
+        let len = hi - lo
+        // The last byte rules out most suffixes without a full compare.
+        if len > best_len && len <= n && s.w[n - 1] == bytes[hi - 1] {
+            let matches = for i in 0..len {
+                if s.w[n - len + i] != bytes[lo + i] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matches {
+                best_lo = lo
+                best_len = len
+            }
+        }
+        lo = hi + 1
+    }
+    list[best_lo..best_lo + best_len].clone()
+}
+
+/// Whether the word ends in one of `bytes`; a cheap test before searching suffixes.
+fn Stem.last_in(s: Stem, bytes: str) -> bool {
+    if s.w.is_empty() {
+        return false
+    }
+    let last = s.w[s.w.len() - 1]
+    for i in 0..bytes.len() {
+        if bytes.byte(i) == last {
+            return true
         }
     }
-    best
+    false
 }
 
 fn Stem.chop(mut s: Stem, n: u64) {
     let keep = if n > s.w.len() { 0 } else { s.w.len() - n }
-    s.w = s.w.slice(0, keep)
+    s.w.truncate(keep)
 }
 
 fn Stem.swap_suffix(mut s: Stem, n: u64, with: str) {
@@ -107,6 +141,9 @@ fn porter_exception(word: str) -> Option<str> {
 }
 
 fn Stem.step1a(mut s: Stem) {
+    if !s.last_in("'sd") {
+        return
+    }
     let apostrophe = s.longest("'s' 's '")
     s.chop(apostrophe.len())
     let found = s.longest("sses ied ies us ss s")
@@ -121,6 +158,9 @@ fn Stem.step1a(mut s: Stem) {
 }
 
 fn Stem.step1b(mut s: Stem) {
+    if !s.last_in("dgy") {
+        return
+    }
     let found = s.longest("eed eedly ed edly ing ingly")
     if found.is_empty() {
         return
@@ -147,6 +187,9 @@ fn Stem.step1b(mut s: Stem) {
 }
 
 fn Stem.step2(mut s: Stem) {
+    if !s.last_in("ilmnrs") {
+        return
+    }
     let found = s.longest("tional enci anci abli entli izer ization ational ation ator alism aliti alli fulness ousli ousness iveness iviti biliti bli ogi fulli lessli li")
     if found.is_empty() || s.w.len() - found.len() < s.r1 {
         return
@@ -187,6 +230,9 @@ fn is_li_ending(b: u8) -> bool {
 }
 
 fn Stem.step3(mut s: Stem) {
+    if !s.last_in("eils") {
+        return
+    }
     let found = s.longest("tional ational alize icate iciti ical ful ness ative")
     if found.is_empty() || s.w.len() - found.len() < s.r1 {
         return
@@ -208,6 +254,9 @@ fn Stem.step3(mut s: Stem) {
 }
 
 fn Stem.step4(mut s: Stem) {
+    if !s.last_in("ceilmnrst") {
+        return
+    }
     let found = s.longest("al ance ence er ic able ible ant ement ment ent ism ate iti ous ive ize ion")
     if found.is_empty() || s.w.len() - found.len() < s.r2 {
         return
@@ -232,15 +281,31 @@ fn Stem.step5(mut s: Stem) {
     }
 }
 
+/// Whether no step can change `word`: every suffix ends in a letter or `'`, so only a
+/// leading `'` or a `Y` (lowercased at the end) could still alter it.
+fn unstemmable(word: str) -> bool {
+    let bytes: [u8] = word
+    let last = bytes[bytes.len() - 1]
+    if last >= 128 || (last >= 'a' && last <= 'z') || last == '\'' || bytes[0] == '\'' {
+        return false
+    }
+    for i in 0..bytes.len() {
+        if bytes[i] == 'Y' {
+            return false
+        }
+    }
+    true
+}
+
 /// The Porter2 stem of a lowercase word; every step runs once, so it always ends.
 fn porter2(word: str) -> str {
-    if word.len() <= 2 {
+    if word.len() <= 2 || unstemmable(word) {
         return word.clone()
     }
     if porter_exception(word) is .Some(fixed) {
         return fixed.clone()
     }
-    let s = Stem { w: [], r1: 0, r2: 0 }
+    let s = Stem { w: Vec.with_capacity(word.len() + 1), r1: 0, r2: 0 }
     let first: u64 = if word.byte(0) == '\'' { 1 } else { 0 }
     for i in first..word.len() {
         let b = word.byte(i)

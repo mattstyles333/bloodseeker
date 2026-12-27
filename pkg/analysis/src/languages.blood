@@ -7,29 +7,25 @@ fn is_keyword(t: seeker_core.Token) -> bool {
     t.token_type.ends_with(KEYWORD_MARK)
 }
 
-fn unmarked(tokens: Vec<seeker_core.Token>) -> Vec<seeker_core.Token> {
-    let out: Vec<seeker_core.Token> = []
-    for t in tokens {
-        let copy = t.clone()
-        if is_keyword(t) {
-            copy.token_type = cut(t.token_type, 0, t.token_type.len() - KEYWORD_MARK.len())
+fn unmarked(move tokens: Vec<seeker_core.Token>) -> Vec<seeker_core.Token> {
+    for i in 0..tokens.len() {
+        if is_keyword(tokens[i]) {
+            let kind = cut(tokens[i].token_type, 0, tokens[i].token_type.len() - KEYWORD_MARK.len())
+            tokens[i].token_type = kind
         }
-        out.push(move copy)
     }
-    out
+    tokens
 }
 
 /// Stems every token that is not protected.
-fn stem_each(tokens: Vec<seeker_core.Token>, f: str -> str) -> Vec<seeker_core.Token> {
-    let out: Vec<seeker_core.Token> = []
-    for t in tokens {
-        if is_keyword(t) {
-            out.push(t.clone())
-        } else {
-            out.push(reword(t, f(t.term)))
+fn stem_each(move tokens: Vec<seeker_core.Token>, f: str -> str) -> Vec<seeker_core.Token> {
+    for i in 0..tokens.len() {
+        if !is_keyword(tokens[i]) {
+            let term = f(tokens[i].term)
+            tokens[i].term = term
         }
     }
-    out
+    tokens
 }
 
 /// Drops the first suffix of the space-separated `list` that leaves at least `keep` scalars.
@@ -112,19 +108,16 @@ fn override_rules(p: seeker_core.JsonVal) -> Map<str, str> fails { seeker_core.S
     out
 }
 
-fn override_tokens(tokens: Vec<seeker_core.Token>, rules: Map<str, str>) -> Vec<seeker_core.Token> {
-    let out: Vec<seeker_core.Token> = []
-    for t in tokens {
-        let copy = t.clone()
-        if !is_keyword(t) {
-            if rules.lookup(t.term) is .Some(stem) {
-                copy.term = stem.clone()
-                copy.token_type.push(KEYWORD_MARK)
+fn override_tokens(move tokens: Vec<seeker_core.Token>, rules: Map<str, str>) -> Vec<seeker_core.Token> {
+    for i in 0..tokens.len() {
+        if !is_keyword(tokens[i]) {
+            if rules.lookup(tokens[i].term) is .Some(stem) {
+                tokens[i].term = stem.clone()
+                tokens[i].token_type.push(KEYWORD_MARK)
             }
         }
-        out.push(move copy)
     }
-    out
+    tokens
 }
 
 /// NFKC-style case folding: lowercase, narrow fullwidth forms, split ligatures; accents stay.
@@ -151,4 +144,27 @@ fn normalize_compat(word: str) -> str {
 /// Accent and case folding, as `icu_folding`.
 fn icu_fold(word: str) -> str {
     lower_text(fold_ascii(normalize_compat(word)))
+}
+
+/// `icu_folding` over every token; folding ASCII only lowercases it.
+fn icu_fold_terms(move tokens: Vec<seeker_core.Token>) -> Vec<seeker_core.Token> {
+    for i in 0..tokens.len() {
+        if !std.text.is_ascii(tokens[i].term) {
+            let term = icu_fold(tokens[i].term)
+            tokens[i].term = term
+        } else if has_ascii_upper(tokens[i].term) {
+            let term = std.text.ascii_lower_str(tokens[i].term)
+            tokens[i].term = term
+        }
+    }
+    tokens
+}
+
+fn all_ascii(tokens: Vec<seeker_core.Token>) -> bool {
+    for i in 0..tokens.len() {
+        if !std.text.is_ascii(tokens[i].term) {
+            return false
+        }
+    }
+    true
 }
