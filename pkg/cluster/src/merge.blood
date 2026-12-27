@@ -1,0 +1,179 @@
+namespace seeker_cluster
+
+priv struct SortKey {
+    field: str,
+    desc: bool,
+    missing_first: bool,
+}
+
+priv struct Ranked {
+    shard: u64,
+    pos: u64,
+    hit: seeker_core.SearchHit,
+}
+
+priv fn sort_keys(sort: [seeker_core.JsonVal]) -> Vec<SortKey> {
+    let out: Vec<SortKey> = []
+    for item in sort {
+        if item.as_str() is .Some(name) {
+            out.push(SortKey { field: name.clone(), desc: name == "_score", missing_first: false })
+            continue
+        }
+        for f in item.as_object() ?? [] {
+            let order = if f.1.as_str() is .Some(s) { s.clone() } else { text_at(f.1, "order") }
+            let desc = order == "desc" || (order.is_empty() && f.0 == "_score")
+            out.push(SortKey { field: f.0.clone(), desc, missing_first: text_at(f.1, "missing") == "_first" })
+        }
+    }
+    out
+}
+
+priv fn cmp_values(a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> i64 {
+    if a.as_i64() is .Some(x) {
+        if b.as_i64() is .Some(y) {
+            return if x < y { -1 } else if x > y { 1 } else { 0 }
+        }
+    }
+    if a.as_f64() is .Some(x) {
+        if b.as_f64() is .Some(y) {
+            return if x < y { -1 } else if x > y { 1 } else { 0 }
+        }
+    }
+    let left = a.as_str() ?? a.to_json()
+    let right = b.as_str() ?? b.to_json()
+    let n = std.num.min(left.len(), right.len())
+    for i in 0..n {
+        if left.byte(i) != right.byte(i) {
+            return if left.byte(i) < right.byte(i) { -1 } else { 1 }
+        }
+    }
+    if left.len() < right.len() { -1 } else if left.len() > right.len() { 1 } else { 0 }
+}
+
+priv fn cmp_ranked(a: Ranked, b: Ranked, keys: [SortKey]) -> std.Ordering {
+    let c: i64 = 0
+    if keys.is_empty() {
+        let x = a.hit.score ?? 0.0
+        let y = b.hit.score ?? 0.0
+        c = if x > y { -1 } else if x < y { 1 } else { 0 }
+    } else {
+        for i in 0..keys.len() {
+            let x = a.hit.sort.get_cloned(i) ?? seeker_core.json_null()
+            let y = b.hit.sort.get_cloned(i) ?? seeker_core.json_null()
+            if x.is_null() || y.is_null() {
+                if x.is_null() && y.is_null() {
+                    continue
+                }
+                c = if x.is_null() == keys[i].missing_first { -1 } else { 1 }
+            } else {
+                c = cmp_values(x, y)
+                if keys[i].desc {
+                    c = 0 - c
+                }
+            }
+            if c != 0 {
+                break
+            }
+        }
+    }
+    if c == 0 {
+        c = if a.shard < b.shard { -1 } else if a.shard > b.shard { 1 } else if a.pos < b.pos { -1 } else if a.pos > b.pos { 1 } else { 0 }
+    }
+    if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+}
+
+/// Direction of each sort value as the shards already ordered it; ascending when no shard shows it.
+priv fn inferred_keys(responses: [seeker_core.SearchResponse]) -> Vec<SortKey> {
+    let width: u64 = 0
+    for r in responses {
+        for h in r.hits {
+            width = std.num.max(width, h.sort.len())
+        }
+    }
+    let keys: Vec<SortKey> = []
+    for k in 0..width {
+        let desc = false
+        let known = false
+        for r in responses {
+            let i: u64 = 1
+            while !known && i < r.hits.len() {
+                let same_prefix = true
+                for j in 0..k {
+                    let x = r.hits[i - 1].sort.get_cloned(j) ?? seeker_core.json_null()
+                    let y = r.hits[i].sort.get_cloned(j) ?? seeker_core.json_null()
+                    if !seeker_core.JsonVal.equals(x, y) {
+                        same_prefix = false
+                    }
+                }
+                let a = r.hits[i - 1].sort.get_cloned(k) ?? seeker_core.json_null()
+                let b = r.hits[i].sort.get_cloned(k) ?? seeker_core.json_null()
+                if same_prefix && !a.is_null() && !b.is_null() {
+                    let c = cmp_values(a, b)
+                    if c != 0 {
+                        desc = c > 0
+                        known = true
+                    }
+                }
+                i += 1
+            }
+        }
+        keys.push(SortKey { field: "", desc, missing_first: false })
+    }
+    keys
+}
+
+priv fn merge_with(responses: [seeker_core.SearchResponse], keys: [SortKey], from: u64, size: u64, track_total_hits: i64) -> seeker_core.SearchResponse {
+    let out = seeker_core.SearchResponse.new(0)
+    let all: Vec<Ranked> = []
+    for s in 0..responses.len() {
+        let r = responses[s].clone()
+        out.took_ms = std.num.max(out.took_ms, r.took_ms)
+        out.timed_out = out.timed_out || r.timed_out
+        out.shards = seeker_core.ShardSummary { total: out.shards.total + r.shards.total, successful: out.shards.successful + r.shards.successful, skipped: out.shards.skipped + r.shards.skipped, failed: out.shards.failed + r.shards.failed }
+        out.total_hits += r.total_hits
+        if r.total_relation == "gte" {
+            out.total_relation = "gte"
+        }
+        if r.max_score is .Some(m) {
+            if out.max_score is .Some(best) {
+                if m > best {
+                    out.max_score = .Some(m)
+                }
+            } else {
+                out.max_score = .Some(m)
+            }
+        }
+        if out.suggest is .None && r.suggest is .Some(found) {
+            out.suggest = .Some(found.clone())
+        }
+        if responses.len() == 1 && r.aggregations is .Some(aggs) {
+            out.aggregations = .Some(aggs.clone())
+        }
+        for p in 0..r.hits.len() {
+            all.push(Ranked { shard: s, pos: p, hit: r.hits[p].clone() })
+        }
+    }
+    if track_total_hits >= 0 && out.total_hits > track_total_hits.to_u64() {
+        out.total_hits = track_total_hits.to_u64()
+        out.total_relation = "gte"
+    }
+    all.sort_by({ a, b => cmp_ranked(a, b, keys) })
+    let i = from
+    while i < all.len() && out.hits.len() < size {
+        out.hits.push(all[i].hit.clone())
+        i += 1
+    }
+    out
+}
+
+/// Global merge of per-shard results. Each shard must supply its top `from + size` hits.
+/// Cross-shard aggregations are reduced by `seeker_agg`, not here.
+/// Prefer `merge_shard_responses_sorted` when the request has a `sort`: this form has to infer
+/// directions from the shard order.
+pub fn merge_shard_responses(responses: Vec<seeker_core.SearchResponse>, from: u64, size: u64, track_total_hits: i64) -> seeker_core.SearchResponse {
+    merge_with(responses, inferred_keys(responses), from, size, track_total_hits)
+}
+
+pub fn merge_shard_responses_sorted(responses: Vec<seeker_core.SearchResponse>, sort: [seeker_core.JsonVal], from: u64, size: u64, track_total_hits: i64) -> seeker_core.SearchResponse {
+    merge_with(responses, sort_keys(sort), from, size, track_total_hits)
+}

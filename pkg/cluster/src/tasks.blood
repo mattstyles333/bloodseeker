@@ -1,0 +1,139 @@
+namespace seeker_cluster
+
+const FINISHED_KEPT: u64 = 1000
+
+priv struct Task {
+    action: str,
+    description: str,
+    cancellable: bool,
+    cancelled: bool,
+    completed: bool,
+    start_ms: i64,
+    end_ms: i64,
+    response: seeker_core.JsonVal,
+    error: seeker_core.JsonVal,
+}
+
+/// Running and recently finished tasks, plus the ingest token bucket (unlimited by default).
+pub struct TaskManager {
+    priv tasks: Map<u64, Task>,
+    priv finished: Vec<u64>,
+    priv next_id: u64,
+    priv limiter: ratelimit.Limiter,
+}
+
+pub fn TaskManager.new() -> TaskManager {
+    TaskManager { tasks: Map.new(), finished: [], next_id: 0, limiter: ratelimit.Limiter.new(ratelimit.Config.unlimited()) }
+}
+
+/// Zero `docs_per_second` removes the limit.
+pub fn TaskManager.set_ingest_rate(mut t: TaskManager, docs_per_second: u64, burst: u64) {
+    let config = if docs_per_second == 0 { ratelimit.Config.unlimited() } else { ratelimit.Config.per_second(docs_per_second, burst) }
+    t.limiter = ratelimit.Limiter.new(config)
+}
+
+/// Takes `docs` tokens, or none and returns false. `now_ns` is monotonic.
+pub fn TaskManager.allow_ingest(mut t: TaskManager, docs: u64, now_ns: u64) -> bool {
+    t.limiter.allow_n(now_ns, docs)
+}
+
+pub fn TaskManager.create(mut t: TaskManager, action: str, description: str, cancellable: bool, now_ms: i64) -> u64 {
+    t.next_id += 1
+    let id = t.next_id
+    t.tasks.insert(id, Task { action: action.clone(), description: description.clone(), cancellable, cancelled: false, completed: false, start_ms: now_ms, end_ms: now_ms, response: seeker_core.json_null(), error: seeker_core.json_null() })
+    id
+}
+
+priv fn finish(mut t: TaskManager, id: u64, move response: seeker_core.JsonVal, move error: seeker_core.JsonVal, now_ms: i64) {
+    let .Some(found) = t.tasks.lookup(id) else { return }
+    if found.completed {
+        return
+    }
+    let done = found.clone()
+    done.completed = true
+    done.end_ms = now_ms
+    done.response = response
+    done.error = error
+    t.tasks.insert(id, move done)
+    t.finished.push(id)
+    if t.finished.len() > FINISHED_KEPT {
+        let oldest = t.finished[0]
+        let _ = t.tasks.remove(oldest)
+        let rest: Vec<u64> = []
+        for i in 1..t.finished.len() {
+            rest.push(t.finished[i])
+        }
+        t.finished = rest
+    }
+}
+
+pub fn TaskManager.complete(mut t: TaskManager, id: u64, response: seeker_core.JsonVal, now_ms: i64) {
+    finish(mut t, id, response.clone(), seeker_core.json_null(), now_ms)
+}
+
+pub fn TaskManager.fail_task(mut t: TaskManager, id: u64, error: seeker_core.JsonVal, now_ms: i64) {
+    finish(mut t, id, seeker_core.json_null(), error.clone(), now_ms)
+}
+
+/// Asks a running, cancellable task to stop; its worker polls `is_cancelled`.
+pub fn TaskManager.cancel(mut t: TaskManager, id: u64) -> bool {
+    let .Some(found) = t.tasks.lookup(id) else { return false }
+    if found.completed || !found.cancellable {
+        return false
+    }
+    let task = found.clone()
+    task.cancelled = true
+    t.tasks.insert(id, move task)
+    true
+}
+
+pub fn TaskManager.is_cancelled(t: TaskManager, id: u64) -> bool {
+    match t.tasks.lookup(id) {
+        .Some(task) => task.cancelled,
+        .None => false,
+    }
+}
+
+priv fn task_json(task: Task, id: u64, node_id: str, now_ms: i64) -> seeker_core.JsonVal {
+    let until = if task.completed { task.end_ms } else { now_ms }
+    seeker_core.json_obj([("node", seeker_core.json_str(node_id)), ("id", num_json(id)), ("type", seeker_core.json_str("transport")), ("action", seeker_core.json_str(task.action)), ("description", seeker_core.json_str(task.description)), ("start_time_in_millis", seeker_core.json_int(task.start_ms)), ("running_time_in_nanos", seeker_core.json_int((until - task.start_ms) * 1000000)), ("cancellable", seeker_core.json_bool(task.cancellable)), ("cancelled", seeker_core.json_bool(task.cancelled))])
+}
+
+/// `GET _tasks`: the running tasks.
+pub fn TaskManager.list_json(t: TaskManager, node_id: str, now_ms: i64) -> seeker_core.JsonVal {
+    let tasks: Vec<(str, seeker_core.JsonVal)> = []
+    for id in t.tasks.keys_view() {
+        if t.tasks.lookup(id) is .Some(task) {
+            if !task.completed {
+                tasks.push(("$node_id:$id", task_json(task, id, node_id, now_ms)))
+            }
+        }
+    }
+    seeker_core.json_obj([("nodes", seeker_core.json_obj([(node_id.clone(), seeker_core.json_obj([("tasks", seeker_core.json_obj(move tasks))]))]))])
+}
+
+/// Accepts `7` or `node:7`.
+pub fn parse_task_id(text: str) -> u64 fails { seeker_core.SeekerError } {
+    let found: Option<u64> = .None
+    for part in text.split(":") {
+        let n: Option<u64> = try std.num.parse_u64(part)
+        found = n
+    }
+    let .Some(id) = found else { fail seeker_core.SeekerError.bad_request("malformed task id [$text]") }
+    id
+}
+
+pub fn TaskManager.get_json(t: TaskManager, id_text: str, node_id: str, now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let id = parse_task_id(id_text)?
+    let .Some(task) = t.tasks.lookup(id) else {
+        fail seeker_core.SeekerError.not_found("task [$id_text] isn't running and hasn't stored its results")
+    }
+    let out: Vec<(str, seeker_core.JsonVal)> = [("completed", seeker_core.json_bool(task.completed)), ("task", task_json(task, id, node_id, now_ms))]
+    if !(task.response is .Null) {
+        out.push(("response", task.response.clone()))
+    }
+    if !(task.error is .Null) {
+        out.push(("error", task.error.clone()))
+    }
+    seeker_core.json_obj(move out)
+}

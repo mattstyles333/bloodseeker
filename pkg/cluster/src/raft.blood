@@ -1,0 +1,387 @@
+namespace seeker_cluster
+
+@derive(Copy, Eq, Show)
+pub enum RaftRole {
+    Follower,
+    Candidate,
+    Leader,
+}
+
+/// Log indices are 1-based. A `Null` command is the no-op a new leader appends; appliers skip it.
+pub struct LogEntry {
+    pub term: u64,
+    pub index: u64,
+    pub command: seeker_core.JsonVal,
+}
+
+pub struct VoteReq {
+    pub term: u64,
+    pub candidate_id: str,
+    pub last_log_index: u64,
+    pub last_log_term: u64,
+}
+
+/// `voter_id` lets the candidate count each node once, however it was addressed.
+pub struct VoteResp {
+    pub term: u64,
+    pub vote_granted: bool,
+    pub voter_id: str,
+}
+
+pub struct AppendReq {
+    pub term: u64,
+    pub leader_id: str,
+    pub prev_log_index: u64,
+    pub prev_log_term: u64,
+    pub entries: Vec<LogEntry>,
+    pub leader_commit: u64,
+}
+
+pub struct AppendResp {
+    pub term: u64,
+    pub success: bool,
+    pub match_index: u64,
+    pub node_id: str,
+}
+
+pub fn LogEntry.to_json(e: LogEntry) -> seeker_core.JsonVal {
+    seeker_core.json_obj([("term", num_json(e.term)), ("index", num_json(e.index)), ("command", e.command.clone())])
+}
+
+pub fn LogEntry.from_json(v: seeker_core.JsonVal) -> LogEntry {
+    LogEntry { term: u64_at(v, "term"), index: u64_at(v, "index"), command: v.get("command") ?? seeker_core.json_null() }
+}
+
+pub fn VoteReq.to_json(r: VoteReq) -> seeker_core.JsonVal {
+    seeker_core.json_obj([("term", num_json(r.term)), ("candidate_id", seeker_core.json_str(r.candidate_id)), ("last_log_index", num_json(r.last_log_index)), ("last_log_term", num_json(r.last_log_term))])
+}
+
+pub fn VoteReq.from_json(v: seeker_core.JsonVal) -> VoteReq fails { seeker_core.SeekerError } {
+    let candidate = text_at(v, "candidate_id")
+    if candidate.is_empty() {
+        fail seeker_core.SeekerError.bad_request("vote request needs [candidate_id]")
+    }
+    VoteReq { term: u64_at(v, "term"), candidate_id: candidate, last_log_index: u64_at(v, "last_log_index"), last_log_term: u64_at(v, "last_log_term") }
+}
+
+pub fn VoteResp.to_json(r: VoteResp) -> seeker_core.JsonVal {
+    seeker_core.json_obj([("term", num_json(r.term)), ("vote_granted", seeker_core.json_bool(r.vote_granted)), ("voter_id", seeker_core.json_str(r.voter_id))])
+}
+
+pub fn VoteResp.from_json(v: seeker_core.JsonVal) -> VoteResp {
+    VoteResp { term: u64_at(v, "term"), vote_granted: flag_at(v, "vote_granted", false), voter_id: text_at(v, "voter_id") }
+}
+
+pub fn AppendReq.to_json(r: AppendReq) -> seeker_core.JsonVal {
+    let entries: Vec<seeker_core.JsonVal> = []
+    for e in r.entries {
+        entries.push(LogEntry.to_json(e))
+    }
+    seeker_core.json_obj([("term", num_json(r.term)), ("leader_id", seeker_core.json_str(r.leader_id)), ("prev_log_index", num_json(r.prev_log_index)), ("prev_log_term", num_json(r.prev_log_term)), ("entries", seeker_core.json_arr(move entries)), ("leader_commit", num_json(r.leader_commit))])
+}
+
+pub fn AppendReq.from_json(v: seeker_core.JsonVal) -> AppendReq fails { seeker_core.SeekerError } {
+    let leader = text_at(v, "leader_id")
+    if leader.is_empty() {
+        fail seeker_core.SeekerError.bad_request("append request needs [leader_id]")
+    }
+    let entries: Vec<LogEntry> = []
+    for e in list_at(v, "entries") {
+        entries.push(LogEntry.from_json(e))
+    }
+    AppendReq { term: u64_at(v, "term"), leader_id: leader, prev_log_index: u64_at(v, "prev_log_index"), prev_log_term: u64_at(v, "prev_log_term"), entries, leader_commit: u64_at(v, "leader_commit") }
+}
+
+pub fn AppendResp.to_json(r: AppendResp) -> seeker_core.JsonVal {
+    seeker_core.json_obj([("term", num_json(r.term)), ("success", seeker_core.json_bool(r.success)), ("match_index", num_json(r.match_index)), ("node_id", seeker_core.json_str(r.node_id))])
+}
+
+pub fn AppendResp.from_json(v: seeker_core.JsonVal) -> AppendResp {
+    AppendResp { term: u64_at(v, "term"), success: flag_at(v, "success", false), match_index: u64_at(v, "match_index"), node_id: text_at(v, "node_id") }
+}
+
+/// One Raft member. It does no I/O: persist `hard_state` before sending any response or request
+/// produced by a mutating call (the `ClusterManager.raft_*` wrappers do this).
+pub struct RaftNode {
+    pub node_id: str,
+    pub peers: Vec<str>,
+    priv term: u64,
+    priv voted_for: str,
+    priv log: Vec<LogEntry>,
+    priv commit: u64,
+    priv role_now: RaftRole,
+    priv leader: str,
+    priv votes: Set<str>,
+    priv next_index: Map<str, u64>,
+    priv match_index: Map<str, u64>,
+    priv responder: Map<str, str>,
+}
+
+/// `peers` are the other voters; duplicates and `node_id` itself are dropped.
+pub fn RaftNode.new(node_id: str, peers: Vec<str>) -> RaftNode {
+    let others: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for p in peers {
+        if p != node_id && !p.is_empty() && seen.insert(p.clone()) {
+            others.push(p.clone())
+        }
+    }
+    RaftNode { node_id: node_id.clone(), peers: others, term: 0, voted_for: "", log: [], commit: 0, role_now: .Follower, leader: "", votes: Set.new(), next_index: Map.new(), match_index: Map.new(), responder: Map.new() }
+}
+
+pub fn RaftNode.is_leader(r: RaftNode) -> bool { r.role_now == RaftRole.Leader }
+
+pub fn RaftNode.current_term(r: RaftNode) -> u64 { r.term }
+
+pub fn RaftNode.commit_index(r: RaftNode) -> u64 { r.commit }
+
+/// Empty while no leader is known.
+pub fn RaftNode.leader_id(r: RaftNode) -> str { r.leader.clone() }
+
+pub fn RaftNode.role(r: RaftNode) -> RaftRole { r.role_now }
+
+priv fn majority(r: RaftNode) -> u64 { (r.peers.len() + 1) / 2 + 1 }
+
+priv fn last_index(r: RaftNode) -> u64 { r.log.len() }
+
+priv fn term_at(r: RaftNode, index: u64) -> u64 {
+    if index == 0 || index > r.log.len() { 0 } else { r.log[index - 1].term }
+}
+
+/// A newer term was seen: forget this term's vote and follow.
+priv fn adopt_term(mut r: RaftNode, term: u64) {
+    r.term = term
+    r.voted_for = ""
+    r.leader = ""
+    r.role_now = .Follower
+    r.votes = Set.new()
+}
+
+priv fn become_leader(mut r: RaftNode) {
+    r.role_now = .Leader
+    r.leader = r.node_id.clone()
+    r.next_index = Map.new()
+    r.match_index = Map.new()
+    r.responder = Map.new()
+    for p in r.peers {
+        r.next_index.insert(p.clone(), last_index(r) + 1)
+    }
+    // Only an entry of the current term can be committed by counting replicas.
+    let index = last_index(r) + 1
+    r.log.push(LogEntry { term: r.term, index, command: seeker_core.json_null() })
+    advance_commit(mut r)
+}
+
+priv fn advance_commit(mut r: RaftNode) {
+    let n = last_index(r)
+    while n > r.commit {
+        if term_at(r, n) == r.term {
+            let holders: Set<str> = Set.new()
+            holders.insert(r.node_id.clone())
+            for p in r.peers {
+                if (r.match_index.lookup(p) ?? 0) >= n {
+                    holders.insert(r.responder.lookup(p) ?? p.clone())
+                }
+            }
+            if holders.len() >= majority(r) {
+                r.commit = n
+                return
+            }
+        }
+        n -= 1
+    }
+}
+
+/// Elects a node that has no peers. With peers configured it does nothing.
+pub fn RaftNode.bootstrap_single(mut r: RaftNode) {
+    if r.peers.is_empty() && r.role_now != RaftRole.Leader {
+        r.term += 1
+        r.voted_for = r.node_id.clone()
+        become_leader(mut r)
+    }
+}
+
+/// Starts a new term and returns the vote requests to send, one per peer.
+pub fn RaftNode.start_election(mut r: RaftNode) -> Vec<(str, VoteReq)> {
+    r.term += 1
+    r.role_now = .Candidate
+    r.voted_for = r.node_id.clone()
+    r.leader = ""
+    r.votes = Set.new()
+    r.votes.insert(r.node_id.clone())
+    let out: Vec<(str, VoteReq)> = []
+    if r.votes.len() >= majority(r) {
+        become_leader(mut r)
+        return out
+    }
+    for p in r.peers {
+        out.push((p.clone(), VoteReq { term: r.term, candidate_id: r.node_id.clone(), last_log_index: last_index(r), last_log_term: term_at(r, last_index(r)) }))
+    }
+    out
+}
+
+/// Grants at most one vote per term, only to a candidate whose log is at least as up to date.
+pub fn RaftNode.handle_vote(mut r: RaftNode, req: VoteReq) -> VoteResp {
+    if req.term > r.term {
+        adopt_term(mut r, req.term)
+    }
+    let own_index = last_index(r)
+    let own_term = term_at(r, own_index)
+    let up_to_date = req.last_log_term > own_term || (req.last_log_term == own_term && req.last_log_index >= own_index)
+    let free = r.voted_for.is_empty() || r.voted_for == req.candidate_id
+    let granted = req.term == r.term && free && up_to_date
+    if granted {
+        r.voted_for = req.candidate_id.clone()
+    }
+    VoteResp { term: r.term, vote_granted: granted, voter_id: r.node_id.clone() }
+}
+
+/// True when this response made the node leader; send `build_heartbeats` next.
+pub fn RaftNode.receive_vote(mut r: RaftNode, from: str, resp: VoteResp) -> bool {
+    if resp.term > r.term {
+        adopt_term(mut r, resp.term)
+        return false
+    }
+    if r.role_now != RaftRole.Candidate || resp.term != r.term || !resp.vote_granted || resp.voter_id.is_empty() || !r.peers.contains(from.clone()) {
+        return false
+    }
+    r.votes.insert(resp.voter_id.clone())
+    if r.votes.len() >= majority(r) {
+        become_leader(mut r)
+        return true
+    }
+    false
+}
+
+/// Appends `cmd` on the leader. Returns its index and the replication requests.
+pub fn RaftNode.propose(mut r: RaftNode, cmd: seeker_core.JsonVal) -> (u64, Vec<(str, AppendReq)>) fails { seeker_core.SeekerError } {
+    if r.role_now != RaftRole.Leader {
+        let leader = r.leader.clone()
+        fail seeker_core.SeekerError.new(503, "not_master_exception", "not the leader; current leader [$leader]")
+    }
+    let index = last_index(r) + 1
+    r.log.push(LogEntry { term: r.term, index, command: cmd.clone() })
+    advance_commit(mut r)
+    (index, RaftNode.build_heartbeats(r))
+}
+
+/// One `AppendReq` per peer carrying everything that peer is missing; empty unless leader.
+pub fn RaftNode.build_heartbeats(r: RaftNode) -> Vec<(str, AppendReq)> {
+    let out: Vec<(str, AppendReq)> = []
+    if r.role_now != RaftRole.Leader {
+        return out
+    }
+    for p in r.peers {
+        let next = r.next_index.lookup(p) ?? (last_index(r) + 1)
+        let prev = next - 1
+        out.push((p.clone(), AppendReq { term: r.term, leader_id: r.node_id.clone(), prev_log_index: prev, prev_log_term: term_at(r, prev), entries: entries_after(r, prev, last_index(r)), leader_commit: r.commit }))
+    }
+    out
+}
+
+priv fn entries_after(r: RaftNode, after: u64, upto: u64) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = []
+    let i = after
+    while i < upto && i < r.log.len() {
+        out.push(r.log[i].clone())
+        i += 1
+    }
+    out
+}
+
+pub fn RaftNode.handle_append(mut r: RaftNode, req: AppendReq) -> AppendResp {
+    if req.term < r.term {
+        return AppendResp { term: r.term, success: false, match_index: 0, node_id: r.node_id.clone() }
+    }
+    if req.term > r.term {
+        adopt_term(mut r, req.term)
+    }
+    r.role_now = .Follower
+    r.leader = req.leader_id.clone()
+    let prev = req.prev_log_index
+    if prev > last_index(r) || term_at(r, prev) != req.prev_log_term {
+        let hint = if prev > last_index(r) { last_index(r) } else if prev > 0 { prev - 1 } else { 0 }
+        return AppendResp { term: r.term, success: false, match_index: hint, node_id: r.node_id.clone() }
+    }
+    let at = prev
+    for e in req.entries {
+        if e.index != at + 1 {
+            break
+        }
+        at += 1
+        if at <= last_index(r) && term_at(r, at) != e.term {
+            // A committed entry never conflicts with a legitimate leader.
+            if at <= r.commit {
+                return AppendResp { term: r.term, success: false, match_index: r.commit, node_id: r.node_id.clone() }
+            }
+            let kept = entries_after(r, 0, at - 1)
+            r.log = kept
+        }
+        if at > last_index(r) {
+            r.log.push(e.clone())
+        }
+    }
+    let limit = std.num.min(req.leader_commit, at)
+    if limit > r.commit {
+        r.commit = limit
+    }
+    AppendResp { term: r.term, success: true, match_index: at, node_id: r.node_id.clone() }
+}
+
+/// Returns the entries this response newly committed.
+pub fn RaftNode.receive_append_resp(mut r: RaftNode, from: str, resp: AppendResp) -> Vec<LogEntry> {
+    if resp.term > r.term {
+        adopt_term(mut r, resp.term)
+        return []
+    }
+    if r.role_now != RaftRole.Leader || resp.term != r.term || !r.peers.contains(from.clone()) || resp.node_id.is_empty() || resp.node_id == r.node_id {
+        return []
+    }
+    r.responder.insert(from.clone(), resp.node_id.clone())
+    if !resp.success {
+        let next = r.next_index.lookup(from) ?? (last_index(r) + 1)
+        let back = if next > 1 { next - 1 } else { 1 }
+        r.next_index.insert(from.clone(), std.num.max(1, std.num.min(back, resp.match_index + 1)))
+        return []
+    }
+    let matched = std.num.min(resp.match_index, last_index(r))
+    let best = std.num.max(matched, r.match_index.lookup(from) ?? 0)
+    r.match_index.insert(from.clone(), best)
+    r.next_index.insert(from.clone(), best + 1)
+    let before = r.commit
+    advance_commit(mut r)
+    entries_after(r, before, r.commit)
+}
+
+pub fn RaftNode.committed_entries_since(r: RaftNode, last_applied: u64) -> Vec<LogEntry> {
+    entries_after(r, last_applied, r.commit)
+}
+
+/// Term, vote and log: what must survive a restart.
+pub fn RaftNode.hard_state(r: RaftNode) -> seeker_core.JsonVal {
+    let log: Vec<seeker_core.JsonVal> = []
+    for e in r.log {
+        log.push(LogEntry.to_json(e))
+    }
+    seeker_core.json_obj([("term", num_json(r.term)), ("voted_for", seeker_core.json_str(r.voted_for)), ("log", seeker_core.json_arr(move log))])
+}
+
+pub fn RaftNode.restore_hard_state(mut r: RaftNode, v: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let log: Vec<LogEntry> = []
+    for item in list_at(v, "log") {
+        let e = LogEntry.from_json(item)
+        if e.index != log.len() + 1 {
+            fail seeker_core.SeekerError.internal("raft log is damaged at index ${e.index}")
+        }
+        log.push(e)
+    }
+    if v.get("term") is .None || v.get("voted_for") is .None {
+        fail seeker_core.SeekerError.internal("raft state is missing term or vote")
+    }
+    r.term = u64_at(v, "term")
+    r.voted_for = text_at(v, "voted_for")
+    r.log = log
+    r.commit = 0
+    r.role_now = .Follower
+    r.leader = ""
+}
