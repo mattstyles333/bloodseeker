@@ -1,0 +1,161 @@
+namespace seeker_cli
+
+/// One HTTP call a `ctl` command maps to.
+struct CtlRequest {
+    method: http.Method,
+    path: str,
+    body: str,
+    ndjson: bool,
+}
+
+priv fn ctl_request(method: http.Method, path: str, body: str) -> CtlRequest {
+    CtlRequest { method, path: path.clone(), body: body.clone(), ndjson: false }
+}
+
+/// Names go into URL paths, so anything that would change the route is refused.
+priv fn path_part(value: str) -> str fails { UsageError } {
+    if value.is_empty() || value.contains("/") || value.contains("?") || value.contains("#") || value.contains(" ") || value.contains("%") || value == "." || value == ".." {
+        fail UsageError { reason: "[$value] is not a valid name" }
+    }
+    value.clone()
+}
+
+priv fn query_body(text: str) -> str {
+    seeker_core.json_obj([("query", seeker_core.json_str(text))]).to_json()
+}
+
+priv fn need_words(args: Args, count: u64, shape: str) fails { UsageError } {
+    if args.words.len() != count {
+        fail UsageError { reason: "usage: bloodseeker ctl $shape" }
+    }
+}
+
+priv fn plan_ctl(args: Args) -> CtlRequest needs { std.sys.Fs } fails { UsageError } {
+    if args.words.is_empty() {
+        fail UsageError { reason: "ctl needs a command" }
+    }
+    let command = args.words[0].clone()
+    match command {
+        "health" => {
+            need_words(args, 1, "health")?
+            ctl_request(.Get, "/_cluster/health?pretty", "")
+        },
+        "indices" => {
+            need_words(args, 1, "indices")?
+            ctl_request(.Get, "/_cat/indices?v", "")
+        },
+        "shards" => {
+            need_words(args, 1, "shards")?
+            ctl_request(.Get, "/_cat/shards?v", "")
+        },
+        "nodes" => {
+            need_words(args, 1, "nodes")?
+            ctl_request(.Get, "/_cat/nodes?v", "")
+        },
+        "plugins" => {
+            need_words(args, 1, "plugins")?
+            ctl_request(.Get, "/_cat/plugins?v", "")
+        },
+        "search" => {
+            need_words(args, 3, "search <index> <json>")?
+            ctl_request(.Post, "/${path_part(args.words[1])?}/_search?pretty", args.words[2])
+        },
+        "sql" => {
+            need_words(args, 2, "sql <query>")?
+            ctl_request(.Post, "/_sql?format=txt", query_body(args.words[1]))
+        },
+        "ppl" => {
+            need_words(args, 2, "ppl <query>")?
+            ctl_request(.Post, "/_plugins/_ppl", query_body(args.words[1]))
+        },
+        "bulk" => {
+            need_words(args, 2, "bulk <file>")?
+            let file = args.words[1].clone()
+            let text = try {
+                std.sys.Fs.read_text(file)?
+            } catch {
+                std.sys.IoError { .. } => fail UsageError { reason: "cannot read [$file]" },
+                std.Malformed { .. } => fail UsageError { reason: "[$file] is not UTF-8" },
+            }
+            if !text.ends_with("\n") {
+                text.push("\n")
+            }
+            CtlRequest { method: .Post, path: "/_bulk", body: text, ndjson: true }
+        },
+        "analyze" => {
+            need_words(args, 3, "analyze <analyzer> <text>")?
+            let body = seeker_core.json_obj([("analyzer", seeker_core.json_str(args.words[1])), ("text", seeker_core.json_str(args.words[2]))])
+            ctl_request(.Post, "/_analyze?pretty", body.to_json())
+        },
+        "stats" => {
+            if args.words.len() == 1 {
+                ctl_request(.Get, "/_stats?pretty", "")
+            } else {
+                need_words(args, 2, "stats [index]")?
+                ctl_request(.Get, "/${path_part(args.words[1])?}/_stats?pretty", "")
+            }
+        },
+        "snapshot" => {
+            need_words(args, 3, "snapshot <repo> <name>")?
+            ctl_request(.Put, "/_snapshot/${path_part(args.words[1])?}/${path_part(args.words[2])?}?wait_for_completion=true", "")
+        },
+        "restore" => {
+            need_words(args, 3, "restore <repo> <name>")?
+            ctl_request(.Post, "/_snapshot/${path_part(args.words[1])?}/${path_part(args.words[2])?}/_restore?wait_for_completion=true", "")
+        },
+        _ => fail UsageError { reason: "unknown ctl command [$command]" },
+    }
+}
+
+/// Prints the response body. Exit status 0 only for a 2xx answer without failed bulk items.
+priv fn run_ctl(args: Args) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { UsageError } {
+    let call = plan_ctl(args)?
+    let base = args.options.lookup("url") ?? "http://127.0.0.1:9200"
+    while base.ends_with("/") {
+        base = base[0..base.len() - 1].clone()
+    }
+    let url = "$base${call.path}"
+    let request = http.ClientRequest.new(call.method, url)
+    if call.ndjson {
+        request = try {
+            (move request).with_bytes_body(std.bytes.of_str(call.body)).with_header("content-type", "application/x-ndjson")?
+        } catch {
+            _ => fail UsageError { reason: "cannot build the bulk request" },
+        }
+    } else if !call.body.is_empty() {
+        request = (move request).with_json_body(call.body)
+    }
+    let policy = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 }
+    provide { http.DnsLookup, http.Client.Reactor(policy) } {
+        try {
+            let response = http.Client.execute(request)?
+            let text = response.text()?
+            let status = print_line(text)
+            if !response.is_ok() {
+                std.sys.Stdio.eprintln("bloodseeker: HTTP ${response.status} from $url")
+                1
+            } else if call.ndjson && bulk_failed(text) {
+                std.sys.Stdio.eprintln("bloodseeker: some bulk items failed")
+                1
+            } else {
+                status
+            }
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("bloodseeker: request to $url failed")
+                1
+            },
+        }
+    }
+}
+
+priv fn bulk_failed(text: str) -> bool {
+    let parsed: Option<seeker_core.JsonVal> = try seeker_core.JsonVal.parse(text)
+    match parsed {
+        .Some(body) => match body.get("errors") {
+            .Some(flag) => flag.as_bool() ?? true,
+            .None => true,
+        },
+        .None => true,
+    }
+}

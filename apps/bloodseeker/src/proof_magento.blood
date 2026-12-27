@@ -1,0 +1,228 @@
+namespace seeker_cli
+
+priv const PRODUCTS_V1: str = "catalog_product_20261227_01"
+priv const PRODUCTS_V2: str = "catalog_product_20261227_02"
+
+/// Smile ElasticSuite 2.12 index settings and analysis.
+priv const SUITE_SETTINGS: str = r#"{
+"number_of_shards":1,"number_of_replicas":1,"refresh_interval":"1s","max_result_window":100000,"max_shingle_diff":10,"max_ngram_diff":20,
+"requests.cache.enable":true,"mapping.total_fields.limit":20000,"codec":"best_compression","translog.durability":"async","merge.scheduler.max_thread_count":1,
+"analysis":{
+"filter":{
+"trim":{"type":"trim"},
+"truncate":{"type":"truncate","length":8192},
+"lowercase":{"type":"lowercase"},
+"word_delimiter":{"type":"word_delimiter_graph","generate_word_parts":true,"catenate_words":false,"catenate_numbers":false,"catenate_all":false,"split_on_case_change":true,"split_on_numerics":true,"preserve_original":true},
+"reference_word_delimiter":{"type":"word_delimiter_graph","generate_word_parts":true,"generate_number_parts":true,"catenate_words":true,"catenate_numbers":true,"catenate_all":true,"split_on_case_change":false,"split_on_numerics":true,"preserve_original":false},
+"unique_tokens":{"type":"remove_duplicates"},
+"shingle":{"type":"shingle","min_shingle_size":2,"max_shingle_size":2,"output_unigrams":true,"token_separator":""},
+"ascii_folding":{"type":"asciifolding","preserve_original":false},
+"snowball":{"type":"stemmer","language":"english"},
+"override":{"type":"stemmer_override","rules":["running => run"]},
+"elision":{"type":"elision","articles":["l","m","t","qu","n","s","j","d"],"articles_case":true},
+"phonetic":{"type":"phonetic","encoder":"metaphone"},
+"edge_ngram":{"type":"edge_ngram","min_gram":2,"max_gram":20},
+"trim_leading_zeroes":{"type":"pattern_replace","pattern":"^0+(?!$)","replacement":""},
+"trim_trailing_zeroes":{"type":"pattern_replace","pattern":"(?<=\\.)(\\d*?)0+$","replacement":"$1"},
+"icu_folding":{"type":"icu_folding"}
+},
+"analyzer":{
+"keyword":{"type":"custom","tokenizer":"keyword","filter":["trim","ascii_folding","lowercase","snowball"],"char_filter":["html_strip"]},
+"standard":{"type":"custom","tokenizer":"whitespace","filter":["trim","ascii_folding","truncate","word_delimiter","lowercase","elision","override","snowball","unique_tokens"],"char_filter":["html_strip"]},
+"whitespace":{"type":"custom","tokenizer":"whitespace","filter":["trim","ascii_folding","truncate","word_delimiter","lowercase","elision","icu_folding"],"char_filter":["html_strip"]},
+"reference":{"type":"custom","tokenizer":"whitespace","filter":["trim","ascii_folding","reference_word_delimiter","lowercase","elision","trim_leading_zeroes","trim_trailing_zeroes","unique_tokens"],"char_filter":["html_strip"]},
+"shingle":{"type":"custom","tokenizer":"whitespace","filter":["trim","ascii_folding","truncate","word_delimiter","lowercase","elision","shingle"],"char_filter":["html_strip"]},
+"sortable":{"type":"custom","tokenizer":"keyword","filter":["trim","ascii_folding","lowercase"],"char_filter":["html_strip"]},
+"phonetic":{"type":"custom","tokenizer":"standard","filter":["ascii_folding","lowercase","snowball","phonetic"],"char_filter":["html_strip"]},
+"standard_edge_ngram":{"type":"custom","tokenizer":"standard","filter":["trim","ascii_folding","lowercase","edge_ngram"],"char_filter":["html_strip"]}
+},
+"normalizer":{"untouched":{"type":"custom","filter":[],"char_filter":[]}}
+}
+}"#
+
+priv const PRODUCT_PROPERTIES: str = r#"{"properties":{
+"entity_id":{"type":"integer"},
+"name":{"type":"text","analyzer":"standard","fields":{"shingle":{"type":"text","analyzer":"shingle"},"sortable":{"type":"text","analyzer":"sortable","fielddata":true},"phonetic":{"type":"text","analyzer":"phonetic"},"edge":{"type":"text","analyzer":"standard_edge_ngram","search_analyzer":"standard"},"whitespace":{"type":"text","analyzer":"whitespace"}}},
+"reference":{"type":"text","analyzer":"reference","fields":{"untouched":{"type":"keyword","normalizer":"untouched"}}},
+"brand":{"type":"keyword"},
+"price":{"type":"nested","properties":{"customer_group_id":{"type":"integer"},"final_price":{"type":"double"},"original_price":{"type":"double"},"is_discount":{"type":"boolean"}}},
+"category":{"type":"nested","properties":{"category_id":{"type":"integer"},"position":{"type":"integer"},"is_parent":{"type":"boolean"},"name":{"type":"text","analyzer":"standard"}}},
+"size_filter":{"type":"nested","properties":{"a2_size_arm":{"type":"integer"},"a2_size_arm_2":{"type":"integer"},"a2_size_bridge":{"type":"integer"},"a2_size_bridge_2":{"type":"integer"},"a2_size_depth":{"type":"integer"},"a2_size_depth_2":{"type":"integer"},"a2_size_diameter":{"type":"integer"},"a2_size_diameter_2":{"type":"integer"},"resolved_frame_width":{"type":"integer"},"a2_size_width":{"type":"integer"},"a2_size_width_2":{"type":"integer"}}},
+"search_query":{"type":"nested","properties":{"query_id":{"type":"integer"},"position":{"type":"integer"},"is_blacklisted":{"type":"boolean"}}},
+"category_permissions":{"type":"nested","properties":{"customer_group_id":{"type":"integer"},"permission":{"type":"integer"}}}
+}}"#
+
+priv fn product_index() -> str {
+    "{\"settings\":$SUITE_SETTINGS,\"mappings\":$PRODUCT_PROPERTIES}"
+}
+
+/// Product 2 is the trap: only a cross-element match would let it through the price or size filters.
+priv fn product_lines() -> str {
+    let lines = ""
+    doc_line(mut lines, "1", r#"{"entity_id":1,"name":"Ray-Ban Clubmaster","reference":"00-RB-5154","brand":"Ray-Ban","price":[{"customer_group_id":0,"final_price":150},{"customer_group_id":2,"final_price":140}],"category":[{"category_id":42,"position":3},{"category_id":7,"position":1}],"size_filter":[{"a2_size_bridge":21,"resolved_frame_width":135,"a2_size_arm":145,"a2_size_diameter":51}]}"#)
+    doc_line(mut lines, "2", r#"{"entity_id":2,"name":"Trapline Aviator","reference":"TR-0200","brand":"Trapline","price":[{"customer_group_id":0,"final_price":200},{"customer_group_id":2,"final_price":50}],"category":[{"category_id":42,"position":1},{"category_id":7,"position":9}],"size_filter":[{"a2_size_bridge":14,"resolved_frame_width":135,"a2_size_arm":140,"a2_size_diameter":55},{"a2_size_bridge":21,"resolved_frame_width":120,"a2_size_arm":135,"a2_size_diameter":48}]}"#)
+    doc_line(mut lines, "3", r#"{"entity_id":3,"name":"Oakley Holbrook","reference":"OO-9102","brand":"Oakley","price":[{"customer_group_id":0,"final_price":80},{"customer_group_id":2,"final_price":70}],"category":[{"category_id":42,"position":2}],"size_filter":[{"a2_size_bridge":18,"resolved_frame_width":128,"a2_size_arm":137,"a2_size_diameter":55}]}"#)
+    doc_line(mut lines, "4", r#"{"entity_id":4,"name":"Persol Classic","reference":"PO-0649","brand":"Persol","price":[{"customer_group_id":0,"final_price":95},{"customer_group_id":2,"final_price":90}],"category":[{"category_id":7,"position":2}],"size_filter":[{"a2_size_bridge":22,"resolved_frame_width":140,"a2_size_arm":145,"a2_size_diameter":52}]}"#)
+    doc_line(mut lines, "5", r#"{"entity_id":5,"name":"Ray-Ban Wayfarer","reference":"RB-2140","brand":"Ray-Ban","price":[{"customer_group_id":0,"final_price":120},{"customer_group_id":2,"final_price":110}],"category":[{"category_id":42,"position":5},{"category_id":7,"position":0}],"size_filter":[{"a2_size_bridge":20,"resolved_frame_width":132,"a2_size_arm":150,"a2_size_diameter":50}]}"#)
+    lines
+}
+
+priv fn magento_identity(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    let root = get(mut p, "/")?
+    want_text(mut p, root.json, "version.distribution", "opensearch")?
+    let _ = expect(mut p, "HEAD", "/", "", 200)?
+    let nodes = get(mut p, "/_nodes/plugins")?
+    let ids = keys(node(nodes.json, "nodes")?)?
+    check(mut p, !ids.is_empty(), "/_nodes/plugins lists no node")?
+    for id in ids {
+        let names: Vec<str> = []
+        for plugin in items(nodes.json, "nodes.$id.plugins")? {
+            names.push(text(plugin, "name")?)
+        }
+        check(mut p, names.contains("analysis-icu") && names.contains("analysis-phonetic"), "node $id must advertise analysis-icu and analysis-phonetic")?
+    }
+    let cat = get(mut p, "/_cat/plugins")?
+    check(mut p, cat.raw.contains("analysis-icu") && cat.raw.contains("analysis-phonetic"), "/_cat/plugins: ${cat.raw}")?
+}
+
+priv fn attach(mut p: Proof, actions: str) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    let r = post(mut p, "/_aliases", "{\"actions\":[$actions]}")?
+    want_flag(mut p, r.json, "acknowledged", true)?
+}
+
+/// ElasticSuite reads index names from the top-level keys, so they must be concrete.
+priv fn want_concrete(mut p: Proof, target: str, index: str) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    let r = get(mut p, target)?
+    let got = std.text.join(keys(r.json)?, ",")
+    check(mut p, got == index, "$target must be keyed by [$index] only, got [$got]")?
+}
+
+priv fn analyzed_tokens(mut p: Proof, analyzer: str, input: str) -> Vec<str> needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    let r = post(mut p, "/$PRODUCTS_V1/_analyze", "{\"analyzer\":\"$analyzer\",\"text\":\"$input\"}")?
+    let tokens: Vec<str> = []
+    for token in items(r.json, "tokens")? {
+        tokens.push(text(token, "token")?)
+    }
+    tokens
+}
+
+priv fn magento_setup(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    let created = put(mut p, "/$PRODUCTS_V1", product_index())?
+    want_flag(mut p, created.json, "acknowledged", true)?
+    attach(mut p, "{\"add\":{\"index\":\"$PRODUCTS_V1\",\"alias\":\"catalog_product\"}}")?
+    want_concrete(mut p, "/catalog_product/_mapping", PRODUCTS_V1)?
+    let mapping = get(mut p, "/catalog_product/_mapping")?
+    let .Some(one) = mapping.json.get(PRODUCTS_V1) else { fail ProofFailed { reason: "no mapping for $PRODUCTS_V1" } }
+    for path in ["price", "category", "size_filter", "search_query", "category_permissions"] {
+        want_text(mut p, one, "mappings.properties.$path.type", "nested")?
+    }
+    let settings = get(mut p, "/$PRODUCTS_V1/_settings/index.number_of_shards")?
+    want_text(mut p, settings.json, "$PRODUCTS_V1.settings.index.number_of_shards", "1")?
+
+    bulk(mut p, "catalog_product", product_lines())?
+    let sku = analyzed_tokens(mut p, "reference", "00-RB-5154")?
+    let shown = std.text.join(sku, ",")
+    check(mut p, sku.contains("rb5154"), "reference analyzer must emit rb5154, got $shown")?
+    for analyzer in ["keyword", "standard", "whitespace", "reference", "shingle", "sortable", "phonetic", "standard_edge_ngram"] {
+        let tokens = analyzed_tokens(mut p, analyzer, "<b>Running Glasses</b>")?
+        check(mut p, !tokens.is_empty(), "analyzer $analyzer produced no tokens")?
+    }
+}
+
+priv fn magento_nested(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    let priced = search(mut p, "catalog_product", r#"{"query":{"nested":{"path":"price","query":{"bool":{"filter":[{"term":{"price.customer_group_id":0}},{"range":{"price.final_price":{"lte":100}}}]}}}}}"#)?
+    want_set(mut p, "nested price must not match across elements", priced, ["3", "4"])?
+    let sized = search(mut p, "catalog_product", r#"{"query":{"nested":{"path":"size_filter","query":{"bool":{"filter":[{"range":{"size_filter.a2_size_bridge":{"gte":20,"lte":22}}},{"range":{"size_filter.resolved_frame_width":{"gte":130,"lte":140}}}]}}}}}"#)?
+    want_set(mut p, "nested size_filter ranges", sized, ["1", "4", "5"])?
+    let arm = search(mut p, "catalog_product", r#"{"query":{"nested":{"path":"size_filter","query":{"bool":{"filter":[{"range":{"size_filter.a2_size_arm":{"gte":145}}},{"range":{"size_filter.a2_size_diameter":{"lte":51}}}]}}}}}"#)?
+    want_set(mut p, "nested arm and diameter", arm, ["1", "5"])?
+
+    let by_position = search(mut p, "catalog_product", r#"{"query":{"match_all":{}},"sort":[{"category.position":{"order":"asc","nested":{"path":"category","filter":{"term":{"category.category_id":42}}},"mode":"min","missing":"_last"}}]}"#)?
+    want_order(mut p, "nested sort on category.position", by_position, ["2", "3", "1", "5", "4"])?
+    let by_price = search(mut p, "catalog_product", r#"{"query":{"match_all":{}},"sort":[{"price.final_price":{"order":"asc","nested":{"path":"price","filter":{"term":{"price.customer_group_id":0}}},"mode":"min"}}]}"#)?
+    want_order(mut p, "nested sort on price.final_price", by_price, ["3", "4", "5", "1", "2"])?
+}
+
+/// Layered navigation: facets count the set before `post_filter`; nested facets count parents.
+priv fn magento_facets(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    let body = r#"{"size":10,
+"query":{"nested":{"path":"category","query":{"term":{"category.category_id":42}}}},
+"post_filter":{"term":{"brand":"Ray-Ban"}},
+"aggs":{
+"brands":{"terms":{"field":"brand"}},
+"oakley":{"filter":{"term":{"brand":"Oakley"}}},
+"affordable":{"filter":{"nested":{"path":"price","query":{"bool":{"filter":[{"term":{"price.customer_group_id":0}},{"range":{"price.final_price":{"lte":150}}}]}}}}},
+"prices":{"nested":{"path":"price"},"aggs":{"group":{"filter":{"term":{"price.customer_group_id":0}},"aggs":{"stats":{"stats":{"field":"price.final_price"}},"products":{"reverse_nested":{}}}}}},
+"sizes":{"nested":{"path":"size_filter"},"aggs":{"products":{"reverse_nested":{}}}},
+"categories":{"nested":{"path":"category"},"aggs":{"ids":{"terms":{"field":"category.category_id"},"aggs":{"products":{"reverse_nested":{}}}}}}
+}}"#
+    let r = search(mut p, "catalog_product", body)?
+    want_set(mut p, "post_filter narrows the hits", r, ["1", "5"])?
+    let a = node(r.json, "aggregations")?
+    want_len(mut p, a, "brands.buckets", 3)?
+    let rayban = bucket(a, "brands.buckets", "Ray-Ban")?
+    want_num(mut p, rayban, "doc_count", 2.0)?
+    let oakley = bucket(a, "brands.buckets", "Oakley")?
+    want_num(mut p, oakley, "doc_count", 1.0)?
+    let trapline = bucket(a, "brands.buckets", "Trapline")?
+    want_num(mut p, trapline, "doc_count", 1.0)?
+    want_num(mut p, a, "oakley.doc_count", 1.0)?
+    want_num(mut p, a, "affordable.doc_count", 3.0)?
+    want_num(mut p, a, "prices.doc_count", 8.0)?
+    want_num(mut p, a, "prices.group.doc_count", 4.0)?
+    want_num(mut p, a, "prices.group.products.doc_count", 4.0)?
+    want_num(mut p, a, "prices.group.stats.min", 80.0)?
+    want_num(mut p, a, "prices.group.stats.max", 200.0)?
+    want_num(mut p, a, "sizes.doc_count", 5.0)?
+    want_num(mut p, a, "sizes.products.doc_count", 4.0)?
+    want_len(mut p, a, "categories.ids.buckets", 2)?
+    let parent = bucket(a, "categories.ids.buckets", "42")?
+    want_num(mut p, parent, "products.doc_count", 4.0)?
+    let other = bucket(a, "categories.ids.buckets", "7")?
+    want_num(mut p, other, "products.doc_count", 3.0)?
+}
+
+priv fn magento_search(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    let found = search(mut p, "catalog_product", r#"{"query":{"match":{"reference":"RB5154"}}}"#)?
+    want_set(mut p, "SKU without leading zeroes", found, ["1"])?
+    let unknown = search(mut p, "catalog_product", r#"{"query":{"match":{"reference":"ZZ9999"}}}"#)?
+    want_set(mut p, "unknown SKU", unknown, [])?
+
+    let _ = put(mut p, "/cms_page", r#"{"mappings":{"properties":{"name":{"type":"text"}}}}"#)?
+    let pages = ""
+    doc_line(mut pages, "guide", r#"{"name":"Wayfarer buying guide"}"#)
+    bulk(mut p, "cms_page", pages)?
+    let both = search(mut p, "catalog_product,cms_page", r#"{"query":{"multi_match":{"query":"wayfarer","fields":["name^2"]}}}"#)?
+    want_set(mut p, "multi-index search", both, ["5", "guide"])?
+    let sources: Vec<str> = []
+    for hit in items(both.json, "hits.hits")? {
+        sources.push(text(hit, "_index")?)
+    }
+    check(mut p, sources.contains(PRODUCTS_V1) && sources.contains("cms_page"), "hits name their concrete index")?
+}
+
+priv fn magento_swap(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    let _ = put(mut p, "/$PRODUCTS_V2", product_index())?
+    let copied = post(mut p, "/_reindex?refresh=true", "{\"source\":{\"index\":\"$PRODUCTS_V1\"},\"dest\":{\"index\":\"$PRODUCTS_V2\"}}")?
+    want_num(mut p, copied.json, "created", 5.0)?
+    let extra = ""
+    doc_line(mut extra, "6", r#"{"entity_id":6,"name":"Police Origins","reference":"PL-0001","brand":"Police"}"#)
+    bulk(mut p, PRODUCTS_V2, extra)?
+    let before = get(mut p, "/catalog_product/_count")?
+    want_num(mut p, before.json, "count", 5.0)?
+    attach(mut p, "{\"remove\":{\"index\":\"$PRODUCTS_V1\",\"alias\":\"catalog_product\"}},{\"add\":{\"index\":\"$PRODUCTS_V2\",\"alias\":\"catalog_product\"}}")?
+    want_concrete(mut p, "/_alias/catalog_product", PRODUCTS_V2)?
+    want_concrete(mut p, "/catalog_product/_mapping", PRODUCTS_V2)?
+    let after = get(mut p, "/catalog_product/_count")?
+    want_num(mut p, after.json, "count", 6.0)?
+}
+
+/// Plan section 5: the requests Magento 2.4.9, ElasticSuite 2.12 and `Devcore_Filters` depend on.
+priv fn stage_magento(mut p: Proof) needs { std.sys.Host, std.tasks.Tasks } fails { ProofFailed } {
+    magento_identity(mut p)?
+    magento_setup(mut p)?
+    magento_nested(mut p)?
+    magento_facets(mut p)?
+    magento_search(mut p)?
+    magento_swap(mut p)?
+}

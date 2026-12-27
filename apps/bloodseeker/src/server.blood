@@ -1,0 +1,82 @@
+namespace seeker_cli
+
+priv const DEFAULT_CONFIG: str = "config/bloodseeker.yml"
+
+/// The flags `server` accepts.
+priv fn server_options() -> Vec<str> {
+    ["config", "host", "port", "transport-port", "data-dir", "node-name", "cluster-name", "peers", "shards", "replicas", "security"]
+}
+
+/// File, then `BLOODSEEKER_*` variables, then flags.
+priv fn server_config(args: Args) -> seeker_core.NodeConfig needs { std.sys.Fs, std.sys.Env } fails { UsageError, seeker_core.SeekerError } {
+    if !args.words.is_empty() {
+        fail UsageError { reason: "server takes only --flags, got [${args.words[0]}]" }
+    }
+    let config = seeker_core.NodeConfig.default()
+    if args.options.lookup("config") is .Some(path) {
+        config = seeker_cluster.load_config_yaml(path)?
+    } else {
+        let present = try {
+            std.sys.Fs.exists(DEFAULT_CONFIG)?
+        } catch {
+            std.sys.IoError { .. } => fail seeker_core.SeekerError.io_error("cannot look for $DEFAULT_CONFIG"),
+        }
+        if present {
+            config = seeker_cluster.load_config_yaml(DEFAULT_CONFIG)?
+        }
+    }
+    seeker_cluster.apply_env_overrides(mut config)
+    if args.options.lookup("host") is .Some(v) {
+        config.http_host = v.clone()
+    }
+    config.http_port = number_option(args, "port", config.http_port.to_u64(), 65535)?.to_u16()
+    config.transport_port = number_option(args, "transport-port", config.transport_port.to_u64(), 65535)?.to_u16()
+    if args.options.lookup("data-dir") is .Some(v) {
+        config.data_dir = v.clone()
+    }
+    if args.options.lookup("node-name") is .Some(v) {
+        if config.node_id == config.node_name {
+            config.node_id = v.clone()
+        }
+        config.node_name = v.clone()
+    }
+    if args.options.lookup("cluster-name") is .Some(v) {
+        config.cluster_name = v.clone()
+    }
+    if args.options.lookup("peers") is .Some(v) {
+        let peers: Vec<str> = []
+        for part in v.split(",") {
+            let peer = part.trim().clone()
+            if !peer.is_empty() {
+                peers.push(peer)
+            }
+        }
+        config.seed_hosts = peers
+    }
+    config.default_shards = number_option(args, "shards", config.default_shards.to_u64(), 1024)?.to_u32()
+    config.default_replicas = number_option(args, "replicas", config.default_replicas.to_u64(), 1024)?.to_u32()
+    if args.options.lookup("security") is .Some(v) {
+        if v != "true" && v != "false" {
+            fail UsageError { reason: "--security needs true or false, got [$v]" }
+        }
+        config.security_enabled = v == "true"
+    }
+    config
+}
+
+priv fn run_server(args: Args) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { UsageError } {
+    try {
+        let config = server_config(args)?
+        let security = if config.security_enabled { "on" } else { "off" }
+        std.sys.Stdio.eprintln(VERSION_LINE)
+        std.sys.Stdio.eprintln("cluster [${config.cluster_name}] node [${config.node_name}] http ${config.http_host}:${config.http_port} transport ${config.transport_port}")
+        std.sys.Stdio.eprintln("data [${config.data_dir}] shards ${config.default_shards} replicas ${config.default_replicas} security $security")
+        seeker_http.serve_node(config)
+    } catch {
+        seeker_core.SeekerError { reason, .. } => {
+            std.sys.Stdio.eprintln("bloodseeker: $reason")
+            1
+        },
+        UsageError { reason } => fail UsageError { reason },
+    }
+}

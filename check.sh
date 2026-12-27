@@ -13,5 +13,6 @@ mkdir -p build
 ./build/bloodseeker version
 ./build/bloodseeker-tear --self-check
 
-rm -rf /tmp/bloodseeker-proof
-./build/bloodseeker proof-suite /tmp/bloodseeker-proof
+proof_dir="$(mktemp -d)"
+trap 'rm -rf "$proof_dir"' EXIT
+./build/bloodseeker proof-suite "$proof_dir"

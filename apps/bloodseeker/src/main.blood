@@ -1,4 +1,143 @@
 namespace seeker_cli
 
-/// Entry point; replaced by its Wave 2 chunk.
-pub fn main() -> u8 { 0 }
+/// The release banner printed by `bloodseeker version`.
+pub const VERSION_LINE: str = "bloodseeker 1.0.0 (OpenSearch 2.19.0 / Elasticsearch 8.x compatible, Blood 0.0.24)"
+
+priv const USAGE: str = r#"bloodseeker - Elasticsearch 8.x / OpenSearch 2.x compatible search engine
+
+Usage:
+  bloodseeker server [flags]                     run a node
+  bloodseeker ctl <command> [--url URL] [args]   talk to a running node over HTTP
+  bloodseeker bench [dir] [--docs N] [--queries M]
+                                                 index N documents and time M queries (default 2000, 200)
+  bloodseeker proof-suite <dir>                  run the end-to-end compatibility proofs
+  bloodseeker version | --version                print the version
+  bloodseeker help | --help                      print this help
+
+server flags (override the config file and BLOODSEEKER_* variables):
+  --config PATH          YAML config (default config/bloodseeker.yml when present)
+  --host ADDR            HTTP bind address
+  --port N               HTTP port
+  --transport-port N     node-to-node port
+  --data-dir PATH        data directory
+  --node-name NAME       node name
+  --cluster-name NAME    cluster name
+  --peers HOST:PORT,...  seed hosts
+  --shards N             default primary shards for new indices
+  --replicas N           default replicas for new indices
+  --security true|false  Basic / API-key auth
+
+ctl commands (--url defaults to http://127.0.0.1:9200):
+  health | indices | shards | nodes | plugins
+  search <index> <json>
+  sql <query> | ppl <query>
+  bulk <file>
+  analyze <analyzer> <text>
+  stats [index]
+  snapshot <repo> <name>
+  restore <repo> <name>"#
+
+/// A bad command line.
+struct UsageError {
+    reason: str,
+}
+
+/// Positional arguments and `--name value` / `--name=value` options.
+struct Args {
+    words: Vec<str>,
+    options: Map<str, str>,
+}
+
+priv fn parse_args(argv: [str], from: u64, known: [str]) -> Args fails { UsageError } {
+    let words: Vec<str> = []
+    let options: Map<str, str> = Map.new()
+    let i = from
+    while i < argv.len {
+        let arg = argv[i].clone()
+        i += 1
+        if !arg.starts_with("--") {
+            words.push(arg)
+            continue
+        }
+        let name = arg[2..arg.len()].clone()
+        let value = ""
+        let split: Option<u64> = try name.find("=")
+        if split is .Some(at) {
+            value = name[at + 1..name.len()].clone()
+            name = name[0..at].clone()
+        } else {
+            if i >= argv.len {
+                fail UsageError { reason: "option --$name needs a value" }
+            }
+            value = argv[i].clone()
+            i += 1
+        }
+        if !listed(known, name) {
+            fail UsageError { reason: "unknown option --$name" }
+        }
+        options.insert(name, value)
+    }
+    Args { words, options }
+}
+
+priv fn listed(names: [str], name: str) -> bool {
+    for i in 0..names.len {
+        if names[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn number_option(args: Args, name: str, fallback: u64, max: u64) -> u64 fails { UsageError } {
+    let .Some(raw) = args.options.lookup(name) else { return fallback }
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(n) = parsed else { fail UsageError { reason: "--$name needs a whole number, got [$raw]" } }
+    if n > max {
+        fail UsageError { reason: "--$name must be at most $max" }
+    }
+    n
+}
+
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
+    let argv = std.os.args()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        try {
+            run(argv)?
+        } catch {
+            UsageError { reason } => {
+                std.sys.Stdio.eprintln("bloodseeker: $reason (see `bloodseeker help`)")
+                2
+            },
+        }
+    }
+}
+
+priv fn run(argv: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { UsageError } {
+    let command = if argv.len() > 0 { argv[0].clone() } else { "help" }
+    match command {
+        "version" | "--version" => print_line(VERSION_LINE),
+        "help" | "--help" | "-h" => print_line(USAGE),
+        "server" => run_server(parse_args(argv, 1, server_options())?)?,
+        "ctl" => run_ctl(parse_args(argv, 1, ["url"])?)?,
+        "bench" => run_bench(parse_args(argv, 1, ["docs", "queries"])?)?,
+        "proof-suite" => {
+            let args = parse_args(argv, 1, [])?
+            if args.words.len() != 1 {
+                fail UsageError { reason: "proof-suite needs exactly one <dir>" }
+            }
+            run_proof_suite(args.words[0])
+        },
+        _ => fail UsageError { reason: "unknown command [$command]" },
+    }
+}
+
+/// Writes `text` and a newline to stdout; exit status 1 if stdout is gone.
+priv fn print_line(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$text\n")?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
