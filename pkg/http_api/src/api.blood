@@ -215,6 +215,53 @@ pub fn BloodseekerEngine.count_reply(mut e: BloodseekerEngine, expr: str, body: 
     ok(jo([("count", ju(total)), ("_shards", jo([("total", ju(shards.to_u64())), ("successful", ju(shards.to_u64())), ("skipped", ji(0)), ("failed", ji(0))]))]))
 }
 
+/// ANDs a `_knn_search` top-level filter into each `knn` clause, keeping the clause's own filter.
+priv fn filtered_knn(knn: seeker_core.JsonVal, filter: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    if knn.as_array() is .Some(clauses) {
+        let out: Vec<seeker_core.JsonVal> = []
+        for c in clauses {
+            out.push(filtered_clause(c, filter))
+        }
+        return ja(move out)
+    }
+    filtered_clause(knn, filter)
+}
+
+/// The filter sits beside `query_vector`: on the clause (`{field, ..}`) or under the field name (OpenSearch).
+priv fn filtered_clause(clause: seeker_core.JsonVal, filter: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    let out = clause.clone()
+    if clause.get("field") is .None {
+        for f in fields_of(clause) {
+            if f.1.as_object() is .Some(_) {
+                out.set_field(f.0, and_filter(f.1, filter))
+            }
+        }
+        return out
+    }
+    and_filter(out, filter)
+}
+
+priv fn and_filter(body: seeker_core.JsonVal, filter: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    let out = body.clone()
+    let all: Vec<seeker_core.JsonVal> = []
+    if body.get("filter") is .Some(own) {
+        push_clauses(mut all, own)
+    }
+    push_clauses(mut all, filter)
+    out.set_field("filter", jo([("bool", jo([("filter", ja(move all))]))]))
+    out
+}
+
+priv fn push_clauses(mut all: Vec<seeker_core.JsonVal>, filter: seeker_core.JsonVal) {
+    if filter.as_array() is .Some(list) {
+        for f in list {
+            all.push(f.clone())
+        }
+        return
+    }
+    all.push(filter.clone())
+}
+
 priv fn exists(found: bool) -> HttpResponseData {
     reply(if found { 200 } else { 404 }, "application/json", "")
 }
@@ -300,6 +347,10 @@ pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u
         "_knn_search" => {
             let request = parse_body(body)?
             let knn = request.get("knn") ?? jobj0()
+            if request.get("filter") is .Some(filter) {
+                request.set_field("knn", filtered_knn(knn, filter))
+                let _ = request.remove_field("filter")
+            }
             if request.get("size") is .None {
                 request.set_field("size", knn.get("k") ?? ji(10))
             }
