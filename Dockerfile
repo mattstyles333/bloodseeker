@@ -58,14 +58,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && chown bloodseeker:bloodseeker /var/lib/bloodseeker
 # Copied from `prove` so a default `docker build` cannot skip the proofs.
 COPY --from=prove /out/bloodseeker /usr/local/bin/bloodseeker
+COPY deploy/entrypoint.sh /usr/local/bin/bloodseeker-entrypoint
 COPY config/bloodseeker.yml /etc/bloodseeker/bloodseeker.yml
 # The sample binds loopback; inside a container it must listen on all interfaces.
 RUN sed -i 's/^http\.host: .*/http.host: 0.0.0.0/' /etc/bloodseeker/bloodseeker.yml
-# Cap glibc arenas: parallel bulk on many-core hosts otherwise keeps dozens of 64 MB ones.
-ENV MALLOC_ARENA_MAX=4
 USER bloodseeker
 WORKDIR /var/lib/bloodseeker
 VOLUME ["/var/lib/bloodseeker"]
 EXPOSE 9200 9300
-ENTRYPOINT ["/usr/local/bin/bloodseeker", "server"]
+ENTRYPOINT ["/usr/local/bin/bloodseeker-entrypoint"]
 CMD ["--config", "/etc/bloodseeker/bloodseeker.yml"]
