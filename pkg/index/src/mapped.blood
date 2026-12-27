@@ -1,8 +1,8 @@
 namespace seeker_index
 
-/// Read-only mappings of one segment file; they share the page cache, and readers take
-/// turns over them instead of queueing on one lock.
-const STRIPES: u64 = 4
+/// Read-only mappings of one segment file. They share the page cache, so each costs only its
+/// address range; a reader claims a free one, so up to this many never wait on each other.
+const STRIPES: u64 = 32
 
 /// `doc_id u32, id_len u32, routing_len u32, src_len u32, version u64, seq_no u64,
 /// primary_term u64, data_off u64, crc32c u32`.
@@ -11,7 +11,7 @@ const RECORD: u64 = 52
 /// `toc_off u64, toc_len u64, crc32c u32`.
 const FOOTER: u64 = 20
 
-/// An immutable set of documents in a `BSK5` file, read straight from read-only mappings.
+/// An immutable set of documents in a `BSK6` file, read straight from read-only mappings.
 /// Which documents are still live is kept by the shard, not here.
 struct Segment {
     pub seg_id: u64,
@@ -28,6 +28,8 @@ struct Segment {
     pub table_at: Map<str, u64>,
     pub maps: Vec<std.sync.Shared<std.sync.Mutex<std.ReadMap>>>,
     pub rr: std.sync.Shared<std.sync.Atomic<u64>>,
+    /// Bit `i` is set while a reader holds `maps[i]`.
+    pub busy: std.sync.Shared<std.sync.Atomic<u64>>,
 }
 
 fn close_map(move m: std.ReadMap) {
@@ -41,18 +43,42 @@ fn release_maps(move maps: Vec<std.sync.Shared<std.sync.Mutex<std.ReadMap>>>) {
 }
 
 fn Segment.close(move g: Segment) {
-    let Segment { seg_id: _, size_bytes: _, doc_ids: _, bloom: _, records_off: _, sorted_off: _, fields: _, field_at: _, tables: _, table_at: _, maps, rr } = move g
+    let Segment { seg_id: _, size_bytes: _, doc_ids: _, bloom: _, records_off: _, sorted_off: _, fields: _, field_at: _, tables: _, table_at: _, maps, rr, busy } = move g
     release_maps(move maps)
     std.sync.Shared.release_atomic(move rr)
+    std.sync.Shared.release_atomic(move busy)
 }
 
 fn release_segment(move h: std.sync.Shared<Segment>) {
     std.sync.Shared.release_with(move h, { move g => Segment.close(move g) })
 }
 
-/// The mapping the next reader takes.
-fn Segment.stripe(g: Segment) -> u64 {
-    std.sync.Shared.with(g.rr, { a => a.fetch_add(1, .Relaxed) }) % STRIPES
+/// Claims a free mapping, starting round robin. `false`: all are taken, so the caller queues
+/// on the starting one.
+fn Segment.claim_stripe(g: Segment) -> (u64, bool) {
+    let base = std.sync.Shared.with(g.rr, { a => a.fetch_add(1, .Relaxed) }) % STRIPES
+    for k in 0..STRIPES {
+        let slot = (base + k) % STRIPES
+        let bit = 1u64 << slot
+        if (std.sync.Shared.with(g.busy, { a => a.load(.Relaxed) }) & bit) != 0 {
+            continue
+        }
+        if (std.sync.Shared.with(g.busy, { a => a.fetch_or(bit, .Acquire) }) & bit) == 0 {
+            return (slot, true)
+        }
+    }
+    (base, false)
+}
+
+/// Runs `f` on a mapping. `f` cannot fail, so the claim is always released.
+fn Segment.reading<R>(g: Segment, f: |mut std.ReadMap| -> R from { f }) -> R {
+    let claim = g.claim_stripe()
+    let out = std.sync.Shared.with_mutex(g.maps[claim.0], f)
+    if claim.1 {
+        let mask = ~(1u64 << claim.0)
+        let _ = std.sync.Shared.with(g.busy, { a => a.fetch_and(mask, .Release) })
+    }
+    out
 }
 
 /// The table of contents.
@@ -125,11 +151,20 @@ fn put_toc(mut b: std.bytes.Bytes, t: Toc) {
         put_span(mut b, f.blob)
         put_n(mut b, f.crc.to_u64())
         put_n(mut b, f.total_len)
+        put_n(mut b, f.term_count)
+        b.push_byte(if f.terms_blocked { 1 } else { 0 })
+        b.push_byte(if f.posts_blocked { 1 } else { 0 })
+        put_n(mut b, f.posts_raw_len)
         put_span(mut b, f.term_bytes)
         put_span(mut b, f.term_off)
         put_span(mut b, f.term_df)
         put_span(mut b, f.term_start)
+        put_span(mut b, f.first_bytes)
+        put_span(mut b, f.first_off)
+        put_span(mut b, f.block_off)
+        put_span(mut b, f.blocks)
         put_span(mut b, f.posts)
+        put_span(mut b, f.post_block_off)
         put_span(mut b, f.exists)
         put_span(mut b, f.len_doc)
         put_span(mut b, f.len_val)
@@ -153,6 +188,7 @@ fn put_toc(mut b: std.bytes.Bytes, t: Toc) {
         put_n(mut b, n.cols.len())
         for c in n.cols {
             seeker_core.put_str(mut b, c.field)
+            b.push_byte(if c.dense_one { 1 } else { 0 })
             put_span(mut b, c.val_start)
             put_span(mut b, c.val_len)
             put_col_ref(mut b, c.col)
@@ -160,16 +196,57 @@ fn put_toc(mut b: std.bytes.Bytes, t: Toc) {
     }
 }
 
-fn get_field_ref(src: [u8], mut pos: u64, limit: u64) -> FieldRef fails { seeker_core.SeekerError } {
-    let name = seeker_core.get_str(src, mut pos)?
-    let blob = get_span(src, mut pos, limit, 1)?
-    let crc = get_doc_id(src, mut pos)?
-    let total_len = get_n(src, mut pos)?
-    let term_bytes = get_span(src, mut pos, limit, 1)?
-    let term_off = get_span(src, mut pos, limit, 4)?
-    let term_df = get_span(src, mut pos, limit, 4)?
-    let term_start = get_span(src, mut pos, limit, 4)?
-    let posts = get_span(src, mut pos, limit, 1)?
+/// The dictionary and posting spans of a field; `BSK5` has only the raw ones.
+fn get_dictionary(src: [u8], mut pos: u64, limit: u64, mut f: FieldRef, v5: bool) fails { seeker_core.SeekerError } {
+    if !v5 {
+        f.term_count = get_n(src, mut pos)?
+        f.terms_blocked = get_n(src, mut pos)? == 1
+        f.posts_blocked = get_n(src, mut pos)? == 1
+        f.posts_raw_len = get_n(src, mut pos)?
+    }
+    f.term_bytes = get_span(src, mut pos, limit, 1)?
+    f.term_off = get_span(src, mut pos, limit, 4)?
+    f.term_df = get_span(src, mut pos, limit, 4)?
+    f.term_start = get_span(src, mut pos, limit, 4)?
+    if !v5 {
+        f.first_bytes = get_span(src, mut pos, limit, 1)?
+        f.first_off = get_span(src, mut pos, limit, 4)?
+        f.block_off = get_span(src, mut pos, limit, 4)?
+        f.blocks = get_span(src, mut pos, limit, 1)?
+    }
+    f.posts = get_span(src, mut pos, limit, 1)?
+    if v5 {
+        f.term_count = f.term_df.len / 4
+        f.posts_raw_len = f.posts.len
+    } else {
+        f.post_block_off = get_span(src, mut pos, limit, 4)?
+    }
+    let terms_ok = if f.terms_blocked {
+        f.term_count > 0 && f.term_count <= limit * TERM_BLOCK && f.block_off.len == ((f.term_count + TERM_BLOCK - 1) / TERM_BLOCK + 1) * 4 && f.first_off.len == f.block_off.len
+    } else {
+        f.term_off.len == f.term_df.len + 4 && f.term_start.len == f.term_df.len && f.term_df.len == f.term_count * 4
+    }
+    let posts_ok = if f.posts_blocked {
+        f.posts_raw_len <= 0xFFFFFFFF && f.post_block_off.len == ((f.posts_raw_len + POST_BLOCK - 1) / POST_BLOCK + 1) * 4
+    } else {
+        f.posts_raw_len == f.posts.len
+    }
+    if !terms_ok || !posts_ok {
+        fail corrupt("segment dictionary")
+    }
+}
+
+fn FieldRef.empty(name: str) -> FieldRef {
+    let none = Span { off: 0, len: 0 }
+    FieldRef { name: name.clone(), blob: none, crc: 0, total_len: 0, term_count: 0, terms_blocked: false, posts_blocked: false, posts_raw_len: 0, term_bytes: none, term_off: none, term_df: none, term_start: none, first_bytes: none, first_off: none, block_off: none, blocks: none, posts: none, post_block_off: none, exists: none, len_doc: none, len_val: none, ints: none, floats: none, dv_doc: none, dv_start: none, dv_len: none, dv: ColRef.empty(), vec_docs: none, vec_data: none }
+}
+
+fn get_field_ref(src: [u8], mut pos: u64, limit: u64, v5: bool) -> FieldRef fails { seeker_core.SeekerError } {
+    let f = FieldRef.empty(seeker_core.get_str(src, mut pos)?)
+    f.blob = get_span(src, mut pos, limit, 1)?
+    f.crc = get_doc_id(src, mut pos)?
+    f.total_len = get_n(src, mut pos)?
+    get_dictionary(src, mut pos, limit, mut f, v5)?
     let exists = get_span(src, mut pos, limit, 4)?
     let len_doc = get_span(src, mut pos, limit, 4)?
     let len_val = get_span(src, mut pos, limit, 4)?
@@ -181,13 +258,24 @@ fn get_field_ref(src: [u8], mut pos: u64, limit: u64) -> FieldRef fails { seeker
     let dv = get_col_ref(src, mut pos, limit)?
     let vec_docs = get_span(src, mut pos, limit, 4)?
     let vec_data = get_span(src, mut pos, limit, 1)?
-    if term_off.len != term_df.len + 4 || term_start.len != term_df.len || len_val.len != len_doc.len || dv_start.len != dv_doc.len || dv_len.len != dv_doc.len {
+    if len_val.len != len_doc.len || dv_start.len != dv_doc.len || dv_len.len != dv_doc.len {
         fail corrupt("segment field")
     }
-    FieldRef { name, blob, crc, total_len, term_bytes, term_off, term_df, term_start, posts, exists, len_doc, len_val, ints, floats, dv_doc, dv_start, dv_len, dv, vec_docs, vec_data }
+    f.exists = exists
+    f.len_doc = len_doc
+    f.len_val = len_val
+    f.ints = ints
+    f.floats = floats
+    f.dv_doc = dv_doc
+    f.dv_start = dv_start
+    f.dv_len = dv_len
+    f.dv = dv
+    f.vec_docs = vec_docs
+    f.vec_data = vec_data
+    f
 }
 
-fn get_table_ref(src: [u8], mut pos: u64, limit: u64) -> TableRef fails { seeker_core.SeekerError } {
+fn get_table_ref(src: [u8], mut pos: u64, limit: u64, v5: bool) -> TableRef fails { seeker_core.SeekerError } {
     let path = seeker_core.get_str(src, mut pos)?
     let blob = get_span(src, mut pos, limit, 1)?
     let crc = get_doc_id(src, mut pos)?
@@ -202,6 +290,7 @@ fn get_table_ref(src: [u8], mut pos: u64, limit: u64) -> TableRef fails { seeker
     let col_at: Map<str, u64> = Map.new()
     for i in 0..count {
         let field = seeker_core.get_str(src, mut pos)?
+        let dense_one = !v5 && get_n(src, mut pos)? == 1
         let val_start = get_span(src, mut pos, limit, 4)?
         let val_len = get_span(src, mut pos, limit, 4)?
         let col = get_col_ref(src, mut pos, limit)?
@@ -209,7 +298,7 @@ fn get_table_ref(src: [u8], mut pos: u64, limit: u64) -> TableRef fails { seeker
             fail corrupt("segment nested column")
         }
         col_at.insert(field.clone(), i)
-        cols.push(NestedColRef { field, val_start, val_len, col })
+        cols.push(NestedColRef { field, val_start, val_len, dense_one, col })
     }
     TableRef { path, blob, crc, doc_ids, elem_start, elem_count, cols, col_at }
 }
@@ -246,7 +335,8 @@ fn get_bloom(src: [u8], mut pos: u64) -> sketch.Bloom fails { seeker_core.Seeker
 }
 
 fn read_toc(src: [u8]) -> Toc fails { seeker_core.SeekerError } {
-    if !has_magic(src, '5') {
+    let v5 = has_magic(src, '5')
+    if !v5 && !has_magic(src, '6') {
         fail corrupt("segment")
     }
     let toc_off = toc_start(src)?
@@ -260,12 +350,12 @@ fn read_toc(src: [u8]) -> Toc fails { seeker_core.SeekerError } {
     let fields: Vec<FieldRef> = []
     let field_count = get_n(toc, mut at)?
     for _ in 0..field_count {
-        fields.push(get_field_ref(toc, mut at, toc_off)?)
+        fields.push(get_field_ref(toc, mut at, toc_off, v5)?)
     }
     let tables: Vec<TableRef> = []
     let table_count = get_n(toc, mut at)?
     for _ in 0..table_count {
-        tables.push(get_table_ref(toc, mut at, toc_off)?)
+        tables.push(get_table_ref(toc, mut at, toc_off, v5)?)
     }
     check_doc_sections(doc_ids.len(), records_off, sorted_off, toc_off)?
     Toc { seg_id, doc_ids, bloom, records_off, sorted_off, fields, tables }
@@ -284,7 +374,7 @@ fn map_file(path: str) -> std.ReadMap needs { std.sys.Fs } fails { seeker_core.S
     }
 }
 
-/// Maps the `BSK5` file at `path`; only its table of contents is read.
+/// Maps the `BSK6` file at `path`; only its table of contents is read.
 fn mapped_segment(path: str) -> std.sync.Shared<Segment> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let maps: Vec<std.sync.Shared<std.sync.Mutex<std.ReadMap>>> = Vec.new_linear()
     errdefer release_maps(move maps)
@@ -318,19 +408,20 @@ fn mapped_segment(path: str) -> std.sync.Shared<Segment> needs { std.sys.Fs } fa
         table_at,
         maps,
         rr: std.sync.Shared.new_atomic(0u64),
+        busy: std.sync.Shared.new_atomic(0u64),
     })
 }
 
-/// Maps segment `seg_id`. A file of an earlier format is first rewritten as `BSK5`.
+/// Maps segment `seg_id`. A file of an earlier format is first rewritten as `BSK6`.
 fn open_segment(dir: str, seg_id: u64, mapping: seeker_core.IndexMapping) -> std.sync.Shared<Segment> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let path = segment_path(dir, seg_id)
     let map = map_file(path)?
-    if has_magic(map.view_of(), '5') {
+    if has_magic(map.view_of(), '6') {
         close_map(move map)
         return mapped_segment(path)?
     }
-    if has_magic(map.view_of(), '4') {
-        let upgraded: Result<(), seeker_core.SeekerError> = try upgrade_bsk4(dir, path, map.view_of())
+    if has_magic(map.view_of(), '4') || has_magic(map.view_of(), '5') {
+        let upgraded: Result<(), seeker_core.SeekerError> = try upgrade_mapped(dir, path, map.view_of())
         close_map(move map)
         if upgraded is .Err(e) {
             fail e.clone()
@@ -342,7 +433,7 @@ fn open_segment(dir: str, seg_id: u64, mapping: seeker_core.IndexMapping) -> std
     let old = decode_legacy(file.view_of())?
     old.drop_echoes(mapping)
     old.compact_columns()
-    write_segment(dir, move old)?
+    write_segment(dir, move old, true)?
 }
 
 /// The document in `slot`, read from the mapping. `.None` when its checksum does not match.
@@ -372,17 +463,19 @@ fn record_at(src: [u8], at: u64) -> Option<StoredDoc> {
 /// The stored document in `slot`; a corrupt one traps.
 fn Segment.doc(g: Segment, slot: u64) -> StoredDoc {
     let at = g.records_off + slot * RECORD
-    let read = std.sync.Shared.with_mutex(g.maps[g.stripe()], { m => record_at(m.view_of(), at) })
+    let read = g.reading({ m => record_at(m.view_of(), at) })
     assert read is .Some(_)
-    let .Some(d) = read else { return StoredDoc { doc_id: 0, id: "", routing: "", version: 0, seq_no: 0, primary_term: 0, source: [] } }
-    d.clone()
+    match move read {
+        .Some(d) => move d,
+        .None => StoredDoc { doc_id: 0, id: "", routing: "", version: 0, seq_no: 0, primary_term: 0, source: [] },
+    }
 }
 
 /// Version, sequence number and term of the document in `slot`, without its bytes.
 fn Segment.current(g: Segment, slot: u64) -> Current {
     let at = g.records_off + slot * RECORD
     let doc_id = g.doc_ids[slot]
-    std.sync.Shared.with_mutex(g.maps[g.stripe()], { m =>
+    g.reading({ m =>
         let src = m.view_of()
         Current { live: true, doc_id, version: le64(src, at + 16), seq_no: le64(src, at + 24), primary_term: le64(src, at + 32) }
     })
@@ -426,7 +519,7 @@ fn Segment.find_live(g: Segment, live: bitmap.Dense, id: str) -> Option<u64> {
     let records_off = g.records_off
     let sorted_off = g.sorted_off
     let count = g.doc_ids.len()
-    let found = std.sync.Shared.with_mutex(g.maps[g.stripe()], { m => search_id(m.view_of(), records_off, sorted_off, count, id) })
+    let found = g.reading({ m => search_id(m.view_of(), records_off, sorted_off, count, id) })
     let .Some(at) = found else { return .None }
     if !live.contains(g.doc_ids[at].to_u64()) {
         return .None

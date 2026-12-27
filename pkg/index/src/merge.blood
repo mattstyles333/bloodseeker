@@ -3,7 +3,7 @@ namespace seeker_index
 /// Merges the live documents of `sources` into a new segment file without re-analysis;
 /// global doc ids are kept. `live[i]` belongs to `sources[i]`. Documents are streamed, and
 /// fields and nested tables are merged and written one at a time.
-fn merge_segments_to_disk(dir: str, sources: Vec<std.sync.Shared<Segment>>, live: Vec<bitmap.Dense>, seg_id: u64) -> std.sync.Shared<Segment> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn merge_segments_to_disk(dir: str, sources: Vec<std.sync.Shared<Segment>>, live: Vec<bitmap.Dense>, seg_id: u64, durable: bool) -> std.sync.Shared<Segment> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let order: Vec<(u32, u64, u64)> = []
     let names: Vec<str> = []
     let seen: Set<str> = Set.new()
@@ -45,7 +45,7 @@ fn merge_segments_to_disk(dir: str, sources: Vec<std.sync.Shared<Segment>>, live
         SegWriter.discard(move w)
         fail e.clone()
     }
-    SegWriter.publish(move w, dir, path)?
+    SegWriter.publish(move w, dir, path, durable)?
     mapped_segment(path)?
 }
 
@@ -81,7 +81,7 @@ fn check_blob(src: [u8], blob: Span, crc: u32) -> bool {
 /// Field `name` of a segment in memory, checksum verified.
 fn Segment.load_field(g: Segment, name: str) -> Option<FieldIndex> fails { seeker_core.SeekerError } {
     let .Some(i) = g.field_at.lookup(name) else { return .None }
-    let found = std.sync.Shared.with_mutex(g.maps[g.stripe()], { m =>
+    let found = g.reading({ m =>
         let src = m.view_of()
         if check_blob(src, g.fields[i].blob, g.fields[i].crc) { Option.Some(g.fields[i].decode(src)) } else { Option.None }
     })
@@ -91,7 +91,7 @@ fn Segment.load_field(g: Segment, name: str) -> Option<FieldIndex> fails { seeke
 
 fn Segment.load_table(g: Segment, path: str) -> Option<NestedTable> fails { seeker_core.SeekerError } {
     let .Some(i) = g.table_at.lookup(path) else { return .None }
-    let found = std.sync.Shared.with_mutex(g.maps[g.stripe()], { m =>
+    let found = g.reading({ m =>
         let src = m.view_of()
         if check_blob(src, g.tables[i].blob, g.tables[i].crc) { Option.Some(g.tables[i].decode(src)) } else { Option.None }
     })
