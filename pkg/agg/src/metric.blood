@@ -10,11 +10,11 @@ priv fn sketch_error() -> seeker_core.SeekerError {
     seeker_core.SeekerError.internal("corrupt or incompatible aggregation sketch state")
 }
 
-priv fn accumulate_metric<R: ?Discard + seeker_core.ShardReader>(r: R, cache: Cache, spec: AggSpec, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+priv fn accumulate_metric<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     if spec.kind == "weighted_avg" {
-        return accumulate_weighted(r, cache, spec, docs)?
+        return accumulate_weighted(r, mut cache, spec, docs)?
     }
-    let f = field_of(cache, spec.params)?
+    let f = field_of(r, mut cache, spec.params)?
     match spec.kind {
         "geo_bounds" | "geo_centroid" => accumulate_geo(r, f, docs)?,
         "string_stats" => accumulate_strings(r, f, docs)?,
@@ -38,25 +38,124 @@ priv fn new_acc() -> Acc {
     Acc { count: 0, n: 0, sum: [], squares: [], lo: .None, hi: .None }
 }
 
-priv fn add_number(mut a: Acc, x: f64) {
+/// What a metric reads besides counts and extremes; the rest is not computed.
+@derive(Copy)
+priv struct Needs {
+    sum: bool,
+    squares: bool,
+}
+
+priv fn needs_of(kind: str) -> Needs {
+    Needs { sum: !(kind == "min" || kind == "max" || kind == "value_count"), squares: kind == "extended_stats" }
+}
+
+priv fn add_number(mut a: Acc, x: f64, needs: Needs) {
     a.n += 1
-    add_exact(mut a.sum, x)
-    add_product(mut a.squares, x, x)
+    if needs.sum {
+        add_exact(mut a.sum, x)
+    }
+    if needs.squares {
+        add_product(mut a.squares, x, x)
+    }
     a.lo = .Some(std.f64.min(a.lo ?? x, x))
     a.hi = .Some(std.f64.max(a.hi ?? x, x))
 }
 
-/// Folds the values of `items` of one column into the metric.
-priv fn add_column(mut a: Acc, f: Field, col: seeker_core.TypedCol, coerce: bool, items: [u32]) fails { seeker_core.SeekerError } {
-    let buf: Vec<seeker_core.DocValue> = []
-    for i in items {
-        cell(col, i.to_u64(), f, coerce, mut buf)?
-        a.count += buf.len()
-        for v in buf {
-            if as_number(f, v) is .Some(x) && std.f64.is_finite(x) {
-                add_number(mut a, x)
+/// Folds one value, numeric or not.
+priv fn add_value(mut a: Acc, f: Field, v: seeker_core.DocValue, needs: Needs) {
+    a.count += 1
+    if as_number(f, v) is .Some(x) && std.f64.is_finite(x) {
+        add_number(mut a, x, needs)
+    }
+}
+
+/// Largest magnitude whose sum with another such integer is still exact in `f64`.
+priv const EXACT_INT: i64 = 4503599627370496
+
+/// `add_column` over integers. The sum stays in a register while `f64` can hold it exactly.
+priv fn add_ints(mut a: Acc, f: Field, off: [u32], vals: [i64], items: [u32], needs: Needs) {
+    let n: u64 = 0
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    let total: i64 = 0
+    for e in items {
+        let i = e.to_u64()
+        let start = off[i].to_u64()
+        let end = off[i + 1].to_u64()
+        for j in start..end {
+            let v = vals[j]
+            lo = std.num.min(lo, v)
+            hi = std.num.max(hi, v)
+            if needs.sum {
+                if v > EXACT_INT || v < 0 - EXACT_INT {
+                    add_exact(mut a.sum, v.to_f64())
+                } else {
+                    total += v
+                    if total > EXACT_INT || total < 0 - EXACT_INT {
+                        add_exact(mut a.sum, total.to_f64())
+                        total = 0
+                    }
+                }
+            }
+            if needs.squares {
+                let x = v.to_f64()
+                add_product(mut a.squares, x, x)
             }
         }
+        n += end - start
+        if start == end && f.missing is .Some(m) {
+            add_value(mut a, f, m, needs)
+        }
+    }
+    if n == 0 {
+        return
+    }
+    a.count += n
+    a.n += n
+    if needs.sum {
+        add_exact(mut a.sum, total.to_f64())
+    }
+    let low = lo.to_f64()
+    let high = hi.to_f64()
+    a.lo = .Some(std.f64.min(a.lo ?? low, low))
+    a.hi = .Some(std.f64.max(a.hi ?? high, high))
+}
+
+/// `add_column` over floats; non-finite values count but are not numbers.
+priv fn add_floats(mut a: Acc, f: Field, off: [u32], vals: [f64], items: [u32], needs: Needs) {
+    for e in items {
+        let i = e.to_u64()
+        let start = off[i].to_u64()
+        let end = off[i + 1].to_u64()
+        a.count += end - start
+        for j in start..end {
+            let x = vals[j]
+            if std.f64.is_finite(x) {
+                add_number(mut a, x, needs)
+            }
+        }
+        if start == end && f.missing is .Some(m) {
+            add_value(mut a, f, m, needs)
+        }
+    }
+}
+
+/// Folds the values of `items` of one column into the metric.
+priv fn add_column(mut a: Acc, f: Field, col: seeker_core.TypedCol, coerce: bool, items: [u32], needs: Needs) fails { seeker_core.SeekerError } {
+    match col {
+        // Without a `missing` substitute there is nothing to read.
+        .Empty if f.missing is .None => {},
+        .Ints { off, vals } => add_ints(mut a, f, off.view_of(), vals.view_of(), items, needs),
+        .Floats { off, vals } => add_floats(mut a, f, off.view_of(), vals.view_of(), items, needs),
+        _ => {
+            let buf: Vec<seeker_core.DocValue> = []
+            for i in items {
+                cell(col, i.to_u64(), f, coerce, mut buf)?
+                for v in buf {
+                    add_value(mut a, f, v, needs)
+                }
+            }
+        },
     }
 }
 
@@ -73,34 +172,33 @@ priv fn acc_state(a: Acc, f: Field) -> seeker_core.JsonVal {
 
 priv fn accumulate_stats<R: ?Discard + seeker_core.ShardReader>(r: R, spec: AggSpec, f: Field, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let a = new_acc()
+    let needs = needs_of(spec.kind)
     if spec.kind == "rate" && f.name.is_empty() {
         a.count = docs.len()
         add_exact(mut a.sum, a.count.to_f64())
     } else if scores(spec) {
         for d in docs {
             a.count += 1
-            add_number(mut a, d.score)
+            add_number(mut a, d.score, needs)
         }
     } else if are_roots(docs) {
         let ids = root_ids(docs)
         let col = r.doc_values_batch(f.name, ids.view_of())
         let items = index_items(docs.len())
-        add_column(mut a, f, col, false, items.view_of())?
+        add_column(mut a, f, col, false, items.view_of(), needs)?
     } else {
         for d in docs {
-            let found = numbers(r, d, f)?
-            a.count += values(r, d, f)?.len()
-            for x in found {
-                add_number(mut a, x)
+            for v in values(r, d, f)? {
+                add_value(mut a, f, v, needs)
             }
         }
     }
     acc_state(a, f)
 }
 
-priv fn accumulate_weighted<R: ?Discard + seeker_core.ShardReader>(r: R, cache: Cache, spec: AggSpec, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    let value = field_of(cache, get_or_null(spec.params, "value"))?
-    let weight = field_of(cache, get_or_null(spec.params, "weight"))?
+priv fn accumulate_weighted<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let value = field_of(r, mut cache, get_or_null(spec.params, "value"))?
+    let weight = field_of(r, mut cache, get_or_null(spec.params, "weight"))?
     let weighted: Vec<f64> = []
     let weights: Vec<f64> = []
     let n: u64 = 0

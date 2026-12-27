@@ -224,6 +224,12 @@ priv fn tally_col(mut t: Tally, params: seeker_core.JsonVal, f: Field, col: seek
         tally_ords(mut t, params, f, off.view_of(), ords.view_of(), dict.view_of(), coerce, items, grouped, mut members)?
         return
     }
+    if col is .Ints { off, vals } {
+        if dense_range(off.view_of(), vals.view_of(), items) is .Some(range) {
+            tally_ints(mut t, params, f, off.view_of(), vals.view_of(), range.0, range.1, items, grouped, mut members)?
+            return
+        }
+    }
     let filter: Option<seeker_core.JsonVal> = .Some(params.clone())
     let buf: Vec<seeker_core.DocValue> = []
     let plain_strings = !is_date(f)
@@ -236,6 +242,58 @@ priv fn tally_col(mut t: Tally, params: seeker_core.JsonVal, f: Field, col: seek
                 },
                 _ => slot_of(mut t, filter, key_of(f, v))?,
             }
+            count_item(mut t, at, n, items[n], grouped, mut members)
+        }
+    }
+}
+
+/// Widest value range counted by array index instead of through `Tally.ints`.
+priv const DENSE_SPAN: i64 = 65536
+priv const DENSE_LIMIT: i64 = 4611686018427387904
+
+/// `(lowest, width)` of the values `items` refer to, when an array over them is worth its size.
+priv fn dense_range(off: [u32], vals: [i64], items: [u32]) -> Option<(i64, u64)> {
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    let total: u64 = 0
+    for e in items {
+        let i = e.to_u64()
+        for j in off[i].to_u64()..off[i + 1].to_u64() {
+            let v = vals[j]
+            lo = std.num.min(lo, v)
+            hi = std.num.max(hi, v)
+            total += 1
+        }
+    }
+    // The bounds keep `hi - lo` from overflowing.
+    if total == 0 || lo < 0 - DENSE_LIMIT || hi > DENSE_LIMIT || hi - lo >= DENSE_SPAN {
+        return .None
+    }
+    let width = (hi - lo).to_u64() + 1
+    // A small bucket of a wide range, repeated per parent bucket, is cheaper through the map.
+    if width > 1024 + 4 * total {
+        return .None
+    }
+    .Some((lo, width))
+}
+
+/// `tally_col` over integers in a narrow range: each value finds its bucket once, then counting is by index.
+priv fn tally_ints(mut t: Tally, params: seeker_core.JsonVal, f: Field, off: [u32], vals: [i64], lo: i64, width: u64, items: [u32], grouped: bool, mut members: Vec<Vec<u32>>) fails { seeker_core.SeekerError } {
+    let filter: Option<seeker_core.JsonVal> = .Some(params.clone())
+    let bucket_of: Vec<u64> = Vec.filled(width, UNSEEN)
+    for n in 0..items.len() {
+        let i = items[n].to_u64()
+        let start = off[i].to_u64()
+        let end = off[i + 1].to_u64()
+        for j in start..end {
+            let k = (vals[j] - lo).to_u64()
+            if bucket_of[k] == UNSEEN {
+                bucket_of[k] = slot_of(mut t, filter, seeker_core.json_int(vals[j]))?
+            }
+            count_item(mut t, bucket_of[k], n, items[n], grouped, mut members)
+        }
+        if start == end && f.missing is .Some(m) {
+            let at = slot_of(mut t, filter, key_of(f, m))?
             count_item(mut t, at, n, items[n], grouped, mut members)
         }
     }
@@ -445,11 +503,11 @@ priv fn elem_level<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache
                 bucket_state(r, mut cache, spec, seeker_core.json_null(), parents, now_ms)?
             },
             "filter" => {
-                let kept = elem_filter(cache, nest, spec.params, items, now_ms)?
+                let kept = elem_filter(r, mut cache, nest, spec.params, items, now_ms)?
                 elem_bucket(r, mut cache, nest, spec, seeker_core.json_null(), docs, kept.view_of(), now_ms)?
             },
             "missing" => {
-                let f = field_of(cache, spec.params)?
+                let f = field_of(r, mut cache, spec.params)?
                 let c = column_of(nest, f)?
                 let flags = value_flags(nest.batch.cols[c], items, f, coerces(f), { _ => true })?
                 let kept = flagged(items, flags.view_of(), 0)
@@ -457,10 +515,10 @@ priv fn elem_level<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache
             },
             "terms" | "rare_terms" => elem_terms(r, mut cache, nest, spec, docs, items, now_ms)?,
             _ => {
-                let f = field_of(cache, spec.params)?
+                let f = field_of(r, mut cache, spec.params)?
                 let c = column_of(nest, f)?
                 let acc = new_acc()
-                add_column(mut acc, f, nest.batch.cols[c], coerces(f), items)?
+                add_column(mut acc, f, nest.batch.cols[c], coerces(f), items, needs_of(spec.kind))?
                 acc_state(acc, f)
             },
         }
@@ -470,7 +528,7 @@ priv fn elem_level<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache
 }
 
 priv fn elem_terms<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, nest: Nest, spec: AggSpec, docs: [Doc], items: [u32], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    let f = field_of(cache, spec.params)?
+    let f = field_of(r, mut cache, spec.params)?
     let c = column_of(nest, f)?
     let grouped = !spec.subs.is_empty()
     let t = new_tally()
@@ -508,29 +566,29 @@ priv fn elem_flags(nest: Nest) -> Vec<u64> {
 }
 
 /// The elements matching a filter that `plan_filter` accepted, as `filter_docs` would.
-priv fn elem_filter(cache: Cache, nest: Nest, query: seeker_core.JsonVal, items: [u32], now_ms: i64) -> Vec<u32> fails { seeker_core.SeekerError } {
+priv fn elem_filter<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, nest: Nest, query: seeker_core.JsonVal, items: [u32], now_ms: i64) -> Vec<u32> fails { seeker_core.SeekerError } {
     let entries = p_obj(query)
     let kind = entries[0].0.clone()
     let body = entries[0].1.clone()
     match kind {
         "match_all" => copy_items(items),
         "match_none" => [],
-        "constant_score" => elem_filter(cache, nest, get_or_null(body, "filter"), items, now_ms)?,
-        "bool" => elem_bool(cache, nest, body, items, now_ms)?,
+        "constant_score" => elem_filter(r, mut cache, nest, get_or_null(body, "filter"), items, now_ms)?,
+        "bool" => elem_bool(r, mut cache, nest, body, items, now_ms)?,
         "exists" => {
-            let f = field_of(cache, body)?
+            let f = field_of(r, mut cache, body)?
             let c = column_of(nest, f)?
             let flags = value_flags(nest.batch.cols[c], items, f, coerces(f), { _ => true })?
             flagged(items, flags.view_of(), 1)
         },
-        _ => elem_match(cache, nest, kind, body, items, now_ms)?,
+        _ => elem_match(r, mut cache, nest, kind, body, items, now_ms)?,
     }
 }
 
 /// `term`, `terms` and `range` over one column.
-priv fn elem_match(cache: Cache, nest: Nest, kind: str, body: seeker_core.JsonVal, items: [u32], now_ms: i64) -> Vec<u32> fails { seeker_core.SeekerError } {
+priv fn elem_match<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, nest: Nest, kind: str, body: seeker_core.JsonVal, items: [u32], now_ms: i64) -> Vec<u32> fails { seeker_core.SeekerError } {
     let .Some(one) = single_field(body) else { fail parse_fail("[$kind] filter needs exactly one field") }
-    let f = named_field(cache, one.0)?
+    let f = named_field(r, mut cache, one.0)?
     let c = column_of(nest, f)?
     let arg = one.1.clone()
     let range = kind == "range"
@@ -562,18 +620,18 @@ priv fn elem_match(cache: Cache, nest: Nest, kind: str, body: seeker_core.JsonVa
     flagged(items, flags.view_of(), 2)
 }
 
-priv fn elem_bool(cache: Cache, nest: Nest, body: seeker_core.JsonVal, items: [u32], now_ms: i64) -> Vec<u32> fails { seeker_core.SeekerError } {
+priv fn elem_bool<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, nest: Nest, body: seeker_core.JsonVal, items: [u32], now_ms: i64) -> Vec<u32> fails { seeker_core.SeekerError } {
     let out = copy_items(items)
     let required = clauses(body, "must")
     for c in clauses(body, "filter") {
         required.push(c.clone())
     }
     for c in required {
-        out = elem_filter(cache, nest, c, out.view_of(), now_ms)?
+        out = elem_filter(r, mut cache, nest, c, out.view_of(), now_ms)?
     }
     for c in clauses(body, "must_not") {
         let flags = elem_flags(nest)
-        for e in elem_filter(cache, nest, c, out.view_of(), now_ms)? {
+        for e in elem_filter(r, mut cache, nest, c, out.view_of(), now_ms)? {
             flags[e.to_u64()] = 1
         }
         let kept: Vec<u32> = []
@@ -589,7 +647,7 @@ priv fn elem_bool(cache: Cache, nest: Nest, body: seeker_core.JsonVal, items: [u
     if minimum > 0 {
         let hits = elem_flags(nest)
         for c in should {
-            for e in elem_filter(cache, nest, c, out.view_of(), now_ms)? {
+            for e in elem_filter(r, mut cache, nest, c, out.view_of(), now_ms)? {
                 hits[e.to_u64()] += 1
             }
         }

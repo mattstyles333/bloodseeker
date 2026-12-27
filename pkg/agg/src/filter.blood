@@ -162,8 +162,8 @@ priv fn filter_docs<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cach
         "ids" => filter_ids(r, body, docs),
         "nested" => filter_nested(r, mut cache, body, docs, now_ms)?,
         "constant_score" => filter_docs(r, mut cache, get_or_null(body, "filter"), docs, now_ms)?,
-        "exists" => filter_exists(r, cache, body, docs)?,
-        "term" | "terms" | "range" | "match" => filter_field(r, cache, kind, body, docs, now_ms)?,
+        "exists" => filter_exists(r, mut cache, body, docs)?,
+        "term" | "terms" | "range" | "match" => filter_field(r, mut cache, kind, body, docs, now_ms)?,
         _ => fail parse_fail("unsupported filter query [$kind] in aggregation"),
     }
 }
@@ -202,8 +202,8 @@ priv fn filter_nested<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Ca
     out
 }
 
-priv fn filter_exists<R: ?Discard + seeker_core.ShardReader>(r: R, cache: Cache, body: seeker_core.JsonVal, docs: [Doc]) -> Vec<Doc> fails { seeker_core.SeekerError } {
-    let f = field_of(cache, body)?
+priv fn filter_exists<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, body: seeker_core.JsonVal, docs: [Doc]) -> Vec<Doc> fails { seeker_core.SeekerError } {
+    let f = field_of(r, mut cache, body)?
     let ids: Set<u32> = Set.new()
     for id in r.field_exists_docs(f.name) {
         let _ = ids.insert(id)
@@ -226,7 +226,7 @@ priv fn filter_exists<R: ?Discard + seeker_core.ShardReader>(r: R, cache: Cache,
     out
 }
 
-priv fn filter_field<R: ?Discard + seeker_core.ShardReader>(r: R, cache: Cache, kind: str, body: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
+priv fn filter_field<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, kind: str, body: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
     let fields: Vec<(str, seeker_core.JsonVal)> = []
     for e in p_obj(body) {
         if e.0 != "boost" && e.0 != "_name" {
@@ -236,7 +236,7 @@ priv fn filter_field<R: ?Discard + seeker_core.ShardReader>(r: R, cache: Cache, 
     if fields.len() != 1 {
         fail parse_fail("[$kind] filter needs exactly one field")
     }
-    let f = named_field(cache, fields[0].0)?
+    let f = named_field(r, mut cache, fields[0].0)?
     let arg = fields[0].1.clone()
     if kind == "range" {
         return filter_range(r, f, arg, docs, now_ms)?

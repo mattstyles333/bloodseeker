@@ -40,7 +40,7 @@ priv fn accumulate_level<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache:
             .Single => .Some(accumulate_single(r, mut cache, spec, docs, now_ms)?),
             .Multi => .Some(accumulate_multi(r, mut cache, spec, docs, now_ms)?),
             .TopHits => .Some(accumulate_top_hits(r, mut cache, spec, docs)?),
-            _ => .Some(accumulate_metric(r, cache, spec, docs)?),
+            _ => .Some(accumulate_metric(r, mut cache, spec, docs)?),
         }
         if state is .Some(s) {
             out.push((spec.name.clone(), s.clone()))
@@ -71,7 +71,7 @@ priv fn accumulate_single<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache
         "nested" => nested_docs(r, mut cache, docs, p_str(spec.params, "path", "")),
         "reverse_nested" => reverse_docs(docs, p_str(spec.params, "path", "")),
         "sampler" => sample(spec, docs),
-        _ => missing_docs(r, cache, spec, docs)?,
+        _ => missing_docs(r, mut cache, spec, docs)?,
     }
     bucket_state(r, mut cache, spec, seeker_core.json_null(), members, now_ms)?
 }
@@ -86,8 +86,8 @@ priv fn sample(spec: AggSpec, docs: [Doc]) -> Vec<Doc> {
     out.slice(0, size)
 }
 
-priv fn missing_docs<R: ?Discard + seeker_core.ShardReader>(r: R, cache: Cache, spec: AggSpec, docs: [Doc]) -> Vec<Doc> fails { seeker_core.SeekerError } {
-    let f = field_of(cache, spec.params)?
+priv fn missing_docs<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc]) -> Vec<Doc> fails { seeker_core.SeekerError } {
+    let f = field_of(r, mut cache, spec.params)?
     let out: Vec<Doc> = []
     for d in docs {
         if values(r, d, f)?.is_empty() {
@@ -129,7 +129,7 @@ priv fn accumulate_multi<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache:
 }
 
 priv fn group_terms<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    let f = field_of(cache, spec.params)?
+    let f = field_of(r, mut cache, spec.params)?
     if are_roots(docs) {
         return root_terms(r, mut cache, spec, f, docs, now_ms)?
     }
@@ -154,7 +154,7 @@ priv fn group_terms<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cach
 }
 
 priv fn group_significant<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    let f = field_of(cache, spec.params)?
+    let f = field_of(r, mut cache, spec.params)?
     let g = new_groups()
     for d in docs {
         for k in keys(r, d, f)? {
@@ -213,7 +213,7 @@ priv fn combine(lists: [Vec<seeker_core.JsonVal>]) -> Vec<Vec<seeker_core.JsonVa
 priv fn group_multi_terms<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let fields: Vec<Field> = []
     for source in p_arr(spec.params, "terms") {
-        fields.push(field_of(cache, source)?)
+        fields.push(field_of(r, mut cache, source)?)
     }
     let g = new_groups()
     for d in docs {
@@ -302,7 +302,7 @@ priv fn group_composite<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: 
     let sources = composite_sources(spec)?
     let fields: Vec<Field> = []
     for i in 0..sources.len() {
-        fields.push(field_of(cache, sources[i].params)?)
+        fields.push(field_of(r, mut cache, sources[i].params)?)
     }
     let after = spec.params.get("after")
     let g = new_groups()
@@ -362,7 +362,7 @@ priv fn within_bounds(x: f64, bounds: seeker_core.JsonVal) -> bool {
 }
 
 priv fn group_histogram<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    let f = field_of(cache, spec.params)?
+    let f = field_of(r, mut cache, spec.params)?
     let interval = p_f64(spec.params, "interval", 1.0)
     let offset = p_f64(spec.params, "offset", 0.0)
     let hard = bounds_pair(spec.params, "hard_bounds", false, now_ms)?
@@ -381,7 +381,7 @@ priv fn group_histogram<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: 
 }
 
 priv fn group_dates<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    let f = field_of(cache, spec.params)?
+    let f = field_of(r, mut cache, spec.params)?
     let interval = date_interval(spec.params)
     let tz = p_str(spec.params, "time_zone", "UTC")
     let offset = offset_ms(spec.params)?
@@ -405,7 +405,7 @@ priv fn group_dates<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cach
 
 /// Keys each document by its set of seconds, so the coordinator can re-bucket without double counting.
 priv fn group_auto<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    let f = field_of(cache, spec.params)?
+    let f = field_of(r, mut cache, spec.params)?
     let g = new_groups()
     for d in docs {
         let seconds: Vec<f64> = []
@@ -589,7 +589,7 @@ priv fn range_keys<R: ?Discard + seeker_core.ShardReader>(r: R, spec: AggSpec, d
 }
 
 priv fn group_ranges<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    let f = field_of(cache, spec.params)?
+    let f = field_of(r, mut cache, spec.params)?
     let defs: Vec<RangeDef> = []
     for item in p_arr(spec.params, "ranges") {
         defs.push(range_def(spec, item, now_ms)?)
@@ -629,7 +629,7 @@ priv fn group_ranges<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cac
 }
 
 priv fn group_geohash<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    let f = field_of(cache, spec.params)?
+    let f = field_of(r, mut cache, spec.params)?
     let precision = std.num.min(std.num.max(p_u64(spec.params, "precision", 5), 1), 12).to_u32()
     let g = new_groups()
     for d in docs {
