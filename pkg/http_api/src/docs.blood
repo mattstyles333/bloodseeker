@@ -46,6 +46,16 @@ pub fn BloodseekerEngine.bulk(mut e: BloodseekerEngine, default_index: str, body
     if lines.is_empty() {
         fail bad("request body is required")
     }
+    e.batching = true
+    let done: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.bulk_lines(default_index, lines, q)
+    // Items applied before a malformed line stay applied, so they are synced on failure too.
+    e.end_batch()?
+    let reply = done?
+    e.after_write(default_index, q)?
+    reply.clone()
+}
+
+priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, default_index: str, lines: Vec<str>, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let items: Vec<seeker_core.JsonVal> = []
     let errors = false
     let at: u64 = 0
@@ -105,7 +115,6 @@ pub fn BloodseekerEngine.bulk(mut e: BloodseekerEngine, default_index: str, body
             },
         }
     }
-    e.after_write(default_index, q)?
     jo([("took", ji(0)), ("errors", jb(errors)), ("items", ja(move items))])
 }
 

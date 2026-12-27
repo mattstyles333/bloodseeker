@@ -226,6 +226,14 @@ pub fn BloodseekerEngine.by_query(mut e: BloodseekerEngine, expr: str, body: see
     let req = search_request(body, q)?
     let limit = (body.get("max_docs") ?? ju(1000000)).as_i64() ?? 1000000
     let hits = e.matching(expr, req.query, limit.to_u64())?
+    e.batching = true
+    let applied: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.apply_by_query(hits, body, q, delete)
+    e.end_batch()?
+    let out = applied?
+    out.clone()
+}
+
+priv fn BloodseekerEngine.apply_by_query(mut e: BloodseekerEngine, hits: Vec<seeker_core.SearchHit>, body: seeker_core.JsonVal, q: Vec<(str, str)>, delete: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let done: u64 = 0
     let failures: Vec<seeker_core.JsonVal> = []
     for h in hits {
@@ -282,6 +290,15 @@ pub fn BloodseekerEngine.reindex(mut e: BloodseekerEngine, body: seeker_core.Jso
     }
     let limit = (body.get("max_docs") ?? ju(1000000)).as_i64() ?? 1000000
     let hits = e.matching(expr, source.get("query") ?? jo([("match_all", jobj0())]), limit.to_u64())?
+    e.batching = true
+    let copied: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.copy_hits(hits, target, body)
+    e.end_batch()?
+    let out = copied?
+    out.clone()
+}
+
+priv fn BloodseekerEngine.copy_hits(mut e: BloodseekerEngine, hits: Vec<seeker_core.SearchHit>, target: str, body: seeker_core.JsonVal) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let dest = body.get("dest") ?? jobj0()
     let created: u64 = 0
     let updated: u64 = 0
     let failures: Vec<seeker_core.JsonVal> = []
