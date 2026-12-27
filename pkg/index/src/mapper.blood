@@ -234,7 +234,7 @@ fn index_value<A: seeker_core.TextAnalyzer>(base: seeker_core.IndexMapping, tabl
         return
     }
     if f.field_type == .GeoPoint && !(value is .Null) && is_single_point(value) {
-        return index_scalar(analyzer, mut doc, path, f, value)?
+        return index_scalar(analyzer, mut doc, path, f, value, false)?
     }
     if value.as_array() is .Some(items) {
         for item in items {
@@ -265,7 +265,7 @@ fn index_value<A: seeker_core.TextAnalyzer>(base: seeker_core.IndexMapping, tabl
     for target in f.copy_to {
         copies.push((target.clone(), actual.clone()))
     }
-    index_scalar(analyzer, mut doc, path, f, actual)?
+    index_scalar(analyzer, mut doc, path, f, actual, false)?
 }
 
 fn is_single_point(v: seeker_core.JsonVal) -> bool {
@@ -354,8 +354,17 @@ fn keyword_value<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, s
     doc.add_value(slot, f.doc_values, .Str { val: text.clone() })
 }
 
-fn text_value<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, slot: u64, f: seeker_core.FieldMapping, raw: str) {
-    doc.add_value(slot, f.doc_values, .Str { val: raw.clone() })
+/// Whether a field's captured nested value is exactly the source text, so its text
+/// multi-fields need no column of their own.
+fn echo_parent(f: seeker_core.FieldMapping) -> bool {
+    f.field_type == .Text || (f.field_type == .Keyword && f.normalizer.is_empty() && f.ignore_above == 0)
+}
+
+/// `echoed` marks a multi-field of an `echo_parent`.
+fn text_value<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, slot: u64, f: seeker_core.FieldMapping, raw: str, echoed: bool) {
+    if !echoed || f.doc_values {
+        doc.add_value(slot, f.doc_values, .Str { val: raw.clone() })
+    }
     if !f.index {
         return
     }
@@ -379,7 +388,7 @@ fn text_value<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, slot
     doc.fields[slot].next_offset = shift + raw.len() + 1
 }
 
-fn index_scalar<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, path: str, f: seeker_core.FieldMapping, value: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+fn index_scalar<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, path: str, f: seeker_core.FieldMapping, value: seeker_core.JsonVal, echoed: bool) fails { seeker_core.SeekerError } {
     if f.field_type == .Alias {
         return
     }
@@ -401,7 +410,7 @@ fn index_scalar<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, pa
     }
     let slot = doc.slot(path)
     match f.field_type {
-        .Text => text_value(analyzer, mut doc, slot, f, scalar_text(value, path)?),
+        .Text => text_value(analyzer, mut doc, slot, f, scalar_text(value, path)?, echoed),
         .Keyword => keyword_value(analyzer, mut doc, slot, f, scalar_text(value, path)?),
         .Completion => {
             let inputs = value.get("input") ?? value.clone()
@@ -478,7 +487,7 @@ fn index_scalar<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, pa
     }
     for sub in f.sub_fields {
         let child = "$path.${sub.name}"
-        index_scalar(analyzer, mut doc, child, sub, value)?
+        index_scalar(analyzer, mut doc, child, sub, value, echo_parent(f))?
     }
 }
 

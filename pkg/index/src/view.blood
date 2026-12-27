@@ -52,7 +52,17 @@ fn Shard.locate(s: Shard, doc_id: u32) -> Option<(u64, u64)> {
 
 fn sorted_unique(move ids: Vec<u32>) -> Vec<u32> {
     let all = ids
-    all.sort()
+    // One segment's matches of a single value arrive ascending already.
+    let ascending = for i in 1..all.len() {
+        if all[i - 1] > all[i] {
+            break false
+        }
+    } else {
+        true
+    }
+    if !ascending {
+        all.sort()
+    }
     let out: Vec<u32> = []
     for id in all {
         if out.is_empty() || out[out.len() - 1] != id {
@@ -361,7 +371,32 @@ pub fn Shard.r_doc_values(s: Shard, field: str, doc_id: u32) -> Vec<seeker_core.
     s.segments[at.0].fields[f].values_of(doc_id)
 }
 
+/// `r_doc_values_batch` of a merged shard: no hashing, one pass of spans, one typed copy.
+fn Segment.values_batch(g: Segment, field: str, doc_ids: [u32]) -> seeker_core.TypedCol {
+    let .Some(f) = g.field_at.lookup(field) else { return .Empty }
+    let spans: Vec<(u32, u32)> = Vec.with_capacity(doc_ids.len())
+    let total: u64 = 0
+    let cursor: u64 = 0
+    for i in 0..doc_ids.len() {
+        let doc_id = doc_ids[i]
+        let start: u32 = 0
+        let len: u32 = 0
+        if g.live.contains(doc_id.to_u64()) {
+            if seek_u32(g.fields[f].dv_doc_id, doc_id, mut cursor) is .Some(v) {
+                start = g.fields[f].dv_start[v]
+                len = g.fields[f].dv_len[v]
+            }
+        }
+        total += len.to_u64()
+        spans.push((start, start + len))
+    }
+    gather(g.fields[f].dv, spans, total)
+}
+
 pub fn Shard.r_doc_values_batch(s: Shard, field: str, doc_ids: [u32]) -> seeker_core.TypedCol {
+    if s.segments.len() == 1 {
+        return s.segments[0].values_batch(field, doc_ids)
+    }
     let field_of: Vec<u64> = Vec.with_capacity(s.segments.len())
     let cursors: Vec<u64> = Vec.with_capacity(s.segments.len())
     for i in 0..s.segments.len() {
@@ -401,10 +436,120 @@ pub fn Shard.r_nested_elem_count(s: Shard, path: str, doc_id: u32) -> u32 {
 pub fn Shard.r_nested_elem_values(s: Shard, path: str, doc_id: u32, elem_idx: u32, field: str) -> Vec<seeker_core.DocValue> {
     let .Some(at) = s.locate(doc_id) else { return [] }
     let .Some(t) = s.segments[at.0].nested_at.lookup(path) else { return [] }
-    s.segments[at.0].nested_tables[t].values(doc_id, elem_idx, field)
+    let .Some(c) = s.nested_col(s.segments[at.0].nested_tables[t], field) else { return [] }
+    s.segments[at.0].nested_tables[t].values(doc_id, elem_idx, c)
+}
+
+/// The column holding `field`'s values. A text multi-field that repeats its parent is not
+/// stored (see `echo_parent`), so it reads the parent's column.
+fn Shard.nested_col(s: Shard, t: NestedTable, field: str) -> Option<u64> {
+    if t.col_at.lookup(field) is .Some(c) {
+        return .Some(c)
+    }
+    let .Some(parent) = echoed_parent(s.mapping, field) else { return .None }
+    t.col_at.lookup(parent)
+}
+
+/// The parent whose captured values `field` repeats, when `field` is such a text multi-field.
+fn echoed_parent(mapping: seeker_core.IndexMapping, field: str) -> Option<str> {
+    let parts = field.split(".")
+    if parts.len() < 2 {
+        return .None
+    }
+    let parent = std.text.join(parts.slice(0, parts.len() - 1), ".")
+    let .Some(p) = mapping.lookup_field(parent) else { return .None }
+    if !echo_parent(p) {
+        return .None
+    }
+    for sub in p.sub_fields {
+        if sub.name == parts[parts.len() - 1] && sub.field_type == .Text && !sub.doc_values {
+            return .Some(move parent)
+        }
+    }
+    .None
+}
+
+/// Drops the echoed columns that segments of earlier releases stored, so they read the parent
+/// like new ones and a merge cannot leave a column holding only the old documents' values.
+fn Segment.drop_echoes(mut s: Segment, mapping: seeker_core.IndexMapping) {
+    for t in 0..s.nested_tables.len() {
+        let kept: Vec<NestedCol> = []
+        let dropped = false
+        for c in 0..s.nested_tables[t].cols.len() {
+            if echoed_parent(mapping, s.nested_tables[t].cols[c].field) is .Some(parent) && s.nested_tables[t].col_at.contains(parent) {
+                dropped = true
+            } else {
+                kept.push(s.nested_tables[t].cols[c].clone())
+            }
+        }
+        if !dropped {
+            continue
+        }
+        s.nested_tables[t].col_at = Map.new()
+        for c in 0..kept.len() {
+            s.nested_tables[t].col_at.insert(kept[c].field.clone(), c)
+        }
+        s.nested_tables[t].cols = kept
+    }
+}
+
+/// `r_nested_batch` of a merged shard.
+fn Shard.nested_batch_one(s: Shard, path: str, fields: [str], doc_ids: [u32]) -> seeker_core.NestedBatch {
+    let doc_elem_off: Vec<u32> = Vec.with_capacity(doc_ids.len() + 1)
+    doc_elem_off.push(0)
+    // Each found document's `(first element, end element)`.
+    let rows: Vec<(u64, u64)> = Vec.with_capacity(doc_ids.len())
+    let total: u32 = 0
+    let table = s.segments[0].nested_at.lookup(path) ?? std.u64.MAX
+    let cursor: u64 = 0
+    for i in 0..doc_ids.len() {
+        let doc_id = doc_ids[i]
+        if table != std.u64.MAX && s.segments[0].live.contains(doc_id.to_u64()) {
+            if seek_u32(s.segments[0].nested_tables[table].doc_ids, doc_id, mut cursor) is .Some(slot) {
+                let count = s.segments[0].nested_tables[table].elem_count[slot]
+                let first = s.segments[0].nested_tables[table].elem_start[slot].to_u64()
+                rows.push((first, first + count.to_u64()))
+                total += count
+            }
+        }
+        doc_elem_off.push(total)
+    }
+    let cols: Vec<seeker_core.TypedCol> = Vec.with_capacity(fields.len())
+    for c in 0..fields.len() {
+        let col: Option<u64> = if table == std.u64.MAX { .None } else { s.nested_col(s.segments[0].nested_tables[table], fields[c]) }
+        if col is .Some(k) {
+            cols.push(s.segments[0].nested_tables[table].cols[k].gather_elems(rows, total.to_u64()))
+        } else {
+            cols.push(.Empty)
+        }
+    }
+    seeker_core.NestedBatch { doc_elem_off, cols }
+}
+
+/// The values of the elements in `rows`, one batch row per element.
+fn NestedCol.gather_elems(c: NestedCol, rows: Vec<(u64, u64)>, elements: u64) -> seeker_core.TypedCol {
+    let spans: Vec<(u32, u32)> = Vec.with_capacity(elements)
+    let total: u64 = 0
+    let filled = c.val_len.len()
+    for row in rows {
+        for elem in row.0..row.1 {
+            let start: u32 = 0
+            let len: u32 = 0
+            if elem < filled {
+                start = c.val_start[elem]
+                len = c.val_len[elem]
+            }
+            total += len.to_u64()
+            spans.push((start, start + len))
+        }
+    }
+    gather(c.data, spans, total)
 }
 
 pub fn Shard.r_nested_batch(s: Shard, path: str, fields: [str], doc_ids: [u32]) -> seeker_core.NestedBatch {
+    if s.segments.len() == 1 {
+        return s.nested_batch_one(path, fields, doc_ids)
+    }
     let table_of: Vec<u64> = Vec.with_capacity(s.segments.len())
     let cursors: Vec<u64> = Vec.with_capacity(s.segments.len())
     for i in 0..s.segments.len() {
@@ -437,7 +582,7 @@ pub fn Shard.r_nested_batch(s: Shard, path: str, fields: [str], doc_ids: [u32]) 
         col_of.clear()
         for g in 0..s.segments.len() {
             let t = table_of[g]
-            col_of.push(if t == std.u64.MAX { std.u64.MAX } else { s.segments[g].nested_tables[t].col_at.lookup(fields[c]) ?? std.u64.MAX })
+            col_of.push(if t == std.u64.MAX { std.u64.MAX } else { s.nested_col(s.segments[g].nested_tables[t], fields[c]) ?? std.u64.MAX })
         }
         let off: Vec<u32> = Vec.with_capacity(total.to_u64() + 1)
         off.push(0)

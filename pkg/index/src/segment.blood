@@ -51,7 +51,11 @@ struct Segment {
     pub committed: bool,
     pub size_bytes: u64,
     pub docs: Vec<StoredDoc>,
+    /// `doc_id` to slot while building, and for sparse ids afterwards; see `index_slots`.
     pub doc_at: Map<u32, u64>,
+    /// Dense ids of a sealed segment: the slot of `doc_base + i`, `std.u32.MAX` when absent.
+    pub doc_base: u32,
+    pub doc_slots: Vec<u32>,
     pub id_at: Map<str, u64>,
     pub bloom: sketch.Bloom,
     pub live: bitmap.Dense,
@@ -73,7 +77,7 @@ fn Segment.empty(seg_id: u64, expected: u64) -> Segment fails { seeker_core.Seek
     } catch {
         _ => fail seeker_core.SeekerError.internal("cannot size the _id bloom filter"),
     }
-    Segment { seg_id, committed: false, size_bytes: 0, docs: [], doc_at: Map.new(), id_at: Map.new(), bloom, live: bitmap.Dense.new(), fields: [], field_at: Map.new(), nested_tables: [], nested_at: Map.new(), building: [] }
+    Segment { seg_id, committed: false, size_bytes: 0, docs: [], doc_at: Map.new(), doc_base: 0, doc_slots: [], id_at: Map.new(), bloom, live: bitmap.Dense.new(), fields: [], field_at: Map.new(), nested_tables: [], nested_at: Map.new(), building: [] }
 }
 
 fn Segment.field_slot(mut s: Segment, name: str) -> u64 {
@@ -157,8 +161,35 @@ fn FieldIndex.add_term(mut f: FieldIndex, term: [u8], df: u32, data: [u8]) {
     f.posts.push_bytes(data)
 }
 
+/// Replaces the `doc_id` map of a complete segment with an array when its ids are dense.
+fn Segment.index_slots(mut s: Segment) {
+    let n = s.docs.len()
+    if n == 0 {
+        return
+    }
+    let first = s.docs[0].doc_id
+    let span = (s.docs[n - 1].doc_id - first).to_u64() + 1
+    if span > 4 * n {
+        return
+    }
+    // Contiguous ids need neither; see `slot_of`.
+    if span != n {
+        let slots: Vec<u32> = Vec.with_capacity(span)
+        for _ in 0..span {
+            slots.push(std.u32.MAX)
+        }
+        for i in 0..n {
+            slots[(s.docs[i].doc_id - first).to_u64()] = i.to_u32()
+        }
+        s.doc_base = first
+        s.doc_slots = slots
+    }
+    s.doc_at = Map.new()
+}
+
 /// Sorts the dictionary and the range arrays once all documents are in.
 fn Segment.seal(mut s: Segment) {
+    s.index_slots()
     let building = std.mem.take(mut s.building)
     for i in 0..building.len() {
         building[i].term_at = Map.new()
@@ -233,6 +264,10 @@ fn Segment.slot_of(s: Segment, doc_id: u32) -> Option<u64> {
     // Contiguous ids, the usual case, need no hashing.
     if (last - first).to_u64() + 1 == n {
         return .Some((doc_id - first).to_u64())
+    }
+    if !s.doc_slots.is_empty() {
+        let slot = s.doc_slots[(doc_id - s.doc_base).to_u64()]
+        return if slot == std.u32.MAX { .None } else { .Some(slot.to_u64()) }
     }
     s.doc_at.lookup(doc_id)
 }

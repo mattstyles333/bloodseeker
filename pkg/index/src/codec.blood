@@ -303,10 +303,17 @@ fn checked_body(data: [u8], magic: str, what: str) -> u64 fails { seeker_core.Se
     end
 }
 
-/// The `BSK2` file image. Live docs are kept in the commit manifest, not here.
+/// The `BSK3` file image: magic, the LZ4 frame of the body, CRC32C. Live docs are kept in
+/// the commit manifest, not here.
 fn encode_segment(s: Segment) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
-    b.push_str("BSK2")
+    b.push_str("BSK3")
+    b.push_bytes(lz4.compress_frame(segment_body(s).view_of()).view_of())
+    seal_bytes(move b)
+}
+
+fn segment_body(s: Segment) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
     put_n(mut b, s.seg_id)
     put_n(mut b, s.docs.len())
     for d in s.docs {
@@ -321,13 +328,26 @@ fn encode_segment(s: Segment) -> Vec<u8> {
     for t in s.nested_tables {
         put_table(mut b, t)
     }
-    seal_bytes(move b)
+    b
 }
 
 fn decode_segment(data: [u8]) -> Segment fails { seeker_core.SeekerError } {
-    let end = checked_body(data, "BSK2", "segment")?
-    let src = data[0..end]
-    let pos: u64 = 4
+    // `BSK2` is the uncompressed format of earlier releases.
+    let packed = data.len() >= 4 && data[3] == '3'
+    let end = checked_body(data, if packed { "BSK3" } else { "BSK2" }, "segment")?
+    let s: Segment = if packed {
+        let out: Option<Vec<u8>> = try lz4.decompress_frame(data[4..end], std.u64.MAX >> 1)
+        let .Some(body) = out else { fail corrupt("segment") }
+        decode_body(body.view_of(), 0)?
+    } else {
+        decode_body(data[0..end], 4)?
+    }
+    s.size_bytes = data.len()
+    s
+}
+
+fn decode_body(src: [u8], start: u64) -> Segment fails { seeker_core.SeekerError } {
+    let pos = start
     let seg_id = get_n(src, mut pos)?
     let count = get_n(src, mut pos)?
     let s = Segment.empty(seg_id, count)?
@@ -352,7 +372,7 @@ fn decode_segment(data: [u8]) -> Segment fails { seeker_core.SeekerError } {
         s.nested_at.insert(t.path.clone(), i)
         s.nested_tables.push(t)
     }
+    s.index_slots()
     s.committed = true
-    s.size_bytes = data.len()
     s
 }
