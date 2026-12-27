@@ -43,7 +43,7 @@ Full matrix: [docs/api-compatibility.md](docs/api-compatibility.md).
 
 ## Quickstart: single node
 
-Needs Linux x86-64, Blood `0.0.24`, `clang` and `lld`.
+Needs Linux x86-64, Blood `0.0.24`, `clang` and `lld`. x86-64 builds target `x86-64-v3` by default; set `BLOOD_CPU=native` to tune for the build machine, or a Clang CPU name such as `neoverse-v2` (Graviton4) when building on Arm. The binary may then not run on older CPUs.
 
 ```sh
 git clone https://github.com/mattstyles333/bloodseeker && cd bloodseeker

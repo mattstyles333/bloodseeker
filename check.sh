@@ -7,8 +7,8 @@ cd "$(dirname "$0")"
 ./tools/blood.sh lint .
 
 mkdir -p build
-./tools/blood.sh build seeker_cli.main -o build/bloodseeker
-./tools/blood.sh build seeker_tear.main -o build/bloodseeker-tear
+./tools/blood.sh build --release --opt 3 --lto thin seeker_cli.main -o build/bloodseeker
+./tools/blood.sh build --release seeker_tear.main -o build/bloodseeker-tear
 
 ./build/bloodseeker version
 ./build/bloodseeker-tear --self-check

@@ -42,8 +42,8 @@ RUN blood pkg fetch && blood check . && blood lint .
 
 FROM check AS build
 RUN mkdir -p /out \
-    && blood build seeker_cli.main -o /out/bloodseeker \
-    && blood build seeker_tear.main -o /out/bloodseeker-tear
+    && blood build --release --opt 3 --lto thin seeker_cli.main -o /out/bloodseeker \
+    && blood build --release seeker_tear.main -o /out/bloodseeker-tear
 
 FROM build AS prove
 RUN /out/bloodseeker version \
