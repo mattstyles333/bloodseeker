@@ -288,7 +288,7 @@ priv fn single_leaf(q: Query) -> Option<(Query, f64)> {
 
 /// A `nested` query over the shard, or over `within` only.
 priv fn nested_hits<R: seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
-    let .Nested { path, query, score_mode, boost, .. } = q else { return [] }
+    let .Nested { path, query, score_mode, inner_hits, boost } = q else { return [] }
     let found: Vec<Hit> = []
     // One predicate cannot be split across elements, so the index alone decides. `sum` counts elements.
     if (score_mode == "none" || score_mode == "avg" || score_mode == "max" || score_mode == "min") && single_leaf(query[0]) is .Some(single) {
@@ -304,8 +304,17 @@ priv fn nested_hits<R: seeker_core.ShardReader>(r: R, q: Query, within: Option<S
         }
     }
     let candidates = nested_candidates(r, query[0], path, ctx) ?? r.live_doc_ids()
+    // `inner_hits` needs the element JSON later, so it keeps the `_source` path.
+    let columnar = inner_hits is .None && r.has_nested_columns(path) && can_eval_columnar(path, query[0], ctx)
     for d in candidates {
         if within is .Some(w) && !w.contains(d) {
+            continue
+        }
+        if columnar {
+            let matches = column_matches(r, d, path, query[0], mut ctx)?
+            if !matches.is_empty() {
+                found.push(Hit { doc: d, score: nested_score(score_mode, matches) * boost })
+            }
             continue
         }
         let .Some(record) = take_record(r, d, mut ctx) else { continue }
