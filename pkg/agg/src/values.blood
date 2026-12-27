@@ -1,0 +1,323 @@
+namespace seeker_agg
+
+/// A document in the current bucket context; `path`/`obj` are set inside `nested`.
+priv struct Doc {
+    id: u32,
+    score: f64,
+    path: str,
+    elem: str,
+    obj: seeker_core.JsonVal,
+    up: Vec<Doc>,
+}
+
+/// How one field is read.
+priv struct Field {
+    name: str,
+    ftype: Option<seeker_core.FieldType>,
+    missing: Option<seeker_core.DocValue>,
+}
+
+priv fn field_of<R: seeker_core.ShardReader>(r: R, params: seeker_core.JsonVal) -> Field fails { seeker_core.SeekerError } {
+    let name = p_str(params, "field", "")
+    let mapping = r.mapping()
+    let ftype: Option<seeker_core.FieldType> = .None
+    if mapping.lookup_field(name) is .Some(m) {
+        ftype = .Some(m.field_type)
+    }
+    let missing: Option<seeker_core.DocValue> = .None
+    if params.get("missing") is .Some(v) {
+        missing = convert(ftype, v)?
+    }
+    Field { name, ftype, missing }
+}
+
+priv fn named_field<R: seeker_core.ShardReader>(r: R, name: str) -> Field fails { seeker_core.SeekerError } {
+    field_of(r, seeker_core.json_obj([("field", seeker_core.json_str(name))]))?
+}
+
+priv fn is_date(f: Field) -> bool {
+    f.ftype is .Some(t) && t == .Date
+}
+
+/// A JSON source or query value as the doc value its field type would hold.
+priv fn convert(ftype: Option<seeker_core.FieldType>, v: seeker_core.JsonVal) -> Option<seeker_core.DocValue> fails { seeker_core.SeekerError } {
+    if v.is_null() {
+        return .None
+    }
+    if ftype is .Some(t) {
+        if t == .Date && v.as_str() is .Some(s) {
+            return .Some(.Int { val: seeker_core.eval_date_math(s, 0, false)? })
+        }
+        if t == .GeoPoint {
+            return .Some(.Geo { pt: seeker_core.parse_geo_point(v)? })
+        }
+        if t == .Ip && v.as_str() is .Some(s) {
+            let (hi, lo) = parse_ip(s)?
+            return .Some(.Ip { hi, lo })
+        }
+    }
+    let out: Option<seeker_core.DocValue> = match v {
+        .Bool { val } => .Some(.Bool { val }),
+        .Int { val } => .Some(.Int { val }),
+        .Float { val } => .Some(.Float { val }),
+        .Str { val } => .Some(.Str { val: val.clone() }),
+        _ => .None,
+    }
+    out
+}
+
+priv fn collect_leaves(v: seeker_core.JsonVal, path: str, mut out: Vec<seeker_core.JsonVal>) {
+    if v.as_array() is .Some(items) {
+        for item in items {
+            collect_leaves(item, path, mut out)
+        }
+        return
+    }
+    if path.is_empty() {
+        out.push(v.clone())
+        return
+    }
+    if v.get(path) is .Some(found) {
+        collect_leaves(found, "", mut out)
+        return
+    }
+    let at_at: Option<u64> = try path.find(".")
+    if at_at is .Some(at) {
+        if v.get(path[0..at].clone()) is .Some(child) {
+            collect_leaves(child, path[at + 1..path.len()].clone(), mut out)
+        }
+    }
+}
+
+/// Every value of the field for one document, or the `missing` substitute.
+priv fn values<R: seeker_core.ShardReader>(r: R, d: Doc, f: Field) -> Vec<seeker_core.DocValue> fails { seeker_core.SeekerError } {
+    let out: Vec<seeker_core.DocValue> = []
+    let prefix = "${d.path}."
+    if !d.path.is_empty() && f.name.starts_with(prefix) {
+        let rel = f.name[prefix.len()..f.name.len()].clone()
+        let leaves: Vec<seeker_core.JsonVal> = []
+        collect_leaves(d.obj, rel, mut leaves)
+        if leaves.is_empty() {
+            // A multi-field such as `name.keyword` reads its parent's source value.
+            let at_at: Option<u64> = try rel.find(".")
+            if at_at is .Some(at) {
+                collect_leaves(d.obj, rel[0..at].clone(), mut leaves)
+            }
+        }
+        for leaf in leaves {
+            if convert(f.ftype, leaf)? is .Some(x) {
+                out.push(x.clone())
+            }
+        }
+    } else {
+        for x in r.doc_values(f.name, d.id) {
+            if !(x is .Missing) {
+                out.push(x.clone())
+            }
+        }
+    }
+    if out.is_empty() && f.missing is .Some(m) {
+        out.push(m.clone())
+    }
+    out
+}
+
+priv fn as_number(f: Field, v: seeker_core.DocValue) -> Option<f64> {
+    let out: Option<f64> = match v {
+        .Int { val } => .Some(val.to_f64()),
+        .Float { val } => .Some(val),
+        .Bool { val } => .Some(if val { 1.0 } else { 0.0 }),
+        .Str { val } => date_number(f, val),
+        _ => .None,
+    }
+    out
+}
+
+priv fn date_number(f: Field, text: str) -> Option<f64> {
+    if !is_date(f) {
+        return .None
+    }
+    let ms: Option<i64> = try seeker_core.parse_epoch_ms(text)
+    let .Some(n) = ms else { return .None }
+    .Some(n.to_f64())
+}
+
+priv fn numbers<R: seeker_core.ShardReader>(r: R, d: Doc, f: Field) -> Vec<f64> fails { seeker_core.SeekerError } {
+    let out: Vec<f64> = []
+    for v in values(r, d, f)? {
+        if as_number(f, v) is .Some(x) && std.f64.is_finite(x) {
+            out.push(x)
+        }
+    }
+    out
+}
+
+/// The bucket key of a value: numbers, strings, `0`/`1` for booleans.
+priv fn key_of(f: Field, v: seeker_core.DocValue) -> seeker_core.JsonVal {
+    match v {
+        .Missing => seeker_core.json_null(),
+        .Int { val } => seeker_core.json_int(val),
+        .Float { val } => canon_num(val),
+        .Str { val } => {
+            if date_number(f, val) is .Some(x) {
+                canon_num(x)
+            } else {
+                seeker_core.json_str(val)
+            }
+        },
+        .Bool { val } => seeker_core.json_int(if val { 1 } else { 0 }),
+        .Geo { pt } => seeker_core.json_str("${pt.lat},${pt.lon}"),
+        .Ip { hi, lo } => seeker_core.json_str(format_ip(hi, lo)),
+        .Bytes { data } => seeker_core.json_str(std.enc.hex_str(data)),
+    }
+}
+
+/// Distinct bucket keys of one document.
+priv fn keys<R: seeker_core.ShardReader>(r: R, d: Doc, f: Field) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let out: Vec<seeker_core.JsonVal> = []
+    let seen: Set<str> = Set.new()
+    for v in values(r, d, f)? {
+        let k = key_of(f, v)
+        if seen.insert(k.to_json()) {
+            out.push(k)
+        }
+    }
+    out
+}
+
+/// `"date"` or `"bool"` when keys need a `key_as_string`, else `""`.
+priv fn key_kind(f: Field) -> str {
+    let .Some(t) = f.ftype else { return "" }
+    if t == .Date { "date" } else if t == .Boolean { "bool" } else { "" }
+}
+
+priv fn parse_v4(s: str) -> u64 fails { seeker_core.SeekerError } {
+    let parts = s.split(".")
+    if parts.len() != 4 {
+        fail bad("invalid IP address [$s]")
+    }
+    let out: u64 = 0
+    for part in parts {
+        let n: Option<u64> = try std.num.parse_u64(part)
+        let .Some(x) = n else { fail bad("invalid IP address [$s]") }
+        if x > 255 {
+            fail bad("invalid IP address [$s]")
+        }
+        out = (out << 8) | x
+    }
+    out
+}
+
+priv fn hex_groups(s: str, whole: str) -> Vec<u64> fails { seeker_core.SeekerError } {
+    let out: Vec<u64> = []
+    if s.is_empty() {
+        return out
+    }
+    for part in s.split(":") {
+        if part.contains(".") {
+            let v4 = parse_v4(part)?
+            out.push(v4 >> 16)
+            out.push(v4 & 65535)
+            continue
+        }
+        if part.is_empty() || part.len() > 4 {
+            fail bad("invalid IP address [$whole]")
+        }
+        let n: u64 = 0
+        for i in 0..part.len() {
+            let .Some(digit) = std.enc.hex_nibble(part.byte(i)) else { fail bad("invalid IP address [$whole]") }
+            n = n * 16 + digit.to_u64()
+        }
+        out.push(n)
+    }
+    out
+}
+
+/// IPv4 (as `::ffff:a.b.c.d`) or IPv6 text as 128 bits.
+priv fn parse_ip(s: str) -> (u64, u64) fails { seeker_core.SeekerError } {
+    if !s.contains(":") {
+        return (0, (65535 << 32) | parse_v4(s)?)
+    }
+    let groups: Vec<u64> = []
+    let gap: Option<u64> = try s.find("::")
+    if gap is .Some(at) {
+        let head = hex_groups(s[0..at].clone(), s)?
+        let tail = hex_groups(s[at + 2..s.len()].clone(), s)?
+        if head.len() + tail.len() > 7 {
+            fail bad("invalid IP address [$s]")
+        }
+        for g in head {
+            groups.push(g)
+        }
+        while groups.len() + tail.len() < 8 {
+            groups.push(0)
+        }
+        for g in tail {
+            groups.push(g)
+        }
+    } else {
+        groups = hex_groups(s, s)?
+    }
+    if groups.len() != 8 {
+        fail bad("invalid IP address [$s]")
+    }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..4u64 {
+        hi = (hi << 16) | groups[i]
+        lo = (lo << 16) | groups[i + 4]
+    }
+    (hi, lo)
+}
+
+priv fn format_ip(hi: u64, lo: u64) -> str {
+    if hi == 0 && lo > 65535 && ((lo >> 32) == 65535 || (lo >> 32) == 0) {
+        return "${(lo >> 24) & 255}.${(lo >> 16) & 255}.${(lo >> 8) & 255}.${lo & 255}"
+    }
+    let groups: Vec<u64> = []
+    for i in 0..4u64 {
+        groups.push((hi >> (48 - 16 * i)) & 65535)
+    }
+    for i in 0..4u64 {
+        groups.push((lo >> (48 - 16 * i)) & 65535)
+    }
+    let best: u64 = 8
+    let best_len: u64 = 1
+    let run: u64 = 0
+    for i in 0..8u64 {
+        run = if groups[i] == 0 { run + 1 } else { 0 }
+        if run > best_len {
+            best_len = run
+            best = i + 1 - run
+        }
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < 8 {
+        if i == best {
+            out.push("::")
+            i += best_len
+            continue
+        }
+        if !out.is_empty() && !out.ends_with(":") {
+            out.push(":")
+        }
+        out.push(hex_text(groups[i]))
+        i += 1
+    }
+    out
+}
+
+priv fn hex_text(g: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let started = false
+    for i in 0..4u64 {
+        let nibble = (g >> (12 - 4 * i)) & 15
+        if nibble != 0 || started || i == 3 {
+            started = true
+            out.push(digits[nibble..nibble + 1])
+        }
+    }
+    out
+}

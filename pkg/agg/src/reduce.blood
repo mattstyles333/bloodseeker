@@ -1,0 +1,547 @@
+namespace seeker_agg
+
+priv fn merge_level(specs: [AggSpec], states: [seeker_core.JsonVal]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for spec in specs {
+        let .Some(family) = family_of(spec.kind) else { continue }
+        if family is .Pipeline {
+            continue
+        }
+        let parts: Vec<seeker_core.JsonVal> = []
+        for s in states {
+            if s.get(spec.name) is .Some(part) {
+                parts.push(part.clone())
+            }
+        }
+        let merged = match family {
+            .Single => merge_bucket(spec, parts)?,
+            .Multi => merge_multi(spec, parts)?,
+            _ => merge_metric(spec, family, parts)?,
+        }
+        out.push((spec.name.clone(), merged))
+    }
+    seeker_core.json_obj(move out)
+}
+
+/// Sums the counts of one bucket across shards and merges its sub-aggregations.
+priv fn merge_bucket(spec: AggSpec, parts: [seeker_core.JsonVal]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let subs: Vec<seeker_core.JsonVal> = []
+    for p in parts {
+        subs.push(get_or_null(p, "s"))
+    }
+    let out: Vec<(str, seeker_core.JsonVal)> = [("n", jint(sum_u(parts, "n"))), ("s", merge_level(spec.subs, subs)?)]
+    if !parts.is_empty() {
+        for key in ["k", "key", "from", "to"] {
+            if parts[0].get(key) is .Some(v) {
+                out.push((key.clone(), v.clone()))
+            }
+        }
+        if parts[0].get("bg") is .Some(_) {
+            out.push(("bg", jint(sum_u(parts, "bg"))))
+        }
+    }
+    seeker_core.json_obj(move out)
+}
+
+priv fn merge_multi(spec: AggSpec, states: [seeker_core.JsonVal]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let index: Map<str, u64> = Map.new()
+    let groups: Vec<Vec<seeker_core.JsonVal>> = []
+    for s in states {
+        for bucket in p_arr(s, "b") {
+            let id = get_or_null(bucket, "k").to_json()
+            if index.lookup(id) is .Some(at) {
+                groups[at].push(bucket.clone())
+            } else {
+                index.insert(id, groups.len())
+                groups.push([bucket.clone()])
+            }
+        }
+    }
+    let buckets: Vec<seeker_core.JsonVal> = []
+    for i in 0..groups.len() {
+        buckets.push(merge_bucket(spec, groups[i])?)
+    }
+    let extra: Vec<(str, seeker_core.JsonVal)> = [("fg", jint(sum_u(states, "fg"))), ("bgt", jint(sum_u(states, "bgt")))]
+    for key in ["t", "eb"] {
+        for s in states {
+            if s.get(key) is .Some(v) {
+                if v.as_str() is .Some(text) && text.is_empty() {
+                    continue
+                }
+                extra.push((key.clone(), v.clone()))
+                break
+            }
+        }
+    }
+    multi_state(move buckets, move extra)
+}
+
+/// Renders every aggregation of one level, then the sibling pipelines declared there.
+priv fn finalize_level(specs: [AggSpec], merged: seeker_core.JsonVal, bucket_ms: i64, bucket_months: i64) -> Vec<(str, seeker_core.JsonVal)> fails { seeker_core.SeekerError } {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for spec in specs {
+        let .Some(family) = family_of(spec.kind) else { continue }
+        if family is .Pipeline {
+            continue
+        }
+        let state = get_or_null(merged, spec.name)
+        let result = match family {
+            .Single => finalize_single(spec, state, bucket_ms, bucket_months)?,
+            .Multi => finalize_multi(spec, state)?,
+            _ => finalize_metric(spec, family, state, bucket_ms, bucket_months)?,
+        }
+        if spec.meta is .Some(meta) {
+            result.set_field("meta", meta.clone())
+        }
+        out.push((spec.name.clone(), result))
+    }
+    for spec in specs {
+        if is_sibling(spec.kind) {
+            let level = seeker_core.json_obj(out.slice(0, out.len()))
+            let result = sibling_pipeline(spec, level)?
+            if spec.meta is .Some(meta) {
+                result.set_field("meta", meta.clone())
+            }
+            out.push((spec.name.clone(), result))
+        }
+    }
+    out
+}
+
+priv fn finalize_single(spec: AggSpec, state: seeker_core.JsonVal, bucket_ms: i64, bucket_months: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let out: Vec<(str, seeker_core.JsonVal)> = [("doc_count", jint(u_of(state, "n")))]
+    for f in finalize_level(spec.subs, get_or_null(state, "s"), bucket_ms, bucket_months)? {
+        out.push((f.0.clone(), f.1.clone()))
+    }
+    seeker_core.json_obj(move out)
+}
+
+/// A response bucket: its key fields, `doc_count`, then the sub-aggregation results.
+priv fn make_bucket(spec: AggSpec, move head: Vec<(str, seeker_core.JsonVal)>, state: seeker_core.JsonVal, bucket_ms: i64, bucket_months: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let out = head
+    out.push(("doc_count", jint(u_of(state, "n"))))
+    for f in finalize_level(spec.subs, get_or_null(state, "s"), bucket_ms, bucket_months)? {
+        out.push((f.0.clone(), f.1.clone()))
+    }
+    seeker_core.json_obj(move out)
+}
+
+/// `key` plus the `key_as_string` that date and boolean keys carry.
+priv fn key_head(key: seeker_core.JsonVal, kind: str) -> Vec<(str, seeker_core.JsonVal)> {
+    let out: Vec<(str, seeker_core.JsonVal)> = [("key", key.clone())]
+    if key.as_i64() is .Some(x) {
+        if kind == "date" {
+            out.push(("key_as_string", seeker_core.json_str(seeker_core.format_iso_utc(x))))
+        } else if kind == "bool" {
+            out.push(("key_as_string", seeker_core.json_str(if x == 1 { "true" } else { "false" })))
+        }
+    }
+    out
+}
+
+/// Renders buckets as an array, or as an object when `keyed`.
+priv fn render(move buckets: Vec<seeker_core.JsonVal>, keyed: bool) -> seeker_core.JsonVal {
+    if !keyed {
+        return seeker_core.json_arr(move buckets)
+    }
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for b in buckets {
+        let key = get_or_null(b, "key")
+        let label = p_str(b, "key_as_string", key.as_str() ?? key.to_json())
+        let body = b.clone()
+        let _ = body.remove_field("key")
+        out.push((label, body))
+    }
+    seeker_core.json_obj(move out)
+}
+
+priv fn wrap_buckets(spec: AggSpec, move buckets: Vec<seeker_core.JsonVal>, move head: Vec<(str, seeker_core.JsonVal)>, keyed: bool) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let piped = parent_pipelines(spec.subs, move buckets)?
+    let out = head
+    out.push(("buckets", render(move piped, keyed)))
+    seeker_core.json_obj(move out)
+}
+
+priv fn finalize_multi(spec: AggSpec, state: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    match spec.kind {
+        "terms" | "multi_terms" | "rare_terms" => finalize_terms(spec, state)?,
+        "significant_terms" => finalize_significant(spec, state)?,
+        "composite" => finalize_composite(spec, state)?,
+        "histogram" => finalize_histogram(spec, state)?,
+        "date_histogram" => finalize_dates(spec, state)?,
+        "auto_date_histogram" => finalize_auto(spec, state)?,
+        "range" | "date_range" | "ip_range" | "geo_distance" => finalize_ranges(spec, state)?,
+        "filters" => finalize_filters(spec, state)?,
+        _ => finalize_plain(spec, state)?,
+    }
+}
+
+/// `order` as `(path, ascending)` pairs.
+priv fn order_of(params: seeker_core.JsonVal, fallback: str, ascending: bool) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    if params.get("order") is .Some(order) {
+        let items = order.as_array() ?? [order.clone()]
+        for item in items {
+            for f in p_obj(item) {
+                out.push((f.0.clone(), (f.1.as_str() ?? "desc") == "asc"))
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push((fallback.clone(), ascending))
+    }
+    out
+}
+
+/// Sorts response buckets by `_count`, `_key` or a metric path, with the key as tie-break.
+priv fn sort_buckets(mut buckets: Vec<seeker_core.JsonVal>, order: [(str, bool)]) {
+    buckets.sort_by({ (a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> Ordering =>
+        for i in 0..order.len() {
+            let o = if order[i].0 == "_key" || order[i].0 == "_term" {
+                cmp_json(get_or_null(a, "key"), get_or_null(b, "key"))
+            } else {
+                cmp_values(resolve(a, order[i].0), resolve(b, order[i].0))
+            }
+            if !(o is .Equal) {
+                return if order[i].1 { o } else { flip(o) }
+            }
+        }
+        cmp_json(get_or_null(a, "key"), get_or_null(b, "key"))
+    })
+}
+
+priv fn cmp_values(a: Option<f64>, b: Option<f64>) -> Ordering {
+    let x = a ?? std.f64.NEG_INFINITY
+    let y = b ?? std.f64.NEG_INFINITY
+    cmp_f(x, y)
+}
+
+priv fn finalize_terms(spec: AggSpec, state: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let rare = spec.kind == "rare_terms"
+    let kind = p_str(state, "t", "")
+    let min = p_u64(spec.params, "min_doc_count", if rare { 0 } else { 1 })
+    let max = if rare { p_u64(spec.params, "max_doc_count", 1) } else { std.u64.MAX }
+    let buckets: Vec<seeker_core.JsonVal> = []
+    let total: u64 = 0
+    for s in p_arr(state, "b") {
+        let n = u_of(s, "n")
+        if n < min || n > max {
+            continue
+        }
+        total += n
+        let key = get_or_null(s, "k")
+        let head = key_head(key, kind)
+        if key.as_array() is .Some(parts) {
+            let labels: Vec<str> = []
+            for part in parts {
+                labels.push(part.as_str() ?? part.to_json())
+            }
+            head.push(("key_as_string", seeker_core.json_str(std.text.join(labels, "|"))))
+        }
+        buckets.push(make_bucket(spec, move head, s, 0, 0)?)
+    }
+    sort_buckets(mut buckets, order_of(spec.params, "_count", rare))
+    let size = if rare { buckets.len() } else { std.num.min(p_u64(spec.params, "size", 10), buckets.len()) }
+    let shown = buckets.slice(0, size)
+    let counted = sum_u(shown, "doc_count")
+    let head: Vec<(str, seeker_core.JsonVal)> = []
+    if !rare {
+        // Shards send every term, so counts are exact.
+        head.push(("doc_count_error_upper_bound", jint(0)))
+        head.push(("sum_other_doc_count", jint(total - counted)))
+    }
+    wrap_buckets(spec, move shown, move head, false)?
+}
+
+priv fn finalize_significant(spec: AggSpec, state: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let fg = u_of(state, "fg")
+    let bgt = u_of(state, "bgt")
+    let kind = p_str(state, "t", "")
+    let min = std.num.max(p_u64(spec.params, "min_doc_count", 3), 1)
+    let buckets: Vec<seeker_core.JsonVal> = []
+    for s in p_arr(state, "b") {
+        let n = u_of(s, "n")
+        let bg = u_of(s, "bg")
+        if n < min || fg == 0 || bg == 0 {
+            continue
+        }
+        let inside = n.to_f64() / fg.to_f64()
+        let overall = bg.to_f64() / bgt.to_f64()
+        let score = (inside - overall) * (inside / overall)
+        if !(inside > overall) {
+            continue
+        }
+        let bucket = make_bucket(spec, key_head(get_or_null(s, "k"), kind), s, 0, 0)?
+        bucket.set_field("score", jf(score))
+        bucket.set_field("bg_count", jint(bg))
+        buckets.push(bucket)
+    }
+    sort_buckets(mut buckets, [("score", false)])
+    let size = std.num.min(p_u64(spec.params, "size", 10), buckets.len())
+    wrap_buckets(spec, buckets.slice(0, size), [("doc_count", jint(fg)), ("bg_count", jint(bgt))], false)?
+}
+
+priv fn finalize_composite(spec: AggSpec, state: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let sources = composite_sources(spec)?
+    let states = p_arr(state, "b")
+    states.sort_by({ (a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> Ordering => cmp_composite(sources, get_or_null(a, "k"), get_or_null(b, "k")) })
+    let size = std.num.min(p_u64(spec.params, "size", 10), states.len())
+    let buckets: Vec<seeker_core.JsonVal> = []
+    for i in 0..size {
+        buckets.push(make_bucket(spec, [("key", get_or_null(states[i], "k"))], states[i], 0, 0)?)
+    }
+    let head: Vec<(str, seeker_core.JsonVal)> = []
+    if size > 0 {
+        head.push(("after_key", get_or_null(states[size - 1], "k")))
+    }
+    wrap_buckets(spec, move buckets, move head, false)?
+}
+
+priv fn finalize_histogram(spec: AggSpec, state: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let interval = p_f64(spec.params, "interval", 1.0)
+    let offset = p_f64(spec.params, "offset", 0.0)
+    let min = p_u64(spec.params, "min_doc_count", 0)
+    let states = p_arr(state, "b")
+    states.sort_by({ (a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> Ordering => cmp_json(get_or_null(a, "k"), get_or_null(b, "k")) })
+    let filled: Vec<seeker_core.JsonVal> = []
+    if min == 0 {
+        // Walk bucket ordinals so every gap, and the extended bounds, get a bucket.
+        let found: Map<i64, u64> = Map.new()
+        let first: Option<i64> = .None
+        let last: Option<i64> = .None
+        for i in 0..states.len() {
+            let at = std.f64.round((p_f64(states[i], "k", 0.0) - offset) / interval).to_i64()
+            found.insert(at, i)
+            first = .Some(std.num.min(first ?? at, at))
+            last = .Some(std.num.max(last ?? at, at))
+        }
+        if spec.params.get("extended_bounds") is .Some(bounds) {
+            if p_opt_f64(bounds, "min") is .Some(x) {
+                let at = std.f64.floor((x - offset) / interval).to_i64()
+                first = .Some(std.num.min(first ?? at, at))
+                last = .Some(std.num.max(last ?? at, at))
+            }
+            if p_opt_f64(bounds, "max") is .Some(x) {
+                let at = std.f64.floor((x - offset) / interval).to_i64()
+                first = .Some(std.num.min(first ?? at, at))
+                last = .Some(std.num.max(last ?? at, at))
+            }
+        }
+        if first is .Some(lo) && last is .Some(hi) {
+            if hi - lo >= MAX_BUCKETS.to_i64() {
+                fail seeker_core.SeekerError.new(400, "too_many_buckets_exception", "too many buckets, must be at most $MAX_BUCKETS")
+            }
+            let at = lo
+            while at <= hi {
+                if found.lookup(at) is .Some(i) {
+                    filled.push(states[i].clone())
+                } else {
+                    filled.push(seeker_core.json_obj([("k", canon_num(at.to_f64() * interval + offset))]))
+                }
+                at += 1
+            }
+        }
+    } else {
+        filled = states
+    }
+    let buckets: Vec<seeker_core.JsonVal> = []
+    for s in filled {
+        if u_of(s, "n") >= min {
+            buckets.push(make_bucket(spec, [("key", jf(p_f64(s, "k", 0.0)))], s, 0, 0)?)
+        }
+    }
+    if spec.params.get("order") is .Some(_) {
+        sort_buckets(mut buckets, order_of(spec.params, "_key", true))
+    }
+    wrap_buckets(spec, move buckets, [], p_bool(spec.params, "keyed", false))?
+}
+
+priv fn date_bucket(spec: AggSpec, start: i64, state: seeker_core.JsonVal, interval: str, tz: str, offset: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let text = format_date(start, p_str(spec.params, "format", ""), tz)
+    let width = next_start(start, interval, tz, offset)? - start
+    make_bucket(spec, [("key", seeker_core.json_int(start)), ("key_as_string", seeker_core.json_str(text))], state, width, interval_months(interval))?
+}
+
+priv fn finalize_dates(spec: AggSpec, state: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let interval = date_interval(spec.params)
+    let tz = p_str(spec.params, "time_zone", "UTC")
+    let offset = offset_ms(spec.params)?
+    let min = p_u64(spec.params, "min_doc_count", 0)
+    let states = p_arr(state, "b")
+    states.sort_by({ (a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> Ordering => cmp_json(get_or_null(a, "k"), get_or_null(b, "k")) })
+    let buckets: Vec<seeker_core.JsonVal> = []
+    if min == 0 {
+        let found: Map<i64, u64> = Map.new()
+        let first: Option<i64> = .None
+        let last: Option<i64> = .None
+        for i in 0..states.len() {
+            let at = p_f64(states[i], "k", 0.0).to_i64()
+            found.insert(at, i)
+            first = .Some(std.num.min(first ?? at, at))
+            last = .Some(std.num.max(last ?? at, at))
+        }
+        let bounds = get_or_null(state, "eb")
+        for side in ["min", "max"] {
+            if p_opt_f64(bounds, side) is .Some(x) {
+                let at = floor_in_zone(x.to_i64(), interval, tz, offset)?
+                first = .Some(std.num.min(first ?? at, at))
+                last = .Some(std.num.max(last ?? at, at))
+            }
+        }
+        if first is .Some(lo) && last is .Some(hi) {
+            let at = lo
+            while at <= hi {
+                if buckets.len() >= MAX_BUCKETS {
+                    fail seeker_core.SeekerError.new(400, "too_many_buckets_exception", "too many buckets, must be at most $MAX_BUCKETS")
+                }
+                let s = seeker_core.json_null()
+                if found.lookup(at) is .Some(i) {
+                    s = states[i].clone()
+                }
+                buckets.push(date_bucket(spec, at, s, interval, tz, offset)?)
+                at = next_start(at, interval, tz, offset)?
+            }
+        }
+    } else {
+        for s in states {
+            if u_of(s, "n") >= min {
+                buckets.push(date_bucket(spec, p_f64(s, "k", 0.0).to_i64(), s, interval, tz, offset)?)
+            }
+        }
+    }
+    if spec.params.get("order") is .Some(_) {
+        sort_buckets(mut buckets, order_of(spec.params, "_key", true))
+    }
+    wrap_buckets(spec, move buckets, [], p_bool(spec.params, "keyed", false))?
+}
+
+/// The first interval of the ladder that covers `lo..=hi` in at most `target` buckets.
+priv fn auto_interval(lo: i64, hi: i64, target: u64, tz: str) -> str fails { seeker_core.SeekerError } {
+    let ladder = ["1s", "5s", "10s", "30s", "1m", "5m", "10m", "30m", "1h", "3h", "12h", "day", "week", "month", "quarter", "year", "1826d", "3653d", "36525d"]
+    for interval in ladder {
+        let at = floor_in_zone(lo, interval, tz, 0)?
+        let last = floor_in_zone(hi, interval, tz, 0)?
+        let count: u64 = 1
+        while at < last && count <= target {
+            at = next_start(at, interval, tz, 0)?
+            count += 1
+        }
+        if count <= target {
+            return interval.clone()
+        }
+    }
+    "36525d"
+}
+
+priv fn finalize_auto(spec: AggSpec, state: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let target = std.num.max(p_u64(spec.params, "buckets", 10), 1)
+    let tz = p_str(spec.params, "time_zone", "UTC")
+    let states = p_arr(state, "b")
+    let lo: Option<i64> = .None
+    let hi: Option<i64> = .None
+    for s in states {
+        for k in p_arr(s, "k") {
+            let at = k.as_i64() ?? 0
+            lo = .Some(std.num.min(lo ?? at, at))
+            hi = .Some(std.num.max(hi ?? at, at))
+        }
+    }
+    let buckets: Vec<seeker_core.JsonVal> = []
+    let interval = "1s"
+    if lo is .Some(first) && hi is .Some(last) {
+        interval = auto_interval(first, last, target, tz)?
+        let members: Map<i64, Vec<u64>> = Map.new()
+        for i in 0..states.len() {
+            let seen: Set<i64> = Set.new()
+            for k in p_arr(states[i], "k") {
+                let start = floor_in_zone(k.as_i64() ?? 0, interval, tz, 0)?
+                if seen.insert(start) {
+                    let list = members.lookup(start) ?? []
+                    list.push(i)
+                    members.insert(start, move list)
+                }
+            }
+        }
+        let at = floor_in_zone(first, interval, tz, 0)?
+        while at <= last {
+            let parts: Vec<seeker_core.JsonVal> = []
+            for i in members.lookup(at) ?? [] {
+                parts.push(states[i].clone())
+            }
+            let merged = merge_bucket(spec, parts)?
+            buckets.push(date_bucket(spec, at, merged, interval, tz, 0)?)
+            at = next_start(at, interval, tz, 0)?
+        }
+    }
+    wrap_buckets(spec, move buckets, [("interval", seeker_core.json_str(interval))], false)?
+}
+
+priv fn finalize_ranges(spec: AggSpec, state: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let states = p_arr(state, "b")
+    states.sort_by({ (a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> Ordering => cmp_json(get_or_null(a, "k"), get_or_null(b, "k")) })
+    let buckets: Vec<seeker_core.JsonVal> = []
+    for s in states {
+        let head: Vec<(str, seeker_core.JsonVal)> = [("key", get_or_null(s, "key"))]
+        for side in ["from", "to"] {
+            let v = get_or_null(s, side)
+            if v.is_null() {
+                continue
+            }
+            head.push((side.clone(), v.clone()))
+            if spec.kind == "date_range" {
+                let text = range_label(spec, v)
+                head.push(("${side}_as_string", seeker_core.json_str(text)))
+            }
+        }
+        buckets.push(make_bucket(spec, move head, s, 0, 0)?)
+    }
+    wrap_buckets(spec, move buckets, [], p_bool(spec.params, "keyed", false))?
+}
+
+priv fn finalize_filters(spec: AggSpec, state: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let names: Vec<str> = []
+    for filter in named_filters(spec) {
+        names.push(filter.0.clone())
+    }
+    if other_key(spec) is .Some(key) {
+        names.push(key.clone())
+    }
+    let states = p_arr(state, "b")
+    let buckets: Vec<seeker_core.JsonVal> = []
+    for name in names {
+        let found = seeker_core.json_null()
+        for s in states {
+            if p_str(s, "k", "") == name {
+                found = s.clone()
+                break
+            }
+        }
+        buckets.push(make_bucket(spec, [("key", seeker_core.json_str(name))], found, 0, 0)?)
+    }
+    let anonymous = get_or_null(spec.params, "filters").as_array() is .Some(_)
+    let piped = parent_pipelines(spec.subs, move buckets)?
+    if anonymous {
+        let plain: Vec<seeker_core.JsonVal> = []
+        for b in piped {
+            let body = b.clone()
+            let _ = body.remove_field("key")
+            plain.push(body)
+        }
+        return seeker_core.json_obj([("buckets", seeker_core.json_arr(move plain))])
+    }
+    seeker_core.json_obj([("buckets", render(move piped, true))])
+}
+
+/// `geohash_grid` (by count) and `adjacency_matrix` (by key).
+priv fn finalize_plain(spec: AggSpec, state: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let grid = spec.kind == "geohash_grid"
+    let buckets: Vec<seeker_core.JsonVal> = []
+    for s in p_arr(state, "b") {
+        buckets.push(make_bucket(spec, [("key", get_or_null(s, "k"))], s, 0, 0)?)
+    }
+    sort_buckets(mut buckets, [(if grid { "_count" } else { "_key" }, !grid)])
+    if grid {
+        buckets = buckets.slice(0, std.num.min(p_u64(spec.params, "size", 10000), buckets.len()))
+    }
+    wrap_buckets(spec, move buckets, [], false)?
+}

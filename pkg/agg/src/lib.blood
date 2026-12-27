@@ -1,4 +1,201 @@
 namespace seeker_agg
 
-/// Package name, until its Wave 1 chunk fills this package in.
-pub fn package_name() -> str { "seeker_agg" }
+/// Most buckets one aggregation may produce.
+priv const MAX_BUCKETS: u64 = 65536
+
+/// One parsed aggregation and its sub-aggregations.
+pub struct AggSpec {
+    pub name: str,
+    pub kind: str,
+    pub params: seeker_core.JsonVal,
+    pub subs: Vec<AggSpec>,
+    pub meta: Option<seeker_core.JsonVal>,
+}
+
+/// The mergeable result of one shard: `{name: state}`.
+pub struct ShardAggState {
+    pub state_json: seeker_core.JsonVal,
+}
+
+@derive(Copy)
+priv enum Family {
+    Stats,
+    Weighted,
+    Geo,
+    Strings,
+    Cardinality,
+    Values,
+    TopHits,
+    Single,
+    Multi,
+    Pipeline,
+}
+
+priv fn family_of(kind: str) -> Option<Family> {
+    let out: Option<Family> = match kind {
+        "avg" | "sum" | "min" | "max" | "value_count" | "stats" | "extended_stats" | "rate" => .Some(.Stats),
+        "weighted_avg" => .Some(.Weighted),
+        "geo_bounds" | "geo_centroid" => .Some(.Geo),
+        "string_stats" => .Some(.Strings),
+        "cardinality" => .Some(.Cardinality),
+        "percentiles" | "percentile_ranks" | "median_absolute_deviation" | "boxplot" => .Some(.Values),
+        "top_hits" => .Some(.TopHits),
+        "filter" | "global" | "missing" | "nested" | "reverse_nested" | "sampler" => .Some(.Single),
+        "terms" | "multi_terms" | "significant_terms" | "rare_terms" | "composite" | "histogram" | "date_histogram" | "auto_date_histogram" | "range" | "date_range" | "ip_range" | "geo_distance" | "geohash_grid" | "filters" | "adjacency_matrix" => .Some(.Multi),
+        "avg_bucket" | "sum_bucket" | "min_bucket" | "max_bucket" | "stats_bucket" | "extended_stats_bucket" | "percentiles_bucket" | "bucket_script" | "bucket_selector" | "bucket_sort" | "moving_avg" | "moving_fn" | "derivative" | "cumulative_sum" | "serial_diff" | "normalize" => .Some(.Pipeline),
+        _ => .None,
+    }
+    out
+}
+
+priv fn bad(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.bad_request(reason)
+}
+
+priv fn parse_fail(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.parse_error(reason)
+}
+
+/// Parses an `aggs` / `aggregations` object.
+pub fn parse_aggs(aggs_json: seeker_core.JsonVal) -> Vec<AggSpec> fails { seeker_core.SeekerError } {
+    let out: Vec<AggSpec> = []
+    if aggs_json.is_null() {
+        return out
+    }
+    let .Some(fields) = aggs_json.as_object() else { fail parse_fail("aggregations must be an object") }
+    for f in fields {
+        out.push(parse_one(f.0, f.1)?)
+    }
+    out
+}
+
+priv fn parse_one(name: str, body: seeker_core.JsonVal) -> AggSpec fails { seeker_core.SeekerError } {
+    let .Some(entries) = body.as_object() else { fail parse_fail("aggregation [$name] must be an object") }
+    let kind = ""
+    let params = seeker_core.json_null()
+    let subs: Vec<AggSpec> = []
+    let meta: Option<seeker_core.JsonVal> = .None
+    for e in entries {
+        if e.0 == "aggs" || e.0 == "aggregations" {
+            subs = parse_aggs(e.1)?
+        } else if e.0 == "meta" {
+            meta = .Some(e.1.clone())
+        } else {
+            if !kind.is_empty() {
+                fail parse_fail("aggregation [$name] has two types: [$kind] and [${e.0}]")
+            }
+            kind = e.0.clone()
+            params = e.1.clone()
+        }
+    }
+    let .Some(family) = family_of(kind) else { fail parse_fail("unknown aggregation type [$kind] for [$name]") }
+    let spec = AggSpec { name: name.clone(), kind, params, subs, meta }
+    validate(spec, family)?
+    spec
+}
+
+priv fn need(spec: AggSpec, key: str) fails { seeker_core.SeekerError } {
+    if spec.params.get(key) is .None {
+        fail bad("aggregation [${spec.name}] of type [${spec.kind}] requires [$key]")
+    }
+}
+
+priv fn validate(spec: AggSpec, family: Family) fails { seeker_core.SeekerError } {
+    match family {
+        .Stats => {
+            if spec.kind != "rate" {
+                need(spec, "field")?
+            }
+        },
+        .Cardinality => need(spec, "field")?,
+        .Strings => need(spec, "field")?,
+        .Geo => need(spec, "field")?,
+        .Values => {
+            need(spec, "field")?
+            if spec.kind == "percentile_ranks" {
+                need(spec, "values")?
+            }
+        },
+        .Weighted => {
+            need(spec, "value")?
+            need(spec, "weight")?
+        },
+        .Pipeline => {
+            if spec.kind != "bucket_sort" {
+                need(spec, "buckets_path")?
+            }
+            if spec.kind == "bucket_script" || spec.kind == "bucket_selector" || spec.kind == "moving_fn" {
+                need(spec, "script")?
+            }
+        },
+        .Single => {
+            if spec.kind == "missing" {
+                need(spec, "field")?
+            }
+            if spec.kind == "nested" {
+                need(spec, "path")?
+            }
+        },
+        .Multi => validate_multi(spec)?,
+        .TopHits => {},
+    }
+}
+
+priv fn validate_multi(spec: AggSpec) fails { seeker_core.SeekerError } {
+    match spec.kind {
+        "terms" | "significant_terms" | "rare_terms" | "auto_date_histogram" | "geohash_grid" => need(spec, "field")?,
+        "multi_terms" => need(spec, "terms")?,
+        "composite" => need(spec, "sources")?,
+        "filters" | "adjacency_matrix" => need(spec, "filters")?,
+        "histogram" => {
+            need(spec, "field")?
+            need(spec, "interval")?
+            if !(p_f64(spec.params, "interval", 0.0) > 0.0) {
+                fail bad("[interval] must be greater than 0 for [${spec.name}]")
+            }
+        },
+        "date_histogram" => {
+            need(spec, "field")?
+            let interval = date_interval(spec.params)
+            if interval.is_empty() {
+                fail bad("[${spec.name}] requires [calendar_interval] or [fixed_interval]")
+            }
+            let _ = seeker_core.parse_interval_ms(interval)?
+            let tz = p_str(spec.params, "time_zone", "UTC")
+            if !seeker_core.is_known_tz(tz) {
+                fail bad("unknown time_zone [$tz]")
+            }
+        },
+        "range" | "date_range" | "ip_range" => {
+            need(spec, "field")?
+            need(spec, "ranges")?
+        },
+        "geo_distance" => {
+            need(spec, "field")?
+            need(spec, "origin")?
+            need(spec, "ranges")?
+        },
+        _ => {},
+    }
+}
+
+/// Runs every non-pipeline aggregation over the matched `(doc_id, score)` pairs of one shard.
+pub fn accumulate_shard<R: seeker_core.ShardReader>(r: R, specs: [AggSpec], matched_docs: [(u32, f64)], now_ms: i64) -> ShardAggState fails { seeker_core.SeekerError } {
+    let docs: Vec<Doc> = []
+    for m in matched_docs {
+        if r.is_live(m.0) {
+            docs.push(root_doc(m.0, m.1))
+        }
+    }
+    ShardAggState { state_json: accumulate_level(r, specs, docs, now_ms)? }
+}
+
+/// Merges shard states and renders the `aggregations` response object, then applies pipelines.
+pub fn reduce_aggs(specs: [AggSpec], states: [ShardAggState]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let jsons: Vec<seeker_core.JsonVal> = []
+    for s in states {
+        jsons.push(s.state_json.clone())
+    }
+    let merged = merge_level(specs, jsons)?
+    seeker_core.json_obj(finalize_level(specs, merged, 0, 0)?)
+}

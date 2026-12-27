@@ -1,0 +1,202 @@
+namespace seeker_agg
+
+/// The small regular-expression subset used by `include` / `exclude`: `. * + ? | () [] \`.
+priv enum Node {
+    Char { c: std.text.Char },
+    Any,
+    Class { ranges: Vec<(std.text.Char, std.text.Char)>, negated: bool },
+    Seq { items: Vec<Node> },
+    Alt { items: Vec<Node> },
+    Repeat { items: Vec<Node>, optional: bool, many: bool },
+}
+
+priv fn codes(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in std.text.chars(s) {
+        out.push(c)
+    }
+    out
+}
+
+priv fn parse_alt(p: [std.text.Char], mut at: u64, depth: u64) -> Node fails { seeker_core.SeekerError } {
+    if depth > 32 {
+        fail bad("regular expression is nested too deeply")
+    }
+    let options: Vec<Node> = []
+    let seq: Vec<Node> = []
+    while at < p.len() && p[at] != ')' {
+        let c = p[at]
+        at += 1
+        if c == '|' {
+            options.push(.Seq { items: move std.mem.replace(mut seq, []) })
+            continue
+        }
+        let atom: Node = .Char { c }
+        if c == '.' {
+            atom = .Any
+        } else if c == '(' {
+            atom = parse_alt(p, mut at, depth + 1)?
+            if at >= p.len() {
+                fail bad("unclosed group in regular expression")
+            }
+            at += 1
+        } else if c == '[' {
+            atom = parse_class(p, mut at)?
+        } else if c == '\\' && at < p.len() {
+            atom = .Char { c: p[at] }
+            at += 1
+        }
+        if at < p.len() && (p[at] == '*' || p[at] == '+' || p[at] == '?') {
+            let q = p[at]
+            at += 1
+            atom = .Repeat { items: [atom], optional: q != '+', many: q != '?' }
+        }
+        seq.push(atom)
+    }
+    options.push(.Seq { items: seq })
+    .Alt { items: options }
+}
+
+priv fn parse_class(p: [std.text.Char], mut at: u64) -> Node fails { seeker_core.SeekerError } {
+    let negated = at < p.len() && p[at] == '^'
+    if negated {
+        at += 1
+    }
+    let ranges: Vec<(std.text.Char, std.text.Char)> = []
+    while at < p.len() && p[at] != ']' {
+        if p[at] == '\\' && at + 1 < p.len() {
+            at += 1
+        }
+        let lo = p[at]
+        let hi = lo
+        at += 1
+        if at + 1 < p.len() && p[at] == '-' && p[at + 1] != ']' {
+            hi = p[at + 1]
+            at += 2
+        }
+        ranges.push((lo, hi))
+    }
+    if at >= p.len() {
+        fail bad("unclosed class in regular expression")
+    }
+    at += 1
+    .Class { ranges, negated }
+}
+
+/// The set of positions reachable by matching `node` from any position in `from`.
+priv fn step(node: Node, text: [std.text.Char], from: [bool]) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for _ in from {
+        out.push(false)
+    }
+    match node {
+        .Seq { items } => {
+            let cur: Vec<bool> = []
+            for x in from {
+                cur.push(x)
+            }
+            for item in items {
+                cur = step(item, text, cur)
+            }
+            return cur
+        },
+        .Alt { items } => {
+            for item in items {
+                let got = step(item, text, from)
+                for i in 0..got.len() {
+                    out[i] = out[i] || got[i]
+                }
+            }
+        },
+        .Repeat { items, optional, many } => {
+            let cur = step(items[0], text, from)
+            for i in 0..cur.len() {
+                out[i] = cur[i] || (optional && from[i])
+            }
+            while many {
+                cur = step(items[0], text, cur)
+                let grew = false
+                for i in 0..cur.len() {
+                    if cur[i] && !out[i] {
+                        out[i] = true
+                        grew = true
+                    }
+                }
+                if !grew {
+                    break
+                }
+            }
+        },
+        .Char { c } => {
+            for i in 0..text.len() {
+                out[i + 1] = from[i] && text[i] == c
+            }
+        },
+        .Any => {
+            for i in 0..text.len() {
+                out[i + 1] = from[i]
+            }
+        },
+        .Class { ranges, negated } => {
+            for i in 0..text.len() {
+                let inside = false
+                for range in ranges {
+                    inside = inside || (text[i] >= range.0 && text[i] <= range.1)
+                }
+                out[i + 1] = from[i] && inside != negated
+            }
+        },
+    }
+    out
+}
+
+/// True when the whole of `text` matches.
+priv fn regex_match(pattern: str, text: str) -> bool fails { seeker_core.SeekerError } {
+    let p = codes(pattern)
+    let at: u64 = 0
+    let node = parse_alt(p, mut at, 0)?
+    if at != p.len() {
+        fail bad("unbalanced regular expression [$pattern]")
+    }
+    let t = codes(text)
+    let start: Vec<bool> = [true]
+    for _ in t {
+        start.push(false)
+    }
+    step(node, t, start)[t.len()]
+}
+
+/// Whether a term passes one `include` / `exclude` rule.
+priv fn term_matches(rule: seeker_core.JsonVal, term: str) -> bool fails { seeker_core.SeekerError } {
+    if rule.as_str() is .Some(pattern) {
+        return regex_match(pattern, term)?
+    }
+    if rule.as_array() is .Some(items) {
+        for item in items {
+            if item.as_str() is .Some(s) && s == term {
+                return true
+            }
+            if item.as_str() is .None && item.to_json() == term {
+                return true
+            }
+        }
+        return false
+    }
+    let parts = std.num.max(p_u64(rule, "num_partitions", 1), 1)
+    seeker_core.fnv1a64(std.bytes.of_str(term)) % parts == p_u64(rule, "partition", 0)
+}
+
+priv fn term_allowed(params: seeker_core.JsonVal, key: seeker_core.JsonVal) -> bool fails { seeker_core.SeekerError } {
+    let term = key.as_str() ?? key.to_json()
+    if params.get("include") is .Some(rule) {
+        if !term_matches(rule, term)? {
+            return false
+        }
+    }
+    if params.get("exclude") is .Some(rule) {
+        if term_matches(rule, term)? {
+            return false
+        }
+    }
+    true
+}

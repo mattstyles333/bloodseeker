@@ -1,0 +1,711 @@
+namespace seeker_agg
+
+/// Documents grouped by bucket key.
+priv struct Groups {
+    keys: Vec<seeker_core.JsonVal>,
+    docs: Vec<Vec<Doc>>,
+    index: Map<str, u64>,
+}
+
+priv fn new_groups() -> Groups {
+    Groups { keys: [], docs: [], index: Map.new() }
+}
+
+priv fn slot(mut g: Groups, key: seeker_core.JsonVal) -> u64 fails { seeker_core.SeekerError } {
+    let id = key.to_json()
+    if g.index.lookup(id) is .Some(at) {
+        return at
+    }
+    let at = g.keys.len()
+    if at >= MAX_BUCKETS {
+        fail seeker_core.SeekerError.new(400, "too_many_buckets_exception", "too many buckets, must be at most $MAX_BUCKETS")
+    }
+    g.index.insert(id, at)
+    g.keys.push(key.clone())
+    g.docs.push([])
+    at
+}
+
+priv fn put(mut g: Groups, key: seeker_core.JsonVal, d: Doc) fails { seeker_core.SeekerError } {
+    let at = slot(mut g, key)?
+    g.docs[at].push(d.clone())
+}
+
+priv fn accumulate_level<R: seeker_core.ShardReader>(r: R, specs: [AggSpec], docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for spec in specs {
+        let .Some(family) = family_of(spec.kind) else { continue }
+        let state: Option<seeker_core.JsonVal> = match family {
+            .Pipeline => .None,
+            .Single => .Some(accumulate_single(r, spec, docs, now_ms)?),
+            .Multi => .Some(accumulate_multi(r, spec, docs, now_ms)?),
+            .TopHits => .Some(accumulate_top_hits(r, spec, docs)?),
+            _ => .Some(accumulate_metric(r, spec, docs)?),
+        }
+        if state is .Some(s) {
+            out.push((spec.name.clone(), s.clone()))
+        }
+    }
+    seeker_core.json_obj(move out)
+}
+
+priv fn bucket_state<R: seeker_core.ShardReader>(r: R, spec: AggSpec, key: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    seeker_core.json_obj([("k", key.clone()), ("n", jint(docs.len())), ("s", accumulate_level(r, spec.subs, docs, now_ms)?)])
+}
+
+priv fn live_docs<R: seeker_core.ShardReader>(r: R) -> Vec<Doc> {
+    let out: Vec<Doc> = []
+    for id in r.live_doc_ids() {
+        out.push(root_doc(id, 1.0))
+    }
+    out
+}
+
+priv fn accumulate_single<R: seeker_core.ShardReader>(r: R, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let members: Vec<Doc> = match spec.kind {
+        "filter" => filter_docs(r, spec.params, docs, now_ms)?,
+        "global" => live_docs(r),
+        "nested" => nested_docs(r, docs, p_str(spec.params, "path", "")),
+        "reverse_nested" => reverse_docs(docs, p_str(spec.params, "path", "")),
+        "sampler" => sample(spec, docs),
+        _ => missing_docs(r, spec, docs)?,
+    }
+    bucket_state(r, spec, seeker_core.json_null(), members, now_ms)?
+}
+
+priv fn sample(spec: AggSpec, docs: [Doc]) -> Vec<Doc> {
+    let out = all_docs(docs)
+    out.sort_by({ (a: Doc, b: Doc) -> Ordering =>
+        let o = cmp_f(b.score, a.score)
+        if o is .Equal { cmp_u(a.id.to_u64(), b.id.to_u64()) } else { o }
+    })
+    let size = std.num.min(p_u64(spec.params, "shard_size", 100), out.len())
+    out.slice(0, size)
+}
+
+priv fn missing_docs<R: seeker_core.ShardReader>(r: R, spec: AggSpec, docs: [Doc]) -> Vec<Doc> fails { seeker_core.SeekerError } {
+    let f = field_of(r, spec.params)?
+    let out: Vec<Doc> = []
+    for d in docs {
+        if values(r, d, f)?.is_empty() {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+/// Every group as a bucket state.
+priv fn emit<R: seeker_core.ShardReader>(r: R, spec: AggSpec, g: Groups, now_ms: i64) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let out: Vec<seeker_core.JsonVal> = []
+    for i in 0..g.keys.len() {
+        out.push(bucket_state(r, spec, g.keys[i], g.docs[i], now_ms)?)
+    }
+    out
+}
+
+priv fn multi_state(move buckets: Vec<seeker_core.JsonVal>, move extra: Vec<(str, seeker_core.JsonVal)>) -> seeker_core.JsonVal {
+    let out = extra
+    out.push(("b", seeker_core.json_arr(move buckets)))
+    seeker_core.json_obj(move out)
+}
+
+priv fn accumulate_multi<R: seeker_core.ShardReader>(r: R, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    match spec.kind {
+        "terms" | "rare_terms" => group_terms(r, spec, docs, now_ms)?,
+        "significant_terms" => group_significant(r, spec, docs, now_ms)?,
+        "multi_terms" => group_multi_terms(r, spec, docs, now_ms)?,
+        "composite" => group_composite(r, spec, docs, now_ms)?,
+        "histogram" => group_histogram(r, spec, docs, now_ms)?,
+        "date_histogram" => group_dates(r, spec, docs, now_ms)?,
+        "auto_date_histogram" => group_auto(r, spec, docs, now_ms)?,
+        "range" | "date_range" | "ip_range" | "geo_distance" => group_ranges(r, spec, docs, now_ms)?,
+        "geohash_grid" => group_geohash(r, spec, docs, now_ms)?,
+        "filters" => group_filters(r, spec, docs, now_ms)?,
+        _ => group_adjacency(r, spec, docs, now_ms)?,
+    }
+}
+
+priv fn group_terms<R: seeker_core.ShardReader>(r: R, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let f = field_of(r, spec.params)?
+    let g = new_groups()
+    for d in docs {
+        for k in keys(r, d, f)? {
+            if term_allowed(spec.params, k)? {
+                put(mut g, k, d)?
+            }
+        }
+    }
+    if spec.kind == "terms" && p_u64(spec.params, "min_doc_count", 1) == 0 && !is_date(f) {
+        for term in r.all_terms(f.name) {
+            let key = seeker_core.json_str(term)
+            if term_allowed(spec.params, key)? {
+                let _ = slot(mut g, key)?
+            }
+        }
+    }
+    let buckets = emit(r, spec, g, now_ms)?
+    multi_state(move buckets, [("t", seeker_core.json_str(key_kind(f)))])
+}
+
+priv fn group_significant<R: seeker_core.ShardReader>(r: R, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let f = field_of(r, spec.params)?
+    let g = new_groups()
+    for d in docs {
+        for k in keys(r, d, f)? {
+            if term_allowed(spec.params, k)? {
+                put(mut g, k, d)?
+            }
+        }
+    }
+    // Background counts cover every live context of the same kind, including terms absent from the foreground here.
+    let background = live_docs(r)
+    if !docs.is_empty() && !docs[0].path.is_empty() {
+        background = nested_docs(r, background, docs[0].path)
+    }
+    let counts: Map<str, u64> = Map.new()
+    for d in background {
+        for k in keys(r, d, f)? {
+            if term_allowed(spec.params, k)? {
+                let _ = slot(mut g, k)?
+                let id = k.to_json()
+                counts.insert(id.clone(), (counts.lookup(id) ?? 0) + 1)
+            }
+        }
+    }
+    let buckets: Vec<seeker_core.JsonVal> = []
+    for i in 0..g.keys.len() {
+        let state = bucket_state(r, spec, g.keys[i], g.docs[i], now_ms)?
+        state.set_field("bg", jint(counts.lookup(g.keys[i].to_json()) ?? 0))
+        buckets.push(state)
+    }
+    multi_state(move buckets, [("t", seeker_core.json_str(key_kind(f))), ("fg", jint(docs.len())), ("bgt", jint(background.len()))])
+}
+
+/// Every combination of one key per source.
+priv fn combine(lists: [Vec<seeker_core.JsonVal>]) -> Vec<Vec<seeker_core.JsonVal>> fails { seeker_core.SeekerError } {
+    let out: Vec<Vec<seeker_core.JsonVal>> = [[]]
+    for list in lists {
+        let next: Vec<Vec<seeker_core.JsonVal>> = []
+        for combo in out {
+            for key in list {
+                let grown: Vec<seeker_core.JsonVal> = []
+                for k in combo {
+                    grown.push(k.clone())
+                }
+                grown.push(key.clone())
+                next.push(grown)
+                if next.len() > MAX_BUCKETS {
+                    fail bad("too many key combinations for one document")
+                }
+            }
+        }
+        out = next
+    }
+    out
+}
+
+priv fn group_multi_terms<R: seeker_core.ShardReader>(r: R, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let fields: Vec<Field> = []
+    for source in p_arr(spec.params, "terms") {
+        fields.push(field_of(r, source)?)
+    }
+    let g = new_groups()
+    for d in docs {
+        let lists: Vec<Vec<seeker_core.JsonVal>> = []
+        for i in 0..fields.len() {
+            lists.push(keys(r, d, fields[i])?)
+        }
+        for combo in combine(lists)? {
+            put(mut g, seeker_core.json_arr(combo.slice(0, combo.len())), d)?
+        }
+    }
+    let buckets = emit(r, spec, g, now_ms)?
+    multi_state(move buckets, [])
+}
+
+/// One `composite` source.
+priv struct Source {
+    name: str,
+    kind: str,
+    params: seeker_core.JsonVal,
+    ascending: bool,
+    missing_bucket: bool,
+}
+
+priv fn composite_sources(spec: AggSpec) -> Vec<Source> fails { seeker_core.SeekerError } {
+    let out: Vec<Source> = []
+    for item in p_arr(spec.params, "sources") {
+        let entries = p_obj(item)
+        if entries.len() != 1 {
+            fail bad("each composite source needs exactly one name")
+        }
+        let inner = p_obj(entries[0].1)
+        if inner.len() != 1 {
+            fail bad("composite source [${entries[0].0}] needs exactly one type")
+        }
+        let kind = inner[0].0.clone()
+        if !(kind == "terms" || kind == "histogram" || kind == "date_histogram") {
+            fail bad("unsupported composite source type [$kind]")
+        }
+        let params = inner[0].1.clone()
+        if kind == "histogram" && !(p_f64(params, "interval", 0.0) > 0.0) {
+            fail bad("[interval] must be greater than 0 for composite source [${entries[0].0}]")
+        }
+        let ascending = p_str(params, "order", "asc") != "desc"
+        let missing_bucket = p_bool(params, "missing_bucket", false)
+        out.push(Source { name: entries[0].0.clone(), kind, params, ascending, missing_bucket })
+    }
+    out
+}
+
+priv fn source_keys<R: seeker_core.ShardReader>(r: R, d: Doc, source: Source, f: Field) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let out: Vec<seeker_core.JsonVal> = []
+    if source.kind == "terms" {
+        out = keys(r, d, f)?
+    } else {
+        let seen: Set<str> = Set.new()
+        for x in numbers(r, d, f)? {
+            let key = if source.kind == "histogram" {
+                let interval = p_f64(source.params, "interval", 1.0)
+                canon_num(std.f64.floor(x / interval) * interval)
+            } else {
+                seeker_core.json_int(floor_in_zone(x.to_i64(), date_interval(source.params), p_str(source.params, "time_zone", "UTC"), offset_ms(source.params)?)?)
+            }
+            if seen.insert(key.to_json()) {
+                out.push(key)
+            }
+        }
+    }
+    if out.is_empty() && source.missing_bucket {
+        out.push(seeker_core.json_null())
+    }
+    out
+}
+
+priv fn cmp_composite(sources: [Source], a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> Ordering {
+    for i in 0..sources.len() {
+        let o = cmp_json(get_or_null(a, sources[i].name), get_or_null(b, sources[i].name))
+        if !(o is .Equal) {
+            return if sources[i].ascending { o } else { flip(o) }
+        }
+    }
+    .Equal
+}
+
+priv fn group_composite<R: seeker_core.ShardReader>(r: R, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let sources = composite_sources(spec)?
+    let fields: Vec<Field> = []
+    for i in 0..sources.len() {
+        fields.push(field_of(r, sources[i].params)?)
+    }
+    let after = spec.params.get("after")
+    let g = new_groups()
+    for d in docs {
+        let lists: Vec<Vec<seeker_core.JsonVal>> = []
+        for i in 0..sources.len() {
+            lists.push(source_keys(r, d, sources[i], fields[i])?)
+        }
+        for combo in combine(lists)? {
+            let entries: Vec<(str, seeker_core.JsonVal)> = []
+            for i in 0..sources.len() {
+                entries.push((sources[i].name.clone(), combo[i].clone()))
+            }
+            let key = seeker_core.json_obj(move entries)
+            if after is .Some(a) && !(cmp_composite(sources, key, a) is .Greater) {
+                continue
+            }
+            put(mut g, key, d)?
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0..g.keys.len() {
+        order.push(i)
+    }
+    order.sort_by({ (a: u64, b: u64) -> Ordering => cmp_composite(sources, g.keys[a], g.keys[b]) })
+    let size = std.num.min(p_u64(spec.params, "size", 10), order.len())
+    let buckets: Vec<seeker_core.JsonVal> = []
+    for i in 0..size {
+        buckets.push(bucket_state(r, spec, g.keys[order[i]], g.docs[order[i]], now_ms)?)
+    }
+    multi_state(move buckets, [])
+}
+
+/// A histogram bound as a number; date strings go through date math.
+priv fn bound_value(v: seeker_core.JsonVal, key: str, date: bool, now_ms: i64) -> Option<f64> fails { seeker_core.SeekerError } {
+    let .Some(x) = v.get(key) else { return .None }
+    if date && x.as_str() is .Some(s) {
+        return .Some(seeker_core.eval_date_math(s, now_ms, false)?.to_f64())
+    }
+    num_of(x)
+}
+
+priv fn bounds_pair(params: seeker_core.JsonVal, key: str, date: bool, now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    if params.get(key) is .Some(bounds) {
+        for side in ["min", "max"] {
+            if bound_value(bounds, side, date, now_ms)? is .Some(x) {
+                out.push((side.clone(), jf(x)))
+            }
+        }
+    }
+    seeker_core.json_obj(move out)
+}
+
+priv fn within_bounds(x: f64, bounds: seeker_core.JsonVal) -> bool {
+    !(p_opt_f64(bounds, "min") is .Some(lo) && x < lo) && !(p_opt_f64(bounds, "max") is .Some(hi) && x > hi)
+}
+
+priv fn group_histogram<R: seeker_core.ShardReader>(r: R, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let f = field_of(r, spec.params)?
+    let interval = p_f64(spec.params, "interval", 1.0)
+    let offset = p_f64(spec.params, "offset", 0.0)
+    let hard = bounds_pair(spec.params, "hard_bounds", false, now_ms)?
+    let g = new_groups()
+    for d in docs {
+        let seen: Set<str> = Set.new()
+        for x in numbers(r, d, f)? {
+            let key = std.f64.floor((x - offset) / interval) * interval + offset
+            if within_bounds(key, hard) && seen.insert(canon_num(key).to_json()) {
+                put(mut g, canon_num(key), d)?
+            }
+        }
+    }
+    let buckets = emit(r, spec, g, now_ms)?
+    multi_state(move buckets, [])
+}
+
+priv fn group_dates<R: seeker_core.ShardReader>(r: R, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let f = field_of(r, spec.params)?
+    let interval = date_interval(spec.params)
+    let tz = p_str(spec.params, "time_zone", "UTC")
+    let offset = offset_ms(spec.params)?
+    let hard = bounds_pair(spec.params, "hard_bounds", true, now_ms)?
+    let g = new_groups()
+    for d in docs {
+        let seen: Set<i64> = Set.new()
+        for x in numbers(r, d, f)? {
+            if !within_bounds(x, hard) {
+                continue
+            }
+            let start = floor_in_zone(x.to_i64(), interval, tz, offset)?
+            if seen.insert(start) {
+                put(mut g, seeker_core.json_int(start), d)?
+            }
+        }
+    }
+    let buckets = emit(r, spec, g, now_ms)?
+    multi_state(move buckets, [("eb", bounds_pair(spec.params, "extended_bounds", true, now_ms)?)])
+}
+
+/// Keys each document by its set of seconds, so the coordinator can re-bucket without double counting.
+priv fn group_auto<R: seeker_core.ShardReader>(r: R, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let f = field_of(r, spec.params)?
+    let g = new_groups()
+    for d in docs {
+        let seconds: Vec<f64> = []
+        for x in numbers(r, d, f)? {
+            let second = std.f64.floor(x / 1000.0) * 1000.0
+            if !seconds.contains(second) {
+                seconds.push(second)
+            }
+        }
+        if seconds.is_empty() {
+            continue
+        }
+        sort_f64s(mut seconds)
+        let key: Vec<seeker_core.JsonVal> = []
+        for s in seconds {
+            key.push(seeker_core.json_int(s.to_i64()))
+        }
+        let at = slot(mut g, seeker_core.json_arr(move key))?
+        g.docs[at].push(d.clone())
+    }
+    let buckets = emit(r, spec, g, now_ms)?
+    multi_state(move buckets, [])
+}
+
+/// One configured range with its resolved numeric bounds.
+priv struct RangeDef {
+    key: str,
+    from: seeker_core.JsonVal,
+    to: seeker_core.JsonVal,
+    lo: Option<seeker_core.JsonVal>,
+    hi: Option<seeker_core.JsonVal>,
+}
+
+priv fn ip_text(hi: u64, lo: u64) -> seeker_core.JsonVal {
+    seeker_core.json_str(format_ip(hi, lo))
+}
+
+/// Compares IPs as text-independent `[hi, lo]` halves split so they fit `i64`.
+priv fn ip_key(hi: u64, lo: u64) -> seeker_core.JsonVal {
+    seeker_core.json_arr([jint(hi >> 32), jint(hi & 4294967295), jint(lo >> 32), jint(lo & 4294967295)])
+}
+
+priv fn ip_range_def(item: seeker_core.JsonVal) -> RangeDef fails { seeker_core.SeekerError } {
+    let lo: Option<seeker_core.JsonVal> = .None
+    let hi: Option<seeker_core.JsonVal> = .None
+    let from = seeker_core.json_null()
+    let to = seeker_core.json_null()
+    let key = p_str(item, "key", "")
+    if item.get("mask") is .Some(mask) {
+        let text = mask.as_str() ?? ""
+        let parts = text.split("/")
+        if parts.len() != 2 {
+            fail bad("invalid CIDR mask [$text]")
+        }
+        let (h, l) = parse_ip(parts[0].clone())?
+        let parsed: Option<u64> = try std.num.parse_u64(parts[1])
+        let .Some(prefix) = parsed else { fail bad("invalid CIDR mask [$text]") }
+        let bits = if text.contains(":") { prefix } else { prefix + 96 }
+        if bits > 128 {
+            fail bad("invalid CIDR mask [$text]")
+        }
+        let host_hi: u64 = if bits >= 64 { 0 } else if bits == 0 { std.u64.MAX } else { std.u64.MAX >> bits }
+        let host_lo: u64 = if bits >= 128 { 0 } else if bits <= 64 { std.u64.MAX } else { std.u64.MAX >> (bits - 64) }
+        let first_hi = h - (h & host_hi)
+        let first_lo = l - (l & host_lo)
+        let end_hi = first_hi | host_hi
+        let end_lo = first_lo | host_lo
+        lo = .Some(ip_key(first_hi, first_lo))
+        from = ip_text(first_hi, first_lo)
+        // `to` is exclusive: the address after the block.
+        if !(end_hi == std.u64.MAX && end_lo == std.u64.MAX) {
+            let next_lo = if end_lo == std.u64.MAX { 0 } else { end_lo + 1 }
+            let next_hi = if end_lo == std.u64.MAX { end_hi + 1 } else { end_hi }
+            hi = .Some(ip_key(next_hi, next_lo))
+            to = ip_text(next_hi, next_lo)
+        }
+        if key.is_empty() {
+            key = text.clone()
+        }
+    } else {
+        if item.get("from") is .Some(v) {
+            let (h, l) = parse_ip(v.as_str() ?? "")?
+            lo = .Some(ip_key(h, l))
+            from = v.clone()
+        }
+        if item.get("to") is .Some(v) {
+            let (h, l) = parse_ip(v.as_str() ?? "")?
+            hi = .Some(ip_key(h, l))
+            to = v.clone()
+        }
+    }
+    if key.is_empty() {
+        key = "${from.as_str() ?? "*"}-${to.as_str() ?? "*"}"
+    }
+    RangeDef { key, from, to, lo, hi }
+}
+
+priv fn range_def(spec: AggSpec, item: seeker_core.JsonVal, now_ms: i64) -> RangeDef fails { seeker_core.SeekerError } {
+    if spec.kind == "ip_range" {
+        return ip_range_def(item)?
+    }
+    let date = spec.kind == "date_range"
+    let lo: Option<seeker_core.JsonVal> = .None
+    let hi: Option<seeker_core.JsonVal> = .None
+    if bound_value(item, "from", date, now_ms)? is .Some(x) {
+        lo = .Some(canon_num(x))
+    }
+    if bound_value(item, "to", date, now_ms)? is .Some(x) {
+        hi = .Some(canon_num(x))
+    }
+    let from = seeker_core.json_null()
+    let to = seeker_core.json_null()
+    if lo is .Some(x) {
+        from = jf(x.as_f64() ?? 0.0)
+    }
+    if hi is .Some(x) {
+        to = jf(x.as_f64() ?? 0.0)
+    }
+    let key = p_str(item, "key", "")
+    if key.is_empty() {
+        key = "${range_label(spec, from)}-${range_label(spec, to)}"
+    }
+    RangeDef { key, from, to, lo, hi }
+}
+
+priv fn range_label(spec: AggSpec, v: seeker_core.JsonVal) -> str {
+    let .Some(x) = v.as_f64() else { return "*" }
+    if spec.kind == "date_range" {
+        return format_date(x.to_i64(), p_str(spec.params, "format", ""), p_str(spec.params, "time_zone", "UTC"))
+    }
+    number_label(x)
+}
+
+priv fn distance_keys<R: seeker_core.ShardReader>(r: R, spec: AggSpec, d: Doc, f: Field) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let origin = seeker_core.parse_geo_point(get_or_null(spec.params, "origin"))?
+    let unit = seeker_core.parse_distance_meters("1${p_str(spec.params, "unit", "m")}")?
+    let out: Vec<seeker_core.JsonVal> = []
+    for v in values(r, d, f)? {
+        let found: Option<seeker_core.GeoPoint> = match v {
+            .Geo { pt } => .Some(pt),
+            .Str { val } => .Some(seeker_core.parse_geo_point(seeker_core.json_str(val))?),
+            _ => .None,
+        }
+        if found is .Some(pt) {
+            out.push(canon_num(seeker_core.haversine_meters(origin, pt) / unit))
+        }
+    }
+    out
+}
+
+/// The comparable values of one document for range bucketing.
+priv fn range_keys<R: seeker_core.ShardReader>(r: R, spec: AggSpec, d: Doc, f: Field) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    if spec.kind == "geo_distance" {
+        return distance_keys(r, spec, d, f)?
+    }
+    let out: Vec<seeker_core.JsonVal> = []
+    if spec.kind == "ip_range" {
+        for v in values(r, d, f)? {
+            match v {
+                .Ip { hi, lo } => {
+                    // Readers may hand IPv4 as a bare 32-bit value.
+                    let mapped = if hi == 0 && lo <= 4294967295 { (65535 << 32) | lo } else { lo }
+                    out.push(ip_key(hi, mapped))
+                },
+                .Str { val } => {
+                    let (h, l) = parse_ip(val)?
+                    out.push(ip_key(h, l))
+                },
+                _ => {},
+            }
+        }
+        return out
+    }
+    for x in numbers(r, d, f)? {
+        out.push(canon_num(x))
+    }
+    out
+}
+
+priv fn group_ranges<R: seeker_core.ShardReader>(r: R, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let f = field_of(r, spec.params)?
+    let defs: Vec<RangeDef> = []
+    for item in p_arr(spec.params, "ranges") {
+        defs.push(range_def(spec, item, now_ms)?)
+    }
+    let members: Vec<Vec<Doc>> = []
+    for _ in 0..defs.len() {
+        members.push([])
+    }
+    for d in docs {
+        let ks = range_keys(r, spec, d, f)?
+        for i in 0..defs.len() {
+            for k in ks {
+                let above = match defs[i].lo {
+                    .Some(lo) => !(cmp_json(k, lo) is .Less),
+                    .None => true,
+                }
+                let below = match defs[i].hi {
+                    .Some(hi) => cmp_json(k, hi) is .Less,
+                    .None => true,
+                }
+                if above && below {
+                    members[i].push(d.clone())
+                    break
+                }
+            }
+        }
+    }
+    let buckets: Vec<seeker_core.JsonVal> = []
+    for i in 0..defs.len() {
+        let state = bucket_state(r, spec, jint(i), members[i], now_ms)?
+        state.set_field("key", seeker_core.json_str(defs[i].key))
+        state.set_field("from", defs[i].from.clone())
+        state.set_field("to", defs[i].to.clone())
+        buckets.push(state)
+    }
+    multi_state(move buckets, [])
+}
+
+priv fn group_geohash<R: seeker_core.ShardReader>(r: R, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let f = field_of(r, spec.params)?
+    let precision = std.num.min(std.num.max(p_u64(spec.params, "precision", 5), 1), 12).to_u32()
+    let g = new_groups()
+    for d in docs {
+        let seen: Set<str> = Set.new()
+        for v in values(r, d, f)? {
+            let found: Option<seeker_core.GeoPoint> = match v {
+                .Geo { pt } => .Some(pt),
+                .Str { val } => .Some(seeker_core.parse_geo_point(seeker_core.json_str(val))?),
+                _ => .None,
+            }
+            if found is .Some(pt) {
+                let hash = seeker_core.geohash_encode(pt.lat, pt.lon, precision)
+                if seen.insert(hash.clone()) {
+                    put(mut g, seeker_core.json_str(hash), d)?
+                }
+            }
+        }
+    }
+    let buckets = emit(r, spec, g, now_ms)?
+    multi_state(move buckets, [])
+}
+
+/// `(name, query)` for named filters, or the array position as the name.
+priv fn named_filters(spec: AggSpec) -> Vec<(str, seeker_core.JsonVal)> {
+    let filters = get_or_null(spec.params, "filters")
+    if filters.as_array() is .Some(items) {
+        let out: Vec<(str, seeker_core.JsonVal)> = []
+        for i in 0..items.len() {
+            out.push(("$i", items[i].clone()))
+        }
+        return out
+    }
+    p_obj(filters)
+}
+
+priv fn other_key(spec: AggSpec) -> Option<str> {
+    if spec.params.get("other_bucket_key") is .Some(k) {
+        return .Some(k.as_str() ?? "_other_")
+    }
+    if p_bool(spec.params, "other_bucket", false) {
+        return .Some("_other_")
+    }
+    .None
+}
+
+priv fn group_filters<R: seeker_core.ShardReader>(r: R, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let buckets: Vec<seeker_core.JsonVal> = []
+    let matched: Set<str> = Set.new()
+    for filter in named_filters(spec) {
+        let members = filter_docs(r, filter.1, docs, now_ms)?
+        for d in members {
+            let _ = matched.insert(ident(d))
+        }
+        buckets.push(bucket_state(r, spec, seeker_core.json_str(filter.0), members, now_ms)?)
+    }
+    if other_key(spec) is .Some(key) {
+        let rest = keep_docs(docs, matched, false)
+        buckets.push(bucket_state(r, spec, seeker_core.json_str(key), rest, now_ms)?)
+    }
+    multi_state(move buckets, [])
+}
+
+priv fn group_adjacency<R: seeker_core.ShardReader>(r: R, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let filters = named_filters(spec)
+    filters.sort_by({ (a: (str, seeker_core.JsonVal), b: (str, seeker_core.JsonVal)) -> Ordering => std.text.cmp(a.0, b.0) })
+    if filters.len() > 100 {
+        fail bad("[adjacency_matrix] allows at most 100 filters")
+    }
+    let separator = p_str(spec.params, "separator", "&")
+    let members: Vec<Vec<Doc>> = []
+    for filter in filters {
+        members.push(filter_docs(r, filter.1, docs, now_ms)?)
+    }
+    let buckets: Vec<seeker_core.JsonVal> = []
+    for i in 0..filters.len() {
+        if !members[i].is_empty() {
+            buckets.push(bucket_state(r, spec, seeker_core.json_str(filters[i].0), members[i], now_ms)?)
+        }
+        for j in i + 1..filters.len() {
+            let ids = id_set(members[j])
+            let both = keep_docs(members[i], ids, true)
+            if !both.is_empty() {
+                buckets.push(bucket_state(r, spec, seeker_core.json_str("${filters[i].0}$separator${filters[j].0}"), both, now_ms)?)
+            }
+        }
+    }
+    multi_state(move buckets, [])
+}
