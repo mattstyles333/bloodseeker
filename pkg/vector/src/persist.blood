@@ -1,0 +1,210 @@
+namespace seeker_vector
+
+const FORMAT_VERSION: u8 = 1
+
+fn corrupt(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.parse_error("invalid VSK1 vector index: $reason")
+}
+
+fn similarity_code(s: seeker_core.VectorSimilarity) -> u8 {
+    match s {
+        .Cosine => 0,
+        .L2Norm => 1,
+        .DotProduct => 2,
+        .MaxInnerProduct => 3,
+    }
+}
+
+fn put_f32s(mut b: std.bytes.Bytes, values: Vec<f32>) {
+    for x in values {
+        seeker_core.put_u32_le(mut b, std.f32.to_bits(x))
+    }
+}
+
+/// Serializes the whole index, ending in a CRC32C of everything before it.
+pub fn HnswIndex.encode(h: HnswIndex) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("VSK1")
+    b.push_byte(FORMAT_VERSION)
+    seeker_core.put_u32_le(mut b, h.config.dims)
+    b.push_byte(similarity_code(h.config.similarity))
+    seeker_core.put_u32_le(mut b, h.config.m)
+    seeker_core.put_u32_le(mut b, h.config.ef_construction)
+    b.push_byte(if h.config.quantize_sq8 { 1 } else { 0 })
+    seeker_core.put_u32_le(mut b, h.entry)
+    seeker_core.put_u32_le(mut b, h.top_level)
+    seeker_core.put_uvarint(mut b, h.nodes.len())
+    for i in 0..h.nodes.len() {
+        seeker_core.put_u32_le(mut b, h.nodes[i].doc_id)
+        seeker_core.put_u32_le(mut b, h.nodes[i].level)
+        for layer in 0..h.nodes[i].links.len() {
+            seeker_core.put_uvarint(mut b, h.nodes[i].links[layer].len())
+            for j in 0..h.nodes[i].links[layer].len() {
+                seeker_core.put_u32_le(mut b, h.nodes[i].links[layer][j])
+            }
+        }
+    }
+    put_f32s(mut b, h.data)
+    if h.config.quantize_sq8 && !h.nodes.is_empty() {
+        put_f32s(mut b, h.sq8.mins)
+        put_f32s(mut b, h.sq8.steps)
+        b.push_bytes(h.sq8.codes.view_of())
+    }
+    seeker_core.put_bytes(mut b, h.tombstones.encode().view_of())
+    let crc = seeker_core.crc32c(b.view_of())
+    seeker_core.put_u32_le(mut b, crc)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn get_u8(src: [u8], mut pos: u64) -> u8 fails { seeker_core.SeekerError } {
+    if pos >= src.len() {
+        fail corrupt("truncated")
+    }
+    let out = src[pos]
+    pos += 1
+    out
+}
+
+/// Fails unless `count` items of at least `width` bytes can still follow.
+fn expect_room(src: [u8], pos: u64, count: u64, width: u64) fails { seeker_core.SeekerError } {
+    if pos > src.len() || count > (src.len() - pos) / width {
+        fail corrupt("truncated")
+    }
+}
+
+fn get_f32s(src: [u8], mut pos: u64, count: u64) -> Vec<f32> fails { seeker_core.SeekerError } {
+    expect_room(src, pos, count, 4)?
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let x = std.f32.from_bits(seeker_core.get_u32_le(src, mut pos)?)
+        if !std.f32.is_finite(x) {
+            fail corrupt("non-finite value")
+        }
+        out.push(x)
+    }
+    out
+}
+
+fn get_header(src: [u8], mut pos: u64) -> HnswConfig fails { seeker_core.SeekerError } {
+    let dims = seeker_core.get_u32_le(src, mut pos)?
+    if dims == 0 || dims > MAX_DIMS {
+        fail corrupt("dims out of range")
+    }
+    let code = get_u8(src, mut pos)?
+    let similarity: seeker_core.VectorSimilarity = match code {
+        0 => .Cosine,
+        1 => .L2Norm,
+        2 => .DotProduct,
+        3 => .MaxInnerProduct,
+        _ => fail corrupt("unknown similarity"),
+    }
+    let m = seeker_core.get_u32_le(src, mut pos)?
+    let ef_construction = seeker_core.get_u32_le(src, mut pos)?
+    let quantize_sq8 = get_u8(src, mut pos)? != 0
+    HnswConfig { dims, similarity, m, ef_construction, quantize_sq8 }
+}
+
+/// Reads an `encode`d index, checking the magic, CRC32C and every bound.
+pub fn HnswIndex.decode(bytes: [u8]) -> HnswIndex fails { seeker_core.SeekerError } {
+    if bytes.len() < 9 || bytes[0] != 86 || bytes[1] != 83 || bytes[2] != 75 || bytes[3] != 49 {
+        fail corrupt("bad magic or truncated")
+    }
+    let end = bytes.len() - 4
+    let body = bytes[0..end]
+    let tail = end
+    if seeker_core.get_u32_le(bytes, mut tail)? != seeker_core.crc32c(body) {
+        fail corrupt("CRC32C mismatch")
+    }
+    let pos: u64 = 4
+    if get_u8(body, mut pos)? != FORMAT_VERSION {
+        fail corrupt("unsupported version")
+    }
+    let h = HnswIndex.new(get_header(body, mut pos)?)
+    h.entry = seeker_core.get_u32_le(body, mut pos)?
+    h.top_level = seeker_core.get_u32_le(body, mut pos)?
+    let n = seeker_core.get_uvarint(body, mut pos)?
+    expect_room(body, pos, n, 9)?
+    for _ in 0..n {
+        let doc_id = seeker_core.get_u32_le(body, mut pos)?
+        let level = seeker_core.get_u32_le(body, mut pos)?
+        if level > MAX_LEVEL {
+            fail corrupt("level out of range")
+        }
+        let links: Vec<Vec<u32>> = []
+        for _ in 0..level + 1 {
+            let count = seeker_core.get_uvarint(body, mut pos)?
+            expect_room(body, pos, count, 4)?
+            let layer: Vec<u32> = Vec.with_capacity(count)
+            for _ in 0..count {
+                layer.push(seeker_core.get_u32_le(body, mut pos)?)
+            }
+            links.push(layer)
+        }
+        h.nodes.push(Node { doc_id, level, links })
+    }
+    h.check_graph()?
+    let dims = h.config.dims.to_u64()
+    expect_room(body, pos, n, dims * 4)?
+    h.data = get_f32s(body, mut pos, n * dims)?
+    for i in 0..n {
+        h.norms.push(norm_of(h.data.view_of()[i * dims..(i + 1) * dims]))
+    }
+    if h.config.quantize_sq8 && n > 0 {
+        h.sq8.mins = get_f32s(body, mut pos, dims)?
+        h.sq8.steps = get_f32s(body, mut pos, dims)?
+        expect_room(body, pos, n * dims, 1)?
+        for i in 0..n * dims {
+            h.sq8.codes.push(body[pos + i])
+        }
+        pos += n * dims
+    }
+    let dead = seeker_core.get_bytes(body, mut pos)?
+    h.tombstones = try {
+        bitmap.Dense.decode(dead.view_of())?
+    } catch {
+        _ => fail corrupt("bad tombstones"),
+    }
+    if pos != body.len() {
+        fail corrupt("trailing bytes")
+    }
+    if h.tombstones.max() is .Some(last) {
+        if last >= n {
+            fail corrupt("tombstone out of range")
+        }
+    }
+    for i in 0..n {
+        if h.tombstones.contains(i) {
+            continue
+        }
+        let doc_id = h.nodes[i].doc_id
+        if h.live.contains(doc_id) {
+            fail corrupt("duplicate live document")
+        }
+        h.live.insert(doc_id, i.to_u32())
+    }
+    h
+}
+
+/// Every link and the entry point must land on a node that exists on that layer.
+fn HnswIndex.check_graph(h: HnswIndex) fails { seeker_core.SeekerError } {
+    let n = h.nodes.len()
+    if n == 0 {
+        if h.entry != 0 || h.top_level != 0 {
+            fail corrupt("entry point in an empty graph")
+        }
+        return
+    }
+    if h.entry.to_u64() >= n || h.nodes[h.entry.to_u64()].level != h.top_level {
+        fail corrupt("bad entry point")
+    }
+    for i in 0..n {
+        for layer in 0..h.nodes[i].links.len() {
+            for j in 0..h.nodes[i].links[layer].len() {
+                let to = h.nodes[i].links[layer][j].to_u64()
+                if to >= n || h.nodes[to].level.to_u64() < layer {
+                    fail corrupt("link out of range")
+                }
+            }
+        }
+    }
+}

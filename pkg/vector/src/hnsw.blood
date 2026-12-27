@@ -1,0 +1,446 @@
+namespace seeker_vector
+
+/// Highest graph layer a node can be assigned.
+pub const MAX_LEVEL: u32 = 30
+/// Largest supported vector dimension.
+pub const MAX_DIMS: u32 = 65536
+
+/// Index parameters. `m` is clamped to 2..=512 and `ef_construction` to at least `m` when used.
+@derive(Copy)
+pub struct HnswConfig {
+    pub dims: u32,
+    pub similarity: seeker_core.VectorSimilarity,
+    pub m: u32,
+    pub ef_construction: u32,
+    pub quantize_sq8: bool,
+}
+
+/// Elasticsearch defaults: `m` 16, `ef_construction` 100, no quantization.
+pub fn HnswConfig.default(dims: u32, similarity: seeker_core.VectorSimilarity) -> HnswConfig {
+    HnswConfig { dims, similarity, m: 16, ef_construction: 100, quantize_sq8: false }
+}
+
+/// One inserted vector; `links[layer]` are neighbor slots for layers `0..=level`.
+pub struct Node {
+    pub doc_id: u32,
+    pub level: u32,
+    pub links: Vec<Vec<u32>>,
+}
+
+/// Multi-layer HNSW graph. Updates and deletes leave the old node in the graph for
+/// traversal and set its slot in `tombstones`, so it is never returned.
+pub struct HnswIndex {
+    pub config: HnswConfig,
+    pub nodes: Vec<Node>,
+    pub data: Vec<f32>,
+    pub norms: Vec<f64>,
+    pub live: Map<u32, u32>,
+    pub tombstones: bitmap.Dense,
+    pub entry: u32,
+    pub top_level: u32,
+    pub sq8: Sq8,
+}
+
+pub fn HnswIndex.new(config: HnswConfig) -> HnswIndex {
+    HnswIndex {
+        config,
+        nodes: [],
+        data: [],
+        norms: [],
+        live: Map.new(),
+        tombstones: bitmap.Dense.new(),
+        entry: 0,
+        top_level: 0,
+        sq8: Sq8.new(),
+    }
+}
+
+fn HnswIndex.max_links(h: HnswIndex, level: u32) -> u64 {
+    let m = std.num.clamp(h.config.m, 2, 512).to_u64()
+    if level == 0 { m * 2 } else { m }
+}
+
+fn HnswIndex.vector_at(h: HnswIndex, slot: u32) -> Vec<f32> {
+    let dims = h.config.dims.to_u64()
+    let start = slot.to_u64() * dims
+    h.data.slice(start, start + dims)
+}
+
+/// Exact ordering key of `slot` against `query`.
+fn HnswIndex.raw_to(h: HnswIndex, query: [f32], query_norm: f64, slot: u32) -> f64 {
+    let dims = h.config.dims.to_u64()
+    let start = slot.to_u64() * dims
+    raw_similarity(h.config.similarity, query, query_norm, h.data.view_of()[start..start + dims], h.norms[slot.to_u64()])
+}
+
+/// Ordering key used while traversing: from the SQ8 codes when `quantized`.
+fn HnswIndex.probe(h: HnswIndex, query: [f32], query_norm: f64, slot: u32, quantized: bool, mut scratch: Vec<f32>) -> f64 {
+    if !quantized {
+        return h.raw_to(query, query_norm, slot)
+    }
+    h.sq8.decode_into(slot.to_u64(), h.config.dims.to_u64(), mut scratch)
+    let norm = if h.config.similarity == .Cosine { norm_of(scratch.view_of()) } else { 0.0 }
+    raw_similarity(h.config.similarity, query, query_norm, scratch.view_of(), norm)
+}
+
+/// Greedy walk towards `query` on one upper layer.
+fn HnswIndex.descend(h: HnswIndex, query: [f32], query_norm: f64, from: Cand, level: u32, quantized: bool, mut scratch: Vec<f32>) -> Cand {
+    let best = from
+    loop {
+        let moved = false
+        let at = best.slot.to_u64()
+        let layer = level.to_u64()
+        for i in 0..h.nodes[at].links[layer].len() {
+            let slot = h.nodes[at].links[layer][i]
+            let c = Cand { raw: h.probe(query, query_norm, slot, quantized, mut scratch), slot }
+            if closer(c, best) {
+                best = c
+                moved = true
+            }
+        }
+        if !moved {
+            break
+        }
+    }
+    best
+}
+
+/// Beam search on one layer, closest first. With a filter, every node is traversed but only
+/// slots in `allowed` are collected.
+fn HnswIndex.search_layer(h: HnswIndex, query: [f32], query_norm: f64, start: Cand, level: u32, ef: u64, allowed: Option<bitmap.Dense>, quantized: bool, mut scratch: Vec<f32>) -> Vec<Cand> {
+    let visited = bitmap.Dense.new()
+    let frontier = Heap.new(true)
+    let found = Heap.new(false)
+    let _ = visited.insert(start.slot.to_u64())
+    frontier.push(start)
+    if admits(allowed, start.slot) {
+        found.push(start)
+    }
+    let layer = level.to_u64()
+    while frontier.pop() is .Some(current) {
+        if found.items.len() >= ef && closer(found.items[0], current) {
+            break
+        }
+        let at = current.slot.to_u64()
+        for i in 0..h.nodes[at].links[layer].len() {
+            let slot = h.nodes[at].links[layer][i]
+            if !visited.insert(slot.to_u64()) {
+                continue
+            }
+            let c = Cand { raw: h.probe(query, query_norm, slot, quantized, mut scratch), slot }
+            if found.items.len() < ef || closer(c, found.items[0]) {
+                frontier.push(c)
+                if admits(allowed, slot) {
+                    found.push(c)
+                    if found.items.len() > ef {
+                        let _ = found.pop()
+                    }
+                }
+            }
+        }
+    }
+    found.into_closest_first()
+}
+
+fn admits(allowed: Option<bitmap.Dense>, slot: u32) -> bool {
+    match allowed {
+        .Some(set) => set.contains(slot.to_u64()),
+        .None => true,
+    }
+}
+
+/// Malkov-Yashunin diversity heuristic over closest-first candidates, topped up with the
+/// closest pruned ones.
+fn HnswIndex.select_neighbors(h: HnswIndex, candidates: Vec<Cand>, limit: u64) -> Vec<u32> {
+    let chosen: Vec<u32> = []
+    let pruned: Vec<u32> = []
+    for c in candidates {
+        if chosen.len() >= limit {
+            break
+        }
+        let base = h.vector_at(c.slot)
+        let norm = h.norms[c.slot.to_u64()]
+        let diverse = for s in chosen {
+            if h.raw_to(base.view_of(), norm, s) >= c.raw {
+                break false
+            }
+        } else {
+            true
+        }
+        if diverse {
+            chosen.push(c.slot)
+        } else {
+            pruned.push(c.slot)
+        }
+    }
+    for s in pruned {
+        if chosen.len() >= limit {
+            break
+        }
+        chosen.push(s)
+    }
+    chosen
+}
+
+/// Adds the back-link `from -> to`, re-selecting `from`'s neighbors when over the limit.
+fn HnswIndex.link_back(mut h: HnswIndex, from: u32, to: u32, level: u32) {
+    let at = from.to_u64()
+    let layer = level.to_u64()
+    h.nodes[at].links[layer].push(to)
+    let limit = h.max_links(level)
+    if h.nodes[at].links[layer].len() <= limit {
+        return
+    }
+    let base = h.vector_at(from)
+    let norm = h.norms[at]
+    let ranked = Heap.new(false)
+    for i in 0..h.nodes[at].links[layer].len() {
+        let slot = h.nodes[at].links[layer][i]
+        ranked.push(Cand { raw: h.raw_to(base.view_of(), norm, slot), slot })
+    }
+    let kept = h.select_neighbors(ranked.into_closest_first(), limit)
+    h.nodes[at].links[layer] = kept
+}
+
+/// Deterministic geometric level: `floor(-ln(u) / ln(m))` with `u` drawn by splitmix64.
+@overflow(wrap)
+fn level_for(slot: u64, m: u64) -> u32 {
+    let x = (slot + 1) * 0x9E3779B97F4A7C15
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EB
+    x = x ^ (x >> 31)
+    let u = ((x >> 11) + 1).to_f64() / 9007199254740992.0
+    let level = (0.0 - std.f64.ln(u)) / std.f64.ln(m.to_f64())
+    std.f64.clamp(level, 0.0, MAX_LEVEL.to_f64()).to_u32()
+}
+
+fn all_finite(v: [f32]) -> bool {
+    for i in 0..v.len() {
+        if !std.f32.is_finite(v[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Adds `vec` under `doc_id`, superseding any earlier vector of that document.
+/// A rejected vector leaves the index unchanged.
+pub fn HnswIndex.insert(mut h: HnswIndex, doc_id: u32, vec: [f32]) fails { seeker_core.SeekerError } {
+    let dims = h.config.dims.to_u64()
+    if h.config.dims == 0 || h.config.dims > MAX_DIMS {
+        fail seeker_core.SeekerError.bad_request("vector dims must be between 1 and 65536")
+    }
+    if vec.len() != dims {
+        let got = vec.len()
+        fail seeker_core.SeekerError.mapper_error("vector has $got dimensions, expected $dims")
+    }
+    if !all_finite(vec) {
+        fail seeker_core.SeekerError.mapper_error("vector contains NaN or infinite values")
+    }
+    if h.nodes.len() >= 0xFFFFFFFF {
+        fail seeker_core.SeekerError.internal("vector index is full")
+    }
+    h.delete(doc_id)
+    let slot = h.nodes.len().to_u32()
+    let m = h.max_links(1)
+    let level = level_for(slot.to_u64(), m)
+    for i in 0..dims {
+        h.data.push(vec[i])
+    }
+    let norm = norm_of(vec)
+    h.norms.push(norm)
+    if h.config.quantize_sq8 {
+        h.sq8.append(h.data.view_of(), dims)
+    }
+    let links: Vec<Vec<u32>> = []
+    for _ in 0..level + 1 {
+        links.push([])
+    }
+    h.nodes.push(Node { doc_id, level, links })
+    h.live.insert(doc_id, slot)
+    if slot == 0 {
+        h.entry = 0
+        h.top_level = level
+        return
+    }
+    let scratch: Vec<f32> = []
+    let best = Cand { raw: h.raw_to(vec, norm, h.entry), slot: h.entry }
+    let layer = h.top_level
+    while layer > level {
+        best = h.descend(vec, norm, best, layer, false, mut scratch)
+        layer -= 1
+    }
+    let ef = std.num.max(h.config.ef_construction.to_u64(), m)
+    let current = std.num.min(level, h.top_level)
+    loop {
+        let found = h.search_layer(vec, norm, best, current, ef, .None, false, mut scratch)
+        if !found.is_empty() {
+            best = found[0]
+        }
+        let chosen = h.select_neighbors(found, m)
+        h.nodes[slot.to_u64()].links[current.to_u64()] = chosen.clone()
+        for other in chosen {
+            h.link_back(other, slot, current)
+        }
+        if current == 0 {
+            break
+        }
+        current -= 1
+    }
+    if level > h.top_level {
+        h.top_level = level
+        h.entry = slot
+    }
+}
+
+/// Tombstones the document's vector; unknown ids are ignored.
+pub fn HnswIndex.delete(mut h: HnswIndex, doc_id: u32) {
+    if h.live.lookup(doc_id) is .Some(slot) {
+        let _ = h.tombstones.insert(slot.to_u64())
+        let _ = h.live.remove(doc_id)
+    }
+}
+
+/// Whether the document has a live vector.
+pub fn HnswIndex.contains(h: HnswIndex, doc_id: u32) -> bool {
+    h.live.contains(doc_id)
+}
+
+/// Graph nodes held, superseded and deleted ones included.
+pub fn HnswIndex.len(h: HnswIndex) -> u64 {
+    h.nodes.len()
+}
+
+/// Documents with a live vector.
+pub fn HnswIndex.live_count(h: HnswIndex) -> u64 {
+    h.live.len()
+}
+
+/// The live vector of a document, as inserted.
+pub fn HnswIndex.get_vector(h: HnswIndex, doc_id: u32) -> Option<Vec<f32>> {
+    let .Some(slot) = h.live.lookup(doc_id) else { return .None }
+    .Some(h.vector_at(slot))
+}
+
+/// Live slots of the allowed documents; duplicates and unknown ids drop out.
+fn HnswIndex.allowed_slots(h: HnswIndex, docs: Vec<u32>) -> bitmap.Dense {
+    let out = bitmap.Dense.new()
+    for doc_id in docs {
+        if h.live.lookup(doc_id) is .Some(slot) {
+            let _ = out.insert(slot.to_u64())
+        }
+    }
+    out
+}
+
+fn HnswIndex.usable(h: HnswIndex, query: [f32], k: u64) -> bool {
+    k > 0 && !h.live.is_empty() && query.len() == h.config.dims.to_u64() && all_finite(query)
+}
+
+/// Turns candidates into at most `k` hits: scores non-increasing, ties by `doc_id`.
+fn HnswIndex.hits(h: HnswIndex, candidates: Vec<Cand>, k: u64) -> Vec<seeker_core.KnnHit> {
+    let out: Vec<seeker_core.KnnHit> = []
+    for c in candidates {
+        let doc_id = h.nodes[c.slot.to_u64()].doc_id
+        out.push(seeker_core.KnnHit { doc_id, score: es_score(h.config.similarity, c.raw) })
+    }
+    out.sort_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else {
+            a.doc_id.cmp(b.doc_id)
+        }
+    }
+    if out.len() > k {
+        out.slice(0, k)
+    } else {
+        out
+    }
+}
+
+/// Scores every eligible slot, keeping the best `k`.
+fn HnswIndex.scan(h: HnswIndex, query: [f32], k: u64, allowed: Option<bitmap.Dense>) -> Vec<seeker_core.KnnHit> {
+    let norm = norm_of(query)
+    let best = Heap.new(false)
+    for i in 0..h.nodes.len() {
+        let slot = i.to_u32()
+        if h.tombstones.contains(i) || !admits(allowed, slot) {
+            continue
+        }
+        let c = Cand { raw: h.raw_to(query, norm, slot), slot }
+        if best.items.len() < k {
+            best.push(c)
+        } else if closer(c, best.items[0]) {
+            let _ = best.pop()
+            best.push(c)
+        }
+    }
+    h.hits(best.into_closest_first(), k)
+}
+
+/// Brute-force k-NN over live (and, if given, allowed) documents. A query of the wrong
+/// dimension or with non-finite values matches nothing.
+pub fn HnswIndex.exact_search(h: HnswIndex, query: [f32], k: u64, allowed_docs: Option<Vec<u32>>) -> Vec<seeker_core.KnnHit> {
+    if !h.usable(query, k) {
+        return []
+    }
+    match allowed_docs {
+        .Some(docs) => h.scan(query, k, .Some(h.allowed_slots(docs))),
+        .None => h.scan(query, k, .None),
+    }
+}
+
+/// Approximate k-NN with beam width `max(ef, k)`. Falls back to the exact scan when the
+/// filter is highly selective or the graph reaches too few eligible documents.
+pub fn HnswIndex.search(h: HnswIndex, query: [f32], k: u64, ef: u64, allowed_docs: Option<Vec<u32>>) -> Vec<seeker_core.KnnHit> {
+    if !h.usable(query, k) {
+        return []
+    }
+    let allowed: Option<bitmap.Dense> = .None
+    let eligible = h.live.len()
+    let filtered = false
+    if allowed_docs is .Some(docs) {
+        let set = h.allowed_slots(docs)
+        eligible = set.len()
+        allowed = .Some(set)
+        filtered = true
+    }
+    if eligible == 0 {
+        return []
+    }
+    let beam = std.num.min(std.num.max(ef, k), h.nodes.len())
+    if eligible <= beam || (filtered && eligible < h.nodes.len() / 10) {
+        return h.scan(query, k, allowed)
+    }
+    if !filtered && h.live.len() < h.nodes.len() {
+        let set = bitmap.Dense.new()
+        for i in 0..h.nodes.len() {
+            if !h.tombstones.contains(i) {
+                let _ = set.insert(i)
+            }
+        }
+        allowed = .Some(set)
+    }
+    let quantized = h.config.quantize_sq8
+    let norm = norm_of(query)
+    let scratch: Vec<f32> = []
+    let best = Cand { raw: h.probe(query, norm, h.entry, quantized, mut scratch), slot: h.entry }
+    let layer = h.top_level
+    while layer > 0 {
+        best = h.descend(query, norm, best, layer, quantized, mut scratch)
+        layer -= 1
+    }
+    let found = h.search_layer(query, norm, best, 0, beam, allowed, quantized, mut scratch)
+    if found.len() < std.num.min(k, eligible) {
+        return h.scan(query, k, allowed)
+    }
+    if quantized {
+        for i in 0..found.len() {
+            let slot = found[i].slot
+            found[i] = Cand { raw: h.raw_to(query, norm, slot), slot }
+        }
+    }
+    h.hits(found, k)
+}

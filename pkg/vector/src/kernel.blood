@@ -1,0 +1,94 @@
+namespace seeker_vector
+
+/// Below this magnitude an `f32` accumulation may have underflowed; redo it in `f64`.
+const TINY: f64 = 0.000000000000000000000000000001
+
+/// Whether an `f32` accumulation can be trusted (no overflow, NaN or underflow).
+fn trusted(r: f64) -> bool {
+    std.f64.is_finite(r) && (r > TINY || r < -TINY)
+}
+
+/// Dot product over equal-length slices: `f32x8` body, scalar tail.
+pub fn dot_kernel(a: [f32], b: [f32]) -> f64 {
+    let n = a.len()
+    let acc = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        acc = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), acc)
+        i += 8
+    }
+    let sum: f32 = std.simd.f32x8.reduce_add(acc)
+    while i < n {
+        sum += a[i] * b[i]
+        i += 1
+    }
+    let r = sum.to_f64()
+    if trusted(r) {
+        return r
+    }
+    let wide: f64 = 0.0
+    for j in 0..n {
+        wide += a[j].to_f64() * b[j].to_f64()
+    }
+    wide
+}
+
+/// Squared Euclidean distance over equal-length slices.
+pub fn l2_kernel(a: [f32], b: [f32]) -> f64 {
+    let n = a.len()
+    let acc = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i))
+        acc = std.simd.f32x8.fma(d, d, acc)
+        i += 8
+    }
+    let sum: f32 = std.simd.f32x8.reduce_add(acc)
+    while i < n {
+        let d = a[i] - b[i]
+        sum += d * d
+        i += 1
+    }
+    let r = sum.to_f64()
+    if trusted(r) {
+        return r
+    }
+    let wide: f64 = 0.0
+    for j in 0..n {
+        let d = a[j].to_f64() - b[j].to_f64()
+        wide += d * d
+    }
+    wide
+}
+
+/// The ordering key of a pair, higher is closer: cosine, `-l2²`, or the dot product.
+/// A zero-norm cosine operand gives -1, which scores 0.
+pub fn raw_similarity(sim: seeker_core.VectorSimilarity, a: [f32], a_norm: f64, b: [f32], b_norm: f64) -> f64 {
+    match sim {
+        .Cosine => {
+            if a_norm <= 0.0 || b_norm <= 0.0 {
+                -1.0
+            } else {
+                std.f64.clamp(dot_kernel(a, b) / a_norm / b_norm, -1.0, 1.0)
+            }
+        }
+        .L2Norm => 0.0 - l2_kernel(a, b),
+        .DotProduct => dot_kernel(a, b),
+        .MaxInnerProduct => dot_kernel(a, b),
+    }
+}
+
+/// The Elasticsearch `_score` of an ordering key.
+pub fn es_score(sim: seeker_core.VectorSimilarity, raw: f64) -> f64 {
+    match sim {
+        .Cosine => (1.0 + raw) / 2.0,
+        .L2Norm => 1.0 / (1.0 - raw),
+        .DotProduct => std.f64.max(0.0, (1.0 + raw) / 2.0),
+        .MaxInnerProduct => if raw < 0.0 { 1.0 / (1.0 - raw) } else { raw + 1.0 },
+    }
+}
+
+/// Euclidean norm.
+pub fn norm_of(v: [f32]) -> f64 {
+    dot_kernel(v, v).sqrt()
+}

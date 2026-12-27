@@ -1,0 +1,141 @@
+namespace seeker_vector
+
+/// One distinct `(index, id)` with its accumulated score and first-seen hit.
+struct Fused {
+    score: f64,
+    hit: seeker_core.SearchHit,
+}
+
+fn hit_key(h: seeker_core.SearchHit) -> str {
+    let index_len = h.index.len()
+    let index = h.index
+    let id = h.id
+    "$index_len:$index$id"
+}
+
+/// Adds `part` to the entry of `hit`, creating it on first sight.
+fn accumulate(mut entries: Vec<Fused>, mut positions: Map<str, u64>, hit: seeker_core.SearchHit, part: f64) {
+    let key = hit_key(hit)
+    if positions.lookup(key.clone()) is .Some(at) {
+        entries[at].score += part
+    } else {
+        positions.insert(key, entries.len())
+        entries.push(Fused { score: part, hit: hit.clone() })
+    }
+}
+
+/// Best first; ties by `(index, id)`.
+fn ranked(move entries: Vec<Fused>) -> Vec<seeker_core.SearchHit> {
+    let out: Vec<seeker_core.SearchHit> = []
+    for e in entries {
+        let hit = e.hit.clone()
+        let score = if std.f64.is_finite(e.score) { e.score } else { 0.0 }
+        hit.score = .Some(score)
+        out.push(hit)
+    }
+    out.sort_by { a, b =>
+        let x = a.score ?? 0.0
+        let y = b.score ?? 0.0
+        if x > y {
+            .Less
+        } else if x < y {
+            .Greater
+        } else {
+            hit_key(a).cmp(hit_key(b))
+        }
+    }
+    out
+}
+
+/// Reciprocal rank fusion: `sum(1 / (rank_constant + rank))`, ranks from 1. Only the first
+/// `window_size` hits of each list count, and at most `window_size` hits are returned.
+pub fn rrf_fuse(lists: Vec<Vec<seeker_core.SearchHit>>, rank_constant: u64, window_size: u64) -> Vec<seeker_core.SearchHit> {
+    let entries: Vec<Fused> = []
+    let positions: Map<str, u64> = Map.new()
+    for list in lists {
+        let seen: Set<str> = Set.new()
+        let rank: u64 = 0
+        for hit in list {
+            if rank >= window_size {
+                break
+            }
+            if !seen.insert(hit_key(hit)) {
+                continue
+            }
+            rank += 1
+            accumulate(mut entries, mut positions, hit, 1.0 / (rank_constant.to_f64() + rank.to_f64()))
+        }
+    }
+    let out = ranked(move entries)
+    if out.len() > window_size {
+        out.slice(0, window_size)
+    } else {
+        out
+    }
+}
+
+/// A hit's score, with missing or non-finite ones read as 0.
+fn score_of(h: seeker_core.SearchHit) -> f64 {
+    let s = h.score ?? 0.0
+    if std.f64.is_finite(s) { s } else { 0.0 }
+}
+
+/// Rescales one list: `min_max` to 0..1 (all equal gives 1), `l2` to unit length, else as is.
+fn normalized(list: Vec<seeker_core.SearchHit>, norm: str) -> Vec<f64> {
+    let scores: Vec<f64> = []
+    for h in list {
+        scores.push(score_of(h))
+    }
+    if scores.is_empty() {
+        return scores
+    }
+    let lo = scores[0]
+    let hi = scores[0]
+    for s in scores {
+        lo = std.f64.min(lo, s)
+        hi = std.f64.max(hi, s)
+    }
+    if norm == "min_max" || norm == "minmax" {
+        // Halved so the span of huge scores cannot overflow.
+        let span = hi / 2.0 - lo / 2.0
+        for i in 0..scores.len() {
+            scores[i] = if span > 0.0 { (scores[i] / 2.0 - lo / 2.0) / span } else { 1.0 }
+        }
+    } else if norm == "l2" || norm == "l2_norm" {
+        let largest = std.f64.max(std.f64.abs(lo), std.f64.abs(hi))
+        if largest > 0.0 {
+            let squares: f64 = 0.0
+            for s in scores {
+                let r = s / largest
+                squares += r * r
+            }
+            let length = squares.sqrt()
+            for i in 0..scores.len() {
+                scores[i] = scores[i] / largest / length
+            }
+        }
+    }
+    scores
+}
+
+/// Weighted sum of per-list normalized scores (`min_max`, `l2` or `none`). A list without a
+/// weight counts 1; a non-finite weight counts 0.
+pub fn linear_fuse(lists: Vec<Vec<seeker_core.SearchHit>>, weights: [f64], norm: str) -> Vec<seeker_core.SearchHit> {
+    let entries: Vec<Fused> = []
+    let positions: Map<str, u64> = Map.new()
+    for i in 0..lists.len() {
+        let weight: f64 = if i < weights.len() { weights[i] } else { 1.0 }
+        if !std.f64.is_finite(weight) {
+            weight = 0.0
+        }
+        let scores = normalized(lists[i], norm)
+        let seen: Set<str> = Set.new()
+        for j in 0..lists[i].len() {
+            if !seen.insert(hit_key(lists[i][j])) {
+                continue
+            }
+            accumulate(mut entries, mut positions, lists[i][j], weight * scores[j])
+        }
+    }
+    ranked(move entries)
+}

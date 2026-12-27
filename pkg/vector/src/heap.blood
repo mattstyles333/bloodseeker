@@ -1,0 +1,88 @@
+namespace seeker_vector
+
+/// A graph node with its ordering key against the current base vector.
+@derive(Copy)
+pub struct Cand {
+    pub raw: f64,
+    pub slot: u32,
+}
+
+/// Higher key first; ties go to the older slot.
+pub fn closer(a: Cand, b: Cand) -> bool {
+    a.raw > b.raw || (a.raw == b.raw && a.slot < b.slot)
+}
+
+/// Binary heap with the closest (`closest_on_top`) or the farthest candidate on top.
+pub struct Heap {
+    pub items: Vec<Cand>,
+    pub closest_on_top: bool,
+}
+
+pub fn Heap.new(closest_on_top: bool) -> Heap {
+    Heap { items: [], closest_on_top }
+}
+
+fn Heap.above(h: Heap, a: Cand, b: Cand) -> bool {
+    if h.closest_on_top { closer(a, b) } else { closer(b, a) }
+}
+
+pub fn Heap.push(mut h: Heap, c: Cand) {
+    h.items.push(c)
+    let i = h.items.len() - 1
+    while i > 0 {
+        let parent = (i - 1) / 2
+        let p = h.items[parent]
+        if !h.above(c, p) {
+            break
+        }
+        h.items[i] = p
+        i = parent
+    }
+    h.items[i] = c
+}
+
+pub fn Heap.pop(mut h: Heap) -> Option<Cand> {
+    if h.items.is_empty() {
+        return .None
+    }
+    let top = h.items[0]
+    let n = h.items.len() - 1
+    let last = h.items[n]
+    let _ = h.items.pop() catch { NotFound => last }
+    if n == 0 {
+        return .Some(top)
+    }
+    let i: u64 = 0
+    loop {
+        let child = i * 2 + 1
+        if child >= n {
+            break
+        }
+        if child + 1 < n && h.above(h.items[child + 1], h.items[child]) {
+            child += 1
+        }
+        if !h.above(h.items[child], last) {
+            break
+        }
+        h.items[i] = h.items[child]
+        i = child
+    }
+    h.items[i] = last
+    .Some(top)
+}
+
+/// Drains a farthest-on-top heap into closest-first order.
+pub fn Heap.into_closest_first(move h: Heap) -> Vec<Cand> {
+    let heap = h
+    let out: Vec<Cand> = []
+    while heap.pop() is .Some(c) {
+        out.push(c)
+    }
+    let n = out.len()
+    for i in 0..n / 2 {
+        let a = out[i]
+        out[i] = out[n - 1 - i]
+        out[n - 1 - i] = a
+    }
+    out
+}
