@@ -164,6 +164,29 @@ pub fn vector_of(v: seeker_core.JsonVal) -> Option<Vec<f32>> {
     .Some(move out)
 }
 
+priv fn BloodseekerEngine.check_vector(e: BloodseekerEngine, i: u64, field: str, declared: u32, v: [f32]) -> () fails { seeker_core.SeekerError } {
+    let expected = declared.to_u64()
+    if expected == 0 {
+        // Without declared dims the first stored vector fixes them for the whole index.
+        for s in 0..e.indices[i].shards.len() {
+            for g in 0..e.indices[i].shards[s].graphs.len() {
+                if e.indices[i].shards[s].graphs[g].0 == field {
+                    expected = e.indices[i].shards[s].graphs[g].1.config.dims.to_u64()
+                }
+            }
+        }
+    }
+    if v.len() == 0 || v.len() > 65536 || (expected != 0 && v.len() != expected) {
+        fail seeker_core.SeekerError.mapper_error("field [$field] has ${v.len()} dimensions, expected $expected")
+    }
+    for k in 0..v.len() {
+        // Infinity and NaN are the only values where this difference is not zero.
+        if v[k] - v[k] != 0.0 {
+            fail seeker_core.SeekerError.mapper_error("field [$field] contains NaN or infinite values")
+        }
+    }
+}
+
 priv fn graph_insert(mut graphs: Vec<(str, seeker_vector.HnswIndex)>, field: str, spec: seeker_core.FieldMapping, doc_id: u32, v: Vec<f32>) fails { seeker_core.SeekerError } {
     for i in 0..graphs.len() {
         if graphs[i].0 == field {
@@ -194,12 +217,24 @@ pub fn BloodseekerEngine.rebuild_graphs(mut e: BloodseekerEngine, i: u64) needs 
         let graphs: Vec<(str, seeker_vector.HnswIndex)> = []
         for f in fields {
             for entry in e.indices[i].shards[s].shard.vector_entries(f.0) {
-                graph_insert(mut graphs, f.0, f.1, entry.0, entry.1)?
+                // One bad stored vector must not stop the node from opening.
+                if try { graph_insert(mut graphs, f.0, f.1, entry.0, entry.1)? } is .Err(_) {
+                    continue
+                }
             }
         }
         e.indices[i].shards[s].graphs = move graphs
         e.indices[i].shards[s].reader = []
         e.indices[i].shards[s].dirty = false
+    }
+}
+
+pub fn check_counts(settings: seeker_core.IndexSettings) -> () fails { seeker_core.SeekerError } {
+    if settings.number_of_shards < 1 || settings.number_of_shards > 1024 {
+        fail bad("index.number_of_shards must be between 1 and 1024")
+    }
+    if settings.number_of_replicas > 16 {
+        fail bad("index.number_of_replicas must be at most 16")
     }
 }
 
@@ -266,6 +301,7 @@ pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body:
     }
     flat = seeker_core.JsonVal.deep_merge(flat, flat_settings(body.get("settings") ?? jobj0()))
     let settings = seeker_core.IndexSettings.from_json(flat)?
+    check_counts(settings)?
     if body.get("mappings") is .Some(m) {
         seeker_core.IndexMapping.merge(mut mapping, seeker_core.IndexMapping.from_json(m)?)?
     }
@@ -455,9 +491,8 @@ pub fn BloodseekerEngine.index_document(mut e: BloodseekerEngine, a: WriteArgs, 
         if doc.get_path(f.0) is .Some(raw) {
             if !(raw is .Null) {
                 let .Some(v) = vector_of(raw) else { fail seeker_core.SeekerError.mapper_error("field [${f.0}] must be an array of numbers") }
-                if f.1.dims > 0 && v.len() != f.1.dims.to_u64() {
-                    fail seeker_core.SeekerError.mapper_error("field [${f.0}] has ${v.len()} dimensions, expected ${f.1.dims}")
-                }
+                // Everything the graph would refuse is refused here, before the document reaches the WAL.
+                e.check_vector(i, f.0, f.1.dims, v.view_of())?
             }
         }
     }
