@@ -1,0 +1,68 @@
+namespace seeker_cluster
+
+/// JSON `POST`s to a peer's `/_internal/*` routes over cleartext HTTP. Keep the peer network
+/// private: TLS ends at an edge proxy.
+@derive(Copy)
+pub struct TransportClient {
+    pub timeout_ms: u64,
+    pub max_response_bytes: u64,
+}
+
+pub fn TransportClient.new(timeout_ms: u64) -> TransportClient {
+    TransportClient { timeout_ms: if timeout_ms == 0 { 5000 } else { timeout_ms }, max_response_bytes: 104857600 }
+}
+
+priv fn transport_error(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(502, "node_disconnected_exception", reason)
+}
+
+/// `peer_url` is `host:port` or `http://host:port`; `path` is relative to `/_internal/`.
+pub fn TransportClient.post_internal(t: TransportClient, peer_url: str, path: str, body: seeker_core.JsonVal) -> seeker_core.JsonVal needs { std.sys.Host, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    if peer_url.is_empty() || path.contains("..") || path.contains("?") {
+        fail seeker_core.SeekerError.bad_request("invalid peer address or internal path")
+    }
+    let base = if peer_url.contains("://") { peer_url.clone() } else { "http://$peer_url" }
+    let route = if path.starts_with("/_internal/") { path.clone() } else { "/_internal/$path" }
+    let url = "$base$route"
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body.to_json())
+        .with_timeout(http.ClientTimeout { connect_ms: t.timeout_ms, headers_ms: t.timeout_ms, total_ms: t.timeout_ms, idle_ms: t.timeout_ms })
+        .with_max_response_bytes(t.max_response_bytes)
+    let policy = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 }
+    let (ok, raw) = provide { http.DnsLookup, http.Client.Reactor(policy) } {
+        try {
+            let resp = http.Client.execute(req)?
+            (resp.is_ok(), resp.text()?)
+        } catch {
+            _ => fail transport_error("request to [$url] failed"),
+        }
+    }
+    if !ok {
+        fail transport_error("peer [$url] answered with an error: $raw")
+    }
+    seeker_core.JsonVal.parse(raw)?
+}
+
+pub fn TransportClient.raft_vote(t: TransportClient, peer_url: str, req: VoteReq) -> VoteResp needs { std.sys.Host, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    VoteResp.from_json(t.post_internal(peer_url, "raft/vote", VoteReq.to_json(req))?)
+}
+
+pub fn TransportClient.raft_append(t: TransportClient, peer_url: str, req: AppendReq) -> AppendResp needs { std.sys.Host, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    AppendResp.from_json(t.post_internal(peer_url, "raft/append", AppendReq.to_json(req))?)
+}
+
+pub fn TransportClient.node_join(t: TransportClient, peer_url: str, node: seeker_core.NodeInfo) -> seeker_core.JsonVal needs { std.sys.Host, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    t.post_internal(peer_url, "node/join", node_to_json(node))?
+}
+
+pub fn TransportClient.shard_write(t: TransportClient, peer_url: str, body: seeker_core.JsonVal) -> seeker_core.JsonVal needs { std.sys.Host, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    t.post_internal(peer_url, "shard/write", body)?
+}
+
+pub fn TransportClient.shard_search(t: TransportClient, peer_url: str, body: seeker_core.JsonVal) -> seeker_core.JsonVal needs { std.sys.Host, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    t.post_internal(peer_url, "shard/search", body)?
+}
+
+pub fn TransportClient.shard_get(t: TransportClient, peer_url: str, body: seeker_core.JsonVal) -> seeker_core.JsonVal needs { std.sys.Host, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    t.post_internal(peer_url, "shard/get", body)?
+}

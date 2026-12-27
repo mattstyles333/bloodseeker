@@ -1,0 +1,357 @@
+namespace seeker_cluster
+
+const HASH_ROUNDS: u64 = 1000
+
+priv struct User {
+    salt: str,
+    hash: str,
+    roles: Vec<str>,
+    enabled: bool,
+}
+
+priv struct ApiKey {
+    name: str,
+    owner: str,
+    hash: str,
+    roles: Vec<str>,
+    descriptors: seeker_core.JsonVal,
+    expires_ms: i64,
+    invalidated: bool,
+}
+
+/// Who a request runs as. `limits` narrows an API key to its role descriptors.
+pub struct Principal {
+    pub name: str,
+    pub roles: Vec<str>,
+    pub limits: seeker_core.JsonVal,
+}
+
+/// Users, roles and API keys. While `enabled` is false (the default) everything is permitted.
+/// The built-in role `superuser` grants everything.
+pub struct SecurityStore {
+    pub enabled: bool,
+    priv users: Map<str, User>,
+    priv roles: Map<str, seeker_core.JsonVal>,
+    priv keys: Map<str, ApiKey>,
+}
+
+pub fn SecurityStore.new(enabled: bool) -> SecurityStore {
+    SecurityStore { enabled, users: Map.new(), roles: Map.new(), keys: Map.new() }
+}
+
+priv fn auth_failed() -> seeker_core.SeekerError {
+    seeker_core.SeekerError.unauthorized("unable to authenticate")
+}
+
+priv fn hash_secret(salt: str, secret: str) -> str {
+    let digest = "$salt:$secret"
+    for _ in 0..HASH_ROUNDS {
+        digest = seeker_core.sha256_hex(std.bytes.of_str("$digest:$salt"))
+    }
+    digest
+}
+
+priv fn random_token(n: u64) -> str needs { std.sys.Random } fails { seeker_core.SeekerError } {
+    let bytes = try {
+        std.sys.Random.bytes(n)?
+    } catch {
+        std.os.Errno { .. } => fail seeker_core.SeekerError.internal("no random source"),
+    }
+    std.enc.base64_str(bytes.view_of(), .UrlNoPad)
+}
+
+priv fn check_principal_name(name: str) fails { seeker_core.SeekerError } {
+    if !safe_component(name) || name.contains(":") || name.starts_with("_") {
+        fail seeker_core.SeekerError.bad_request("invalid name [$name]")
+    }
+}
+
+/// `body` takes `password`, `roles` and `enabled`; the password may be omitted on update.
+pub fn SecurityStore.put_user(mut s: SecurityStore, name: str, body: seeker_core.JsonVal) -> seeker_core.JsonVal needs { std.sys.Random } fails { seeker_core.SeekerError } {
+    check_principal_name(name)?
+    let password = text_at(body, "password")
+    let existing = s.users.lookup(name)
+    let salt = ""
+    let hash = ""
+    if password.is_empty() {
+        let .Some(old) = existing else { fail seeker_core.SeekerError.bad_request("[password] is required") }
+        salt = old.salt.clone()
+        hash = old.hash.clone()
+    } else {
+        if password.len() < 6 {
+            fail seeker_core.SeekerError.bad_request("[password] must be at least 6 characters")
+        }
+        salt = random_token(16)?
+        hash = hash_secret(salt, password)
+    }
+    let created = s.users.lookup(name).is_none()
+    s.users.insert(name.clone(), User { salt, hash, roles: strings_at(body, "roles"), enabled: flag_at(body, "enabled", true) })
+    seeker_core.json_obj([("created", seeker_core.json_bool(created))])
+}
+
+/// Creates the first superuser so an enabled store can be administered.
+pub fn SecurityStore.bootstrap_user(mut s: SecurityStore, name: str, password: str) needs { std.sys.Random } fails { seeker_core.SeekerError } {
+    if s.users.lookup(name).is_none() {
+        let _ = s.put_user(name, seeker_core.json_obj([("password", seeker_core.json_str(password)), ("roles", strings_json(["superuser"]))]))?
+    }
+}
+
+pub fn SecurityStore.get_user(s: SecurityStore, name: str) -> seeker_core.JsonVal {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for key in s.users.keys_view() {
+        if name.is_empty() || name == key {
+            if s.users.lookup(key) is .Some(u) {
+                out.push((key.clone(), seeker_core.json_obj([("username", seeker_core.json_str(key)), ("roles", strings_json(u.roles)), ("enabled", seeker_core.json_bool(u.enabled))])))
+            }
+        }
+    }
+    seeker_core.json_obj(move out)
+}
+
+pub fn SecurityStore.delete_user(mut s: SecurityStore, name: str) -> bool { s.users.remove(name.clone()).is_some() }
+
+pub fn SecurityStore.put_role(mut s: SecurityStore, name: str, body: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    check_principal_name(name)?
+    if name == "superuser" {
+        fail seeker_core.SeekerError.bad_request("role [superuser] is reserved")
+    }
+    let created = s.roles.lookup(name).is_none()
+    s.roles.insert(name.clone(), body.clone())
+    seeker_core.json_obj([("role", seeker_core.json_obj([("created", seeker_core.json_bool(created))]))])
+}
+
+pub fn SecurityStore.get_role(s: SecurityStore, name: str) -> seeker_core.JsonVal {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for key in s.roles.keys_view() {
+        if name.is_empty() || name == key {
+            if s.roles.lookup(key) is .Some(body) {
+                out.push((key.clone(), body.clone()))
+            }
+        }
+    }
+    seeker_core.json_obj(move out)
+}
+
+pub fn SecurityStore.delete_role(mut s: SecurityStore, name: str) -> bool { s.roles.remove(name.clone()).is_some() }
+
+/// The secret is returned once; only its hash is kept.
+pub fn SecurityStore.create_api_key(mut s: SecurityStore, who: Principal, body: seeker_core.JsonVal, now_ms: i64) -> seeker_core.JsonVal needs { std.sys.Random } fails { seeker_core.SeekerError } {
+    let name = text_at(body, "name")
+    if name.is_empty() {
+        fail seeker_core.SeekerError.bad_request("[name] is required")
+    }
+    // A key may not mint a key: that would drop its own limits.
+    if !(who.limits is .Null) {
+        fail seeker_core.SeekerError.forbidden("a limited API key cannot create API keys")
+    }
+    let expiry = text_at(body, "expiration")
+    let expires_ms: i64 = if expiry.is_empty() { 0 } else { now_ms + seeker_core.parse_interval_ms(expiry)? }
+    let descriptors = body.get("role_descriptors") ?? seeker_core.json_null()
+    let limits = if (descriptors.as_object() ?? []).is_empty() { seeker_core.json_null() } else { descriptors }
+    let id = random_token(15)?
+    let secret = random_token(24)?
+    s.keys.insert(id.clone(), ApiKey { name: name.clone(), owner: who.name.clone(), hash: hash_secret(id, secret), roles: who.roles.clone(), descriptors: limits, expires_ms, invalidated: false })
+    let pair = "$id:$secret"
+    seeker_core.json_obj([("id", seeker_core.json_str(id)), ("name", seeker_core.json_str(name)), ("api_key", seeker_core.json_str(secret)), ("encoded", seeker_core.json_str(std.enc.base64_str(std.bytes.of_str(pair).view_of(), .Standard)))])
+}
+
+pub fn SecurityStore.get_api_keys(s: SecurityStore) -> seeker_core.JsonVal {
+    let out: Vec<seeker_core.JsonVal> = []
+    for id in s.keys.keys_view() {
+        if s.keys.lookup(id) is .Some(k) {
+            out.push(seeker_core.json_obj([("id", seeker_core.json_str(id)), ("name", seeker_core.json_str(k.name)), ("username", seeker_core.json_str(k.owner)), ("invalidated", seeker_core.json_bool(k.invalidated))]))
+        }
+    }
+    seeker_core.json_obj([("api_keys", seeker_core.json_arr(move out))])
+}
+
+/// Invalidates by `id`, `ids` or `name`.
+pub fn SecurityStore.invalidate_api_key(mut s: SecurityStore, body: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    let ids = strings_at(body, "ids")
+    let one = text_at(body, "id")
+    let name = text_at(body, "name")
+    let hit: Vec<str> = []
+    for id in s.keys.keys_view() {
+        if s.keys.lookup(id) is .Some(k) {
+            if !k.invalidated && (ids.contains(id.clone()) || id == one || (!name.is_empty() && k.name == name)) {
+                hit.push(id.clone())
+            }
+        }
+    }
+    for id in hit {
+        if s.keys.lookup(id) is .Some(k) {
+            let dead = k.clone()
+            dead.invalidated = true
+            s.keys.insert(id.clone(), move dead)
+        }
+    }
+    seeker_core.json_obj([("invalidated_api_keys", strings_json(hit)), ("error_count", num_json(0))])
+}
+
+priv fn decode_pair(encoded: str) -> (str, str) fails { seeker_core.SeekerError } {
+    let text = try {
+        let raw = std.enc.base64_decode_vec(std.bytes.of_str(encoded).view_of(), .Standard)?
+        std.text.from_utf8(raw)?
+    } catch {
+        std.Malformed { .. } => fail auth_failed(),
+    }
+    let found: Option<u64> = try text.find(":")
+    let .Some(at) = found else { fail auth_failed() }
+    (text[0..at].clone(), text[at + 1..text.len()].clone())
+}
+
+/// Resolves an `Authorization` header (`Basic ..` or `ApiKey ..`).
+pub fn SecurityStore.authenticate(s: SecurityStore, authorization: Option<str>, now_ms: i64) -> Principal fails { seeker_core.SeekerError } {
+    if !s.enabled {
+        return Principal { name: "anonymous", roles: ["superuser"], limits: seeker_core.json_null() }
+    }
+    let .Some(header) = authorization else { fail seeker_core.SeekerError.unauthorized("missing authentication credentials") }
+    if header.starts_with("Basic ") {
+        let (name, password) = decode_pair(header[6..header.len()].trim().clone())?
+        let .Some(user) = s.users.lookup(name) else { fail auth_failed() }
+        if !user.enabled || hash_secret(user.salt, password) != user.hash {
+            fail auth_failed()
+        }
+        return Principal { name, roles: user.roles.clone(), limits: seeker_core.json_null() }
+    }
+    if header.starts_with("ApiKey ") {
+        let (id, secret) = decode_pair(header[7..header.len()].trim().clone())?
+        let .Some(key) = s.keys.lookup(id) else { fail auth_failed() }
+        if key.invalidated || (key.expires_ms > 0 && key.expires_ms <= now_ms) || hash_secret(id, secret) != key.hash {
+            fail auth_failed()
+        }
+        // The key never outlives its owner's account.
+        let roles = key.roles.clone()
+        let .Some(user) = s.users.lookup(key.owner) else { fail auth_failed() }
+        if !user.enabled {
+            fail auth_failed()
+        }
+        let still: Vec<str> = []
+        for r in roles {
+            if user.roles.contains(r.clone()) {
+                still.push(r.clone())
+            }
+        }
+        return Principal { name: key.owner.clone(), roles: still, limits: key.descriptors.clone() }
+    }
+    fail auth_failed()
+}
+
+priv fn cluster_covers(held: str, wanted: str) -> bool {
+    held == "all" || held == wanted || (held == "manage" && (wanted == "monitor" || wanted == "manage")) || (held == "manage_security" && wanted == "manage_security")
+}
+
+priv fn index_covers(held: str, wanted: str) -> bool {
+    held == "all" || held == wanted || (held == "write" && (wanted == "index" || wanted == "delete" || wanted == "create")) || (held == "manage" && wanted == "monitor")
+}
+
+/// An empty `index` asks for a cluster privilege.
+priv fn role_grants(role: seeker_core.JsonVal, action: str, index: str) -> bool {
+    if index.is_empty() {
+        for held in strings_at(role, "cluster") {
+            if cluster_covers(held, action) {
+                return true
+            }
+        }
+        return false
+    }
+    for entry in list_at(role, "indices") {
+        let named = false
+        for pattern in strings_at(entry, "names") {
+            if wildcard(pattern, index) {
+                named = true
+            }
+        }
+        if named {
+            for held in strings_at(entry, "privileges") {
+                if index_covers(held, action) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn allows_one(s: SecurityStore, who: Principal, action: str, index: str) -> bool {
+    let granted = false
+    for name in who.roles {
+        if name == "superuser" {
+            granted = true
+        } else if s.roles.lookup(name) is .Some(role) {
+            if role_grants(role, action, index) {
+                granted = true
+            }
+        }
+    }
+    if !granted || who.limits is .Null {
+        return granted
+    }
+    for f in who.limits.as_object() ?? [] {
+        if role_grants(f.1, action, index) {
+            return true
+        }
+    }
+    false
+}
+
+/// `index` may be a comma list, every member of which must be allowed; `_all` needs `*`.
+/// Index actions: `read`, `write`, `manage`, `create_index`, `delete_index`, `monitor`.
+/// Cluster actions (empty `index`): `monitor`, `manage`, `manage_security`.
+pub fn SecurityStore.authorize(s: SecurityStore, who: Principal, action: str, index: str) -> bool {
+    if !s.enabled {
+        return true
+    }
+    if index.is_empty() {
+        return allows_one(s, who, action, "")
+    }
+    for part in index.split(",") {
+        let target = if part == "_all" { "*" } else { part.trim().clone() }
+        if target.is_empty() || !allows_one(s, who, action, target) {
+            return false
+        }
+    }
+    true
+}
+
+/// `authenticate` then `authorize`: 401 for bad credentials, 403 for a missing privilege.
+pub fn SecurityStore.check(s: SecurityStore, authorization: Option<str>, action: str, index: str, now_ms: i64) -> Principal fails { seeker_core.SeekerError } {
+    let who = s.authenticate(authorization, now_ms)?
+    if !s.authorize(who, action, index) {
+        let name = who.name.clone()
+        fail seeker_core.SeekerError.forbidden("action [$action] is unauthorized for user [$name]")
+    }
+    who
+}
+
+/// Writes hashes, roles and keys to `<data_dir>/_state/security.json`.
+pub fn SecurityStore.save(s: SecurityStore, data_dir: str) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let users: Vec<(str, seeker_core.JsonVal)> = []
+    for name in s.users.keys_view() {
+        if s.users.lookup(name) is .Some(u) {
+            users.push((name.clone(), seeker_core.json_obj([("salt", seeker_core.json_str(u.salt)), ("hash", seeker_core.json_str(u.hash)), ("roles", strings_json(u.roles)), ("enabled", seeker_core.json_bool(u.enabled))])))
+        }
+    }
+    let keys: Vec<(str, seeker_core.JsonVal)> = []
+    for id in s.keys.keys_view() {
+        if s.keys.lookup(id) is .Some(k) {
+            keys.push((id.clone(), seeker_core.json_obj([("name", seeker_core.json_str(k.name)), ("owner", seeker_core.json_str(k.owner)), ("hash", seeker_core.json_str(k.hash)), ("roles", strings_json(k.roles)), ("descriptors", k.descriptors.clone()), ("expires_ms", seeker_core.json_int(k.expires_ms)), ("invalidated", seeker_core.json_bool(k.invalidated))])))
+        }
+    }
+    let all = seeker_core.json_obj([("users", seeker_core.json_obj(move users)), ("roles", s.get_role("")), ("api_keys", seeker_core.json_obj(move keys))])
+    write_json_file(std.path.join(data_dir, "_state"), "security.json", all)?
+}
+
+pub fn SecurityStore.load(mut s: SecurityStore, data_dir: str) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let path = std.path.join(std.path.join(data_dir, "_state"), "security.json")
+    let .Some(all) = read_json_file(path)? else { return }
+    for f in (all.get("users") ?? seeker_core.json_obj([])).as_object() ?? [] {
+        s.users.insert(f.0.clone(), User { salt: text_at(f.1, "salt"), hash: text_at(f.1, "hash"), roles: strings_at(f.1, "roles"), enabled: flag_at(f.1, "enabled", false) })
+    }
+    for f in (all.get("roles") ?? seeker_core.json_obj([])).as_object() ?? [] {
+        s.roles.insert(f.0.clone(), f.1.clone())
+    }
+    for f in (all.get("api_keys") ?? seeker_core.json_obj([])).as_object() ?? [] {
+        s.keys.insert(f.0.clone(), ApiKey { name: text_at(f.1, "name"), owner: text_at(f.1, "owner"), hash: text_at(f.1, "hash"), roles: strings_at(f.1, "roles"), descriptors: f.1.get("descriptors") ?? seeker_core.json_null(), expires_ms: int_at(f.1, "expires_ms", 0), invalidated: flag_at(f.1, "invalidated", true) })
+    }
+}

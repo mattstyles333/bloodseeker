@@ -1,0 +1,174 @@
+namespace seeker_cluster
+
+pub fn node_to_json(n: seeker_core.NodeInfo) -> seeker_core.JsonVal {
+    seeker_core.json_obj([("node_id", seeker_core.json_str(n.node_id)), ("name", seeker_core.json_str(n.name)), ("host", seeker_core.json_str(n.host)), ("http_port", num_json(n.http_port.to_u64())), ("transport_port", num_json(n.transport_port.to_u64())), ("roles", strings_json(n.roles)), ("version", seeker_core.json_str(n.version)), ("alive", seeker_core.json_bool(n.alive)), ("last_seen_ms", seeker_core.json_int(n.last_seen_ms))])
+}
+
+priv fn port_at(v: seeker_core.JsonVal, key: str) -> u16 {
+    let n = u64_at(v, key)
+    if n > 65535 { 0 } else { n.to_u16() }
+}
+
+pub fn node_from_json(v: seeker_core.JsonVal) -> seeker_core.NodeInfo fails { seeker_core.SeekerError } {
+    let id = text_at(v, "node_id")
+    if id.is_empty() {
+        fail seeker_core.SeekerError.bad_request("node needs [node_id]")
+    }
+    seeker_core.NodeInfo { node_id: id, name: text_at(v, "name"), host: text_at(v, "host"), http_port: port_at(v, "http_port"), transport_port: port_at(v, "transport_port"), roles: strings_at(v, "roles"), version: text_at(v, "version"), alive: flag_at(v, "alive", true), last_seen_ms: int_at(v, "last_seen_ms", 0) }
+}
+
+priv fn route_to_json(r: seeker_core.ShardRoute) -> seeker_core.JsonVal {
+    seeker_core.json_obj([("index", seeker_core.json_str(r.index)), ("shard_id", num_json(r.shard_id.to_u64())), ("primary", seeker_core.json_bool(r.primary)), ("node_id", seeker_core.json_str(r.node_id)), ("state", seeker_core.json_str(r.state))])
+}
+
+priv fn route_from_json(v: seeker_core.JsonVal) -> seeker_core.ShardRoute {
+    seeker_core.ShardRoute { index: text_at(v, "index"), shard_id: u64_at(v, "shard_id").to_u32(), primary: flag_at(v, "primary", false), node_id: text_at(v, "node_id"), state: text_at(v, "state") }
+}
+
+priv fn alias_to_json(a: seeker_core.AliasDef) -> seeker_core.JsonVal {
+    let out: Vec<(str, seeker_core.JsonVal)> = [("alias", seeker_core.json_str(a.alias)), ("index", seeker_core.json_str(a.index)), ("is_write_index", seeker_core.json_bool(a.is_write_index))]
+    if a.filter is .Some(f) {
+        out.push(("filter", f.clone()))
+    }
+    if a.routing is .Some(r) {
+        out.push(("routing", seeker_core.json_str(r)))
+    }
+    seeker_core.json_obj(move out)
+}
+
+priv fn alias_from_json(v: seeker_core.JsonVal) -> seeker_core.AliasDef {
+    let routing: Option<str> = match v.get("routing") {
+        .Some(r) => r.as_str(),
+        .None => .None,
+    }
+    seeker_core.AliasDef { alias: text_at(v, "alias"), index: text_at(v, "index"), filter: v.get("filter"), routing, is_write_index: flag_at(v, "is_write_index", false) }
+}
+
+priv fn aliases_to_json(items: [seeker_core.AliasDef]) -> seeker_core.JsonVal {
+    let out: Vec<seeker_core.JsonVal> = []
+    for a in items {
+        out.push(alias_to_json(a))
+    }
+    seeker_core.json_arr(move out)
+}
+
+priv fn aliases_at(v: seeker_core.JsonVal) -> Vec<seeker_core.AliasDef> {
+    let out: Vec<seeker_core.AliasDef> = []
+    for a in list_at(v, "aliases") {
+        out.push(alias_from_json(a))
+    }
+    out
+}
+
+priv fn index_template_to_json(t: seeker_core.IndexTemplateDef) -> seeker_core.JsonVal {
+    seeker_core.json_obj([("name", seeker_core.json_str(t.name)), ("index_patterns", strings_json(t.index_patterns)), ("priority", seeker_core.json_int(t.priority)), ("composed_of", strings_json(t.composed_of)), ("settings", seeker_core.IndexSettings.to_json(t.settings)), ("mappings", seeker_core.IndexMapping.to_json(t.mapping)), ("aliases", aliases_to_json(t.aliases))])
+}
+
+priv fn index_template_from_json(v: seeker_core.JsonVal) -> seeker_core.IndexTemplateDef fails { seeker_core.SeekerError } {
+    seeker_core.IndexTemplateDef { name: text_at(v, "name"), index_patterns: strings_at(v, "index_patterns"), priority: int_at(v, "priority", 0), composed_of: strings_at(v, "composed_of"), settings: seeker_core.IndexSettings.from_json(v.get("settings") ?? seeker_core.json_obj([]))?, mapping: seeker_core.IndexMapping.from_json(v.get("mappings") ?? seeker_core.json_obj([]))?, aliases: aliases_at(v) }
+}
+
+priv fn component_to_json(t: seeker_core.ComponentTemplateDef) -> seeker_core.JsonVal {
+    let out: Vec<(str, seeker_core.JsonVal)> = [("name", seeker_core.json_str(t.name)), ("aliases", aliases_to_json(t.aliases))]
+    if t.settings is .Some(s) {
+        out.push(("settings", seeker_core.IndexSettings.to_json(s)))
+    }
+    if t.mapping is .Some(m) {
+        out.push(("mappings", seeker_core.IndexMapping.to_json(m)))
+    }
+    seeker_core.json_obj(move out)
+}
+
+priv fn component_from_json(v: seeker_core.JsonVal) -> seeker_core.ComponentTemplateDef fails { seeker_core.SeekerError } {
+    let settings: Option<seeker_core.IndexSettings> = match v.get("settings") {
+        .Some(s) => .Some(seeker_core.IndexSettings.from_json(s)?),
+        .None => .None,
+    }
+    let mapping: Option<seeker_core.IndexMapping> = match v.get("mappings") {
+        .Some(m) => .Some(seeker_core.IndexMapping.from_json(m)?),
+        .None => .None,
+    }
+    seeker_core.ComponentTemplateDef { name: text_at(v, "name"), settings, mapping, aliases: aliases_at(v) }
+}
+
+pub fn cluster_state_to_json(s: seeker_core.ClusterState) -> seeker_core.JsonVal {
+    let nodes: Vec<seeker_core.JsonVal> = []
+    for n in s.nodes {
+        nodes.push(node_to_json(n))
+    }
+    let routing: Vec<seeker_core.JsonVal> = []
+    for r in s.routing {
+        routing.push(route_to_json(r))
+    }
+    let templates: Vec<seeker_core.JsonVal> = []
+    for t in s.index_templates {
+        templates.push(index_template_to_json(t))
+    }
+    let components: Vec<seeker_core.JsonVal> = []
+    for t in s.component_templates {
+        components.push(component_to_json(t))
+    }
+    let pipelines: Vec<seeker_core.JsonVal> = []
+    for p in s.pipelines {
+        pipelines.push(seeker_core.json_obj([("id", seeker_core.json_str(p.id)), ("description", seeker_core.json_str(p.description)), ("processors", seeker_core.json_arr(p.processors.clone())), ("on_failure", seeker_core.json_arr(p.on_failure.clone()))]))
+    }
+    let policies: Vec<seeker_core.JsonVal> = []
+    for p in s.ilm_policies {
+        policies.push(seeker_core.json_obj([("name", seeker_core.json_str(p.name)), ("phases", p.phases.clone())]))
+    }
+    let streams: Vec<seeker_core.JsonVal> = []
+    for d in s.data_streams {
+        streams.push(seeker_core.json_obj([("name", seeker_core.json_str(d.name)), ("timestamp_field", seeker_core.json_str(d.timestamp_field)), ("indices", strings_json(d.indices)), ("generation", num_json(d.generation))]))
+    }
+    seeker_core.json_obj([
+        ("cluster_name", seeker_core.json_str(s.cluster_name)),
+        ("cluster_uuid", seeker_core.json_str(s.cluster_uuid)),
+        ("version", num_json(s.version)),
+        ("term", num_json(s.term)),
+        ("master_node_id", seeker_core.json_str(s.master_node_id)),
+        ("nodes", seeker_core.json_arr(move nodes)),
+        ("indices", strings_json(s.indices)),
+        ("routing", seeker_core.json_arr(move routing)),
+        ("aliases", aliases_to_json(s.aliases)),
+        ("index_templates", seeker_core.json_arr(move templates)),
+        ("component_templates", seeker_core.json_arr(move components)),
+        ("pipelines", seeker_core.json_arr(move pipelines)),
+        ("ilm_policies", seeker_core.json_arr(move policies)),
+        ("data_streams", seeker_core.json_arr(move streams)),
+        ("persistent_settings", s.persistent_settings.clone()),
+        ("transient_settings", s.transient_settings.clone()),
+    ])
+}
+
+pub fn cluster_state_from_json(v: seeker_core.JsonVal) -> seeker_core.ClusterState fails { seeker_core.SeekerError } {
+    let s = seeker_core.ClusterState.new(text_at(v, "cluster_name"), text_at(v, "cluster_uuid"))
+    s.version = u64_at(v, "version")
+    s.term = u64_at(v, "term")
+    s.master_node_id = text_at(v, "master_node_id")
+    for n in list_at(v, "nodes") {
+        s.nodes.push(node_from_json(n)?)
+    }
+    s.indices = strings_at(v, "indices")
+    for r in list_at(v, "routing") {
+        s.routing.push(route_from_json(r))
+    }
+    s.aliases = aliases_at(v)
+    for t in list_at(v, "index_templates") {
+        s.index_templates.push(index_template_from_json(t)?)
+    }
+    for t in list_at(v, "component_templates") {
+        s.component_templates.push(component_from_json(t)?)
+    }
+    for p in list_at(v, "pipelines") {
+        s.pipelines.push(seeker_core.PipelineDef { id: text_at(p, "id"), description: text_at(p, "description"), processors: list_at(p, "processors"), on_failure: list_at(p, "on_failure") })
+    }
+    for p in list_at(v, "ilm_policies") {
+        s.ilm_policies.push(seeker_core.IlmPolicyDef { name: text_at(p, "name"), phases: p.get("phases") ?? seeker_core.json_obj([]) })
+    }
+    for d in list_at(v, "data_streams") {
+        s.data_streams.push(seeker_core.DataStreamDef { name: text_at(d, "name"), timestamp_field: text_at(d, "timestamp_field"), indices: strings_at(d, "indices"), generation: u64_at(d, "generation") })
+    }
+    s.persistent_settings = v.get("persistent_settings") ?? seeker_core.json_obj([])
+    s.transient_settings = v.get("transient_settings") ?? seeker_core.json_obj([])
+    s
+}

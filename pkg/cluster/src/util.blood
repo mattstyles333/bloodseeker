@@ -1,0 +1,144 @@
+namespace seeker_cluster
+
+priv fn text_at(v: seeker_core.JsonVal, key: str) -> str {
+    match v.get(key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn int_at(v: seeker_core.JsonVal, key: str, fallback: i64) -> i64 {
+    match v.get(key) {
+        .Some(x) => x.as_i64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn u64_at(v: seeker_core.JsonVal, key: str) -> u64 {
+    let n = int_at(v, key, 0)
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+priv fn flag_at(v: seeker_core.JsonVal, key: str, fallback: bool) -> bool {
+    match v.get(key) {
+        .Some(x) => x.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn list_at(v: seeker_core.JsonVal, key: str) -> Vec<seeker_core.JsonVal> {
+    match v.get(key) {
+        .Some(x) => x.as_array() ?? [],
+        .None => [],
+    }
+}
+
+/// A string, or an array of strings, under `key`. A string is split on commas.
+priv fn strings_at(v: seeker_core.JsonVal, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(x) = v.get(key) else { return out }
+    if x.as_str() is .Some(s) {
+        for part in s.split(",") {
+            let t = part.trim().clone()
+            if !t.is_empty() {
+                out.push(t)
+            }
+        }
+        return out
+    }
+    for item in x.as_array() ?? [] {
+        if item.as_str() is .Some(s) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+priv fn strings_json(items: [str]) -> seeker_core.JsonVal {
+    let out: Vec<seeker_core.JsonVal> = []
+    for s in items {
+        out.push(seeker_core.json_str(s))
+    }
+    seeker_core.json_arr(move out)
+}
+
+priv fn num_json(n: u64) -> seeker_core.JsonVal { seeker_core.json_int(n.to_i64()) }
+
+priv fn ack_json() -> seeker_core.JsonVal {
+    seeker_core.json_obj([("acknowledged", seeker_core.json_bool(true))])
+}
+
+/// `*` wildcard match; every other byte is literal.
+priv fn wildcard(pattern: str, text: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    let star: u64 = 0
+    let has_star = false
+    let mark: u64 = 0
+    while t < text.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            has_star = true
+            star = p
+            mark = t
+            p += 1
+        } else if p < pattern.len() && pattern.byte(p) == text.byte(t) {
+            p += 1
+            t += 1
+        } else if has_star {
+            p = star + 1
+            mark += 1
+            t = mark
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' {
+        p += 1
+    }
+    p == pattern.len()
+}
+
+/// Names used as one path component: no separators, no `.` / `..`, at most 255 bytes.
+priv fn safe_component(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name == "." || name == ".." {
+        return false
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '/' || c == '\\' || c < 32 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn io_fail(what: str, path: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.io_error("$what [$path]")
+}
+
+/// Reads `path` as JSON, or `.None` when nothing is there. A damaged file is an error.
+priv fn read_json_file(path: str) -> Option<seeker_core.JsonVal> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    try {
+        if !std.sys.Fs.exists(path)? {
+            return .None
+        }
+        let text = std.sys.Fs.read_text(path)?
+        .Some(seeker_core.JsonVal.parse(text)?)
+    } catch {
+        std.sys.IoError { .. } => fail io_fail("cannot read", path),
+        std.Malformed { .. } => fail io_fail("file is not UTF-8", path),
+        _ => ?,
+    }
+}
+
+/// Replaces `dir/name` durably (fsync of the file and its directory).
+priv fn write_json_file(dir: str, name: str, v: seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let path = std.path.join(dir, name)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let text = v.to_json()
+        std.sys.Fs.write_durable(path, std.bytes.of_str(text), .Stable)?
+    } catch {
+        std.sys.IoError { .. } => fail io_fail("cannot write", path),
+    }
+}

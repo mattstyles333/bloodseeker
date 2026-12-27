@@ -1,0 +1,172 @@
+namespace seeker_cluster
+
+/// The scalar node at `key`, written flat (`http.port:`) or nested (`http:` / `port:`).
+priv fn yaml_node(doc: yaml.Doc, at: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    if doc.get(at, key) is .Some(direct) {
+        return doc.resolve(direct)
+    }
+    for i in 0..key.len() {
+        if key.byte(i) == '.' {
+            if doc.get(at, key[0..i].clone()) is .Some(child) {
+                if doc.resolve(child) is .Some(real) {
+                    return yaml_node(doc, real, key[i + 1..key.len()].clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn config_error(key: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.bad_request("invalid value for config key [$key]")
+}
+
+priv fn yaml_text(doc: yaml.Doc, root: yaml.NodeId, key: str, fallback: str) -> str fails { seeker_core.SeekerError } {
+    let .Some(id) = yaml_node(doc, root, key) else { return fallback.clone() }
+    let .Some(s) = doc.as_str(id) else { fail config_error(key) }
+    s.clone()
+}
+
+priv fn yaml_uint(doc: yaml.Doc, root: yaml.NodeId, key: str, fallback: u64, max: u64) -> u64 fails { seeker_core.SeekerError } {
+    let .Some(id) = yaml_node(doc, root, key) else { return fallback }
+    let .Some(n) = doc.as_u64(id) else { fail config_error(key) }
+    if n > max {
+        fail config_error(key)
+    }
+    n
+}
+
+priv fn yaml_list(doc: yaml.Doc, root: yaml.NodeId, key: str, fallback: Vec<str>) -> Vec<str> fails { seeker_core.SeekerError } {
+    let .Some(id) = yaml_node(doc, root, key) else { return fallback.clone() }
+    let out: Vec<str> = []
+    if doc.kind(id) == yaml.NodeKind.Seq {
+        for i in 0..doc.child_count(id) {
+            let .Some(item) = doc.at(id, i) else { fail config_error(key) }
+            let .Some(s) = doc.as_str(item) else { fail config_error(key) }
+            out.push(s.clone())
+        }
+        return out
+    }
+    let .Some(s) = doc.as_str(id) else { fail config_error(key) }
+    for part in s.split(",") {
+        let t = part.trim().clone()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// `104857600`, `100mb`, `1gb`.
+priv fn byte_size(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    let unit: u64 = 1
+    let cut: u64 = 0
+    if t.ends_with("kb") {
+        unit = 1024
+        cut = 2
+    } else if t.ends_with("mb") {
+        unit = 1048576
+        cut = 2
+    } else if t.ends_with("gb") {
+        unit = 1073741824
+        cut = 2
+    } else if t.ends_with("b") {
+        cut = 1
+    }
+    let digits = t[0..t.len() - cut].clone()
+    let n: Option<u64> = try std.num.parse_u64(digits)
+    match n {
+        .Some(v) => if v <= 1099511627776 { .Some(v * unit) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Reads an `elasticsearch.yml`-style file over `NodeConfig.default()`.
+pub fn load_config_yaml(path: str) -> seeker_core.NodeConfig needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail io_fail("cannot read config file", path),
+        std.Malformed { .. } => fail io_fail("config file is not UTF-8", path),
+    }
+    parse_config_yaml(text)?
+}
+
+pub fn parse_config_yaml(text: str) -> seeker_core.NodeConfig fails { seeker_core.SeekerError } {
+    let c = seeker_core.NodeConfig.default()
+    let doc = try {
+        yaml.Doc.parse(text)?
+    } catch {
+        yaml.Error { .. } => fail seeker_core.SeekerError.parse_error("config file is not valid YAML"),
+    }
+    let .Some(top) = doc.root_id() else { return c }
+    let root = if doc.kind(top) == yaml.NodeKind.Doc { doc.at(top, 0) ?? top } else { top }
+    if doc.kind(root) != yaml.NodeKind.Map {
+        return c
+    }
+    c.cluster_name = yaml_text(doc, root, "cluster.name", c.cluster_name)?
+    c.node_name = yaml_text(doc, root, "node.name", c.node_name)?
+    c.node_id = yaml_text(doc, root, "node.id", c.node_name)?
+    c.roles = yaml_list(doc, root, "node.roles", c.roles)?
+    c.http_host = yaml_text(doc, root, "http.host", c.http_host)?
+    c.http_port = yaml_uint(doc, root, "http.port", c.http_port.to_u64(), 65535)?.to_u16()
+    c.transport_port = yaml_uint(doc, root, "transport.port", c.transport_port.to_u64(), 65535)?.to_u16()
+    c.data_dir = yaml_text(doc, root, "path.data", c.data_dir)?
+    c.seed_hosts = yaml_list(doc, root, "discovery.seed_hosts", c.seed_hosts)?
+    c.default_shards = yaml_uint(doc, root, "index.number_of_shards", c.default_shards.to_u64(), 1024)?.to_u32()
+    c.default_replicas = yaml_uint(doc, root, "index.number_of_replicas", c.default_replicas.to_u64(), 1024)?.to_u32()
+    if yaml_node(doc, root, "security.enabled") is .Some(id) {
+        let .Some(on) = doc.as_bool(id) else { fail config_error("security.enabled") }
+        c.security_enabled = on
+    }
+    if yaml_node(doc, root, "http.max_content_length") is .Some(id) {
+        let .Some(raw) = doc.as_str(id) else { fail config_error("http.max_content_length") }
+        let .Some(n) = byte_size(raw) else { fail config_error("http.max_content_length") }
+        c.max_body_bytes = n
+    }
+    c
+}
+
+priv fn env_port(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return fallback }
+    let n: Option<u64> = try std.num.parse_u64(raw)
+    match n {
+        .Some(v) => if v <= 65535 { v.to_u16() } else { fallback },
+        .None => fallback,
+    }
+}
+
+/// `BLOODSEEKER_*` variables win over the file. Empty values and unparsable ports are ignored.
+/// Any security value other than `false`, `0`, `no` or `off` turns security on.
+pub fn apply_env_overrides(mut config: seeker_core.NodeConfig) needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("BLOODSEEKER_CLUSTER_NAME") is .Some(v) {
+        config.cluster_name = v.clone()
+    }
+    if std.sys.Env.var_non_empty("BLOODSEEKER_NODE_NAME") is .Some(v) {
+        if config.node_id == config.node_name {
+            config.node_id = v.clone()
+        }
+        config.node_name = v.clone()
+    }
+    if std.sys.Env.var_non_empty("BLOODSEEKER_HTTP_HOST") is .Some(v) {
+        config.http_host = v.clone()
+    }
+    config.http_port = env_port("BLOODSEEKER_HTTP_PORT", config.http_port)
+    if std.sys.Env.var_non_empty("BLOODSEEKER_DATA_DIR") is .Some(v) {
+        config.data_dir = v.clone()
+    }
+    if std.sys.Env.var_non_empty("BLOODSEEKER_SEED_HOSTS") is .Some(v) {
+        let hosts: Vec<str> = []
+        for part in v.split(",") {
+            let t = part.trim().clone()
+            if !t.is_empty() {
+                hosts.push(t)
+            }
+        }
+        config.seed_hosts = hosts
+    }
+    if std.sys.Env.var_non_empty("BLOODSEEKER_SECURITY_ENABLED") is .Some(v) {
+        config.security_enabled = !(v == "false" || v == "0" || v == "no" || v == "off")
+    }
+}

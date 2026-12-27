@@ -1,0 +1,339 @@
+namespace seeker_cluster
+
+priv struct Repo {
+    body: seeker_core.JsonVal,
+    path: str,
+}
+
+priv struct FileEntry {
+    path: str,
+    size: u64,
+    crc: u64,
+}
+
+/// Filesystem snapshot repositories, confined to `<data_dir>/repos/`. An index's files are
+/// the tree under `<data_dir>/indices/<index>/`; flush shards before snapshotting them.
+pub struct SnapshotManager {
+    pub data_dir: str,
+    priv repos: Map<str, Repo>,
+    priv counter: u64,
+}
+
+pub fn SnapshotManager.new(data_dir: str) -> SnapshotManager {
+    SnapshotManager { data_dir: data_dir.clone(), repos: Map.new(), counter: 0 }
+}
+
+/// Where an index keeps its files.
+pub fn index_dir(data_dir: str, index: str) -> str { std.path.join(std.path.join(data_dir, "indices"), index) }
+
+priv fn check_name(kind: str, name: str) fails { seeker_core.SeekerError } {
+    if !safe_component(name) || name.starts_with(".") || name.starts_with("_") || name.contains("*") || name.contains(",") {
+        fail seeker_core.SeekerError.bad_request("invalid $kind name [$name]")
+    }
+}
+
+priv fn check_index_name(name: str) fails { seeker_core.SeekerError } {
+    if !safe_component(name) || name.contains("*") || name.contains(",") || name.starts_with("_") {
+        fail seeker_core.SeekerError.bad_request("invalid index name [$name]")
+    }
+}
+
+/// A relative path with no empty, `.` or `..` component.
+priv fn safe_relative(path: str) -> bool {
+    for part in path.split("/") {
+        if !safe_component(part) {
+            return false
+        }
+    }
+    !path.is_empty()
+}
+
+pub fn SnapshotManager.put_repo(mut sm: SnapshotManager, name: str, body: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    check_name("repository", name)?
+    if text_at(body, "type") != "fs" {
+        fail seeker_core.SeekerError.bad_request("only repository type [fs] is supported")
+    }
+    let settings = body.get("settings") ?? seeker_core.json_obj([])
+    let location = text_at(settings, "location")
+    let root = std.path.join(sm.data_dir, "repos")
+    let prefix = "$root/"
+    let relative = if location.starts_with(prefix) { location[prefix.len()..location.len()].clone() } else { location.clone() }
+    if !safe_relative(relative) {
+        fail seeker_core.SeekerError.bad_request("[settings.location] must be a path inside [$root] without '..'")
+    }
+    sm.repos.insert(name.clone(), Repo { body: body.clone(), path: std.path.join(root, relative) })
+}
+
+/// `_all`, `*` or empty lists every repository; an unknown name gives `{}`.
+pub fn SnapshotManager.get_repo(sm: SnapshotManager, name: str) -> seeker_core.JsonVal {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for key in sm.repos.keys_view() {
+        if name.is_empty() || name == "_all" || wildcard(name, key) {
+            if sm.repos.lookup(key) is .Some(r) {
+                out.push((key.clone(), r.body.clone()))
+            }
+        }
+    }
+    seeker_core.json_obj(move out)
+}
+
+pub fn SnapshotManager.delete_repo(mut sm: SnapshotManager, name: str) -> bool {
+    sm.repos.remove(name.clone()).is_some()
+}
+
+/// Persists the repository registrations.
+pub fn SnapshotManager.save(sm: SnapshotManager) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    write_json_file(std.path.join(sm.data_dir, "_state"), "repositories.json", sm.get_repo("_all"))?
+}
+
+pub fn SnapshotManager.load(mut sm: SnapshotManager) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let path = std.path.join(std.path.join(sm.data_dir, "_state"), "repositories.json")
+    let .Some(saved) = read_json_file(path)? else { return }
+    for f in saved.as_object() ?? [] {
+        sm.put_repo(f.0, f.1)?
+    }
+}
+
+priv fn repo_path(sm: SnapshotManager, repo: str) -> str fails { seeker_core.SeekerError } {
+    let .Some(r) = sm.repos.lookup(repo) else {
+        fail seeker_core.SeekerError.new(404, "repository_missing_exception", "[$repo] missing")
+    }
+    r.path.clone()
+}
+
+priv fn missing_snapshot(repo: str, snap: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(404, "snapshot_missing_exception", "[$repo:$snap] is missing")
+}
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail io_fail("cannot read", path),
+    }
+}
+
+priv fn write_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.Fs.write_durable(path, data, .Stable)?
+    } catch {
+        std.sys.IoError { .. } => fail io_fail("cannot write", path),
+        std.NotFound { .. } => fail io_fail("cannot write", path),
+    }
+}
+
+priv fn entry_exists(path: str) -> bool needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail io_fail("cannot inspect", path),
+    }
+}
+
+priv fn list_dir(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    try {
+        std.sys.Fs.list(path)?
+    } catch {
+        std.sys.IoError { .. } => fail io_fail("cannot list", path),
+    }
+}
+
+priv fn drop_tree(path: str) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        std.sys.IoError { .. } => fail io_fail("cannot remove", path),
+    }
+}
+
+/// Relative paths of the regular files under `root`; symlinks are skipped, never followed.
+priv fn files_under(root: str) -> Vec<str> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let files: Vec<str> = []
+    let base = root.clone()
+    let pending: Vec<str> = [""]
+    let at: u64 = 0
+    while at < pending.len() {
+        let rel = pending[at].clone()
+        at += 1
+        let dir = std.path.join(base, rel)
+        for e in list_dir(dir)? {
+            let child = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+            if e.kind == std.sys.FileKind.Dir {
+                pending.push(child)
+            } else if e.kind == std.sys.FileKind.File {
+                files.push(child)
+            }
+        }
+    }
+    files
+}
+
+pub fn SnapshotManager.create_snapshot(mut sm: SnapshotManager, repo: str, snap: str, indices: Vec<str>, source_data_dir: str, state: seeker_core.ClusterState) -> seeker_core.JsonVal needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    check_name("snapshot", snap)?
+    let base = std.path.join(repo_path(sm, repo)?, snap)
+    if entry_exists(std.path.join(base, "manifest.json"))? {
+        fail seeker_core.SeekerError.new(400, "invalid_snapshot_name_exception", "[$repo:$snap] snapshot with the same name already exists")
+    }
+    for index in indices {
+        check_index_name(index)?
+        if !entry_exists(index_dir(source_data_dir, index))? {
+            fail seeker_core.SeekerError.index_not_found(index)
+        }
+    }
+    // Left over from a snapshot that never finished.
+    if entry_exists(base)? {
+        drop_tree(base)?
+    }
+    let files: Vec<seeker_core.JsonVal> = []
+    for index in indices {
+        let source = index_dir(source_data_dir, index)
+        for rel in files_under(source)? {
+            let data = read_bytes(std.path.join(source, rel))?
+            let stored = "indices/$index/$rel"
+            write_bytes(std.path.join(base, stored), data.view_of())?
+            files.push(seeker_core.json_obj([("path", seeker_core.json_str(stored)), ("size", num_json(data.len())), ("crc32c", num_json(seeker_core.crc32c(data.view_of()).to_u64()))]))
+        }
+    }
+    sm.counter += 1
+    let seed = "$repo/$snap/${state.version}/${sm.counter}"
+    let digest = seeker_core.sha256_hex(std.bytes.of_str(seed))
+    let manifest = seeker_core.json_obj([
+        ("snapshot", seeker_core.json_str(snap)),
+        ("uuid", seeker_core.json_str(digest[0..22].clone())),
+        ("state", seeker_core.json_str("SUCCESS")),
+        ("indices", strings_json(indices)),
+        ("files", seeker_core.json_arr(move files)),
+        ("cluster_state", cluster_state_to_json(state)),
+    ])
+    // Written last: a snapshot without a manifest is incomplete and invisible.
+    write_json_file(base, "manifest.json", manifest)?
+    seeker_core.json_obj([("accepted", seeker_core.json_bool(true)), ("snapshot", snapshot_info(manifest))])
+}
+
+priv fn snapshot_info(manifest: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    let indices = strings_at(manifest, "indices")
+    seeker_core.json_obj([
+        ("snapshot", seeker_core.json_str(text_at(manifest, "snapshot"))),
+        ("uuid", seeker_core.json_str(text_at(manifest, "uuid"))),
+        ("state", seeker_core.json_str(text_at(manifest, "state"))),
+        ("indices", strings_json(indices)),
+        ("shards", seeker_core.json_obj([("total", num_json(indices.len())), ("failed", num_json(0)), ("successful", num_json(indices.len()))])),
+    ])
+}
+
+priv fn load_manifest(sm: SnapshotManager, repo: str, snap: str) -> (str, seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    check_name("snapshot", snap)?
+    let base = std.path.join(repo_path(sm, repo)?, snap)
+    let .Some(manifest) = read_json_file(std.path.join(base, "manifest.json"))? else { fail missing_snapshot(repo, snap) }
+    (base, manifest)
+}
+
+/// `_all` or `*` patterns list every matching complete snapshot.
+pub fn SnapshotManager.get_snapshot(sm: SnapshotManager, repo: str, snap: str) -> seeker_core.JsonVal needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let out: Vec<seeker_core.JsonVal> = []
+    if snap == "_all" || snap.contains("*") {
+        let root = repo_path(sm, repo)?
+        if entry_exists(root)? {
+            for e in list_dir(root)? {
+                if e.kind == std.sys.FileKind.Dir && (snap == "_all" || wildcard(snap, e.name)) {
+                    if read_json_file(std.path.join(std.path.join(root, e.name), "manifest.json"))? is .Some(m) {
+                        out.push(snapshot_info(m))
+                    }
+                }
+            }
+        }
+    } else {
+        let (_, manifest) = load_manifest(sm, repo, snap)?
+        out.push(snapshot_info(manifest))
+    }
+    seeker_core.json_obj([("snapshots", seeker_core.json_arr(move out))])
+}
+
+pub fn SnapshotManager.delete_snapshot(mut sm: SnapshotManager, repo: str, snap: str) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let (base, _) = load_manifest(sm, repo, snap)?
+    drop_tree(base)?
+}
+
+priv fn manifest_files(manifest: seeker_core.JsonVal) -> Vec<FileEntry> {
+    let out: Vec<FileEntry> = []
+    for f in list_at(manifest, "files") {
+        out.push(FileEntry { path: text_at(f, "path"), size: u64_at(f, "size"), crc: u64_at(f, "crc32c") })
+    }
+    out
+}
+
+priv fn verified(base: str, entry: FileEntry) -> Vec<u8> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let data = read_bytes(std.path.join(base, entry.path))?
+    if data.len() != entry.size || seeker_core.crc32c(data.view_of()).to_u64() != entry.crc {
+        fail seeker_core.SeekerError.new(500, "snapshot_restore_exception", "checksum mismatch in [${entry.path}]")
+    }
+    data
+}
+
+/// Restores into `<dest_data_dir>/indices/`, never over an existing index. Every file is verified
+/// before anything is written. Returns the restored names and the response body.
+pub fn SnapshotManager.restore_snapshot(sm: SnapshotManager, repo: str, snap: str, body: seeker_core.JsonVal, dest_data_dir: str) -> (Vec<str>, seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let (base, manifest) = load_manifest(sm, repo, snap)?
+    let wanted = strings_at(body, "indices")
+    let pattern_text = text_at(body, "rename_pattern")
+    let replacement = text_at(body, "rename_replacement")
+    let sources: Vec<str> = []
+    let targets: Vec<str> = []
+    let taken: Set<str> = Set.new()
+    for source in strings_at(manifest, "indices") {
+        let selected = wanted.is_empty()
+        for w in wanted {
+            if w == "_all" || wildcard(w, source) {
+                selected = true
+            }
+        }
+        if !selected {
+            continue
+        }
+        check_index_name(source)?
+        let target = if pattern_text.is_empty() {
+            source.clone()
+        } else {
+            rename_all(compile_pattern(pattern_text)?, replacement, source)?
+        }
+        check_index_name(target)?
+        if !taken.insert(target.clone()) || entry_exists(index_dir(dest_data_dir, target))? {
+            fail seeker_core.SeekerError.new(500, "snapshot_restore_exception", "cannot restore index [$target]: it already exists")
+        }
+        sources.push(source.clone())
+        targets.push(target)
+    }
+    if sources.is_empty() {
+        fail seeker_core.SeekerError.index_not_found(std.text.join(wanted, ","))
+    }
+    let files = manifest_files(manifest)
+    for f in files {
+        if !safe_relative(f.path) || !f.path.starts_with("indices/") {
+            fail seeker_core.SeekerError.new(500, "snapshot_restore_exception", "unsafe path in manifest [${f.path}]")
+        }
+        let _ = verified(base, f)?
+    }
+    for i in 0..sources.len() {
+        let source = sources[i].clone()
+        let prefix = "indices/$source/"
+        let dest = index_dir(dest_data_dir, targets[i])
+        // A half-restored index would block the retry.
+        errdefer {
+            let _ = try std.sys.Fs.remove_tree(dest)
+        }
+        try {
+            std.sys.Fs.make_dir_all(dest)?
+        } catch {
+            std.sys.IoError { .. } => fail io_fail("cannot create", dest),
+        }
+        for f in files {
+            if f.path.starts_with(prefix) {
+                let data = verified(base, f)?
+                write_bytes(std.path.join(dest, f.path[prefix.len()..f.path.len()].clone()), data.view_of())?
+            }
+        }
+    }
+    let response = seeker_core.json_obj([("accepted", seeker_core.json_bool(true)), ("snapshot", seeker_core.json_obj([("snapshot", seeker_core.json_str(snap)), ("indices", strings_json(targets)), ("shards", seeker_core.json_obj([("total", num_json(targets.len())), ("failed", num_json(0)), ("successful", num_json(targets.len()))]))]))])
+    (targets, response)
+}
