@@ -12,24 +12,40 @@ struct ColData {
     pub kind: u8,
     pub ints: Vec<i64>,
     pub floats: Vec<f64>,
-    pub strs: Vec<str>,
+    /// Strings packed end to end: string `i` is `str_bytes[str_off[i]..str_off[i + 1]]`.
+    pub str_bytes: std.bytes.Bytes,
+    pub str_off: Vec<u32>,
     pub bools: Vec<bool>,
     pub mixed: Vec<seeker_core.DocValue>,
 }
 
 fn ColData.new() -> ColData {
-    ColData { kind: 0, ints: [], floats: [], strs: [], bools: [], mixed: [] }
+    ColData { kind: 0, ints: [], floats: [], str_bytes: std.bytes.Bytes.new(), str_off: [0], bools: [], mixed: [] }
 }
 
 fn ColData.len(c: ColData) -> u64 {
-    c.ints.len() + c.floats.len() + c.strs.len() + c.bools.len() + c.mixed.len()
+    c.ints.len() + c.floats.len() + c.str_count() + c.bools.len() + c.mixed.len()
+}
+
+fn ColData.str_count(c: ColData) -> u64 {
+    c.str_off.len() - 1
+}
+
+/// String `i` as an owned string.
+fn ColData.str_at(c: ColData, i: u64) -> str {
+    std.text.from_utf8_lossy(c.str_bytes.view_of()[c.str_off[i].to_u64()..c.str_off[i + 1].to_u64()])
+}
+
+fn ColData.push_string(mut c: ColData, s: str) {
+    c.str_bytes.push_str(s)
+    c.str_off.push(c.str_bytes.len().to_u32())
 }
 
 fn ColData.get(c: ColData, i: u64) -> seeker_core.DocValue {
     match c.kind {
         1 => .Int { val: c.ints[i] },
         2 => .Float { val: c.floats[i] },
-        3 => .Str { val: c.strs[i].clone() },
+        3 => .Str { val: c.str_at(i) },
         4 => .Bool { val: c.bools[i] },
         _ => c.mixed[i].clone(),
     }
@@ -45,7 +61,8 @@ fn ColData.promote(mut c: ColData) {
     }
     c.ints = []
     c.floats = []
-    c.strs = []
+    c.str_bytes = std.bytes.Bytes.new()
+    c.str_off = [0]
     c.bools = []
     c.mixed = all
     c.kind = COL_MIXED
@@ -82,7 +99,7 @@ fn ColData.push(mut c: ColData, v: seeker_core.DocValue) {
         .Str { val } => {
             c.accept(COL_STRS)
             if c.kind == COL_STRS {
-                c.strs.push(val.clone())
+                c.push_string(val)
                 return
             }
         },
@@ -110,14 +127,35 @@ fn ColData.append(mut c: ColData, src: ColData, from: u64, to: u64) {
         }
         return
     }
-    for i in from..to {
-        match src.kind {
-            1 => c.ints.push(src.ints[i]),
-            2 => c.floats.push(src.floats[i]),
-            3 => c.strs.push(src.strs[i].clone()),
-            4 => c.bools.push(src.bools[i]),
-            _ => c.mixed.push(src.mixed[i].clone()),
-        }
+    match src.kind {
+        1 => {
+            for i in from..to {
+                c.ints.push(src.ints[i])
+            }
+        },
+        2 => {
+            for i in from..to {
+                c.floats.push(src.floats[i])
+            }
+        },
+        3 => {
+            let first = src.str_off[from].to_u64()
+            let base = c.str_bytes.len()
+            c.str_bytes.push_bytes(src.str_bytes.view_of()[first..src.str_off[to].to_u64()])
+            for i in from..to {
+                c.str_off.push((base + src.str_off[i + 1].to_u64() - first).to_u32())
+            }
+        },
+        4 => {
+            for i in from..to {
+                c.bools.push(src.bools[i])
+            }
+        },
+        _ => {
+            for i in from..to {
+                c.mixed.push(src.mixed[i].clone())
+            }
+        },
     }
 }
 
@@ -127,11 +165,85 @@ fn ColData.into_typed(move c: ColData, move off: Vec<u32>) -> seeker_core.TypedC
     if col.len() == 0 {
         return .Empty
     }
+    if col.kind == COL_STRS {
+        let vals: Vec<str> = Vec.with_capacity(col.str_count())
+        for i in 0..col.str_count() {
+            vals.push(col.str_at(i))
+        }
+        return .Strs { off, vals }
+    }
     match col.kind {
         1 => .Ints { off, vals: std.mem.take(mut col.ints) },
         2 => .Floats { off, vals: std.mem.take(mut col.floats) },
-        3 => .Strs { off, vals: std.mem.take(mut col.strs) },
         4 => .Bools { off, vals: std.mem.take(mut col.bools) },
         _ => .Mixed { off, vals: std.mem.take(mut col.mixed) },
+    }
+}
+
+/// The batch column of one segment's stored values: row `r` is `data[spans[r].0..spans[r].1]`,
+/// `total` values in all. The kind is switched on once, so each loop only copies primitives.
+fn gather(data: ColData, spans: Vec<(u32, u32)>, total: u64) -> seeker_core.TypedCol {
+    if total == 0 {
+        return .Empty
+    }
+    let off: Vec<u32> = Vec.with_capacity(spans.len() + 1)
+    off.push(0)
+    let n: u32 = 0
+    match data.kind {
+        1 => {
+            let vals: Vec<i64> = Vec.with_capacity(total)
+            for span in spans {
+                for i in span.0.to_u64()..span.1.to_u64() {
+                    vals.push(data.ints[i])
+                }
+                n += span.1 - span.0
+                off.push(n)
+            }
+            .Ints { off, vals }
+        },
+        2 => {
+            let vals: Vec<f64> = Vec.with_capacity(total)
+            for span in spans {
+                for i in span.0.to_u64()..span.1.to_u64() {
+                    vals.push(data.floats[i])
+                }
+                n += span.1 - span.0
+                off.push(n)
+            }
+            .Floats { off, vals }
+        },
+        3 => {
+            let vals: Vec<str> = Vec.with_capacity(total)
+            for span in spans {
+                for i in span.0.to_u64()..span.1.to_u64() {
+                    vals.push(data.str_at(i))
+                }
+                n += span.1 - span.0
+                off.push(n)
+            }
+            .Strs { off, vals }
+        },
+        4 => {
+            let vals: Vec<bool> = Vec.with_capacity(total)
+            for span in spans {
+                for i in span.0.to_u64()..span.1.to_u64() {
+                    vals.push(data.bools[i])
+                }
+                n += span.1 - span.0
+                off.push(n)
+            }
+            .Bools { off, vals }
+        },
+        _ => {
+            let vals: Vec<seeker_core.DocValue> = Vec.with_capacity(total)
+            for span in spans {
+                for i in span.0.to_u64()..span.1.to_u64() {
+                    vals.push(data.mixed[i].clone())
+                }
+                n += span.1 - span.0
+                off.push(n)
+            }
+            .Mixed { off, vals }
+        },
     }
 }
