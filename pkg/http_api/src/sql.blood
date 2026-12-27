@@ -12,6 +12,15 @@ priv fn row_hit(source: seeker_core.JsonVal) -> seeker_core.SearchHit {
     hit
 }
 
+/// Gives every hit a parsed `source`, which the SQL, PPL and EQL readers use.
+priv fn hydrate(mut resp: seeker_core.SearchResponse) {
+    for i in 0..resp.hits.len() {
+        if resp.hits[i].source is .None {
+            resp.hits[i].source = hit_source(resp.hits[i])
+        }
+    }
+}
+
 /// Rows for `SHOW TABLES` and `DESCRIBE`.
 priv fn meta_rows(e: BloodseekerEngine, plan: seeker_sql.SqlPlan) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
     let resp = seeker_core.SearchResponse.new(1)
@@ -52,6 +61,7 @@ pub fn BloodseekerEngine.sql(mut e: BloodseekerEngine, c: Call, body: [u8], mode
     } else {
         let search = seeker_core.SearchRequest.from_json([], plan.dsl_body)?
         resp = e.search(plan.target_index, search)?
+        hydrate(mut resp)
     }
     let format = param(c.q, "format") ?? "jdbc"
     let (content_type, out) = if ppl { seeker_sql.format_ppl_response(plan, resp, format)? } else { seeker_sql.format_sql_response(plan, resp, format)? }
@@ -64,5 +74,6 @@ pub fn BloodseekerEngine.eql(mut e: BloodseekerEngine, target: str, body: seeker
     search.size = 10000
     search.sort = [jo([("@timestamp", jo([("order", js("asc"))]))])]
     let resp = e.search(target, search)?
+    hydrate(mut resp)
     ok(seeker_sql.eval_eql(plan, resp.hits.view_of()))
 }

@@ -145,9 +145,34 @@ pub fn search_json(resp: seeker_core.SearchResponse, req_tracked: i64) -> seeker
     out
 }
 
-/// The `_search` endpoint, including hybrid RRF, scroll and PIT.
+/// `_source` of a hit, parsed from `raw_source` when that is all it carries.
+pub fn hit_source(h: seeker_core.SearchHit) -> Option<seeker_core.JsonVal> {
+    if h.source is .Some(s) {
+        return .Some(s.clone())
+    }
+    let .Some(raw) = h.raw_source else { return .None }
+    if raw.is_empty() {
+        return .Some(jobj0())
+    }
+    let parsed: Option<seeker_core.JsonVal> = try seeker_core.JsonVal.parse_bytes(raw.view_of())
+    parsed
+}
+
+/// The `_search` endpoint as a JSON tree.
 pub fn BloodseekerEngine.search_api(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let req = search_request(body, q)?
+    search_json(e.run_search(expr, body, req, q)?, req.track_total_hits)
+}
+
+/// The `_search` endpoint as wire bytes, with the request's `size`; stored `_source` is copied, not parsed.
+pub fn BloodseekerEngine.search_api_bytes(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (Vec<u8>, u64) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let req = search_request(body, q)?
+    let resp = e.run_search(expr, body, req, q)?
+    (seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0), req.size)
+}
+
+/// One `_search`, including hybrid RRF, scroll and PIT.
+priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, q: Vec<(str, str)>) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let target = expr.clone()
     if req.pit_id is .Some(pit) {
         let indices = e.cm.pits.indices(pit, now_ms())?
@@ -203,7 +228,7 @@ pub fn BloodseekerEngine.search_api(mut e: BloodseekerEngine, expr: str, body: s
     if req.pit_id is .Some(pit) {
         resp.pit_id = .Some(pit.clone())
     }
-    search_json(resp, req.track_total_hits)
+    resp
 }
 
 priv fn num_or_scroll(q: Vec<(str, str)>) -> Option<str> { param(q, "scroll") }
@@ -225,7 +250,7 @@ pub fn BloodseekerEngine.matching(mut e: BloodseekerEngine, expr: str, query: se
     req.track_total_hits = std.i64.MAX
     req.scroll_ttl_ms = .Some(60000)
     let resp = e.search(expr, req)?
-    resp.hits.clone()
+    std.mem.replace(mut resp.hits, [])
 }
 
 pub fn BloodseekerEngine.by_query(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, delete: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
@@ -309,7 +334,7 @@ priv fn BloodseekerEngine.copy_hits(mut e: BloodseekerEngine, hits: Vec<seeker_c
     let updated: u64 = 0
     let failures: Vec<seeker_core.JsonVal> = []
     for h in hits {
-        let doc = h.source ?? jobj0()
+        let doc = hit_source(h) ?? jobj0()
         if body.get("script") is .Some(script) {
             let (code, params) = script_parts(script)
             let (_, after) = seeker_query.eval_painless(code, doc, params, 0.0)?

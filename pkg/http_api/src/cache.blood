@@ -125,7 +125,7 @@ priv fn BloodseekerEngine.remember(mut e: BloodseekerEngine, key: Option<str>, b
     let _ = e.req_cache.put_weighted(k.clone(), body.clone(), weight)
 }
 
-priv fn json_reply(move body: Vec<u8>) -> HttpResponseData {
+fn json_reply(move body: Vec<u8>) -> HttpResponseData {
     HttpResponseData { status: 200, content_type: "application/json", headers: [], body: move body }
 }
 
@@ -136,11 +136,10 @@ pub fn BloodseekerEngine.search_reply(mut e: BloodseekerEngine, expr: str, body:
     if e.cached(key) is .Some(found) {
         e.search_total += 1
         e.latency.record((std.sys.Clock.now() - started) / 1000)
-        return json_reply(found.clone())
+        return json_reply(move found)
     }
-    let request = parse_body(body)?
-    let size = search_request(request, q)?.size
-    let out = ok(e.search_api(expr, request, q)?)
+    let (bytes, size) = e.search_api_bytes(expr, parse_body(body)?, q)?
+    let out = json_reply(move bytes)
     if size <= 1000 {
         e.remember(key, out.body)
     }
@@ -152,7 +151,7 @@ pub fn BloodseekerEngine.search_reply(mut e: BloodseekerEngine, expr: str, body:
 pub fn BloodseekerEngine.count_reply(mut e: BloodseekerEngine, expr: str, body: [u8], q: Vec<(str, str)>) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let key = e.cache_key("count", expr, body, q)
     if e.cached(key) is .Some(found) {
-        return json_reply(found.clone())
+        return json_reply(move found)
     }
     let (total, shards) = e.count(expr, parse_body(body)?, q)?
     let out = ok(jo([("count", ju(total)), ("_shards", jo([("total", ju(shards.to_u64())), ("successful", ju(shards.to_u64())), ("skipped", ji(0)), ("failed", ji(0))]))]))
