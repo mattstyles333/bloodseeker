@@ -1,0 +1,522 @@
+namespace seeker_index
+
+/// Decoded fields and nested tables kept per segment.
+const FIELD_CACHE: u64 = 16
+const TABLE_CACHE: u64 = 6
+
+/// `doc_id u32, id_len u32, routing_len u32, src_len u32, version u64, seq_no u64,
+/// primary_term u64, data_off u64, crc32c u32`.
+const RECORD: u64 = 52
+
+/// `toc_off u64, toc_len u64, crc32c u32`.
+const FOOTER: u64 = 20
+
+/// Where one independently compressed field or nested table lies in the file.
+struct SectionRef {
+    pub name: str,
+    pub off: u64,
+    pub len: u64,
+    pub crc: u32,
+}
+
+/// A small least-recently-used cache of decoded sections.
+struct Cache<T> {
+    pub ids: Vec<u64>,
+    pub used: Vec<u64>,
+    pub items: Vec<std.sync.Shared<T>>,
+    pub tick: u64,
+}
+
+fn Cache.new<T: std.Portable + std.Shareable>() -> Cache<T> {
+    Cache { ids: [], used: [], items: Vec.new_linear(), tick: 0 }
+}
+
+fn Cache.get<T: std.Portable + std.Shareable>(mut c: Cache<T>, id: u64) -> Option<std.sync.Shared<T>> {
+    for i in 0..c.ids.len() {
+        if c.ids[i] == id {
+            c.tick += 1
+            c.used[i] = c.tick
+            return .Some(std.sync.Shared.share(c.items[i]))
+        }
+    }
+    .None
+}
+
+/// Keeps `item` under `id`, evicting the least recently used entry of a full cache.
+fn Cache.put<T: std.Portable + std.Shareable>(mut c: Cache<T>, id: u64, move item: std.sync.Shared<T>, capacity: u64) {
+    c.tick += 1
+    if c.ids.len() < capacity {
+        c.ids.push(id)
+        c.used.push(c.tick)
+        c.items.push_linear(item)
+        return
+    }
+    let oldest: u64 = 0
+    for i in 1..c.used.len() {
+        if c.used[i] < c.used[oldest] {
+            oldest = i
+        }
+    }
+    c.ids[oldest] = id
+    c.used[oldest] = c.tick
+    std.sync.Shared.release(std.mem.replace(mut c.items[oldest], item))
+}
+
+fn Cache.close<T: std.Portable + std.Shareable>(move c: Cache<T>) {
+    let Cache { ids: _, used: _, items, tick: _ } = move c
+    std.Vec.drain_with(move items, { move h => std.sync.Shared.release(move h) })
+}
+
+/// An immutable set of documents in a `BSK4` file, read through a read-only mapping.
+/// Which documents are still live is kept by the shard, not here.
+struct Segment {
+    pub seg_id: u64,
+    pub size_bytes: u64,
+    /// Ascending; the position of an id is its slot.
+    pub doc_ids: Vec<u32>,
+    pub bloom: sketch.Bloom,
+    pub records_off: u64,
+    /// The slots ordered by external id, one `u32` each.
+    pub sorted_off: u64,
+    pub fields: Vec<SectionRef>,
+    pub field_at: Map<str, u64>,
+    pub tables: Vec<SectionRef>,
+    pub table_at: Map<str, u64>,
+    pub map: std.sync.Shared<std.sync.Mutex<std.ReadMap>>,
+    pub field_cache: std.sync.Shared<std.sync.Mutex<Cache<FieldIndex>>>,
+    pub table_cache: std.sync.Shared<std.sync.Mutex<Cache<NestedTable>>>,
+}
+
+fn close_map(move m: std.ReadMap) {
+    let closed: Result<(), std.os.Errno> = try std.ReadMap.close(move m)
+    // Unmapping a mapping we own cannot fail short of a bug.
+    assert closed is .Ok(_)
+}
+
+fn Segment.close(move g: Segment) {
+    let Segment { seg_id: _, size_bytes: _, doc_ids: _, bloom: _, records_off: _, sorted_off: _, fields: _, field_at: _, tables: _, table_at: _, map, field_cache, table_cache } = move g
+    std.sync.Shared.release_mutex_with(move map, { move m => close_map(move m) })
+    std.sync.Shared.release_mutex_with(move field_cache, { move c => Cache.close(move c) })
+    std.sync.Shared.release_mutex_with(move table_cache, { move c => Cache.close(move c) })
+}
+
+fn release_segment(move h: std.sync.Shared<Segment>) {
+    std.sync.Shared.release_with(move h, { move g => Segment.close(move g) })
+}
+
+/// What the table of contents says, before the mapping moves into its segment.
+struct Toc {
+    pub seg_id: u64,
+    pub doc_ids: Vec<u32>,
+    pub bloom: sketch.Bloom,
+    pub records_off: u64,
+    pub sorted_off: u64,
+    pub fields: Vec<SectionRef>,
+    pub tables: Vec<SectionRef>,
+}
+
+fn put_sections(mut b: std.bytes.Bytes, sections: Vec<SectionRef>) {
+    put_n(mut b, sections.len())
+    for s in sections {
+        seeker_core.put_str(mut b, s.name)
+        put_n(mut b, s.off)
+        put_n(mut b, s.len)
+        put_n(mut b, s.crc.to_u64())
+    }
+}
+
+fn get_sections(src: [u8], mut pos: u64, limit: u64) -> Vec<SectionRef> fails { seeker_core.SeekerError } {
+    let out: Vec<SectionRef> = []
+    let count = get_n(src, mut pos)?
+    for _ in 0..count {
+        let name = seeker_core.get_str(src, mut pos)?
+        let off = get_n(src, mut pos)?
+        let len = get_n(src, mut pos)?
+        let crc = get_doc_id(src, mut pos)?
+        if off > limit || len > limit - off {
+            fail corrupt("segment section")
+        }
+        out.push(SectionRef { name, off, len, crc })
+    }
+    out
+}
+
+fn put_section(mut b: std.bytes.Bytes, name: str, body: std.bytes.Bytes) -> SectionRef {
+    let packed = lz4.compress_frame(body.view_of())
+    let off = b.len()
+    let crc = seeker_core.crc32c(packed.view_of())
+    b.push_bytes(packed.view_of())
+    SectionRef { name: name.clone(), off, len: packed.len(), crc }
+}
+
+/// The `BSK4` file image: documents, their records and id order, one LZ4 frame per field and
+/// nested table, the table of contents and its footer.
+fn encode_segment(s: MemSegment) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("BSK4")
+    let records = std.bytes.Bytes.new()
+    let doc_ids: Vec<u32> = Vec.with_capacity(s.docs.len())
+    let order: Vec<(str, u32)> = Vec.with_capacity(s.docs.len())
+    for i in 0..s.docs.len() {
+        let data_off = b.len()
+        b.push_str(s.docs[i].id)
+        b.push_str(s.docs[i].routing)
+        b.push_bytes(s.docs[i].source.view_of())
+        let r = std.bytes.Bytes.new()
+        r.push_u32_le(s.docs[i].doc_id)
+        r.push_u32_le(s.docs[i].id.len().to_u32())
+        r.push_u32_le(s.docs[i].routing.len().to_u32())
+        r.push_u32_le(s.docs[i].source.len().to_u32())
+        r.push_u64_le(s.docs[i].version)
+        r.push_u64_le(s.docs[i].seq_no)
+        r.push_u64_le(s.docs[i].primary_term)
+        r.push_u64_le(data_off)
+        let covered = std.bytes.Bytes.new()
+        covered.push_bytes(r.view_of())
+        covered.push_bytes(b.view_of()[data_off..b.len()])
+        r.push_u32_le(seeker_core.crc32c(covered.view_of()))
+        records.push_bytes(r.view_of())
+        doc_ids.push(s.docs[i].doc_id)
+        order.push((s.docs[i].id.clone(), i.to_u32()))
+    }
+    let records_off = b.len()
+    b.push_bytes(records.view_of())
+    order.sort()
+    let sorted_off = b.len()
+    for o in order {
+        b.push_u32_le(o.1)
+    }
+    let fields: Vec<SectionRef> = []
+    for i in 0..s.fields.len() {
+        let body = std.bytes.Bytes.new()
+        put_field(mut body, s.fields[i])
+        fields.push(put_section(mut b, s.fields[i].name, body))
+    }
+    let tables: Vec<SectionRef> = []
+    for i in 0..s.nested_tables.len() {
+        let body = std.bytes.Bytes.new()
+        put_table(mut body, s.nested_tables[i])
+        tables.push(put_section(mut b, s.nested_tables[i].path, body))
+    }
+    let t = std.bytes.Bytes.new()
+    put_n(mut t, s.seg_id)
+    put_ids(mut t, doc_ids)
+    seeker_core.put_bytes(mut t, s.bloom.to_bytes().view_of())
+    put_n(mut t, records_off)
+    put_n(mut t, sorted_off)
+    put_sections(mut t, fields)
+    put_sections(mut t, tables)
+    let toc_off = b.len()
+    b.push_bytes(t.view_of())
+    b.push_u64_le(toc_off)
+    b.push_u64_le(t.len())
+    let crc = seeker_core.crc32c(b.view_of()[toc_off..b.len()])
+    b.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn read_toc(src: [u8]) -> Toc fails { seeker_core.SeekerError } {
+    if src.len() < 4 + FOOTER {
+        fail corrupt("segment")
+    }
+    let footer = src.len() - FOOTER
+    let pos = footer
+    let toc_off = seeker_core.get_u64_le(src, mut pos)?
+    let toc_len = seeker_core.get_u64_le(src, mut pos)?
+    let crc = seeker_core.get_u32_le(src, mut pos)?
+    if toc_off > footer || toc_len != footer - toc_off || seeker_core.crc32c(src[toc_off..src.len() - 4]) != crc {
+        fail corrupt("segment table of contents")
+    }
+    let toc = src[toc_off..footer]
+    let at: u64 = 0
+    let seg_id = get_n(toc, mut at)?
+    let doc_ids = get_ids(toc, mut at)?
+    let bytes = seeker_core.get_bytes(toc, mut at)?
+    let bloom = try {
+        sketch.Bloom.from_bytes(bytes.view_of())?
+    } catch {
+        _ => fail corrupt("segment bloom filter"),
+    }
+    let records_off = get_n(toc, mut at)?
+    let sorted_off = get_n(toc, mut at)?
+    let fields = get_sections(toc, mut at, toc_off)?
+    let tables = get_sections(toc, mut at, toc_off)?
+    let count = doc_ids.len()
+    if records_off > toc_off || count > (toc_off - records_off) / RECORD || sorted_off > toc_off || count > (toc_off - sorted_off) / 4 {
+        fail corrupt("segment documents")
+    }
+    Toc { seg_id, doc_ids, bloom, records_off, sorted_off, fields, tables }
+}
+
+fn is_bsk4(src: [u8]) -> bool {
+    src.len() >= 4 && src[0] == 'B' && src[1] == 'S' && src[2] == 'K' && src[3] == '4'
+}
+
+fn map_file(path: str) -> std.ReadMap needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    try {
+        std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { .. } => fail io_fail("map $path"),
+    }
+}
+
+fn names_of(sections: Vec<SectionRef>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for i in 0..sections.len() {
+        out.insert(sections[i].name.clone(), i)
+    }
+    out
+}
+
+/// Takes over `map`, which must hold a `BSK4` image; only the table of contents is read.
+fn mapped_segment(move map: std.ReadMap) -> std.sync.Shared<Segment> fails { seeker_core.SeekerError } {
+    let size = map.len()
+    let read: Result<Toc, seeker_core.SeekerError> = try read_toc(map.view_of())
+    match read {
+        .Ok(t) => {
+            let toc = t
+            let field_at = names_of(toc.fields)
+            let table_at = names_of(toc.tables)
+            let fields_cache: Cache<FieldIndex> = Cache.new()
+            let tables_cache: Cache<NestedTable> = Cache.new()
+            std.sync.Shared.new(Segment {
+                seg_id: toc.seg_id,
+                size_bytes: size,
+                doc_ids: std.mem.take(mut toc.doc_ids),
+                bloom: toc.bloom.clone(),
+                records_off: toc.records_off,
+                sorted_off: toc.sorted_off,
+                fields: std.mem.take(mut toc.fields),
+                field_at,
+                tables: std.mem.take(mut toc.tables),
+                table_at,
+                map: std.sync.Shared.new_mutex(move map),
+                field_cache: std.sync.Shared.new_mutex(move fields_cache),
+                table_cache: std.sync.Shared.new_mutex(move tables_cache),
+            })
+        }
+        .Err(e) => {
+            close_map(move map)
+            fail e.clone()
+        }
+    }
+}
+
+/// Writes a sealed segment durably and maps it back.
+fn write_segment(dir: str, s: MemSegment) -> std.sync.Shared<Segment> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let path = segment_path(dir, s.seg_id)
+    let data = encode_segment(s)
+    write_file(path, data.view_of())?
+    mapped_segment(map_file(path)?)?
+}
+
+/// Maps segment `seg_id`. A file of an earlier format is first rewritten as `BSK4`.
+fn open_segment(dir: str, seg_id: u64, mapping: seeker_core.IndexMapping) -> std.sync.Shared<Segment> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let path = segment_path(dir, seg_id)
+    let map = map_file(path)?
+    if is_bsk4(map.view_of()) {
+        return mapped_segment(move map)?
+    }
+    close_map(move map)
+    let file = read_file(path)?
+    let old = decode_legacy(file.view_of())?
+    old.drop_echoes(mapping)
+    old.compact_columns()
+    write_segment(dir, old)?
+}
+
+/// Copies `len` bytes at `off` out of the mapping.
+fn Segment.bytes_at(g: Segment, off: u64, len: u64) -> Vec<u8> {
+    std.sync.Shared.with_mutex(g.map, { m =>
+        let out: Vec<u8> = Vec.with_capacity(len)
+        out.push_bytes(m.view_of()[off..off + len])
+        out
+    })
+}
+
+/// The bytes of a section, checksum verified and decompressed.
+fn Segment.section(g: Segment, r: SectionRef) -> Vec<u8> fails { seeker_core.SeekerError } {
+    let packed = g.bytes_at(r.off, r.len)
+    if seeker_core.crc32c(packed.view_of()) != r.crc {
+        fail corrupt("segment section ${r.name}")
+    }
+    let out: Option<Vec<u8>> = try lz4.decompress_frame(packed.view_of(), std.u64.MAX >> 1)
+    let .Some(body) = out else { fail corrupt("segment section ${r.name}") }
+    body
+}
+
+/// Field `i`, decoded for the caller and not cached.
+fn Segment.read_field(g: Segment, i: u64) -> FieldIndex fails { seeker_core.SeekerError } {
+    let body = g.section(g.fields[i])?
+    let pos: u64 = 0
+    get_field(body.view_of(), mut pos, true)?
+}
+
+fn Segment.read_table(g: Segment, i: u64) -> NestedTable fails { seeker_core.SeekerError } {
+    let body = g.section(g.tables[i])?
+    let pos: u64 = 0
+    get_table(body.view_of(), mut pos, true)?
+}
+
+/// The cached handle of field `name`; release it after use. Readers cannot report errors and
+/// must not answer from part of a segment, so a corrupt section traps.
+fn Segment.field(g: Segment, name: str) -> Option<std.sync.Shared<FieldIndex>> {
+    let .Some(i) = g.field_at.lookup(name) else { return .None }
+    let hit = std.sync.Shared.with_mutex(g.field_cache, { c => c.get(i) })
+    match move hit {
+        .Some(h) => return .Some(move h),
+        .None => {},
+    }
+    let read: Result<FieldIndex, seeker_core.SeekerError> = try g.read_field(i)
+    assert read is .Ok(_)
+    let .Ok(f) = read else { return .None }
+    let h = std.sync.Shared.new(f.clone())
+    let out = std.sync.Shared.share(h)
+    std.sync.Shared.with_mutex(g.field_cache, { c => c.put(i, move h, FIELD_CACHE) })
+    .Some(move out)
+}
+
+/// `field` for a nested table.
+fn Segment.table(g: Segment, path: str) -> Option<std.sync.Shared<NestedTable>> {
+    let .Some(i) = g.table_at.lookup(path) else { return .None }
+    let hit = std.sync.Shared.with_mutex(g.table_cache, { c => c.get(i) })
+    match move hit {
+        .Some(h) => return .Some(move h),
+        .None => {},
+    }
+    let read: Result<NestedTable, seeker_core.SeekerError> = try g.read_table(i)
+    assert read is .Ok(_)
+    let .Ok(t) = read else { return .None }
+    let h = std.sync.Shared.new(t.clone())
+    let out = std.sync.Shared.share(h)
+    std.sync.Shared.with_mutex(g.table_cache, { c => c.put(i, move h, TABLE_CACHE) })
+    .Some(move out)
+}
+
+/// The document in `slot`, read from the mapping. `with_data` also copies id, routing and
+/// source; `.None` when its checksum does not match.
+fn record_at(src: [u8], at: u64, with_data: bool) -> Option<StoredDoc> {
+    let m = src
+    let doc_id = le32(m, at)
+    let id_len = le32(m, at + 4).to_u64()
+    let routing_len = le32(m, at + 8).to_u64()
+    let src_len = le32(m, at + 12).to_u64()
+    let version = le64(m, at + 16)
+    let seq_no = le64(m, at + 24)
+    let primary_term = le64(m, at + 32)
+    let data = le64(m, at + 40)
+    let total = id_len + routing_len + src_len
+    if data > m.len() || total > m.len() - data {
+        return .None
+    }
+    let id = ""
+    let routing = ""
+    let source: Vec<u8> = []
+    if with_data {
+        let covered: Vec<u8> = Vec.with_capacity(48 + total)
+        covered.push_bytes(m[at..at + 48])
+        covered.push_bytes(m[data..data + total])
+        if seeker_core.crc32c(covered.view_of()) != le32(m, at + 48) {
+            return .None
+        }
+        id = std.text.from_utf8_lossy(m[data..data + id_len])
+        routing = std.text.from_utf8_lossy(m[data + id_len..data + id_len + routing_len])
+        source.push_bytes(m[data + id_len + routing_len..data + total])
+    }
+    .Some(StoredDoc { doc_id, id, routing, version, seq_no, primary_term, source })
+}
+
+fn le32(src: [u8], at: u64) -> u32 {
+    let out: u64 = 0
+    for i in 0..4u64 {
+        out |= src[at + i].to_u64() << (i * 8)
+    }
+    out.to_u32()
+}
+
+fn le64(src: [u8], at: u64) -> u64 {
+    le32(src, at).to_u64() | (le32(src, at + 4).to_u64() << 32)
+}
+
+/// The stored document in `slot`; a corrupt one traps, like a corrupt section.
+fn Segment.doc(g: Segment, slot: u64) -> StoredDoc {
+    let at = g.records_off + slot * RECORD
+    let read = std.sync.Shared.with_mutex(g.map, { m => record_at(m.view_of(), at, true) })
+    assert read is .Some(_)
+    let .Some(d) = read else { return StoredDoc { doc_id: 0, id: "", routing: "", version: 0, seq_no: 0, primary_term: 0, source: [] } }
+    d.clone()
+}
+
+/// Version, sequence number and term of the document in `slot`, without its bytes.
+fn Segment.current(g: Segment, slot: u64) -> Current {
+    let at = g.records_off + slot * RECORD
+    let doc_id = g.doc_ids[slot]
+    std.sync.Shared.with_mutex(g.map, { m =>
+        let src = m.view_of()
+        Current { live: true, doc_id, version: le64(src, at + 16), seq_no: le64(src, at + 24), primary_term: le64(src, at + 32) }
+    })
+}
+
+/// Binary search of the on-disk id order.
+fn search_id(src: [u8], records_off: u64, sorted_off: u64, count: u64, id: str) -> Option<u64> {
+    let want = std.bytes.of_str(id)
+    let a: u64 = 0
+    let b: u64 = count
+    while a < b {
+        let mid = a + (b - a) / 2
+        let slot = le32(src, sorted_off + mid * 4).to_u64()
+        if slot >= count {
+            return .None
+        }
+        let at = records_off + slot * RECORD
+        let len = le32(src, at + 4).to_u64()
+        let data = le64(src, at + 40)
+        if data > src.len() || len > src.len() - data {
+            return .None
+        }
+        let order = compare_bytes(src[data..data + len], want.view_of())
+        if order == 0 {
+            return .Some(slot)
+        }
+        if order < 0 {
+            a = mid + 1
+        } else {
+            b = mid
+        }
+    }
+    .None
+}
+
+/// The slot of the live document with external id `id`.
+fn Segment.find_live(g: Segment, live: bitmap.Dense, id: str) -> Option<u64> {
+    if !g.bloom.contains_bytes(std.bytes.of_str(id).view_of()) {
+        return .None
+    }
+    let records_off = g.records_off
+    let sorted_off = g.sorted_off
+    let count = g.doc_ids.len()
+    let found = std.sync.Shared.with_mutex(g.map, { m => search_id(m.view_of(), records_off, sorted_off, count, id) })
+    let .Some(at) = found else { return .None }
+    if !live.contains(g.doc_ids[at].to_u64()) {
+        return .None
+    }
+    .Some(at)
+}
+
+/// The slot of `doc_id`, deleted or not.
+fn Segment.slot_of(g: Segment, doc_id: u32) -> Option<u64> {
+    let n = g.doc_ids.len()
+    if n == 0 {
+        return .None
+    }
+    let first = g.doc_ids[0]
+    let last = g.doc_ids[n - 1]
+    if doc_id < first || doc_id > last {
+        return .None
+    }
+    // Contiguous ids, the usual case, need no search.
+    if (last - first).to_u64() + 1 == n {
+        return .Some((doc_id - first).to_u64())
+    }
+    find_u32(g.doc_ids, doc_id)
+}

@@ -5,6 +5,10 @@ const COL_FLOATS: u8 = 2
 const COL_STRS: u8 = 3
 const COL_BOOLS: u8 = 4
 const COL_MIXED: u8 = 5
+const COL_ORDS: u8 = 6
+
+/// Most dictionary entries an ordinal column may have.
+const MAX_ORDS: u64 = 65536
 
 /// Appendable doc values. A homogeneous column is stored as primitives in the one vector
 /// `kind` names; any other value moves the whole column to `mixed`.
@@ -17,14 +21,17 @@ struct ColData {
     pub str_off: Vec<u32>,
     pub bools: Vec<bool>,
     pub mixed: Vec<seeker_core.DocValue>,
+    /// `COL_ORDS`: value `i` is `dict[ords[i]]`, `dict` ascending and unique.
+    pub ords: Vec<u32>,
+    pub dict: Vec<str>,
 }
 
 fn ColData.new() -> ColData {
-    ColData { kind: 0, ints: [], floats: [], str_bytes: std.bytes.Bytes.new(), str_off: [0], bools: [], mixed: [] }
+    ColData { kind: 0, ints: [], floats: [], str_bytes: std.bytes.Bytes.new(), str_off: [0], bools: [], mixed: [], ords: [], dict: [] }
 }
 
 fn ColData.len(c: ColData) -> u64 {
-    c.ints.len() + c.floats.len() + c.str_count() + c.bools.len() + c.mixed.len()
+    c.ints.len() + c.floats.len() + c.str_count() + c.bools.len() + c.mixed.len() + c.ords.len()
 }
 
 fn ColData.str_count(c: ColData) -> u64 {
@@ -47,6 +54,7 @@ fn ColData.get(c: ColData, i: u64) -> seeker_core.DocValue {
         2 => .Float { val: c.floats[i] },
         3 => .Str { val: c.str_at(i) },
         4 => .Bool { val: c.bools[i] },
+        6 => .Str { val: c.dict[c.ords[i].to_u64()].clone() },
         _ => c.mixed[i].clone(),
     }
 }
@@ -64,12 +72,76 @@ fn ColData.promote(mut c: ColData) {
     c.str_bytes = std.bytes.Bytes.new()
     c.str_off = [0]
     c.bools = []
+    c.ords = []
+    c.dict = []
     c.mixed = all
     c.kind = COL_MIXED
 }
 
+/// Turns an ordinal column back into packed strings.
+fn ColData.expand_ords(mut c: ColData) {
+    if c.kind != COL_ORDS {
+        return
+    }
+    for o in c.ords {
+        c.str_bytes.push_str(c.dict[o.to_u64()])
+        c.str_off.push(c.str_bytes.len().to_u32())
+    }
+    c.ords = []
+    c.dict = []
+    c.kind = COL_STRS
+}
+
+/// Dictionary-encodes a string column whose values repeat.
+fn ColData.compact_to_ords(mut c: ColData) {
+    let count = c.str_count()
+    if c.kind != COL_STRS || count == 0 {
+        return
+    }
+    let seen: Map<str, u32> = Map.new()
+    let dict: Vec<str> = []
+    let provisional: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let v = c.str_at(i)
+        if seen.lookup(v) is .Some(o) {
+            provisional.push(o)
+            continue
+        }
+        if dict.len() == MAX_ORDS {
+            return
+        }
+        let o = dict.len().to_u32()
+        dict.push(v.clone())
+        seen.insert(v.clone(), o)
+        provisional.push(o)
+    }
+    if dict.len() * 2 > count && dict.len() > 256 {
+        return
+    }
+    let order: Vec<(str, u64)> = Vec.with_capacity(dict.len())
+    for i in 0..dict.len() {
+        order.push((dict[i].clone(), i))
+    }
+    order.sort()
+    let rank: Vec<u32> = Vec.filled(dict.len(), 0)
+    let sorted: Vec<str> = Vec.with_capacity(dict.len())
+    for r in 0..order.len() {
+        rank[order[r].1] = r.to_u32()
+        sorted.push(order[r].0.clone())
+    }
+    for i in 0..count {
+        provisional[i] = rank[provisional[i].to_u64()]
+    }
+    c.str_bytes = std.bytes.Bytes.new()
+    c.str_off = [0]
+    c.ords = provisional
+    c.dict = sorted
+    c.kind = COL_ORDS
+}
+
 /// Makes the column ready to take values of `kind`.
 fn ColData.accept(mut c: ColData, kind: u8) {
+    c.expand_ords()
     if c.kind == kind || c.kind == COL_MIXED {
         return
     }
@@ -120,6 +192,12 @@ fn ColData.append(mut c: ColData, src: ColData, from: u64, to: u64) {
     if from >= to {
         return
     }
+    if src.kind == COL_ORDS {
+        for i in from..to {
+            c.push(src.get(i))
+        }
+        return
+    }
     c.accept(src.kind)
     if c.kind != src.kind {
         for i in from..to {
@@ -159,12 +237,109 @@ fn ColData.append(mut c: ColData, src: ColData, from: u64, to: u64) {
     }
 }
 
+/// `append`, keeping ordinals when everything taken so far comes from one ordinal column.
+fn ColData.take(mut c: ColData, src: ColData, from: u64, to: u64) {
+    if src.kind != COL_ORDS || (c.kind != COL_ORDS && c.len() > 0) {
+        c.append(src, from, to)
+        return
+    }
+    if from >= to {
+        return
+    }
+    if c.kind != COL_ORDS {
+        c.kind = COL_ORDS
+        c.dict = src.dict.clone()
+    }
+    for i in from..to {
+        c.ords.push(src.ords[i])
+    }
+}
+
+/// The values one segment contributes to a batch: row `r` has `lens[r]` of them.
+struct Fragment {
+    pub data: ColData,
+    pub lens: Vec<u32>,
+}
+
+fn Fragment.new() -> Fragment {
+    Fragment { data: ColData.new(), lens: [] }
+}
+
+/// Interleaves per-segment fragments back into row order; `rows[r]` is the fragment of row
+/// `r`, or `std.u64.MAX` for a row without one. Ordinal fragments stay ordinals.
+fn stitch(parts: Vec<Fragment>, rows: Vec<u64>) -> seeker_core.TypedCol {
+    let ordinal = true
+    let total: u64 = 0
+    for p in parts {
+        total += p.data.len()
+        ordinal = ordinal && (p.data.kind == COL_ORDS || p.data.len() == 0)
+    }
+    if total == 0 {
+        return .Empty
+    }
+    // Per fragment, its ordinals in the merged dictionary.
+    let remap: Vec<Vec<u32>> = []
+    let dict: Vec<str> = []
+    if ordinal {
+        let words: Vec<str> = []
+        for p in parts {
+            for w in p.data.dict {
+                words.push(w.clone())
+            }
+        }
+        words.sort()
+        let at: Map<str, u32> = Map.new()
+        for w in words {
+            if dict.is_empty() || dict[dict.len() - 1] != w {
+                at.insert(w.clone(), dict.len().to_u32())
+                dict.push(w.clone())
+            }
+        }
+        for p in parts {
+            let map: Vec<u32> = []
+            for w in p.data.dict {
+                map.push(at.lookup(w) ?? 0)
+            }
+            remap.push(map)
+        }
+    }
+    let row: Vec<u64> = Vec.filled(parts.len(), 0)
+    let pos: Vec<u64> = Vec.filled(parts.len(), 0)
+    let off: Vec<u32> = Vec.with_capacity(rows.len() + 1)
+    off.push(0)
+    let ords: Vec<u32> = []
+    let vals = ColData.new()
+    let n: u64 = 0
+    for g in rows {
+        if g != std.u64.MAX {
+            let len = parts[g].lens[row[g]].to_u64()
+            row[g] += 1
+            let from = pos[g]
+            pos[g] += len
+            n += len
+            if ordinal {
+                for i in from..from + len {
+                    ords.push(remap[g][parts[g].data.ords[i].to_u64()])
+                }
+            } else {
+                vals.append(parts[g].data, from, from + len)
+            }
+        }
+        off.push(n.to_u32())
+    }
+    if ordinal {
+        return .Ords { off, ords, dict }
+    }
+    vals.into_typed(move off)
+}
+
 /// The batch column of these values; `off` delimits each row.
 fn ColData.into_typed(move c: ColData, move off: Vec<u32>) -> seeker_core.TypedCol {
     let col = c
     if col.len() == 0 {
         return .Empty
     }
+    col.expand_ords()
     if col.kind == COL_STRS {
         let vals: Vec<str> = Vec.with_capacity(col.str_count())
         for i in 0..col.str_count() {
@@ -233,6 +408,17 @@ fn gather(data: ColData, spans: Vec<(u32, u32)>, total: u64) -> seeker_core.Type
                 off.push(n)
             }
             .Bools { off, vals }
+        },
+        6 => {
+            let ords: Vec<u32> = Vec.with_capacity(total)
+            for span in spans {
+                for i in span.0.to_u64()..span.1.to_u64() {
+                    ords.push(data.ords[i])
+                }
+                n += span.1 - span.0
+                off.push(n)
+            }
+            .Ords { off, ords, dict: data.dict.clone() }
         },
         _ => {
             let vals: Vec<seeker_core.DocValue> = Vec.with_capacity(total)

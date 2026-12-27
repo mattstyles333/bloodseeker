@@ -1,50 +1,68 @@
 namespace seeker_index
 
 /// Merges the live documents of `sources` without re-analysis; global doc ids are kept.
-fn merge_segments(sources: Vec<Segment>, seg_id: u64) -> Segment fails { seeker_core.SeekerError } {
+/// `live[i]` belongs to `sources[i]`. Fields and nested tables are decoded one name at a
+/// time, so the sources' heap footprint stays small.
+fn merge_segments(sources: Vec<std.sync.Shared<Segment>>, live: Vec<bitmap.Dense>, seg_id: u64) -> MemSegment fails { seeker_core.SeekerError } {
     let order: Vec<(u32, u64, u64)> = []
-    for i in 0..sources.len() {
-        for j in 0..sources[i].docs.len() {
-            let id = sources[i].docs[j].doc_id
-            if sources[i].live.contains(id.to_u64()) {
-                order.push((id, i, j))
-            }
-        }
-    }
-    order.sort()
-    let out = Segment.empty(seg_id, order.len())?
-    for o in order {
-        out.add_doc(sources[o.1].docs[o.2].clone())
-    }
     let names: Vec<str> = []
     let seen: Set<str> = Set.new()
-    for source in sources {
-        for f in source.fields {
+    let paths: Vec<str> = []
+    let seen_paths: Set<str> = Set.new()
+    for i in 0..sources.len() {
+        let found = std.sync.Shared.with(sources[i], { g => (g.doc_ids.clone(), g.fields.clone(), g.tables.clone()) })
+        for j in 0..found.0.len() {
+            if live[i].contains(found.0[j].to_u64()) {
+                order.push((found.0[j], i, j))
+            }
+        }
+        for f in found.1 {
             if seen.insert(f.name.clone()) {
                 names.push(f.name.clone())
             }
         }
+        for t in found.2 {
+            if seen_paths.insert(t.name.clone()) {
+                paths.push(t.name.clone())
+            }
+        }
+    }
+    order.sort()
+    let out = MemSegment.empty(seg_id, order.len())?
+    for o in order {
+        out.add_doc(std.sync.Shared.with(sources[o.1], { g => g.doc(o.2) }))
     }
     for name in names {
-        merge_field(mut out, sources, name)
+        merge_field(mut out, sources, live, name)?
     }
-    merge_nested(mut out, sources)
+    for path in paths {
+        merge_table(mut out, sources, live, path)?
+    }
     out.seal()
     out
 }
 
 /// A field with no live document left is dropped.
-fn merge_field(mut out: Segment, sources: Vec<Segment>, name: str) {
-    let parts: Vec<(u64, u64)> = []
-    let docs: Vec<(u32, u64, u64)> = []
+fn merge_field(mut out: MemSegment, sources: Vec<std.sync.Shared<Segment>>, live: Vec<bitmap.Dense>, name: str) fails { seeker_core.SeekerError } {
+    let fields: Vec<FieldIndex> = []
+    let lives: Vec<bitmap.Dense> = []
+    let docs: Vec<(u32, u64)> = []
     for i in 0..sources.len() {
-        let .Some(f) = sources[i].field_at.lookup(name) else { continue }
-        parts.push((i, f))
-        for doc_id in sources[i].fields[f].exists {
-            if sources[i].live.contains(doc_id.to_u64()) {
-                docs.push((doc_id, i, f))
+        let read: Result<Option<FieldIndex>, seeker_core.SeekerError> = std.sync.Shared.with(sources[i], { g => try {
+            if g.field_at.lookup(name) is .Some(f) { .Some(g.read_field(f)?) } else { .None }
+        } })
+        let found: Option<FieldIndex> = match read {
+            .Ok(x) => x.clone(),
+            .Err(e) => fail e.clone(),
+        }
+        let .Some(field) = found else { continue }
+        for doc_id in field.exists {
+            if live[i].contains(doc_id.to_u64()) {
+                docs.push((doc_id, fields.len()))
             }
         }
+        fields.push(field.clone())
+        lives.push(live[i].clone())
     }
     if docs.is_empty() {
         return
@@ -53,42 +71,89 @@ fn merge_field(mut out: Segment, sources: Vec<Segment>, name: str) {
     let at = out.field_slot(name)
     for d in docs {
         out.fields[at].exists.push(d.0)
-        out.fields[at].add_length(d.0, sources[d.1].fields[d.2].length_of(d.0))
-        if find_u32(sources[d.1].fields[d.2].dv_doc_id, d.0) is .Some(v) {
-            let start = sources[d.1].fields[d.2].dv_start[v].to_u64()
-            let len = sources[d.1].fields[d.2].dv_len[v]
+        out.fields[at].add_length(d.0, fields[d.1].length_of(d.0))
+        if find_u32(fields[d.1].dv_doc_id, d.0) is .Some(v) {
+            let start = fields[d.1].dv_start[v].to_u64()
+            let len = fields[d.1].dv_len[v]
             out.fields[at].dv_doc_id.push(d.0)
             let end = out.fields[at].dv.len().to_u32()
             out.fields[at].dv_start.push(end)
             out.fields[at].dv_len.push(len)
-            out.fields[at].dv.append(sources[d.1].fields[d.2].dv, start, start + len.to_u64())
+            out.fields[at].dv.append(fields[d.1].dv, start, start + len.to_u64())
         }
     }
-    for p in parts {
-        for v in sources[p.0].fields[p.1].ints {
-            if sources[p.0].live.contains(v.1.to_u64()) {
+    for p in 0..fields.len() {
+        for v in fields[p].ints {
+            if lives[p].contains(v.1.to_u64()) {
                 out.fields[at].ints.push(v)
             }
         }
-        for v in sources[p.0].fields[p.1].floats {
-            if sources[p.0].live.contains(v.1.to_u64()) {
+        for v in fields[p].floats {
+            if lives[p].contains(v.1.to_u64()) {
                 out.fields[at].floats.push(v)
             }
         }
-        for i in 0..sources[p.0].fields[p.1].vector_docs.len() {
-            if sources[p.0].live.contains(sources[p.0].fields[p.1].vector_docs[i].to_u64()) {
-                out.fields[at].vector_docs.push(sources[p.0].fields[p.1].vector_docs[i])
-                out.fields[at].vectors.push(sources[p.0].fields[p.1].vectors[i].clone())
+        for i in 0..fields[p].vector_docs.len() {
+            if lives[p].contains(fields[p].vector_docs[i].to_u64()) {
+                out.fields[at].vector_docs.push(fields[p].vector_docs[i])
+                out.fields[at].vectors.push(fields[p].vectors[i].clone())
             }
         }
     }
-    merge_terms(mut out.fields[at], sources, parts)
+    merge_terms(mut out.fields[at], fields, lives)
+}
+
+/// Copies the nested elements of the live documents, ascending by document.
+fn merge_table(mut out: MemSegment, sources: Vec<std.sync.Shared<Segment>>, live: Vec<bitmap.Dense>, path: str) fails { seeker_core.SeekerError } {
+    let tables: Vec<NestedTable> = []
+    let order: Vec<(u32, u64, u64)> = []
+    for i in 0..sources.len() {
+        let read: Result<Option<NestedTable>, seeker_core.SeekerError> = std.sync.Shared.with(sources[i], { g => try {
+            if g.table_at.lookup(path) is .Some(t) { .Some(g.read_table(t)?) } else { .None }
+        } })
+        let found: Option<NestedTable> = match read {
+            .Ok(x) => x.clone(),
+            .Err(e) => fail e.clone(),
+        }
+        let .Some(table) = found else { continue }
+        for slot in 0..table.doc_ids.len() {
+            if live[i].contains(table.doc_ids[slot].to_u64()) {
+                order.push((table.doc_ids[slot], tables.len(), slot))
+            }
+        }
+        tables.push(table.clone())
+    }
+    if order.is_empty() {
+        return
+    }
+    order.sort()
+    let at = out.nested_slot(path)
+    for o in order {
+        let count = tables[o.1].elem_count[o.2]
+        let from = tables[o.1].elem_start[o.2]
+        let to = out.nested_tables[at].add_doc(o.0, count)
+        for e in 0..count {
+            let elem = (from + e).to_u64()
+            for c in 0..tables[o.1].cols.len() {
+                if elem >= tables[o.1].cols[c].val_len.len() {
+                    continue
+                }
+                let len = tables[o.1].cols[c].val_len[elem].to_u64()
+                if len == 0 {
+                    continue
+                }
+                let start = tables[o.1].cols[c].val_start[elem].to_u64()
+                let col = out.nested_tables[at].open(to + e, tables[o.1].cols[c].field, len.to_u32())
+                out.nested_tables[at].cols[col].data.append(tables[o.1].cols[c].data, start, start + len)
+            }
+        }
+    }
 }
 
 /// Walks the sorted dictionaries together and copies live postings without decoding them.
-fn merge_terms(mut out: FieldIndex, sources: Vec<Segment>, parts: Vec<(u64, u64)>) {
+fn merge_terms(mut out: FieldIndex, fields: Vec<FieldIndex>, lives: Vec<bitmap.Dense>) {
     let next: Vec<u64> = []
-    for _ in parts {
+    for _ in fields {
         next.push(0)
     }
     let term: Vec<u8> = []
@@ -98,32 +163,30 @@ fn merge_terms(mut out: FieldIndex, sources: Vec<Segment>, parts: Vec<(u64, u64)
     loop {
         term.clear()
         let found = false
-        for k in 0..parts.len() {
-            let p = parts[k]
-            if next[k] >= sources[p.0].fields[p.1].term_count() {
+        for k in 0..fields.len() {
+            if next[k] >= fields[k].term_count() {
                 continue
             }
-            if !found || sources[p.0].fields[p.1].compare_term(next[k], term.view_of()) < 0 {
+            if !found || fields[k].compare_term(next[k], term.view_of()) < 0 {
                 found = true
-                let from = sources[p.0].fields[p.1].term_off[next[k]].to_u64()
-                let to = sources[p.0].fields[p.1].term_off[next[k] + 1].to_u64()
+                let from = fields[k].term_off[next[k]].to_u64()
+                let to = fields[k].term_off[next[k] + 1].to_u64()
                 term.clear()
-                term.push_bytes(sources[p.0].fields[p.1].term_bytes[from..to])
+                term.push_bytes(fields[k].term_bytes[from..to])
             }
         }
         if !found {
             break
         }
         hits.clear()
-        for k in 0..parts.len() {
-            let p = parts[k]
-            if next[k] >= sources[p.0].fields[p.1].term_count() || sources[p.0].fields[p.1].compare_term(next[k], term.view_of()) != 0 {
+        for k in 0..fields.len() {
+            if next[k] >= fields[k].term_count() || fields[k].compare_term(next[k], term.view_of()) != 0 {
                 continue
             }
-            for d in sources[p.0].fields[p.1].term_docs(next[k]) {
-                if sources[p.0].live.contains(d.0.to_u64()) {
+            for d in fields[k].term_docs(next[k]) {
+                if lives[k].contains(d.0.to_u64()) {
                     let end = d.1
-                    let _ = skip_payload(sources[p.0].fields[p.1].posts.view_of(), mut end)
+                    let _ = skip_payload(fields[k].posts.view_of(), mut end)
                     hits.push((d.0, k, d.1, end))
                 }
             }
@@ -137,9 +200,8 @@ fn merge_terms(mut out: FieldIndex, sources: Vec<Segment>, parts: Vec<(u64, u64)
         data.clear()
         let last: u32 = 0
         for h in hits {
-            let p = parts[h.1]
             push_n(mut data, (h.0 - last).to_u64())
-            data.push_bytes(sources[p.0].fields[p.1].posts[h.2..h.3])
+            data.push_bytes(fields[h.1].posts[h.2..h.3])
             last = h.0
         }
         out.add_term(term.view_of(), hits.len().to_u32(), data.view_of())
