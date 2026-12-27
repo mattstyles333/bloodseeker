@@ -1,0 +1,313 @@
+namespace seeker_query
+
+// Non-scoring clauses evaluated as doc sets, cached per shard generation. A `_name` is left out
+// of the cache key and recorded from the cached set.
+
+/// Length-prefixed, so two different clauses can never spell the same key.
+priv fn key_part(mut out: str, text: str) {
+    out.push("${text.len()}:")
+    out.push(text)
+}
+
+/// Whether a wanted value depends on the request clock.
+priv fn clock_bound(v: seeker_core.JsonVal) -> bool {
+    std.text.lower(v.to_json()).contains("now")
+}
+
+priv fn key_values(mut out: str, values: Vec<seeker_core.JsonVal>) -> bool {
+    out.push("${values.len()};")
+    for v in values {
+        if clock_bound(v) {
+            return false
+        }
+        key_part(mut out, v.to_json())
+    }
+    true
+}
+
+priv fn key_clauses(mut out: str, clauses: Vec<Query>, mark: bool) -> bool {
+    out.push("[${clauses.len()};")
+    for c in clauses {
+        if !write_key(mut out, c, mark) {
+            return false
+        }
+    }
+    true
+}
+
+/// Spells the doc set of `q` into `out`; false when `q` must not be cached. With `mark`, the
+/// places of `_name`s are kept, without their text.
+priv fn write_key(mut out: str, q: Query, mark: bool) -> bool {
+    match q {
+        .MatchAll { .. } => out.push("A"),
+        .MatchNone => out.push("0"),
+        .Term { field, value, ci, .. } => {
+            if clock_bound(value) {
+                return false
+            }
+            out.push(if ci { "Ti" } else { "T" })
+            key_part(mut out, field)
+            key_part(mut out, value.to_json())
+        },
+        .Terms { field, values, .. } => {
+            out.push("S")
+            key_part(mut out, field)
+            return key_values(mut out, values)
+        },
+        .Range { field, gt, gte, lt, lte, .. } => {
+            out.push("R")
+            key_part(mut out, field)
+            for bound in [gt.clone(), gte.clone(), lt.clone(), lte.clone()] {
+                if bound is .Some(v) {
+                    if clock_bound(v) {
+                        return false
+                    }
+                    out.push("+")
+                    key_part(mut out, v.to_json())
+                } else {
+                    out.push("-")
+                }
+            }
+        },
+        .Exists { field, .. } => {
+            out.push("E")
+            key_part(mut out, field)
+        },
+        .Ids { values, .. } => {
+            out.push("I${values.len()};")
+            for v in values {
+                key_part(mut out, v)
+            }
+        },
+        .Nested { path, query, inner_hits, .. } => {
+            if inner_hits is .Some(_) {
+                return false
+            }
+            out.push("N")
+            key_part(mut out, path)
+            return write_key(mut out, query[0], mark)
+        },
+        .ConstantScore { filter, .. } => return write_key(mut out, filter[0], mark),
+        .Wrapper { inner } => return write_key(mut out, inner[0], mark),
+        .Named { inner, .. } => {
+            if mark {
+                out.push("^")
+            }
+            return write_key(mut out, inner[0], mark)
+        },
+        .Bool { must, filter, should, must_not, msm, .. } => {
+            out.push("B")
+            key_part(mut out, msm)
+            return key_clauses(mut out, must, mark) && key_clauses(mut out, filter, mark) && key_clauses(mut out, should, mark) && key_clauses(mut out, must_not, mark)
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// The cache key of a pure, deterministic filter clause.
+priv fn filter_cache_key(q: Query) -> Option<str> {
+    let out: str = "F"
+    if write_key(mut out, q, false) { .Some(move out) } else { .None }
+}
+
+priv fn cacheable(q: Query) -> bool {
+    filter_cache_key(q) is .Some(_)
+}
+
+/// The `_name`d clauses of one nested element test, in evaluation order.
+priv fn inner_names(q: Query, mut out: Vec<(str, Query)>) {
+    match q {
+        .Named { name, inner } => {
+            out.push((name.clone(), inner[0].clone()))
+            inner_names(inner[0], mut out)
+        },
+        .Bool { must, filter, should, must_not, .. } => {
+            for c in must {
+                inner_names(c, mut out)
+            }
+            for c in filter {
+                inner_names(c, mut out)
+            }
+            for c in should {
+                inner_names(c, mut out)
+            }
+            for c in must_not {
+                inner_names(c, mut out)
+            }
+        },
+        .ConstantScore { filter, .. } => inner_names(filter[0], mut out),
+        .Wrapper { inner } => inner_names(inner[0], mut out),
+        .DisMax { queries, .. } => {
+            for c in queries {
+                inner_names(c, mut out)
+            }
+        },
+        .Boosting { positive, negative, .. } => {
+            inner_names(positive[0], mut out)
+            inner_names(negative[0], mut out)
+        },
+        _ => {},
+    }
+}
+
+/// Whether any clause below `q`, nested ones included, carries a `_name`.
+priv fn deep_named(q: Query) -> bool {
+    match q {
+        .Named { .. } => true,
+        .Nested { query, .. } => deep_named(query[0]),
+        _ => {
+            let children = sub_queries(q)
+            for c in children {
+                if deep_named(c.1) {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+priv fn live_bits<R: ?Discard + seeker_core.ShardReader>(r: R, docs: Vec<u32>) -> Vec<u64> {
+    let bits = bitset_from_docs([], r.max_doc_id())
+    for d in docs {
+        if r.is_live(d) {
+            bitset_add(mut bits, d)
+        }
+    }
+    bits
+}
+
+/// The live docs matching the cacheable clause `q`, recording its `_name`s.
+priv fn filter_bits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<u64> fails { seeker_core.SeekerError } {
+    match q {
+        .Named { name, inner } => {
+            let bits = filter_bits(r, inner[0], mut ctx)?
+            ctx.names.push((name.clone(), bits.clone()))
+            return bits
+        },
+        .Wrapper { inner } => return filter_bits(r, inner[0], mut ctx)?,
+        .ConstantScore { filter, .. } => return filter_bits(r, filter[0], mut ctx)?,
+        .MatchAll { .. } => return bitset_from_docs(r.live_doc_ids(), r.max_doc_id()),
+        .MatchNone => return bitset_from_docs([], r.max_doc_id()),
+        .Nested { query, .. } => {
+            if deep_named(query[0]) {
+                return named_nested_bits(r, q, mut ctx)?
+            }
+        },
+        _ => {},
+    }
+    let key: Option<str> = .None
+    if !deep_named(q) {
+        key = filter_cache_key(q)
+    }
+    if key is .Some(k) && r.filter_cache_get(k) is .Some(bits) {
+        return bits.clone()
+    }
+    let bits: Vec<u64> = match q {
+        .Bool { .. } => bool_bits(r, q, mut ctx)?,
+        .Nested { .. } => live_bits(r, docs_of(nested_hits(r, q, .None, mut ctx)?)),
+        _ => live_bits(r, docs_of(eval_leaf(r, q, mut ctx)?)),
+    }
+    if key is .Some(k) {
+        r.filter_cache_put(k, bits.clone())
+    }
+    bits
+}
+
+/// A `nested` clause with `_name`s inside: one cached set for it and one per inner name.
+priv fn named_nested_bits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<u64> fails { seeker_core.SeekerError } {
+    let .Nested { query, .. } = q else { return [] }
+    let named: Vec<(str, Query)> = []
+    inner_names(query[0], mut named)
+    let marked: str = ""
+    let keyed = write_key(mut marked, q, true)
+    if keyed && r.filter_cache_get("M$marked") is .Some(bits) {
+        let sets: Vec<(str, Vec<u64>)> = []
+        for i in 0..named.len() {
+            let .Some(set) = r.filter_cache_get("M$i|$marked") else { break }
+            sets.push((named[i].0.clone(), set.clone()))
+        }
+        if sets.len() == named.len() {
+            for s in sets {
+                ctx.names.push((s.0.clone(), s.1.clone()))
+            }
+            return bits.clone()
+        }
+    }
+    let start = ctx.names.len()
+    let bits = live_bits(r, docs_of(nested_hits(r, q, .None, mut ctx)?))
+    if keyed && ctx.names.len() == start + named.len() {
+        r.filter_cache_put("M$marked", bits.clone())
+        for i in 0..named.len() {
+            r.filter_cache_put("M$i|$marked", ctx.names[start + i].1.clone())
+        }
+    }
+    bits
+}
+
+/// A `bool` as set algebra: no clause of a filter contributes a score.
+priv fn bool_bits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<u64> fails { seeker_core.SeekerError } {
+    let .Bool { must, filter, should, must_not, msm, .. } = q else { return [] }
+    let acc: Option<Vec<u64>> = .None
+    for group in [must.clone(), filter.clone()] {
+        for c in group {
+            let bits = filter_bits(r, c, mut ctx)?
+            if acc is .Some(a) {
+                let both = a
+                bitset_and(mut both, bits)
+                acc = .Some(move both)
+            } else {
+                acc = .Some(move bits)
+            }
+        }
+    }
+    let need: u64 = if !msm.is_empty() {
+        min_match(msm, should.len())
+    } else if must.is_empty() && filter.is_empty() && !should.is_empty() {
+        1
+    } else {
+        0
+    }
+    let sets: Vec<Vec<u64>> = []
+    for c in should {
+        sets.push(filter_bits(r, c, mut ctx)?)
+    }
+    let out: Vec<u64> = acc ?? bitset_from_docs(r.live_doc_ids(), r.max_doc_id())
+    if need == 1 {
+        let any = bitset_from_docs([], r.max_doc_id())
+        for s in sets {
+            bitset_or(mut any, s)
+        }
+        bitset_and(mut out, any)
+    } else if need > 1 {
+        let kept = bitset_from_docs([], r.max_doc_id())
+        let docs = bitset_to_docs(out)
+        for d in docs {
+            let matched: u64 = 0
+            for s in sets {
+                if bitset_contains(s, d) {
+                    matched += 1
+                }
+            }
+            if matched >= need {
+                bitset_add(mut kept, d)
+            }
+        }
+        out = move kept
+    }
+    for c in must_not {
+        let named = ctx.names.len()
+        let bits = filter_bits(r, c, mut ctx)?
+        drop_names(mut ctx, named)
+        bitset_and_not(mut out, bits)
+    }
+    out
+}
+
+/// Forgets the names recorded since `len`: a `must_not` match is no match.
+priv fn drop_names(mut ctx: Ctx, len: u64) {
+    while ctx.names.len() > len {
+        let _ = ctx.names.pop() ?? ("", [])
+    }
+}

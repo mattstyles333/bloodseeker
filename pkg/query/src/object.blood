@@ -10,7 +10,7 @@ priv fn column_field(path: str, field: str, ctx: Ctx) -> bool {
     let kind = f.field_type
     let scalar = kind == .Keyword || kind == .Boolean || kind == .Date || is_integer_type(kind) || kind == .Double || kind == .Float
     // Columns drop values past `ignore_above` and may be absent without `doc_values`.
-    if !scalar || !f.doc_values || f.ignore_above > 0 || !f.normalizer.is_empty() || !index_is_exact(ctx.mapping, f, field) {
+    if !scalar || !f.doc_values || f.ignore_above > 0 || (!f.normalizer.is_empty() && kind != .Keyword) || !index_is_exact(ctx.mapping, f, field) {
         return false
     }
     for i in path.len() + 1..field.len() {
@@ -35,6 +35,60 @@ priv fn column_text(path: str, field: str, ctx: Ctx) -> bool {
     column_field(path, field, ctx) && field_type(ctx.mapping, field) is .Some(t) && t == .Keyword
 }
 
+priv fn has_normalizer(field: str, ctx: Ctx) -> bool {
+    ctx.mapping.lookup_field(field) is .Some(f) && !f.normalizer.is_empty()
+}
+
+priv fn normalized_all<R: ?Discard + seeker_core.ShardReader>(r: R, clauses: Vec<Query>, ctx: Ctx) -> Vec<Query> {
+    let out: Vec<Query> = []
+    for c in clauses {
+        out.push(normalized(r, c, ctx))
+    }
+    out
+}
+
+priv fn normalized_bound<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, bound: Option<seeker_core.JsonVal>, ctx: Ctx) -> Option<seeker_core.JsonVal> {
+    let .Some(v) = bound else { return .None }
+    .Some(seeker_core.json_str(keyword_term(r, field, scalar_text(v), ctx)))
+}
+
+/// `q` with the wanted values of normalized keyword fields put in their indexed form.
+priv fn normalized<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, ctx: Ctx) -> Query {
+    match q {
+        .Term { field, value, boost, ci } => {
+            if !has_normalizer(field, ctx) {
+                return q.clone()
+            }
+            .Term { field: field.clone(), value: seeker_core.json_str(keyword_term(r, field, scalar_text(value), ctx)), boost, ci }
+        },
+        .Terms { field, values, boost } => {
+            if !has_normalizer(field, ctx) {
+                return q.clone()
+            }
+            let out: Vec<seeker_core.JsonVal> = []
+            for v in values {
+                out.push(seeker_core.json_str(keyword_term(r, field, scalar_text(v), ctx)))
+            }
+            .Terms { field: field.clone(), values: move out, boost }
+        },
+        .Range { field, gt, gte, lt, lte, boost } => {
+            if !has_normalizer(field, ctx) {
+                return q.clone()
+            }
+            .Range { field: field.clone(), gt: normalized_bound(r, field, gt, ctx), gte: normalized_bound(r, field, gte, ctx), lt: normalized_bound(r, field, lt, ctx), lte: normalized_bound(r, field, lte, ctx), boost }
+        },
+        .Prefix { field, value, boost, ci } => .Prefix { field: field.clone(), value: keyword_term(r, field, value, ctx), boost, ci },
+        .Wildcard { field, value, boost, ci } => .Wildcard { field: field.clone(), value: keyword_term(r, field, value, ctx), boost, ci },
+        .Bool { must, filter, should, must_not, msm, boost } => .Bool { must: normalized_all(r, must, ctx), filter: normalized_all(r, filter, ctx), should: normalized_all(r, should, ctx), must_not: normalized_all(r, must_not, ctx), msm: msm.clone(), boost },
+        .ConstantScore { filter, boost } => .ConstantScore { filter: normalized_all(r, filter, ctx), boost },
+        .DisMax { queries, tie_breaker, boost } => .DisMax { queries: normalized_all(r, queries, ctx), tie_breaker, boost },
+        .Boosting { positive, negative, negative_boost, boost } => .Boosting { positive: normalized_all(r, positive, ctx), negative: normalized_all(r, negative, ctx), negative_boost, boost },
+        .Named { name, inner } => .Named { name: name.clone(), inner: normalized_all(r, inner, ctx) },
+        .Wrapper { inner } => .Wrapper { inner: normalized_all(r, inner, ctx) },
+        _ => q.clone(),
+    }
+}
+
 /// Whether `q`, run against one element at `path`, needs only that element's columns.
 /// Full text, scripts, geo and `nested` inside `nested` read `_source` instead.
 priv fn can_eval_columnar(path: str, q: Query, ctx: Ctx) -> bool {
@@ -43,7 +97,7 @@ priv fn can_eval_columnar(path: str, q: Query, ctx: Ctx) -> bool {
         .Term { field, .. } | .Terms { field, .. } => column_field(path, field, ctx),
         .Range { field, .. } | .Exists { field, .. } => column_field(path, field, ctx),
         .Prefix { field, .. } | .Wildcard { field, .. } => column_text(path, field, ctx),
-        .Regexp { field, .. } | .Fuzzy { field, .. } => column_text(path, field, ctx),
+        .Regexp { field, .. } | .Fuzzy { field, .. } => column_text(path, field, ctx) && !has_normalizer(field, ctx),
         .Bool { must, filter, should, must_not, .. } => all_columnar(path, must, ctx) && all_columnar(path, filter, ctx) && all_columnar(path, should, ctx) && all_columnar(path, must_not, ctx),
         .ConstantScore { filter, .. } => all_columnar(path, filter, ctx),
         .Boosting { positive, negative, .. } => all_columnar(path, positive, ctx) && all_columnar(path, negative, ctx),
@@ -63,7 +117,7 @@ priv fn object_tokens<R: ?Discard + seeker_core.ShardReader>(r: R, obj: seeker_c
     for v in values {
         let text = scalar_text(v)
         if exact {
-            out.push((text, base))
+            out.push((keyword_term(r, field, text, ctx), base))
             base += 100
             continue
         }
@@ -225,17 +279,29 @@ priv fn object_match<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, obj:
         .Term { field, boost, .. } | .Terms { field, boost, .. } => {
             if field_type(ctx.mapping, field) is .Some(t) && is_value_type(t) {
                 object_values(r, q, obj, field, boost, ctx)
-            } else if any_token(r, q, obj, field, ctx)? {
+            } else if any_token(r, normalized(r, q, ctx), obj, field, ctx)? {
                 .Some(boost)
             } else {
                 .None
             }
         },
-        .Prefix { field, boost, .. } | .Wildcard { field, boost, .. } => if any_token(r, q, obj, field, ctx)? { .Some(boost) } else { .None },
+        .Prefix { field, boost, .. } | .Wildcard { field, boost, .. } => if any_token(r, normalized(r, q, ctx), obj, field, ctx)? { .Some(boost) } else { .None },
         .Regexp { field, boost, .. } => if any_token(r, q, obj, field, ctx)? { .Some(boost) } else { .None },
         .Fuzzy { field, boost, .. } => if any_token(r, q, obj, field, ctx)? { .Some(boost) } else { .None },
         .Exists { field, boost } => if source_values(obj, field).is_empty() { .None } else { .Some(boost) },
-        .Range { field, boost, .. } => object_values(r, q, obj, field, boost, ctx),
+        .Range { field, boost, .. } => if has_normalizer(field, ctx) {
+            let wanted = normalized(r, q, ctx)
+            let tokens = object_tokens(r, obj, field, ctx)
+            let hit: Option<f64> = .None
+            for t in tokens {
+                if leaf_test(r, wanted, field, field_type(ctx.mapping, field), seeker_core.json_str(t.0), ctx.now_ms) {
+                    hit = .Some(boost)
+                }
+            }
+            hit
+        } else {
+            object_values(r, q, obj, field, boost, ctx)
+        },
         .GeoBoundingBox { field, boost, .. } | .GeoDistance { field, boost, .. } => object_values(r, q, obj, field, boost, ctx),
         .GeoPolygon { field, boost, .. } => object_values(r, q, obj, field, boost, ctx),
         .GeoShape { field, boost, .. } => object_values(r, q, obj, field, boost, ctx),

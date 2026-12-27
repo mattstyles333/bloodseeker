@@ -1,26 +1,17 @@
 namespace seeker_query
 
-priv fn names_of(names: Vec<(u32, str)>) -> Map<u32, Vec<str>> {
-    let out: Map<u32, Vec<str>> = Map.new()
+/// The `_name`s of the clauses that matched `doc`.
+priv fn matched_names(names: Vec<(str, Vec<u64>)>, doc: u32) -> Vec<str> {
+    let out: Vec<str> = []
     for n in names {
-        let have = out.lookup(n.0) ?? []
-        if !have.contains(n.1.clone()) {
-            have.push(n.1.clone())
-            out.insert(n.0, move have)
+        if bitset_contains(n.1, doc) && !out.contains(n.0.clone()) {
+            out.push(n.0.clone())
         }
     }
     out
 }
 
-/// The `_name`s of the clauses that matched `doc`.
-priv fn matched_names(names: Map<u32, Vec<str>>, doc: u32) -> Vec<str> {
-    if names.len() == 0 {
-        return []
-    }
-    names.lookup(doc) ?? []
-}
-
-priv fn scored(hits: Vec<Hit>, names: Map<u32, Vec<str>>) -> Vec<ScoredDoc> {
+priv fn scored(hits: Vec<Hit>, names: Vec<(str, Vec<u64>)>) -> Vec<ScoredDoc> {
     let out: Vec<ScoredDoc> = []
     for h in hits {
         out.push(ScoredDoc { doc_id: h.doc, score: h.score, matched_queries: matched_names(names, h.doc) })
@@ -31,7 +22,7 @@ priv fn scored(hits: Vec<Hit>, names: Map<u32, Vec<str>>) -> Vec<ScoredDoc> {
 pub fn collect_matches<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, now_ms: i64) -> Vec<ScoredDoc> fails { seeker_core.SeekerError } {
     let ctx = new_ctx(r, now_ms)
     let hits = eval(r, q, mut ctx)?
-    scored(hits, names_of(ctx.names))
+    scored(hits, ctx.names)
 }
 
 pub fn count_matches<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, now_ms: i64) -> u64 fails { seeker_core.SeekerError } {
@@ -185,8 +176,12 @@ priv fn sort_key(spec: seeker_core.JsonVal) -> SortKey fails { seeker_core.Seeke
     }
     let kind: str = if field == "_score" { "score" } else if field == "_doc" || field == "_shard_doc" { "doc" } else if field == "_id" { "id" } else if field == "_geo_distance" { "geo" } else if field == "_script" { "script" } else { "field" }
     let default_order: str = if kind == "score" { "desc" } else { "asc" }
-    let desc = opt_str(options, "order", default_order) == "desc"
+    let desc = std.text.lower(opt_str(options, "order", default_order)) == "desc"
     let missing = options.get("missing") ?? seeker_core.json_str("_last")
+    let placed = std.text.lower(scalar_text(missing))
+    if placed == "_first" || placed == "_last" {
+        missing = seeker_core.json_str(placed)
+    }
     let script: str = ""
     let params = seeker_core.json_obj([])
     let origin: Vec<seeker_core.GeoPoint> = []
@@ -214,7 +209,7 @@ priv fn sort_key(spec: seeker_core.JsonVal) -> SortKey fails { seeker_core.Seeke
         }
         unit = seeker_core.parse_distance_meters("1${opt_str(options, "unit", "m")}")?
     }
-    let mode = opt_str(options, "mode", if desc { "max" } else { "min" })
+    let mode = std.text.lower(opt_str(options, "mode", if desc { "max" } else { "min" }))
     SortKey { kind: move kind, field: move field, desc, missing_first: scalar_text(missing) == "_first", missing: missing.clone(), mode: move mode, scopes: scopes_of(options)?, origin: move origin, unit, script: move script, params: move params }
 }
 
@@ -676,23 +671,28 @@ pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_c
         }
         hits = move kept
     }
-    let names = names_of(ctx.names)
+    // `post_filter` runs first so that its `_name`s reach the hits.
+    let allowed: Option<Vec<u64>> = .None
+    if req.post_filter is .Some(filter) {
+        let query = parse_query(filter)?
+        if cacheable(query) {
+            allowed = .Some(filter_bits(r, query, mut ctx)?)
+        } else {
+            let found = set_of(docs_of(hits))
+            allowed = .Some(bitset_from_docs(docs_of(eval_within(r, query, found, mut ctx)?), r.max_doc_id()))
+        }
+    }
     // Aggregations run over the matches before `post_filter`; nothing else reads them.
     let matched: Vec<ScoredDoc> = []
     if !(req.aggs.as_object() ?? []).is_empty() {
-        matched = scored(hits, names)
+        matched = scored(hits, ctx.names)
     }
     let selected: Vec<ScoredDoc> = []
-    if req.post_filter is .Some(filter) {
-        let found = set_of(docs_of(hits))
-        let allowed = scores_of(eval_within(r, parse_query(filter)?, found, mut ctx)?)
-        for h in hits {
-            if allowed.contains(h.doc) {
-                selected.push(ScoredDoc { doc_id: h.doc, score: h.score, matched_queries: matched_names(names, h.doc) })
-            }
+    for h in hits {
+        if allowed is .Some(bits) && !bitset_contains(bits, h.doc) {
+            continue
         }
-    } else {
-        selected = scored(hits, names)
+        selected.push(ScoredDoc { doc_id: h.doc, score: h.score, matched_queries: matched_names(ctx.names, h.doc) })
     }
     let total = selected.len()
     let relation: str = "eq"
@@ -827,7 +827,7 @@ pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_c
     }
     let suggest: Option<seeker_core.JsonVal> = .None
     if req.suggest is .Some(spec) {
-        suggest = .Some(run_suggesters(r, spec))
+        suggest = .Some(run_suggesters(r, spec, ctx.now_ms))
     }
     ShardSearchOutput { total_hits: total, total_relation: move relation, max_score, hits: move out, matched_docs: move matched, suggest: move suggest }
 }
