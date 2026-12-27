@@ -349,7 +349,8 @@ pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u
             if request.get("size") is .None {
                 request.set_field("size", knn.get("k") ?? ji(10))
             }
-            ok(e.search_api(target, request, c.q)?)
+            let (bytes, _) = e.search_api_bytes(target, request, c.q)?
+            json_reply(move bytes)
         },
         "_count" => e.count_reply(target, body, c.q)?,
         "_explain" => ok(e.explain(target, id, parse_body(body)?, c.q)?),
@@ -518,7 +519,11 @@ pub fn path_segments(path: str) -> Vec<str> {
     out
 }
 
-priv fn finish(mut out: HttpResponseData, q: Vec<(str, str)>, headers: Vec<(str, str)>, head: bool) {
+/// Shapes and compresses a reply. Needs no engine, so the server runs it outside the lock.
+fn finish(mut out: HttpResponseData, c: Call) {
+    let q = c.q
+    let headers = c.headers
+    let head = c.method == "HEAD"
     let json = out.content_type == "application/json"
     if json && !out.body.is_empty() && (param(q, "filter_path") is .Some(_) || flag(q, "pretty")) {
         let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse_bytes(out.body.view_of())
@@ -547,38 +552,53 @@ priv fn finish(mut out: HttpResponseData, q: Vec<(str, str)>, headers: Vec<(str,
     }
 }
 
-/// Handles one request and always answers, turning failures into Elasticsearch error bodies.
-pub fn BloodseekerEngine.dispatch(mut e: BloodseekerEngine, method: str, path: str, query: str, headers: Vec<(str, str)>, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    e.request_total += 1
-    let q = parse_query_pairs(query)
-    let c = Call { method: method.clone(), path: path.clone(), segs: path_segments(path), q: q.clone(), headers: headers.clone() }
-    let out = reply(200, "application/json", "")
+/// A request parsed and unpacked, ready for the engine.
+struct Inbound {
+    call: Call,
+    unpacked: Option<Vec<u8>>,
+    early: Option<seeker_core.SeekerError>,
+}
+
+/// Parses the target and unpacks a gzip body. Needs no engine, so the server runs it outside the lock.
+fn decode_request(method: str, path: str, query: str, headers: Vec<(str, str)>, body: [u8], max_body: u64) -> Inbound {
+    let call = Call { method: method.clone(), path: path.clone(), segs: path_segments(path), q: parse_query_pairs(query), headers: headers.clone() }
     let encoding = header_of(headers, "content-encoding") ?? ""
     let early: Option<seeker_core.SeekerError> = .None
     let unpacked: Option<Vec<u8>> = .None
     if encoding.contains("gzip") {
-        unpacked = try std.compress.gzip.decompress(body, e.config.max_body_bytes)
+        unpacked = try std.compress.gzip.decompress(body, max_body)
         if unpacked is .None {
             early = .Some(bad("request body is not valid gzip or is too large"))
         }
     }
     let size = if unpacked is .Some(bytes) { bytes.len() } else { body.len() }
-    if size > e.config.max_body_bytes {
+    if size > max_body {
         early = .Some(seeker_core.SeekerError.new(413, "content_too_long_exception", "entity content is too long"))
     }
-    if early is .Some(err) {
-        out = error_reply(err)
-    } else {
-        let result: Result<HttpResponseData, seeker_core.SeekerError> = if unpacked is .Some(bytes) {
-            try e.route(c, bytes.view_of())
-        } else {
-            try e.route(c, body)
-        }
-        match move result {
-            .Ok(r) => out = move r,
-            .Err(err) => out = error_reply(err),
-        }
+    Inbound { call: move call, unpacked: move unpacked, early: move early }
+}
+
+/// Runs a decoded request against the engine, turning failures into Elasticsearch error bodies.
+fn BloodseekerEngine.execute(mut e: BloodseekerEngine, r: Inbound, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    e.request_total += 1
+    if r.early is .Some(err) {
+        return error_reply(err)
     }
-    finish(mut out, q, headers, method == "HEAD")
+    let result: Result<HttpResponseData, seeker_core.SeekerError> = if r.unpacked is .Some(bytes) {
+        try e.route(r.call, bytes.view_of())
+    } else {
+        try e.route(r.call, body)
+    }
+    match move result {
+        .Ok(out) => out,
+        .Err(err) => error_reply(err),
+    }
+}
+
+/// Handles one request and always answers.
+pub fn BloodseekerEngine.dispatch(mut e: BloodseekerEngine, method: str, path: str, query: str, headers: Vec<(str, str)>, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let request = decode_request(method, path, query, headers, body, e.config.max_body_bytes)
+    let out = e.execute(request, body)
+    finish(mut out, request.call)
     out
 }

@@ -295,10 +295,13 @@ priv fn serve_connection(move conn: std.os.Fd, shared: std.sync.Shared<std.sync.
                 break
             },
             .Ready { req } => {
+                // Only engine work holds the lock: (de)compression and reshaping run beside it.
+                let request = decode_request(req.method, req.path, req.query, req.headers, req.body.view_of(), max_body)
                 let out = reply(500, "application/json", "")
                 std.sync.Shared.with_mutex(shared, { mut e => {
-                    out = e.dispatch(req.method, req.path, req.query, req.headers, req.body.view_of())
+                    out = e.execute(request, req.body.view_of())
                 } })
+                finish(mut out, request.call)
                 if !send_reply(conn, out, req.keep_alive, req.method == "HEAD") || !req.keep_alive {
                     break
                 }
