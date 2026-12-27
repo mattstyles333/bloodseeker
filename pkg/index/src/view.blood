@@ -19,6 +19,8 @@ pub fn Shard.view<A: seeker_core.TextAnalyzer>(s: Shard, move analyzer: A) -> Sh
         next_doc_id: s.next_doc_id,
         next_seg_id: s.next_seg_id,
         segments: s.segments.clone(),
+        pending_segments: [],
+        buffer_unparsed: false,
         buffer: [],
         buffer_at: Map.new(),
         tombstones: Map.new(),
@@ -40,7 +42,7 @@ pub fn Shard.view<A: seeker_core.TextAnalyzer>(s: Shard, move analyzer: A) -> Sh
 fn Shard.locate(s: Shard, doc_id: u32) -> Option<(u64, u64)> {
     for i in 0..s.segments.len() {
         if s.segments[i].live.contains(doc_id.to_u64()) {
-            if s.segments[i].doc_at.lookup(doc_id) is .Some(at) {
+            if s.segments[i].slot_of(doc_id) is .Some(at) {
                 return .Some((i, at))
             }
         }
@@ -71,8 +73,11 @@ fn Shard.live_postings(s: Shard, field: str, term: str) -> Vec<seeker_core.Posti
             }
         }
     }
-    out.sort_by { a, b =>
-        if a.doc_id < b.doc_id { .Less } else if a.doc_id == b.doc_id { .Equal } else { .Greater }
+    // One segment's postings are already ascending.
+    if s.segments.len() > 1 {
+        out.sort_by { a, b =>
+            if a.doc_id < b.doc_id { .Less } else if a.doc_id == b.doc_id { .Equal } else { .Greater }
+        }
     }
     out
 }
@@ -102,9 +107,11 @@ fn Shard.live_terms(s: Shard, field: str, prefix: str) -> Vec<str> {
     for i in 0..s.segments.len() {
         let .Some(f) = s.segments[i].field_at.lookup(field) else { continue }
         let untouched = s.segments[i].live_count() == s.segments[i].docs.len()
-        for t in 0..s.segments[i].fields[f].terms.len() {
-            if !s.segments[i].fields[f].terms[t].starts_with(prefix) {
-                continue
+        let want = std.bytes.of_str(prefix)
+        for t in s.segments[i].fields[f].lower_bound(want.view_of())..s.segments[i].fields[f].term_count() {
+            let term = s.segments[i].fields[f].term(t)
+            if !term.starts_with(prefix) {
+                break
             }
             let alive = untouched || (for d in s.segments[i].fields[f].term_docs(t) {
                 if s.segments[i].live.contains(d.0.to_u64()) {
@@ -113,8 +120,8 @@ fn Shard.live_terms(s: Shard, field: str, prefix: str) -> Vec<str> {
             } else {
                 false
             })
-            if alive && seen.insert(s.segments[i].fields[f].terms[t].clone()) {
-                out.push(s.segments[i].fields[f].terms[t].clone())
+            if alive && seen.insert(term.clone()) {
+                out.push(term)
             }
         }
     }
@@ -244,11 +251,6 @@ pub struct RangeF64 {
     pub hi_inc: bool,
 }
 
-/// A fallback batch column over decoded values.
-fn mixed_col(move off: Vec<u32>, move vals: Vec<seeker_core.DocValue>) -> seeker_core.TypedCol {
-    if vals.is_empty() { .Empty } else { .Mixed { off, vals } }
-}
-
 pub fn Shard.r_index_name(s: Shard) -> str { s.index_name.clone() }
 
 pub fn Shard.r_mapping(s: Shard) -> seeker_core.IndexMapping { s.mapping.clone() }
@@ -309,7 +311,8 @@ pub fn Shard.r_postings_docs(s: Shard, field: str, term: str) -> Vec<u32> {
             }
         }
     }
-    sorted_unique(move out)
+    // One segment's postings are already ascending and unique.
+    if s.segments.len() > 1 { sorted_unique(move out) } else { out }
 }
 
 pub fn Shard.r_terms_with_prefix(s: Shard, field: str, prefix: str) -> Vec<str> { s.live_terms(field, prefix) }
@@ -346,15 +349,30 @@ pub fn Shard.r_doc_values(s: Shard, field: str, doc_id: u32) -> Vec<seeker_core.
 }
 
 pub fn Shard.r_doc_values_batch(s: Shard, field: str, doc_ids: [u32]) -> seeker_core.TypedCol {
-    let off: Vec<u32> = [0]
-    let vals: Vec<seeker_core.DocValue> = []
+    let field_of: Vec<u64> = Vec.with_capacity(s.segments.len())
+    let cursors: Vec<u64> = Vec.with_capacity(s.segments.len())
+    for i in 0..s.segments.len() {
+        field_of.push(s.segments[i].field_at.lookup(field) ?? std.u64.MAX)
+        cursors.push(0)
+    }
+    let off: Vec<u32> = Vec.with_capacity(doc_ids.len() + 1)
+    off.push(0)
+    let vals = ColData.new()
     for i in 0..doc_ids.len() {
-        for v in s.r_doc_values(field, doc_ids[i]) {
-            vals.push(v.clone())
+        let doc_id = doc_ids[i]
+        if s.locate(doc_id) is .Some(at) {
+            let g = at.0
+            let f = field_of[g]
+            if f != std.u64.MAX {
+                if seek_u32(s.segments[g].fields[f].dv_doc_id, doc_id, mut cursors[g]) is .Some(v) {
+                    let start = s.segments[g].fields[f].dv_start[v].to_u64()
+                    vals.append(s.segments[g].fields[f].dv, start, start + s.segments[g].fields[f].dv_len[v].to_u64())
+                }
+            }
         }
         off.push(vals.len().to_u32())
     }
-    mixed_col(move off, move vals)
+    vals.into_typed(move off)
 }
 
 pub fn Shard.r_has_nested_columns(s: Shard, path: str) -> bool {
@@ -374,25 +392,56 @@ pub fn Shard.r_nested_elem_values(s: Shard, path: str, doc_id: u32, elem_idx: u3
 }
 
 pub fn Shard.r_nested_batch(s: Shard, path: str, fields: [str], doc_ids: [u32]) -> seeker_core.NestedBatch {
-    let doc_elem_off: Vec<u32> = [0]
+    let table_of: Vec<u64> = Vec.with_capacity(s.segments.len())
+    let cursors: Vec<u64> = Vec.with_capacity(s.segments.len())
+    for i in 0..s.segments.len() {
+        table_of.push(s.segments[i].nested_at.lookup(path) ?? std.u64.MAX)
+        cursors.push(0)
+    }
+    // Each requested document's `(segment, first element, element count)`.
+    let rows: Vec<(u64, u64, u64)> = Vec.with_capacity(doc_ids.len())
+    let doc_elem_off: Vec<u32> = Vec.with_capacity(doc_ids.len() + 1)
+    doc_elem_off.push(0)
     let total: u32 = 0
     for i in 0..doc_ids.len() {
-        total += s.r_nested_elem_count(path, doc_ids[i])
+        let doc_id = doc_ids[i]
+        if s.locate(doc_id) is .Some(at) {
+            let g = at.0
+            let t = table_of[g]
+            if t != std.u64.MAX {
+                if seek_u32(s.segments[g].nested_tables[t].doc_ids, doc_id, mut cursors[g]) is .Some(slot) {
+                    let count = s.segments[g].nested_tables[t].elem_count[slot]
+                    rows.push((g, s.segments[g].nested_tables[t].elem_start[slot].to_u64(), count.to_u64()))
+                    total += count
+                }
+            }
+        }
         doc_elem_off.push(total)
     }
-    let cols: Vec<seeker_core.TypedCol> = []
+    let cols: Vec<seeker_core.TypedCol> = Vec.with_capacity(fields.len())
+    let col_of: Vec<u64> = Vec.with_capacity(s.segments.len())
     for c in 0..fields.len() {
-        let off: Vec<u32> = [0]
-        let vals: Vec<seeker_core.DocValue> = []
-        for i in 0..doc_ids.len() {
-            for e in 0..doc_elem_off[i + 1] - doc_elem_off[i] {
-                for v in s.r_nested_elem_values(path, doc_ids[i], e, fields[c]) {
-                    vals.push(v.clone())
+        col_of.clear()
+        for g in 0..s.segments.len() {
+            let t = table_of[g]
+            col_of.push(if t == std.u64.MAX { std.u64.MAX } else { s.segments[g].nested_tables[t].col_at.lookup(fields[c]) ?? std.u64.MAX })
+        }
+        let off: Vec<u32> = Vec.with_capacity(total.to_u64() + 1)
+        off.push(0)
+        let vals = ColData.new()
+        for row in rows {
+            let g = row.0
+            let t = table_of[g]
+            let k = col_of[g]
+            for elem in row.1..row.1 + row.2 {
+                if k != std.u64.MAX && elem < s.segments[g].nested_tables[t].cols[k].val_len.len() {
+                    let start = s.segments[g].nested_tables[t].cols[k].val_start[elem].to_u64()
+                    vals.append(s.segments[g].nested_tables[t].cols[k].data, start, start + s.segments[g].nested_tables[t].cols[k].val_len[elem].to_u64())
                 }
                 off.push(vals.len().to_u32())
             }
         }
-        cols.push(mixed_col(move off, move vals))
+        cols.push(vals.into_typed(move off))
     }
     seeker_core.NestedBatch { doc_elem_off, cols }
 }

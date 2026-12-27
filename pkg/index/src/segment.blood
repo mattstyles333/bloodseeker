@@ -13,9 +13,11 @@ struct StoredDoc {
 
 struct FieldIndex {
     pub name: str,
-    /// Sorted once the segment is sealed.
-    pub terms: Vec<str>,
-    /// Aligned with `terms`: live and deleted postings, and where they start in `posts`.
+    /// The dictionary, sorted once the segment is sealed: term `t` is
+    /// `term_bytes[term_off[t]..term_off[t + 1]]`.
+    pub term_bytes: Vec<u8>,
+    pub term_off: Vec<u32>,
+    /// Aligned with the terms: live and deleted postings, and where they start in `posts`.
     pub term_df: Vec<u32>,
     pub term_start: Vec<u32>,
     /// Packed posting lists, each ascending by `doc_id`; see `postings.blood`.
@@ -25,7 +27,7 @@ struct FieldIndex {
     pub dv_doc_id: Vec<u32>,
     pub dv_start: Vec<u32>,
     pub dv_len: Vec<u32>,
-    pub dv_items: Vec<seeker_core.DocValue>,
+    pub dv: ColData,
     /// Sorted (value, doc) block arrays for range queries.
     pub ints: Vec<(i64, u32)>,
     pub floats: Vec<(f64, u32)>,
@@ -62,7 +64,7 @@ struct Segment {
 }
 
 fn FieldIndex.new(name: str) -> FieldIndex {
-    FieldIndex { name: name.clone(), terms: [], term_df: [], term_start: [], posts: [], len_doc_id: [], len_val: [], dv_doc_id: [], dv_start: [], dv_len: [], dv_items: [], ints: [], floats: [], exists: [], vector_docs: [], vectors: [] }
+    FieldIndex { name: name.clone(), term_bytes: [], term_off: [0], term_df: [], term_start: [], posts: [], len_doc_id: [], len_val: [], dv_doc_id: [], dv_start: [], dv_len: [], dv: ColData.new(), ints: [], floats: [], exists: [], vector_docs: [], vectors: [] }
 }
 
 fn Segment.empty(seg_id: u64, expected: u64) -> Segment fails { seeker_core.SeekerError } {
@@ -147,8 +149,9 @@ fn Segment.add_parsed(mut s: Segment, doc_id: u32, p: ParsedDoc) {
 }
 
 /// Appends one term's packed postings; terms must arrive sorted.
-fn FieldIndex.add_term_bytes(mut f: FieldIndex, term: str, df: u32, data: [u8]) {
-    f.terms.push(term.clone())
+fn FieldIndex.add_term(mut f: FieldIndex, term: [u8], df: u32, data: [u8]) {
+    f.term_bytes.push_bytes(term)
+    f.term_off.push(f.term_bytes.len().to_u32())
     f.term_df.push(df)
     f.term_start.push(f.posts.len().to_u32())
     f.posts.push_bytes(data)
@@ -158,14 +161,36 @@ fn FieldIndex.add_term_bytes(mut f: FieldIndex, term: str, df: u32, data: [u8]) 
 fn Segment.seal(mut s: Segment) {
     let building = std.mem.take(mut s.building)
     for i in 0..building.len() {
-        let order: Vec<(str, u64)> = []
-        for t in 0..building[i].terms.len() {
-            order.push((building[i].terms[t].clone(), t))
+        building[i].term_at = Map.new()
+        let terms = std.mem.take(mut building[i].terms)
+        // A merge wrote its dictionary directly; leave it alone.
+        if terms.is_empty() {
+            continue
         }
-        order.sort()
-        for term in order {
-            s.fields[i].add_term_bytes(term.0, building[i].df[term.1], building[i].data[term.1].view_of())
+        let order: Vec<(str, u64)> = Vec.with_capacity(terms.len())
+        let term_len: u64 = 0
+        let post_len: u64 = 0
+        for t in 0..terms.len() {
+            term_len += terms[t].len()
+            post_len += building[i].data[t].len()
+            order.push((std.mem.take(mut terms[t]), t))
         }
+        order.sort_unstable()
+        s.fields[i].term_bytes = Vec.with_capacity(term_len)
+        s.fields[i].term_off = Vec.with_capacity(order.len() + 1)
+        s.fields[i].term_off.push(0)
+        s.fields[i].term_df = Vec.with_capacity(order.len())
+        s.fields[i].term_start = Vec.with_capacity(order.len())
+        s.fields[i].posts = Vec.with_capacity(post_len)
+        for o in 0..order.len() {
+            let t = order[o].1
+            // Taken, so each posting buffer is freed as soon as it is copied.
+            let data = std.mem.take(mut building[i].data[t])
+            s.fields[i].add_term(std.bytes.of_str(order[o].0).view_of(), building[i].df[t], data.view_of())
+        }
+        building[i].data = []
+        building[i].df = []
+        building[i].last = []
     }
     for i in 0..s.fields.len() {
         s.fields[i].exists.sort()
@@ -192,6 +217,24 @@ fn Segment.seal(mut s: Segment) {
 
 fn Segment.live_count(s: Segment) -> u64 {
     s.live.len()
+}
+
+/// The slot of `doc_id`, deleted or not.
+fn Segment.slot_of(s: Segment, doc_id: u32) -> Option<u64> {
+    let n = s.docs.len()
+    if n == 0 {
+        return .None
+    }
+    let first = s.docs[0].doc_id
+    let last = s.docs[n - 1].doc_id
+    if doc_id < first || doc_id > last {
+        return .None
+    }
+    // Contiguous ids, the usual case, need no hashing.
+    if (last - first).to_u64() + 1 == n {
+        return .Some((doc_id - first).to_u64())
+    }
+    s.doc_at.lookup(doc_id)
 }
 
 /// The slot of the live document with external id `id`.

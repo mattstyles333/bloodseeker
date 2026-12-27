@@ -3,6 +3,9 @@ namespace seeker_index
 /// Segments beyond this count are merged, this many at a time.
 const MERGE_FACTOR: u64 = 10
 
+/// Buffered documents beyond this count are sealed early, freeing their analyzed form.
+const BUFFER_DOCS: u64 = 1500
+
 struct BufferedDoc {
     pub doc: StoredDoc,
     /// Missing for documents recovered from the translog and not yet analyzed.
@@ -72,6 +75,10 @@ pub struct Shard {
     next_doc_id: u32,
     next_seg_id: u64,
     segments: Vec<Segment>,
+    /// Sealed from the write buffer but not searchable until the next refresh.
+    pending_segments: Vec<Segment>,
+    /// Set while the buffer may hold documents recovered but not yet analyzed.
+    buffer_unparsed: bool,
     buffer: Vec<BufferedDoc>,
     buffer_at: Map<str, u64>,
     tombstones: Map<str, Tombstone>,
@@ -104,6 +111,8 @@ pub fn Shard.open(dir: str, index_name: str, shard_id: u32, mapping: seeker_core
         next_doc_id: 0,
         next_seg_id: 1,
         segments: [],
+        pending_segments: [],
+        buffer_unparsed: false,
         buffer: [],
         buffer_at: Map.new(),
         tombstones: Map.new(),
@@ -209,6 +218,12 @@ fn Shard.clear_live(mut s: Shard, id: str) {
     if s.buffer_at.remove(id) is .Some(i) {
         s.buffer[i].live = false
     }
+    for i in 0..s.pending_segments.len() {
+        if s.pending_segments[i].find_live(id) is .Some(at) {
+            let doc_id = s.pending_segments[i].docs[at].doc_id
+            let _ = s.pending_segments[i].live.remove(doc_id.to_u64())
+        }
+    }
     for i in 0..s.segments.len() {
         if s.segments[i].find_live(id) is .Some(at) {
             let doc_id = s.segments[i].docs[at].doc_id
@@ -240,6 +255,9 @@ fn Shard.apply_compressed(mut s: Shard, op: WalOp, move source: Vec<u8>, move pa
     if op.doc_id >= s.next_doc_id {
         s.next_doc_id = op.doc_id + 1
     }
+    if parsed is .None {
+        s.buffer_unparsed = true
+    }
     s.buffer_at.insert(op.id.clone(), s.buffer.len())
     s.buffer.push(BufferedDoc {
         doc: StoredDoc { doc_id: op.doc_id, id: op.id.clone(), routing: op.routing.clone(), version: op.version, seq_no: op.seq_no, primary_term: op.primary_term, source },
@@ -255,6 +273,11 @@ fn stored_current(d: StoredDoc) -> Current {
 fn Shard.current(s: Shard, id: str) -> Option<Current> {
     if s.buffer_at.lookup(id) is .Some(i) {
         return .Some(stored_current(s.buffer[i].doc))
+    }
+    for i in 0..s.pending_segments.len() {
+        if s.pending_segments[i].find_live(id) is .Some(at) {
+            return .Some(stored_current(s.pending_segments[i].docs[at]))
+        }
     }
     for i in 0..s.segments.len() {
         if s.segments[i].find_live(id) is .Some(at) {
@@ -366,13 +389,15 @@ pub fn Shard.index_doc_parsed(mut s: Shard, id: str, routing: str, source: seeke
 /// it again. Refuses one that `needs_dynamic`. The caller must not change the mapping of
 /// existing fields between the two calls.
 pub fn Shard.index_doc_prepared(mut s: Shard, id: str, routing: str, move prepared: PreparedBulkDoc, op_type: str, if_seq_no: Option<u64>, if_primary_term: Option<u64>, ext_version: Option<u64>, version_type: str) -> WriteOutcome needs { std.sys.Fs } fails { seeker_core.SeekerError } {
-    if prepared.needs_dynamic {
+    let doc = prepared
+    if doc.needs_dynamic {
         fail seeker_core.SeekerError.internal("document needs dynamic fields; use index_doc")
     }
     let next = s.next_write(id, op_type, if_seq_no, if_primary_term, ext_version, version_type)?
-    let op = WalOp { delete: false, doc_id: s.next_doc_id, id: id.clone(), routing: routing.clone(), version: next.0, seq_no: s.next_seq_no, primary_term: s.primary_term, source: prepared.source_json.clone() }
+    let op = WalOp { delete: false, doc_id: s.next_doc_id, id: id.clone(), routing: routing.clone(), version: next.0, seq_no: s.next_seq_no, primary_term: s.primary_term, source: std.mem.take(mut doc.source_json) }
     s.log(op)?
-    s.apply_compressed(op, prepared.source_lz4.clone(), .Some(prepared.parsed.clone()))
+    s.apply_compressed(op, std.mem.take(mut doc.source_lz4), .Some(std.mem.replace(mut doc.parsed, ParsedDoc.new())))
+    s.seal_if_full()
     let result = if next.1 { "updated" } else { "created" }
     WriteOutcome { created: !next.1, result: result.clone(), id: id.clone(), version: next.0, seq_no: op.seq_no, primary_term: op.primary_term, doc_id: op.doc_id }
 }
@@ -435,6 +460,7 @@ fn Shard.write_parsed(mut s: Shard, id: str, routing: str, source: seeker_core.J
     s.log(op)?
     s.adopt(move added)
     s.apply(op, .Some(parsed))
+    s.seal_if_full()
     let result = if live { "updated" } else { "created" }
     WriteOutcome { created: !live, result: result.clone(), id: id.clone(), version, seq_no: op.seq_no, primary_term: op.primary_term, doc_id: op.doc_id }
 }
@@ -523,6 +549,11 @@ pub fn Shard.get_doc(s: Shard, id: str) -> Option<seeker_core.DocRecord> {
     if s.buffer_at.lookup(id) is .Some(i) {
         return .Some(s.record(s.buffer[i].doc))
     }
+    for i in 0..s.pending_segments.len() {
+        if s.pending_segments[i].find_live(id) is .Some(at) {
+            return .Some(s.record(s.pending_segments[i].docs[at]))
+        }
+    }
     for i in 0..s.segments.len() {
         if s.segments[i].find_live(id) is .Some(at) {
             return .Some(s.record(s.segments[i].docs[at]))
@@ -566,12 +597,11 @@ pub fn Shard.replay_wal_with_analyzer<A: seeker_core.TextAnalyzer>(mut s: Shard,
             s.buffer[i].parsed = .Some(ParsedDoc.new())
         }
     }
+    s.buffer_unparsed = false
 }
 
-/// Turns the write buffer into a searchable segment.
-pub fn Shard.refresh<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
-    s.flush_wal()?
-    s.replay_wal_with_analyzer(analyzer)?
+/// Seals the live buffered documents into a pending segment and empties the buffer.
+fn Shard.seal_buffer(mut s: Shard) fails { seeker_core.SeekerError } {
     if s.buffer_at.len() > 0 {
         let segment = Segment.empty(s.next_seg_id, s.buffer_at.len())?
         for i in 0..s.buffer.len() {
@@ -579,7 +609,10 @@ pub fn Shard.refresh<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A) nee
                 continue
             }
             let doc_id = s.buffer[i].doc.doc_id
-            segment.add_doc(s.buffer[i].doc.clone())
+            let id = std.mem.take(mut s.buffer[i].doc.id)
+            let routing = std.mem.take(mut s.buffer[i].doc.routing)
+            let source = std.mem.take(mut s.buffer[i].doc.source)
+            segment.add_doc(StoredDoc { doc_id, id, routing, version: s.buffer[i].doc.version, seq_no: s.buffer[i].doc.seq_no, primary_term: s.buffer[i].doc.primary_term, source })
             // Taken, so each analyzed document is freed as soon as it is in the segment.
             if std.mem.replace(mut s.buffer[i].parsed, .None) is .Some(p) {
                 segment.add_parsed(doc_id, p)
@@ -587,10 +620,41 @@ pub fn Shard.refresh<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A) nee
         }
         segment.seal()
         s.next_seg_id += 1
-        s.segments.push(segment)
+        s.pending_segments.push(segment)
     }
     s.buffer = []
     s.buffer_at = Map.new()
+}
+
+/// Bounds the write buffer. The write is already logged and applied, so a failure to seal
+/// stops early sealing until `refresh`, which reports it.
+fn Shard.seal_if_full(mut s: Shard) {
+    if s.buffer.len() < BUFFER_DOCS || s.buffer_unparsed {
+        return
+    }
+    try {
+        s.seal_buffer()?
+    } catch {
+        seeker_core.SeekerError { .. } => { s.buffer_unparsed = true },
+    }
+}
+
+/// Makes every write so far searchable.
+pub fn Shard.refresh<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    s.flush_wal()?
+    s.replay_wal_with_analyzer(analyzer)?
+    s.seal_buffer()?
+    let pending = std.mem.take(mut s.pending_segments)
+    for segment in move pending {
+        let live = segment.live_count()
+        if live == segment.docs.len() {
+            s.segments.push(segment)
+        } else if live > 0 {
+            // Documents replaced or deleted before any refresh never become visible.
+            s.segments.push(merge_segments([segment], s.next_seg_id)?)
+            s.next_seg_id += 1
+        }
+    }
 }
 
 /// Writes new segments and a commit point, then starts an empty translog.
@@ -867,6 +931,27 @@ fn term_json(hit: seeker_core.PostingHit) -> seeker_core.JsonVal {
     seeker_core.json_obj([("term_freq", seeker_core.json_int(hit.tf.to_i64())), ("tokens", seeker_core.json_arr(move tokens))])
 }
 
+/// Appends the term vectors of the document in slot `at` of a segment.
+fn segment_vectors(s: Segment, at: u64, wanted: Set<str>, mut vectors: Vec<(str, seeker_core.JsonVal)>) {
+    let doc_id = s.docs[at].doc_id
+    for f in s.fields {
+        if !wanted.items_view().is_empty() && !wanted.contains(f.name) {
+            continue
+        }
+        let terms: Vec<(str, seeker_core.JsonVal)> = []
+        for t in 0..f.term_count() {
+            for d in f.term_docs(t) {
+                if d.0 == doc_id {
+                    terms.push((f.term(t), term_json(f.hit(t, d.0, d.1))))
+                }
+            }
+        }
+        if !terms.is_empty() {
+            vectors.push((f.name.clone(), seeker_core.json_obj([("terms", seeker_core.json_obj(move terms))])))
+        }
+    }
+}
+
 /// The `_termvectors` body for one document; an empty `fields` means all.
 pub fn Shard.termvectors(s: Shard, id: str, fields: [str]) -> seeker_core.JsonVal {
     let wanted: Set<str> = Set.new()
@@ -891,25 +976,16 @@ pub fn Shard.termvectors(s: Shard, id: str, fields: [str]) -> seeker_core.JsonVa
             }
         }
     } else {
+        for i in 0..s.pending_segments.len() {
+            if s.pending_segments[i].find_live(id) is .Some(at) {
+                found = true
+                segment_vectors(s.pending_segments[i], at, wanted, mut vectors)
+            }
+        }
         for i in 0..s.segments.len() {
-            let .Some(at) = s.segments[i].find_live(id) else { continue }
-            found = true
-            let doc_id = s.segments[i].docs[at].doc_id
-            for f in s.segments[i].fields {
-                if !wanted.items_view().is_empty() && !wanted.contains(f.name) {
-                    continue
-                }
-                let terms: Vec<(str, seeker_core.JsonVal)> = []
-                for t in 0..f.terms.len() {
-                    for d in f.term_docs(t) {
-                        if d.0 == doc_id {
-                            terms.push((f.terms[t].clone(), term_json(f.hit(t, d.0, d.1))))
-                        }
-                    }
-                }
-                if !terms.is_empty() {
-                    vectors.push((f.name.clone(), seeker_core.json_obj([("terms", seeker_core.json_obj(move terms))])))
-                }
+            if s.segments[i].find_live(id) is .Some(at) {
+                found = true
+                segment_vectors(s.segments[i], at, wanted, mut vectors)
             }
         }
     }

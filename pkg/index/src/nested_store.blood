@@ -6,7 +6,7 @@ struct NestedCol {
     /// Indexed by element; elements past the end have no value.
     pub val_start: Vec<u32>,
     pub val_len: Vec<u32>,
-    pub values: Vec<seeker_core.DocValue>,
+    pub data: ColData,
 }
 
 /// The elements of one `nested` path in a segment, as columns.
@@ -37,25 +37,30 @@ fn NestedTable.add_doc(mut t: NestedTable, doc_id: u32, count: u32) -> u32 {
     first
 }
 
+/// Opens element `elem` of `field` for `len` values and returns the column.
 /// Elements must be filled in ascending order, once per field.
-fn NestedTable.set(mut t: NestedTable, elem: u32, field: str, values: Vec<seeker_core.DocValue>) {
+fn NestedTable.open(mut t: NestedTable, elem: u32, field: str, len: u32) -> u64 {
     let at = t.cols.len()
     if t.col_at.lookup(field) is .Some(i) {
         at = i
     } else {
-        t.cols.push(NestedCol { field: field.clone(), val_start: [], val_len: [], values: [] })
+        t.cols.push(NestedCol { field: field.clone(), val_start: [], val_len: [], data: ColData.new() })
         t.col_at.insert(field.clone(), at)
     }
+    let end = t.cols[at].data.len().to_u32()
     while t.cols[at].val_len.len() < elem.to_u64() {
-        let end = t.cols[at].values.len().to_u32()
         t.cols[at].val_start.push(end)
         t.cols[at].val_len.push(0)
     }
-    let end = t.cols[at].values.len().to_u32()
     t.cols[at].val_start.push(end)
-    t.cols[at].val_len.push(values.len().to_u32())
+    t.cols[at].val_len.push(len)
+    at
+}
+
+fn NestedTable.set(mut t: NestedTable, elem: u32, field: str, values: Vec<seeker_core.DocValue>) {
+    let at = t.open(elem, field, values.len().to_u32())
     for v in values {
-        t.cols[at].values.push(v.clone())
+        t.cols[at].data.push(v)
     }
 }
 
@@ -74,7 +79,11 @@ fn NestedTable.values(t: NestedTable, doc_id: u32, elem_idx: u32, field: str) ->
         return []
     }
     let start = t.cols[c].val_start[elem].to_u64()
-    t.cols[c].values.slice(start, start + t.cols[c].val_len[elem].to_u64())
+    let out: Vec<seeker_core.DocValue> = []
+    for k in 0..t.cols[c].val_len[elem].to_u64() {
+        out.push(t.cols[c].data.get(start + k))
+    }
+    out
 }
 
 fn Segment.nested_slot(mut s: Segment, path: str) -> u64 {
@@ -129,8 +138,8 @@ fn merge_nested(mut out: Segment, sources: Vec<Segment>) {
                         continue
                     }
                     let start = sources[o.1].nested_tables[o.2].cols[c].val_start[elem].to_u64()
-                    let values = sources[o.1].nested_tables[o.2].cols[c].values.slice(start, start + len)
-                    out.nested_tables[at].set(to + e, sources[o.1].nested_tables[o.2].cols[c].field, values)
+                    let col = out.nested_tables[at].open(to + e, sources[o.1].nested_tables[o.2].cols[c].field, len.to_u32())
+                    out.nested_tables[at].cols[col].data.append(sources[o.1].nested_tables[o.2].cols[c].data, start, start + len)
                 }
             }
         }
