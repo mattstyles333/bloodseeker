@@ -1,0 +1,109 @@
+# 3-node Bloodseeker cluster (Compose v2.23.1+ for inline configs).
+#   docker compose -f deploy/docker-compose.yml up -d --build
+# Optional TLS edge proxy (set your own domain first):
+#   BLOODSEEKER_DOMAIN=search.example.com docker compose -f deploy/docker-compose.yml --profile tls up -d
+# Security is off by default, so the API is published on loopback only.
+
+x-node: &node
+  image: bloodseeker:local
+  pull_policy: never
+  restart: unless-stopped
+  networks: [cluster]
+
+services:
+  node1:
+    <<: *node
+    build:
+      context: ..
+      target: runtime
+    ports: ["127.0.0.1:9200:9200"]
+    configs:
+      - source: node1
+        target: /etc/bloodseeker/bloodseeker.yml
+    volumes: [data1:/var/lib/bloodseeker]
+  node2:
+    <<: *node
+    configs:
+      - source: node2
+        target: /etc/bloodseeker/bloodseeker.yml
+    volumes: [data2:/var/lib/bloodseeker]
+  node3:
+    <<: *node
+    configs:
+      - source: node3
+        target: /etc/bloodseeker/bloodseeker.yml
+    volumes: [data3:/var/lib/bloodseeker]
+  caddy:
+    image: caddy:2
+    profiles: [tls]
+    restart: unless-stopped
+    networks: [cluster]
+    ports: ["80:80", "443:443"]
+    # Caddy adds TLS and a password; Bloodseeker itself has auth off.
+    # Create the hash with: docker run --rm caddy:2 caddy hash-password
+    environment:
+      BLOODSEEKER_DOMAIN: ${BLOODSEEKER_DOMAIN:-localhost}
+      BLOODSEEKER_USER: ${BLOODSEEKER_USER:-admin}
+      BLOODSEEKER_PASSWORD_HASH: ${BLOODSEEKER_PASSWORD_HASH:-}
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes: [caddy_data:/data]
+
+configs:
+  node1:
+    content: |
+      cluster.name: bloodseeker
+      node.name: node1
+      node.roles: [master, data, ingest]
+      http.host: 0.0.0.0
+      http.port: 9200
+      transport.port: 9300
+      path.data: /var/lib/bloodseeker
+      discovery.seed_hosts: ["node1:9300", "node2:9300", "node3:9300"]
+      index.number_of_shards: 3
+      index.number_of_replicas: 1
+      security.enabled: false
+  node2:
+    content: |
+      cluster.name: bloodseeker
+      node.name: node2
+      node.roles: [master, data, ingest]
+      http.host: 0.0.0.0
+      http.port: 9200
+      transport.port: 9300
+      path.data: /var/lib/bloodseeker
+      discovery.seed_hosts: ["node1:9300", "node2:9300", "node3:9300"]
+      index.number_of_shards: 3
+      index.number_of_replicas: 1
+      security.enabled: false
+  node3:
+    content: |
+      cluster.name: bloodseeker
+      node.name: node3
+      node.roles: [master, data, ingest]
+      http.host: 0.0.0.0
+      http.port: 9200
+      transport.port: 9300
+      path.data: /var/lib/bloodseeker
+      discovery.seed_hosts: ["node1:9300", "node2:9300", "node3:9300"]
+      index.number_of_shards: 3
+      index.number_of_replicas: 1
+      security.enabled: false
+  caddyfile:
+    content: |
+      {$$BLOODSEEKER_DOMAIN} {
+        basic_auth {
+          {$$BLOODSEEKER_USER} {$$BLOODSEEKER_PASSWORD_HASH}
+        }
+        reverse_proxy node1:9200 node2:9200 node3:9200
+      }
+
+networks:
+  cluster:
+
+volumes:
+  data1:
+  data2:
+  data3:
+  caddy_data:

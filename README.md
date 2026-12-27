@@ -1,0 +1,154 @@
+# Bloodseeker
+
+A distributed search, analytics and vector engine with an Elasticsearch 8.x / OpenSearch 2.x style REST API, written from scratch in [Blood](https://github.com/anomalyco/blood) `0.0.24`.
+
+> **Status: pre-release, under construction. Do not use it for data you care about.**
+> The repository is being built in waves. Until `v1.0.0` is tagged, the features, commands and examples below describe the design target, and some or all may not work yet.
+
+Bloodseeker is an independent project. It is not affiliated with or endorsed by Elastic or the OpenSearch project.
+
+## Architecture
+
+```
+ REST clients
+      |
+  seeker_http  ── REST API, _ui, metrics
+      |
+  seeker_cluster ── Raft, routing, scatter-gather, snapshots
+      |
+  seeker_index ── WAL, segments, merge
+      |
+  seeker_query · seeker_agg · seeker_vector · seeker_analysis · seeker_ingest · seeker_sql
+      |
+  seeker_core ── shared types
+```
+
+The workspace has 12 packages. See [docs/architecture.md](docs/architecture.md).
+
+## API compatibility (v1.0 target)
+
+| Capability | Elasticsearch 8.x | OpenSearch 2.x |
+|---|---|---|
+| Document, `_bulk`, `_mget`, `_msearch` APIs | yes | yes |
+| Query DSL, aggregations, highlighting, scroll / PIT | yes | yes |
+| k-NN and hybrid (RRF) search | `knn` search | k-NN; not every plugin syntax |
+| SQL | `/_sql` | `/_plugins/_sql` |
+| PPL | n/a | `/_plugins/_ppl` |
+| EQL | `/_eql/search` | n/a |
+| Lifecycle | ILM | ISM |
+| Scripting | Painless subset | Painless subset |
+| Node protocol, plugins, Lucene files | no | no |
+
+Full matrix: [docs/api-compatibility.md](docs/api-compatibility.md).
+
+## Quickstart: single node
+
+Needs Linux x86-64, Blood `0.0.24`, `clang` and `lld`.
+
+```sh
+git clone https://github.com/mattstyles333/bloodseeker && cd bloodseeker
+./tools/blood.sh pkg fetch
+mkdir -p build
+./tools/blood.sh build seeker_cli.main -o build/bloodseeker
+sed 's|^path.data: .*|path.data: /tmp/bloodseeker-data|' config/bloodseeker.yml > build/dev.yml
+./build/bloodseeker server --config build/dev.yml
+curl localhost:9200/_cluster/health
+```
+
+Or with Docker:
+
+```sh
+docker build -t bloodseeker .
+docker run -p 127.0.0.1:9200:9200 -v bloodseeker-data:/var/lib/bloodseeker bloodseeker
+```
+
+## Quickstart: 3-node cluster
+
+```sh
+docker compose -f deploy/docker-compose.yml up -d --build
+curl "localhost:9200/_cat/nodes?v"
+```
+
+## Examples
+
+Documents and bulk:
+
+```sh
+curl -X PUT localhost:9200/books -H 'Content-Type: application/json' -d '{
+  "mappings": {"properties": {
+    "title": {"type": "text"}, "year": {"type": "integer"},
+    "vec": {"type": "dense_vector", "dims": 3, "similarity": "cosine"}}}}'
+
+curl -X POST 'localhost:9200/_bulk?refresh=true' -H 'Content-Type: application/x-ndjson' --data-binary '{"index":{"_index":"books","_id":"1"}}
+{"title":"Dune","year":1965,"vec":[0.9,0.1,0.0]}
+{"index":{"_index":"books","_id":"2"}}
+{"title":"Emma","year":1815,"vec":[0.0,0.2,0.9]}
+'
+
+curl localhost:9200/books/_search -H 'Content-Type: application/json' -d '{
+  "query": {"match": {"title": "dune"}},
+  "aggs": {"years": {"stats": {"field": "year"}}}}'
+```
+
+Vector k-NN:
+
+```sh
+curl localhost:9200/books/_search -H 'Content-Type: application/json' -d '{
+  "knn": {"field": "vec", "query_vector": [1, 0, 0], "k": 1, "num_candidates": 10}}'
+```
+
+SQL, PPL and EQL:
+
+```sh
+curl localhost:9200/_sql -H 'Content-Type: application/json' -d '{"query": "SELECT title, year FROM books WHERE year > 1900"}'
+curl localhost:9200/_plugins/_ppl -H 'Content-Type: application/json' -d '{"query": "source=books | where year > 1900 | fields title"}'
+
+# EQL reads event data with @timestamp and event.category fields.
+curl -X POST 'localhost:9200/logs/_doc?refresh=true' -H 'Content-Type: application/json' -d '{"@timestamp": "2026-01-01T00:00:00Z", "event": {"category": "process"}, "process": {"name": "sh"}}'
+curl localhost:9200/logs/_eql/search -H 'Content-Type: application/json' -d '{"query": "process where process.name == \"sh\""}'
+```
+
+Ingest pipeline:
+
+```sh
+curl -X PUT localhost:9200/_ingest/pipeline/access -H 'Content-Type: application/json' -d '{
+  "processors": [{"grok": {"field": "message", "patterns": ["%{IP:client} %{WORD:method} %{URIPATH:path}"]}}]}'
+curl -X POST 'localhost:9200/web/_doc?pipeline=access' -H 'Content-Type: application/json' -d '{"message": "10.0.0.1 GET /index.html"}'
+```
+
+## Kubernetes
+
+Build and push the runtime image, set it in [deploy/kubernetes/bloodseeker-statefulset.yaml](deploy/kubernetes/bloodseeker-statefulset.yaml) (CI does not publish container images), then:
+
+```sh
+kubectl apply -f deploy/kubernetes/bloodseeker-statefulset.yaml
+kubectl port-forward svc/bloodseeker 9200:9200
+```
+
+## Security and TLS
+
+- **Blood's crypto and TLS libraries are pre-alpha and unaudited.** Do not rely on them to protect traffic. Terminate TLS at an edge proxy such as Caddy or nginx.
+- Authentication (Basic / API key) is optional and **off by default** (`security.enabled: false`). Anyone who can reach the port can read, change and delete data.
+- Never expose port `9300`, and do not expose `9200` without an authenticating proxy.
+
+The compose file has an optional Caddy profile (TLS plus Basic auth):
+
+```sh
+export BLOODSEEKER_DOMAIN=search.example.com
+export BLOODSEEKER_PASSWORD_HASH="$(docker run --rm caddy:2 caddy hash-password --plaintext 'change-me')"
+docker compose -f deploy/docker-compose.yml --profile tls up -d
+```
+
+## Development
+
+```sh
+./check.sh                  # check, lint, build, proofs
+pre-commit install          # pre-push check and lint
+docker build --target prove .
+```
+
+See [AGENTS.md](AGENTS.md) for the package map and invariants.
+
+## License
+
+[Apache License 2.0](LICENSE).

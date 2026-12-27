@@ -1,0 +1,87 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.24"
+  BLOOD_SHA256: e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94
+  BLOOD_CC: clang
+
+jobs:
+  check-and-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang and lld
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+      - name: Install Blood (SHA-256 verified)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/blood.tar.gz" \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          echo "${BLOOD_SHA256}  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-${{ env.BLOOD_VERSION }}-${{ runner.os }}-${{ hashFiles('package.lock') }}
+          restore-keys: blood-${{ env.BLOOD_VERSION }}-${{ runner.os }}-
+      - run: ./tools/blood.sh pkg fetch
+      - run: ./tools/blood.sh check .
+      - run: ./tools/blood.sh lint .
+      - name: Build
+        run: |
+          mkdir -p build
+          ./tools/blood.sh build seeker_cli.main -o build/bloodseeker
+          ./tools/blood.sh build seeker_tear.main -o build/bloodseeker-tear
+      - name: Prove
+        run: |
+          ./build/bloodseeker version
+          ./build/bloodseeker proof-suite /tmp/proof
+          ./build/bloodseeker-tear --self-check
+      - name: Package
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          name="bloodseeker-${GITHUB_REF_NAME}-linux-x86_64"
+          mkdir -p "dist/$name"
+          cp build/bloodseeker build/bloodseeker-tear LICENSE README.md config/bloodseeker.yml "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: release
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  docker-prove:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build --target prove .
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check-and-build, docker-prove]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
