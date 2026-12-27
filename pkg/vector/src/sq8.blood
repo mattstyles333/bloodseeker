@@ -1,0 +1,94 @@
+namespace seeker_vector
+
+/// Per-dimension int8 scalar quantizer: `x ≈ min + code * step`.
+pub struct Sq8 {
+    pub mins: Vec<f32>,
+    pub steps: Vec<f32>,
+    pub codes: Vec<u8>,
+}
+
+pub fn Sq8.new() -> Sq8 {
+    Sq8 { mins: [], steps: [], codes: [] }
+}
+
+fn code_of(x: f32, min: f32, step: f32) -> u8 {
+    if step <= 0.0 {
+        return 0
+    }
+    let q = (x.to_f64() - min.to_f64()) / step.to_f64() + 0.5
+    std.f64.clamp(q, 0.0, 255.0).to_u8()
+}
+
+/// A finite `f32` from a bound that may exceed the `f32` range.
+fn bounded(x: f64) -> f32 {
+    std.f64.clamp(x, -3.0e38, 3.0e38).to_f32()
+}
+
+/// Encodes the newest vector of `data`, first widening any dimension it falls outside of.
+/// Ranges grow geometrically, so re-encoding all vectors stays rare.
+pub fn Sq8.append(mut q: Sq8, data: [f32], dims: u64) {
+    let start = data.len() - dims
+    let widened = false
+    if q.mins.is_empty() {
+        for d in 0..dims {
+            q.mins.push(data[start + d])
+            q.steps.push(0.0)
+        }
+    }
+    for d in 0..dims {
+        let x = data[start + d].to_f64()
+        let lo = q.mins[d].to_f64()
+        let hi = lo + q.steps[d].to_f64() * 255.0
+        let slack = q.steps[d].to_f64()
+        if x >= lo - slack && x <= hi + slack {
+            continue
+        }
+        let new_lo = std.f64.min(lo, x)
+        let new_hi = std.f64.max(hi, x)
+        let margin = (new_hi - new_lo) * 0.25
+        q.mins[d] = bounded(new_lo - margin)
+        q.steps[d] = bounded((new_hi - new_lo + 2.0 * margin) / 255.0)
+        widened = true
+    }
+    let from: u64 = if widened { 0 } else { start }
+    if widened {
+        q.codes.clear()
+    }
+    let i = from
+    while i < data.len() {
+        let d = i % dims
+        q.codes.push(code_of(data[i], q.mins[d], q.steps[d]))
+        i += 1
+    }
+}
+
+/// Reconstructs the vector at `slot` into `out` (length `dims`), eight lanes at a time.
+pub fn Sq8.decode_into(q: Sq8, slot: u64, dims: u64, mut out: Vec<f32>) {
+    out.clear()
+    let base = slot * dims
+    let d: u64 = 0
+    while d + 8 <= dims {
+        let at = base + d
+        let codes = std.simd.f32x8.from_array([
+            q.codes[at].to_f32(),
+            q.codes[at + 1].to_f32(),
+            q.codes[at + 2].to_f32(),
+            q.codes[at + 3].to_f32(),
+            q.codes[at + 4].to_f32(),
+            q.codes[at + 5].to_f32(),
+            q.codes[at + 6].to_f32(),
+            q.codes[at + 7].to_f32(),
+        ])
+        let mins = std.simd.f32x8.load_slice(q.mins.view_of(), d)
+        let steps = std.simd.f32x8.load_slice(q.steps.view_of(), d)
+        let values = std.simd.f32x8.fma(codes, steps, mins)
+        for lane in 0..8u64 {
+            out.push(std.simd.f32x8.lane(values, lane))
+        }
+        d += 8
+    }
+    while d < dims {
+        out.push(q.mins[d] + q.codes[base + d].to_f32() * q.steps[d])
+        d += 1
+    }
+}
