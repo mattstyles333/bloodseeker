@@ -8,16 +8,27 @@ fn trusted(r: f64) -> bool {
     std.f64.is_finite(r) && (r > TINY || r < -TINY)
 }
 
-/// Dot product over equal-length slices: `f32x8` body, scalar tail.
+/// Dot product over equal-length slices. Four independent `f32x8` accumulators keep the
+/// fused adds from waiting on each other, then an 8-lane and a scalar tail.
 pub fn dot_kernel(a: [f32], b: [f32]) -> f64 {
     let n = a.len()
-    let acc = std.simd.f32x8.splat(0.0)
+    let acc0 = std.simd.f32x8.splat(0.0)
+    let acc1 = std.simd.f32x8.splat(0.0)
+    let acc2 = std.simd.f32x8.splat(0.0)
+    let acc3 = std.simd.f32x8.splat(0.0)
     let i: u64 = 0
+    while i + 32 <= n {
+        acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), acc0)
+        acc1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8), std.simd.f32x8.load_slice(b, i + 8), acc1)
+        acc2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 16), std.simd.f32x8.load_slice(b, i + 16), acc2)
+        acc3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 24), std.simd.f32x8.load_slice(b, i + 24), acc3)
+        i += 32
+    }
     while i + 8 <= n {
-        acc = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), acc)
+        acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), acc0)
         i += 8
     }
-    let sum: f32 = std.simd.f32x8.reduce_add(acc)
+    let sum = sum_lanes(acc0, acc1, acc2, acc3)
     while i < n {
         sum += a[i] * b[i]
         i += 1
@@ -26,24 +37,46 @@ pub fn dot_kernel(a: [f32], b: [f32]) -> f64 {
     if trusted(r) {
         return r
     }
+    dot_wide(a, b)
+}
+
+fn sum_lanes(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>) -> f32 {
+    std.simd.f32x8.reduce_add(std.simd.f32x8.add(std.simd.f32x8.add(a, b), std.simd.f32x8.add(c, d)))
+}
+
+fn dot_wide(a: [f32], b: [f32]) -> f64 {
     let wide: f64 = 0.0
-    for j in 0..n {
+    for j in 0..a.len() {
         wide += a[j].to_f64() * b[j].to_f64()
     }
     wide
 }
 
-/// Squared Euclidean distance over equal-length slices.
+/// Squared Euclidean distance over equal-length slices, unrolled like `dot_kernel`.
 pub fn l2_kernel(a: [f32], b: [f32]) -> f64 {
     let n = a.len()
-    let acc = std.simd.f32x8.splat(0.0)
+    let acc0 = std.simd.f32x8.splat(0.0)
+    let acc1 = std.simd.f32x8.splat(0.0)
+    let acc2 = std.simd.f32x8.splat(0.0)
+    let acc3 = std.simd.f32x8.splat(0.0)
     let i: u64 = 0
+    while i + 32 <= n {
+        let d0 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i))
+        let d1 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(a, i + 8), std.simd.f32x8.load_slice(b, i + 8))
+        let d2 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(a, i + 16), std.simd.f32x8.load_slice(b, i + 16))
+        let d3 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(a, i + 24), std.simd.f32x8.load_slice(b, i + 24))
+        acc0 = std.simd.f32x8.fma(d0, d0, acc0)
+        acc1 = std.simd.f32x8.fma(d1, d1, acc1)
+        acc2 = std.simd.f32x8.fma(d2, d2, acc2)
+        acc3 = std.simd.f32x8.fma(d3, d3, acc3)
+        i += 32
+    }
     while i + 8 <= n {
         let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i))
-        acc = std.simd.f32x8.fma(d, d, acc)
+        acc0 = std.simd.f32x8.fma(d, d, acc0)
         i += 8
     }
-    let sum: f32 = std.simd.f32x8.reduce_add(acc)
+    let sum = sum_lanes(acc0, acc1, acc2, acc3)
     while i < n {
         let d = a[i] - b[i]
         sum += d * d
@@ -53,8 +86,12 @@ pub fn l2_kernel(a: [f32], b: [f32]) -> f64 {
     if trusted(r) {
         return r
     }
+    l2_wide(a, b)
+}
+
+fn l2_wide(a: [f32], b: [f32]) -> f64 {
     let wide: f64 = 0.0
-    for j in 0..n {
+    for j in 0..a.len() {
         let d = a[j].to_f64() - b[j].to_f64()
         wide += d * d
     }
