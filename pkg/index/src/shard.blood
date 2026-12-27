@@ -202,11 +202,9 @@ fn Shard.apply(mut s: Shard, op: WalOp, move parsed: Option<ParsedDoc>) {
         s.next_doc_id = op.doc_id + 1
     }
     let source = lz4.compress_frame(std.bytes.of_str(op.source).view_of())
-    // Parsed from the logged text, so it equals what a reload would read.
-    let parsed_source: Option<seeker_core.JsonVal> = try seeker_core.JsonVal.parse(op.source)
     s.buffer_at.insert(op.id.clone(), s.buffer.len())
     s.buffer.push(BufferedDoc {
-        doc: StoredDoc { doc_id: op.doc_id, id: op.id.clone(), routing: op.routing.clone(), version: op.version, seq_no: op.seq_no, primary_term: op.primary_term, source, parsed_source },
+        doc: StoredDoc { doc_id: op.doc_id, id: op.id.clone(), routing: op.routing.clone(), version: op.version, seq_no: op.seq_no, primary_term: op.primary_term, source },
         parsed,
         live: true,
     })
@@ -313,6 +311,29 @@ pub fn Shard.flush_wal(mut s: Shard) needs { std.sys.Fs } fails { seeker_core.Se
 
 /// Indexes or replaces a document. A rejected write changes nothing.
 pub fn Shard.index_doc<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A, id: str, routing: str, source: seeker_core.JsonVal, op_type: str, if_seq_no: Option<u64>, if_primary_term: Option<u64>, ext_version: Option<u64>, version_type: str) -> WriteOutcome needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let next = s.next_write(id, op_type, if_seq_no, if_primary_term, ext_version, version_type)?
+    let added: Vec<seeker_core.IndexMapping> = []
+    let parsed = parse_document(s.mapping, s.field_table, mut added, analyzer, source)?
+    s.write_parsed(id, routing, source, move parsed, move added, next.0, next.1)?
+}
+
+/// `index_doc` for a document already analyzed by `parse_for_shard`. The caller must not
+/// change the mapping of existing fields between the two calls.
+pub fn Shard.index_doc_parsed(mut s: Shard, id: str, routing: str, source: seeker_core.JsonVal, move parsed: ParsedDoc, op_type: str, if_seq_no: Option<u64>, if_primary_term: Option<u64>, ext_version: Option<u64>, version_type: str) -> WriteOutcome needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let next = s.next_write(id, op_type, if_seq_no, if_primary_term, ext_version, version_type)?
+    s.write_parsed(id, routing, source, move parsed, [], next.0, next.1)?
+}
+
+/// Analyzes a document without touching a shard, so a batch can be prepared in parallel.
+/// `true` means it needs dynamic fields: discard the result and use `index_doc`.
+pub fn parse_for_shard<A: seeker_core.TextAnalyzer>(mapping: seeker_core.IndexMapping, analyzer: A, source: seeker_core.JsonVal) -> (ParsedDoc, bool) fails { seeker_core.SeekerError } {
+    let added: Vec<seeker_core.IndexMapping> = []
+    let parsed = parse_document(mapping, field_table(mapping), mut added, analyzer, source)?
+    (parsed, !added.is_empty())
+}
+
+/// Checks a write and returns its version and whether it replaces a live document.
+fn Shard.next_write(s: Shard, id: str, op_type: str, if_seq_no: Option<u64>, if_primary_term: Option<u64>, ext_version: Option<u64>, version_type: str) -> (u64, bool) fails { seeker_core.SeekerError } {
     s.check_writable()?
     if s.settings.read_only || s.settings.write_blocked {
         fail seeker_core.SeekerError.cluster_block("index [${s.index_name}] is blocked for writes")
@@ -353,8 +374,10 @@ pub fn Shard.index_doc<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A, i
     if s.next_doc_id == std.u32.MAX {
         fail seeker_core.SeekerError.internal("shard is out of document ids; reindex it")
     }
-    let added: Vec<seeker_core.IndexMapping> = []
-    let parsed = parse_document(s.mapping, s.field_table, mut added, analyzer, source)?
+    (version, live)
+}
+
+fn Shard.write_parsed(mut s: Shard, id: str, routing: str, source: seeker_core.JsonVal, move parsed: ParsedDoc, move added: Vec<seeker_core.IndexMapping>, version: u64, live: bool) -> WriteOutcome needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let op = WalOp { delete: false, doc_id: s.next_doc_id, id: id.clone(), routing: routing.clone(), version, seq_no: s.next_seq_no, primary_term: s.primary_term, source: source.to_json() }
     s.log(op)?
     s.adopt(move added)
@@ -382,11 +405,8 @@ pub fn Shard.delete_doc(mut s: Shard, id: str, if_seq_no: Option<u64>, if_primar
     WriteOutcome { created: false, result: "deleted", id: id.clone(), version: op.version, seq_no: op.seq_no, primary_term: op.primary_term, doc_id: c.doc_id }
 }
 
-/// The JSON of a stored document, decoding its compressed form only if not cached.
+/// The JSON of a stored document.
 fn stored_json(d: StoredDoc) -> seeker_core.JsonVal {
-    if d.parsed_source is .Some(v) {
-        return v.clone()
-    }
     let out: Option<seeker_core.JsonVal> = try {
         try {
             let raw = lz4.decompress_frame(d.source.view_of(), 0x40000000)?
@@ -402,8 +422,6 @@ fn stored_json(d: StoredDoc) -> seeker_core.JsonVal {
 fn Shard.record(s: Shard, d: StoredDoc) -> seeker_core.DocRecord {
     let source = if !s.mapping.source_enabled {
         seeker_core.json_obj([])
-    } else if d.parsed_source is .Some(v) {
-        filter_stored(v, s.mapping.source_includes, s.mapping.source_excludes, "", false)
     } else {
         filter_stored(stored_json(d), s.mapping.source_includes, s.mapping.source_excludes, "", false)
     }
@@ -503,7 +521,8 @@ pub fn Shard.refresh<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A) nee
             }
             let doc_id = s.buffer[i].doc.doc_id
             segment.add_doc(s.buffer[i].doc.clone())
-            if s.buffer[i].parsed is .Some(p) {
+            // Taken, so each analyzed document is freed as soon as it is in the segment.
+            if std.mem.replace(mut s.buffer[i].parsed, .None) is .Some(p) {
                 segment.add_parsed(doc_id, p)
             }
         }
@@ -801,12 +820,13 @@ pub fn Shard.termvectors(s: Shard, id: str, fields: [str]) -> seeker_core.JsonVa
         found = true
         if s.buffer[b].parsed is .Some(p) {
             for f in p.fields {
-                if f.terms.is_empty() || (!wanted.items_view().is_empty() && !wanted.contains(f.name)) {
+                if f.keys.is_empty() || (!wanted.items_view().is_empty() && !wanted.contains(f.name)) {
                     continue
                 }
                 let terms: Vec<(str, seeker_core.JsonVal)> = []
-                for t in f.terms {
-                    terms.push((t.term.clone(), term_json(seeker_core.PostingHit { doc_id: 0, tf: t.tf, positions: t.positions.clone(), offsets: t.offsets.clone() })))
+                for t in 0..f.keys.len() {
+                    let at = f.key_start[t].to_u64()
+                    terms.push((f.keys[t].clone(), term_json(decode_payload_hit(f.packed.view_of(), mut at, f.keys[t].len(), 0))))
                 }
                 vectors.push((f.name.clone(), seeker_core.json_obj([("terms", seeker_core.json_obj(move terms))])))
             }
@@ -822,9 +842,9 @@ pub fn Shard.termvectors(s: Shard, id: str, fields: [str]) -> seeker_core.JsonVa
                 }
                 let terms: Vec<(str, seeker_core.JsonVal)> = []
                 for t in 0..f.terms.len() {
-                    for hit in f.postings[t] {
-                        if hit.doc_id == doc_id {
-                            terms.push((f.terms[t].clone(), term_json(hit)))
+                    for d in f.term_docs(t) {
+                        if d.0 == doc_id {
+                            terms.push((f.terms[t].clone(), term_json(f.hit(t, d.0, d.1))))
                         }
                     }
                 }

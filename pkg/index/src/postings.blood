@@ -1,0 +1,205 @@
+namespace seeker_index
+
+/// Posting lists are byte-packed: one buffer per field, no allocation per posting.
+/// Each entry is `uvarint(doc_id delta)` and a payload `uvarint(tf << 2 | kind)`.
+/// Kinds 0 and 1 are the single-position shapes of untokenized fields and end there.
+const AT_TERM: u64 = 0
+const AT_EMPTY: u64 = 1
+const PER_TOKEN: u64 = 2
+const COUNTED: u64 = 3
+
+fn push_n(mut out: Vec<u8>, n: u64) {
+    let v = n
+    while v >= 0x80 {
+        out.push_byte((v & 0x7F).to_u8() | 0x80)
+        v = v >> 7
+    }
+    out.push_byte(v.to_u8())
+}
+
+/// Reads a varint this package wrote; segment files are CRC checked before this.
+fn read_n(src: [u8], mut pos: u64) -> u64 {
+    let out: u64 = 0
+    let shift: u64 = 0
+    while pos < src.len() {
+        let byte = src[pos]
+        pos += 1
+        out |= (byte & 0x7F).to_u64() << shift
+        if (byte & 0x80) == 0 {
+            break
+        }
+        shift += 7
+    }
+    out
+}
+
+fn push_signed(mut out: Vec<u8>, from: u64, to: u64) {
+    push_n(mut out, if to >= from { (to - from) * 2 } else { (from - to) * 2 - 1 })
+}
+
+fn read_signed(src: [u8], mut pos: u64, from: u64) -> u64 {
+    let z = read_n(src, mut pos)
+    if (z & 1) == 0 { from + z / 2 } else { from - (z / 2 + 1) }
+}
+
+fn encode_payload(mut out: Vec<u8>, term_len: u64, tf: u32, positions: Vec<u32>, offsets: Vec<(u64, u64)>) {
+    let head = tf.to_u64() << 2
+    if positions.len() == 1 && positions[0] == 0 && offsets.len() == 1 && offsets[0].0 == 0 {
+        if offsets[0].1 == term_len {
+            push_n(mut out, head | AT_TERM)
+            return
+        }
+        if offsets[0].1 == 0 {
+            push_n(mut out, head | AT_EMPTY)
+            return
+        }
+    }
+    let regular = positions.len() == tf.to_u64() && offsets.len() == tf.to_u64()
+    push_n(mut out, head | (if regular { PER_TOKEN } else { COUNTED }))
+    if !regular {
+        push_n(mut out, positions.len())
+    }
+    let last: u32 = 0
+    for p in positions {
+        push_n(mut out, (p - last).to_u64())
+        last = p
+    }
+    if !regular {
+        push_n(mut out, offsets.len())
+    }
+    let start: u64 = 0
+    for o in offsets {
+        push_signed(mut out, start, o.0)
+        push_signed(mut out, o.0, o.1)
+        start = o.0
+    }
+}
+
+/// Moves `pos` past one payload and returns its `tf`.
+fn skip_payload(src: [u8], mut pos: u64) -> u32 {
+    let head = read_n(src, mut pos)
+    let tf = head >> 2
+    let kind = head & 3
+    if kind == PER_TOKEN || kind == COUNTED {
+        let positions = if kind == PER_TOKEN { tf } else { read_n(src, mut pos) }
+        for _ in 0..positions {
+            let _ = read_n(src, mut pos)
+        }
+        let offsets = if kind == PER_TOKEN { tf } else { read_n(src, mut pos) }
+        for _ in 0..offsets * 2 {
+            let _ = read_n(src, mut pos)
+        }
+    }
+    tf.to_u32()
+}
+
+fn decode_payload_hit(src: [u8], mut pos: u64, term_len: u64, doc_id: u32) -> seeker_core.PostingHit {
+    let head = read_n(src, mut pos)
+    let tf = head >> 2
+    let kind = head & 3
+    let positions: Vec<u32> = []
+    let offsets: Vec<(u64, u64)> = []
+    if kind == AT_TERM || kind == AT_EMPTY {
+        positions.push(0)
+        offsets.push((0, if kind == AT_TERM { term_len } else { 0 }))
+    } else {
+        let count = if kind == PER_TOKEN { tf } else { read_n(src, mut pos) }
+        let last: u32 = 0
+        for _ in 0..count {
+            last += read_n(src, mut pos).to_u32()
+            positions.push(last)
+        }
+        let pairs = if kind == PER_TOKEN { tf } else { read_n(src, mut pos) }
+        let start: u64 = 0
+        for _ in 0..pairs {
+            start = read_signed(src, mut pos, start)
+            offsets.push((start, read_signed(src, mut pos, start)))
+        }
+    }
+    seeker_core.PostingHit { doc_id, tf: tf.to_u32(), positions, offsets }
+}
+
+/// The index of `x` in ascending `v`.
+fn find_u32(v: Vec<u32>, x: u32) -> Option<u64> {
+    let a: u64 = 0
+    let b: u64 = v.len()
+    while a < b {
+        let mid = a + (b - a) / 2
+        if v[mid] < x {
+            a = mid + 1
+        } else {
+            b = mid
+        }
+    }
+    if a < v.len() && v[a] == x { .Some(a) } else { .None }
+}
+
+/// The slot of `term` in the sorted dictionary.
+fn FieldIndex.find_term(f: FieldIndex, term: str) -> Option<u64> {
+    let a: u64 = 0
+    let b: u64 = f.terms.len()
+    while a < b {
+        let mid = a + (b - a) / 2
+        if f.terms[mid] < term {
+            a = mid + 1
+        } else {
+            b = mid
+        }
+    }
+    if a < f.terms.len() && f.terms[a] == term { .Some(a) } else { .None }
+}
+
+/// Where the posting bytes of term `t` end.
+fn FieldIndex.term_end(f: FieldIndex, t: u64) -> u64 {
+    if t + 1 < f.term_start.len() { f.term_start[t + 1].to_u64() } else { f.posts.len() }
+}
+
+/// Every posting of term `t` as `(doc_id, payload start)`, deleted documents included.
+fn FieldIndex.term_docs(f: FieldIndex, t: u64) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = Vec.with_capacity(f.term_df[t].to_u64())
+    let src = f.posts.view_of()
+    let pos = f.term_start[t].to_u64()
+    let end = f.term_end(t)
+    let doc: u32 = 0
+    while pos < end {
+        doc += read_n(src, mut pos).to_u32()
+        out.push((doc, pos))
+        let _ = skip_payload(src, mut pos)
+    }
+    out
+}
+
+fn FieldIndex.hit(f: FieldIndex, t: u64, doc_id: u32, at: u64) -> seeker_core.PostingHit {
+    let pos = at
+    decode_payload_hit(f.posts.view_of(), mut pos, f.terms[t].len(), doc_id)
+}
+
+fn FieldIndex.length_of(f: FieldIndex, doc_id: u32) -> u32 {
+    if find_u32(f.len_doc_id, doc_id) is .Some(i) { f.len_val[i] } else { 0 }
+}
+
+fn FieldIndex.values_of(f: FieldIndex, doc_id: u32) -> Vec<seeker_core.DocValue> {
+    let .Some(i) = find_u32(f.dv_doc_id, doc_id) else { return [] }
+    f.dv_items.slice(f.dv_start[i].to_u64(), f.dv_start[i].to_u64() + f.dv_len[i].to_u64())
+}
+
+/// Documents must be appended in ascending `doc_id` order.
+fn FieldIndex.add_values(mut f: FieldIndex, doc_id: u32, values: Vec<seeker_core.DocValue>) {
+    if values.is_empty() {
+        return
+    }
+    f.dv_doc_id.push(doc_id)
+    f.dv_start.push(f.dv_items.len().to_u32())
+    f.dv_len.push(values.len().to_u32())
+    for v in values {
+        f.dv_items.push(v.clone())
+    }
+}
+
+/// Documents must be appended in ascending `doc_id` order.
+fn FieldIndex.add_length(mut f: FieldIndex, doc_id: u32, length: u32) {
+    if length > 0 {
+        f.len_doc_id.push(doc_id)
+        f.len_val.push(length)
+    }
+}

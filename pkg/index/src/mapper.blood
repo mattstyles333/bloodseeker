@@ -36,6 +36,7 @@ fn parse_document<A: seeker_core.TextAnalyzer>(base: seeker_core.IndexMapping, t
         let ignored: Vec<(str, seeker_core.JsonVal)> = []
         walk_member(base, table, mut added, analyzer, mut doc, mut ignored, c.0, c.1, 0)?
     }
+    doc.pack()
     doc
 }
 
@@ -247,7 +248,14 @@ fn index_value<A: seeker_core.TextAnalyzer>(base: seeker_core.IndexMapping, tabl
         }
         let .Some(entries) = value.as_object() else { fail mapper_fail("object mapping for [$path] tried to parse a concrete value") }
         let _ = doc.slot(path)
-        return walk_object(base, table, mut added, analyzer, mut doc, mut copies, path, entries, depth + 1)?
+        if f.field_type == .Nested {
+            doc.open_element(path)
+        }
+        walk_object(base, table, mut added, analyzer, mut doc, mut copies, path, entries, depth + 1)?
+        if f.field_type == .Nested {
+            doc.close_element()
+        }
+        return
     }
     let actual = value.clone()
     if value is .Null {
@@ -343,15 +351,11 @@ fn keyword_value<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, s
         doc.fields[slot].next_position = position + 1
         doc.fields[slot].length += 1
     }
-    if f.doc_values {
-        doc.fields[slot].values.push(.Str { val: text })
-    }
+    doc.add_value(slot, f.doc_values, .Str { val: text.clone() })
 }
 
 fn text_value<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, slot: u64, f: seeker_core.FieldMapping, raw: str) {
-    if f.doc_values {
-        doc.fields[slot].values.push(.Str { val: raw.clone() })
-    }
+    doc.add_value(slot, f.doc_values, .Str { val: raw.clone() })
     if !f.index {
         return
     }
@@ -414,9 +418,7 @@ fn index_scalar<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, pa
             if f.index {
                 doc.fields[slot].floats.push(x)
             }
-            if f.doc_values {
-                doc.fields[slot].values.push(.Float { val: x })
-            }
+            doc.add_value(slot, f.doc_values, .Float { val: x })
         },
         .Date => {
             let ms = match value {
@@ -443,9 +445,7 @@ fn index_scalar<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, pa
                 doc.fields[slot].next_position = position + 1
                 doc.fields[slot].ints.push(if flag { 1 } else { 0 })
             }
-            if f.doc_values {
-                doc.fields[slot].values.push(.Bool { val: flag })
-            }
+            doc.add_value(slot, f.doc_values, .Bool { val: flag })
         },
         .Ip => {
             let text = scalar_text(value, path)?
@@ -457,19 +457,15 @@ fn index_scalar<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, pa
                 doc.add_term(slot, canonical, position, 0, canonical.len())
                 doc.fields[slot].next_position = position + 1
             }
-            if f.doc_values {
-                let words: (u64, u64) = match ip {
-                    .V4(v4) => (0, 0xFFFF00000000 | v4.addr.to_u64()),
-                    .V6(v6) => (v6.hi, v6.lo),
-                }
-                doc.fields[slot].values.push(.Ip { hi: words.0, lo: words.1 })
+            let words: (u64, u64) = match ip {
+                .V4(v4) => (0, 0xFFFF00000000 | v4.addr.to_u64()),
+                .V6(v6) => (v6.hi, v6.lo),
             }
+            doc.add_value(slot, f.doc_values, .Ip { hi: words.0, lo: words.1 })
         },
         .GeoPoint => {
             let point = seeker_core.parse_geo_point(value)?
-            if f.doc_values {
-                doc.fields[slot].values.push(.Geo { pt: point })
-            }
+            doc.add_value(slot, f.doc_values, .Geo { pt: point })
             if f.index {
                 let lat = doc.slot("$path.lat")
                 doc.fields[lat].floats.push(point.lat)
@@ -490,7 +486,5 @@ fn add_int(mut doc: ParsedDoc, slot: u64, f: seeker_core.FieldMapping, v: i64) {
     if f.index {
         doc.fields[slot].ints.push(v)
     }
-    if f.doc_values {
-        doc.fields[slot].values.push(.Int { val: v })
-    }
+    doc.add_value(slot, f.doc_values, .Int { val: v })
 }

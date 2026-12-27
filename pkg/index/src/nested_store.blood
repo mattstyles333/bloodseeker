@@ -1,0 +1,138 @@
+namespace seeker_index
+
+/// One subfield of a nested path, over all elements of a segment.
+struct NestedCol {
+    pub field: str,
+    /// Indexed by element; elements past the end have no value.
+    pub val_start: Vec<u32>,
+    pub val_len: Vec<u32>,
+    pub values: Vec<seeker_core.DocValue>,
+}
+
+/// The elements of one `nested` path in a segment, as columns.
+struct NestedTable {
+    pub path: str,
+    /// Documents with at least one element, ascending.
+    pub doc_ids: Vec<u32>,
+    pub elem_start: Vec<u32>,
+    pub elem_count: Vec<u32>,
+    pub cols: Vec<NestedCol>,
+    pub col_at: Map<str, u64>,
+}
+
+fn NestedTable.new(path: str) -> NestedTable {
+    NestedTable { path: path.clone(), doc_ids: [], elem_start: [], elem_count: [], cols: [], col_at: Map.new() }
+}
+
+fn NestedTable.elements(t: NestedTable) -> u32 {
+    if t.doc_ids.is_empty() { 0 } else { t.elem_start[t.doc_ids.len() - 1] + t.elem_count[t.doc_ids.len() - 1] }
+}
+
+/// Reserves `count` elements for `doc_id` and returns the first.
+fn NestedTable.add_doc(mut t: NestedTable, doc_id: u32, count: u32) -> u32 {
+    let first = t.elements()
+    t.doc_ids.push(doc_id)
+    t.elem_start.push(first)
+    t.elem_count.push(count)
+    first
+}
+
+/// Elements must be filled in ascending order, once per field.
+fn NestedTable.set(mut t: NestedTable, elem: u32, field: str, values: Vec<seeker_core.DocValue>) {
+    let at = t.cols.len()
+    if t.col_at.lookup(field) is .Some(i) {
+        at = i
+    } else {
+        t.cols.push(NestedCol { field: field.clone(), val_start: [], val_len: [], values: [] })
+        t.col_at.insert(field.clone(), at)
+    }
+    while t.cols[at].val_len.len() < elem.to_u64() {
+        let end = t.cols[at].values.len().to_u32()
+        t.cols[at].val_start.push(end)
+        t.cols[at].val_len.push(0)
+    }
+    let end = t.cols[at].values.len().to_u32()
+    t.cols[at].val_start.push(end)
+    t.cols[at].val_len.push(values.len().to_u32())
+    for v in values {
+        t.cols[at].values.push(v.clone())
+    }
+}
+
+fn NestedTable.count(t: NestedTable, doc_id: u32) -> u32 {
+    if find_u32(t.doc_ids, doc_id) is .Some(slot) { t.elem_count[slot] } else { 0 }
+}
+
+fn NestedTable.values(t: NestedTable, doc_id: u32, elem_idx: u32, field: str) -> Vec<seeker_core.DocValue> {
+    let .Some(slot) = find_u32(t.doc_ids, doc_id) else { return [] }
+    if elem_idx >= t.elem_count[slot] {
+        return []
+    }
+    let .Some(c) = t.col_at.lookup(field) else { return [] }
+    let elem = (t.elem_start[slot] + elem_idx).to_u64()
+    if elem >= t.cols[c].val_len.len() {
+        return []
+    }
+    let start = t.cols[c].val_start[elem].to_u64()
+    t.cols[c].values.slice(start, start + t.cols[c].val_len[elem].to_u64())
+}
+
+fn Segment.nested_slot(mut s: Segment, path: str) -> u64 {
+    if s.nested_at.lookup(path) is .Some(i) {
+        return i
+    }
+    let i = s.nested_tables.len()
+    s.nested_tables.push(NestedTable.new(path))
+    s.nested_at.insert(path.clone(), i)
+    i
+}
+
+/// Copies the nested elements of the live documents of `sources`, ascending by document.
+fn merge_nested(mut out: Segment, sources: Vec<Segment>) {
+    let paths: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for source in sources {
+        for t in source.nested_tables {
+            if seen.insert(t.path.clone()) {
+                paths.push(t.path.clone())
+            }
+        }
+    }
+    for path in paths {
+        let order: Vec<(u32, u64, u64, u64)> = []
+        for i in 0..sources.len() {
+            let .Some(t) = sources[i].nested_at.lookup(path) else { continue }
+            for slot in 0..sources[i].nested_tables[t].doc_ids.len() {
+                let doc_id = sources[i].nested_tables[t].doc_ids[slot]
+                if sources[i].live.contains(doc_id.to_u64()) {
+                    order.push((doc_id, i, t, slot))
+                }
+            }
+        }
+        if order.is_empty() {
+            continue
+        }
+        order.sort()
+        let at = out.nested_slot(path)
+        for o in order {
+            let count = sources[o.1].nested_tables[o.2].elem_count[o.3]
+            let from = sources[o.1].nested_tables[o.2].elem_start[o.3]
+            let to = out.nested_tables[at].add_doc(o.0, count)
+            for e in 0..count {
+                let elem = (from + e).to_u64()
+                for c in 0..sources[o.1].nested_tables[o.2].cols.len() {
+                    if elem >= sources[o.1].nested_tables[o.2].cols[c].val_len.len() {
+                        continue
+                    }
+                    let len = sources[o.1].nested_tables[o.2].cols[c].val_len[elem].to_u64()
+                    if len == 0 {
+                        continue
+                    }
+                    let start = sources[o.1].nested_tables[o.2].cols[c].val_start[elem].to_u64()
+                    let values = sources[o.1].nested_tables[o.2].cols[c].values.slice(start, start + len)
+                    out.nested_tables[at].set(to + e, sources[o.1].nested_tables[o.2].cols[c].field, values)
+                }
+            }
+        }
+    }
+}
