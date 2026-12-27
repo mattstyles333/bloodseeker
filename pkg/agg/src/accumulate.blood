@@ -62,6 +62,9 @@ priv fn live_docs<R: seeker_core.ShardReader>(r: R) -> Vec<Doc> {
 }
 
 priv fn accumulate_single<R: seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if spec.kind == "nested" && batch_nested(r, mut cache, spec, docs, now_ms)? is .Some(state) {
+        return state.clone()
+    }
     let members: Vec<Doc> = match spec.kind {
         "filter" => filter_docs(r, mut cache, spec.params, docs, now_ms)?,
         "global" => live_docs(r),
@@ -127,6 +130,9 @@ priv fn accumulate_multi<R: seeker_core.ShardReader>(r: R, mut cache: Cache, spe
 
 priv fn group_terms<R: seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let f = field_of(cache, spec.params)?
+    if are_roots(docs) {
+        return root_terms(r, mut cache, spec, f, docs, now_ms)?
+    }
     let g = new_groups()
     for d in docs {
         for k in keys(r, d, f)? {
