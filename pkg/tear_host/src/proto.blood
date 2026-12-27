@@ -1,0 +1,209 @@
+// Tear protocol v4: JSON lines over the channel Tear names in the environment, else stdio.
+namespace seeker_tear
+
+const INVARIANTS: str = "[\"wal-crash-durability\",\"merge-search-equivalence\",\"delete-no-ghosts\",\"occ-version-monotonic\",\"agg-doc-count-exact\",\"knn-filter-sound\",\"raft-single-leader-per-term\"]"
+
+@derive(Copy)
+struct Conn {
+    pub input: i32
+    pub output: i32
+}
+
+fn Conn.send(c: Conn, text: str) -> bool needs { std.sys.Fs } {
+    let fd = std.os.from_raw(c.output)
+    defer { let _ = std.os.into_raw(move fd) }
+    try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Appends what is readable to `into`; 0 once Tear hangs up.
+fn Conn.read(c: Conn, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } {
+    let fd = std.os.from_raw(c.input)
+    defer { let _ = std.os.into_raw(move fd) }
+    try {
+        std.sys.Fs.read_some(fd, mut into)?
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+}
+
+fn descriptor(text: str) -> Option<i32> {
+    let n: Option<u64> = try std.num.parse_u64(text.trim())
+    if n is .Some(v) {
+        if v <= 65535 {
+            return .Some(v.to_i32())
+        }
+    }
+    .None
+}
+
+fn loopback(value: str) -> Option<std.sys.SocketAddr> {
+    let rest = value.replace("tcp://", "")
+    let parts = rest.split(":")
+    let last = parts[parts.len() - 1].clone()
+    let port: Option<u64> = try std.num.parse_u64(last)
+    let .Some(p) = port else { return .None }
+    if p == 0 || p > 65535 {
+        return .None
+    }
+    if rest.starts_with("[::1]:") {
+        return .Some(std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: p.to_u16() })
+    }
+    if rest.starts_with("127.0.0.1:") || rest.starts_with("localhost:") {
+        return .Some(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: p.to_u16() })
+    }
+    .None
+}
+
+fn dial(addr: std.sys.SocketAddr) -> Option<Conn> needs { std.sys.Net } {
+    try {
+        let fd = std.os.into_raw(std.sys.Net.connect(addr, .None)?)
+        .Some(Conn { input: fd, output: fd })
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+fn dial_path(path: str) -> Option<Conn> needs { std.sys.Unix } {
+    try {
+        let fd = std.os.into_raw(std.sys.Unix.connect(path)?)
+        .Some(Conn { input: fd, output: fd })
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// `TEAR_CHANNEL_FDS`, then `TEAR_CHANNEL_ADDR`, then `TEAR_SOCKET`, then stdio. A set but
+/// unusable value is `.None`.
+fn connect() -> Option<Conn> needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("TEAR_CHANNEL_FDS") is .Some(fds) {
+        let parts = fds.split(",")
+        if parts.len() != 2 {
+            return .None
+        }
+        let .Some(input) = descriptor(parts[0]) else { return .None }
+        let .Some(output) = descriptor(parts[1]) else { return .None }
+        return .Some(Conn { input, output })
+    }
+    if std.sys.Env.var_non_empty("TEAR_CHANNEL_ADDR") is .Some(value) {
+        let .Some(addr) = loopback(value) else { return .None }
+        return dial(addr)
+    }
+    if std.sys.Env.var_non_empty("TEAR_SOCKET") is .Some(value) {
+        let conn = if loopback(value) is .Some(addr) { dial(addr) } else { dial_path(value) }
+        let .Some(c) = conn else { return .None }
+        let name = seeker_core.json_str(std.sys.Env.var("TEAR_HOST") ?? "main").to_json()
+        let hello = "{\"v\":4,\"hello\":\"host\",\"name\":$name"
+        if std.sys.Env.var_non_empty("TEAR_SOCKET_TOKEN") is .Some(token) {
+            let quoted = seeker_core.json_str(token).to_json()
+            hello.push(",\"token\":")
+            hello.push(quoted)
+        }
+        hello.push("}\n")
+        if !c.send(hello) {
+            return .None
+        }
+        return .Some(c)
+    }
+    .Some(Conn { input: 0, output: 1 })
+}
+
+const TAIL: str = ",\"idle\":true,\"out\":[],\"nextTimerNs\":null,\"timers\":{},\"events\":[],\"done\":[],\"decisions\":{\"platform\":{\"decisions\":[],\"forced\":0},\"runtime\":{\"decisions\":[],\"forced\":0}},\"nodes\":[]}\n"
+
+fn reply_ok(id: u64) -> str {
+    let out = "{\"v\":4,\"id\":$id,\"ok\":true"
+    out.push(TAIL)
+    out
+}
+
+fn reply_result(id: u64, result: str) -> str {
+    let out = "{\"v\":4,\"id\":$id,\"ok\":true,\"result\":"
+    out.push(result)
+    out.push(TAIL)
+    out
+}
+
+fn reply_refused(id: u64, kind: str, message: str) -> str {
+    let text = seeker_core.json_str(message).to_json()
+    let out = "{\"v\":4,\"id\":$id,\"ok\":false,\"error\":{\"kind\":\"$kind\",\"message\":$text}"
+    out.push(TAIL)
+    out
+}
+
+fn reply_violation(id: u64, v: Violation) -> str {
+    let name = seeker_core.json_str(v.name).to_json()
+    let text = seeker_core.json_str(v.message).to_json()
+    let out = "{\"v\":4,\"id\":$id,\"ok\":false,\"error\":{\"kind\":\"assert\",\"message\":$text,\"failure\":{\"name\":$name,\"message\":$text}}"
+    out.push(TAIL)
+    out
+}
+
+fn action_json(op: str, a: u64, b: u64) -> str {
+    "{\"op\":\"$op\",\"a\":$a,\"b\":$b}"
+}
+
+/// Every concrete action, weighted so a whole operation keeps its share.
+fn choices_json() -> str {
+    let out = "{\"choices\":["
+    let first = true
+    for o in catalog() {
+        let variants = o.1 * o.2
+        let weight = std.num.max(1, o.3 * 48 / variants)
+        for a in 0..o.1 {
+            for b in 0..o.2 {
+                if !first {
+                    out.push(",")
+                }
+                first = false
+                let text = action_json(o.0, a, b)
+                out.push("{\"weight\":$weight,\"action\":$text}")
+            }
+        }
+    }
+    out.push("]}")
+    out
+}
+
+fn describe_json() -> str {
+    "{\"tests\":[{\"id\":\"bloodseeker\",\"description\":\"shard, search, aggregation, k-NN and Raft invariants\",\"maxSteps\":60,\"hosts\":[\"main\"]}]}"
+}
+
+fn hello_json() -> str {
+    let choices = choices_json()
+    let body = choices[1..choices.len() - 1].clone()
+    let out = "{\"protocol\":4,\"invariants\":"
+    out.push(INVARIANTS)
+    out.push(",\"actions\":")
+    out.push(body.replace("\"choices\":", ""))
+    out.push("}")
+    out
+}
+
+fn parse_action(v: seeker_core.JsonVal) -> Option<Action> {
+    let .Some(op) = v.get("op") else { return .None }
+    let .Some(name) = op.as_str() else { return .None }
+    let a = int_at(v, "a")
+    let b = int_at(v, "b")
+    .Some(action(name, if a < 0 { 0 } else { a.to_u64() }, if b < 0 { 0 } else { b.to_u64() }))
+}
+
+/// A `u64` sent as a number or a decimal string.
+fn number_at(v: seeker_core.JsonVal, key: str) -> u64 {
+    let .Some(x) = v.get(key) else { return 0 }
+    if x.as_str() is .Some(text) {
+        let n: Option<u64> = try std.num.parse_u64(text)
+        return n ?? 0
+    }
+    let n = x.as_i64() ?? 0
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+fn text_field(v: seeker_core.JsonVal, key: str) -> Option<str> {
+    let .Some(x) = v.get(key) else { return .None }
+    let .Some(text) = x.as_str() else { return .None }
+    .Some(text.clone())
+}
