@@ -43,10 +43,12 @@ priv fn cmp_hits(order: [(str, bool)], a: seeker_core.JsonVal, b: seeker_core.Js
     std.text.cmp(p_str(a, "id", ""), p_str(b, "id", ""))
 }
 
-priv fn hit_json<R: seeker_core.ShardReader>(r: R, spec: AggSpec, d: Doc, entry: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> {
-    let .Some(record) = r.doc_by_id(d.id) else { return .None }
-    let source = if d.path.is_empty() { record.source.clone() } else { d.obj.clone() }
-    let hit: Vec<(str, seeker_core.JsonVal)> = [("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(record.id)), ("_score", jf(d.score))]
+priv fn hit_json<R: seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, d: Doc, entry: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> {
+    if !fetch(r, mut cache, d.id) {
+        return .None
+    }
+    let source = if d.path.is_empty() { cache.sources.lookup(d.id) ?? seeker_core.json_null() } else { d.obj.clone() }
+    let hit: Vec<(str, seeker_core.JsonVal)> = [("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(cache.ids.lookup(d.id) ?? "")), ("_score", jf(d.score))]
     if filter_source(source, spec.params) is .Some(kept) {
         hit.push(("_source", kept.clone()))
     }
@@ -56,7 +58,7 @@ priv fn hit_json<R: seeker_core.ShardReader>(r: R, spec: AggSpec, d: Doc, entry:
     .Some(seeker_core.json_obj(move hit))
 }
 
-priv fn accumulate_top_hits<R: seeker_core.ShardReader>(r: R, spec: AggSpec, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+priv fn accumulate_top_hits<R: seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let order = sort_keys(spec.params)
     let entries: Vec<seeker_core.JsonVal> = []
     for i in 0..docs.len() {
@@ -68,17 +70,14 @@ priv fn accumulate_top_hits<R: seeker_core.ShardReader>(r: R, spec: AggSpec, doc
             } else if key.0 == "_doc" {
                 sorts.push(jint(d.id.to_u64()))
             } else {
-                let f = named_field(r, key.0)?
+                let f = named_field(cache, key.0)?
                 let ks = keys(r, d, f)?
                 ks.sort_by({ (a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> Ordering => cmp_json(a, b) })
                 let at: u64 = if key.1 || ks.is_empty() { 0 } else { ks.len() - 1 }
                 sorts.push(ks.get_cloned(at) ?? seeker_core.json_null())
             }
         }
-        let id = ""
-        if r.doc_by_id(d.id) is .Some(record) {
-            id = record.id.clone()
-        }
+        let id = if fetch(r, mut cache, d.id) { cache.ids.lookup(d.id) ?? "" } else { "" }
         entries.push(seeker_core.json_obj([("o", seeker_core.json_arr(move sorts)), ("id", seeker_core.json_str(id)), ("i", jint(i)), ("score", jf(d.score))]))
     }
     let total = entries.len()
@@ -88,7 +87,7 @@ priv fn accumulate_top_hits<R: seeker_core.ShardReader>(r: R, spec: AggSpec, doc
     for i in 0..std.num.min(keep, total) {
         let entry = entries[i].clone()
         let d = docs[u_of(entry, "i")].clone()
-        if hit_json(r, spec, d, entry) is .Some(hit) {
+        if hit_json(r, mut cache, spec, d, entry) is .Some(hit) {
             entry.set_field("hit", hit.clone())
         }
         hits.push(entry)

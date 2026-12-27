@@ -9,57 +9,59 @@ priv fn ident(d: Doc) -> str {
     "${d.id}#${d.elem}"
 }
 
-/// The elements at nested `path` under one context, each keeping its own parent and ancestors.
-priv fn children<R: seeker_core.ShardReader>(r: R, d: Doc, path: str) -> Vec<Doc> {
-    let out: Vec<Doc> = []
+/// Fetches one document into the shard cache, once; `false` when the reader has no such document.
+priv fn fetch<R: seeker_core.ShardReader>(r: R, mut cache: Cache, id: u32) -> bool {
+    if cache.sources.contains(id) {
+        return true
+    }
+    let .Some(record) = r.doc_by_id(id) else { return false }
+    cache.ids.insert(id, record.id.clone())
+    cache.sources.insert(id, record.source.clone())
+    true
+}
+
+/// Appends the elements at nested `path` under one context, each keeping its own parent and ancestors.
+priv fn children<R: seeker_core.ShardReader>(r: R, mut cache: Cache, d: Doc, path: str, mut out: Vec<Doc>) {
     if d.path == path {
         out.push(d.clone())
-        return out
+        return
     }
-    let prefix = "${d.path}."
-    let base = d.clone()
-    let rel = path.clone()
-    if !d.path.is_empty() && path.starts_with(prefix) {
-        rel = path[prefix.len()..path.len()].clone()
-    } else if !d.path.is_empty() {
-        base = root_doc(d.id, d.score)
-    }
-    let source = base.obj.clone()
-    if base.path.is_empty() {
-        let .Some(record) = r.doc_by_id(d.id) else { return out }
-        source = record.source.clone()
-    }
+    let deeper = !d.path.is_empty() && path.starts_with("${d.path}.")
     let found: Vec<seeker_core.JsonVal> = []
-    collect_leaves(source, rel, mut found)
+    if deeper {
+        collect_leaves(d.obj, path[d.path.len() + 1..path.len()].clone(), mut found)
+    } else {
+        if !fetch(r, mut cache, d.id) {
+            return
+        }
+        let .Some(source) = cache.sources.get_view(d.id) else { return }
+        collect_leaves(source, path, mut found)
+    }
     let chain: Vec<Doc> = []
-    for a in base.up {
-        chain.push(a.clone())
+    if deeper {
+        for a in d.up {
+            chain.push(a.clone())
+        }
+        chain.push(Doc { id: d.id, score: d.score, path: d.path.clone(), elem: d.elem.clone(), obj: d.obj.clone(), up: [] })
     }
-    if !base.path.is_empty() {
-        let ancestor = base.clone()
-        ancestor.up = []
-        chain.push(ancestor)
-    }
+    let parent = if deeper { d.elem.clone() } else { "" }
     let at: u64 = 0
     for element in found {
-        if element.as_object() is .Some(_) {
+        if element is .Object { .. } {
             let up: Vec<Doc> = []
             for a in chain {
                 up.push(a.clone())
             }
-            out.push(Doc { id: d.id, score: d.score, path: path.clone(), elem: "${base.elem}/$path:$at", obj: element.clone(), up })
+            out.push(Doc { id: d.id, score: d.score, path: path.clone(), elem: "$parent/$path:$at", obj: element.clone(), up })
         }
         at += 1
     }
-    out
 }
 
-priv fn nested_docs<R: seeker_core.ShardReader>(r: R, docs: [Doc], path: str) -> Vec<Doc> {
+priv fn nested_docs<R: seeker_core.ShardReader>(r: R, mut cache: Cache, docs: [Doc], path: str) -> Vec<Doc> {
     let out: Vec<Doc> = []
     for d in docs {
-        for child in children(r, d, path) {
-            out.push(child.clone())
-        }
+        children(r, mut cache, d, path, mut out)
     }
     out
 }
@@ -67,17 +69,24 @@ priv fn nested_docs<R: seeker_core.ShardReader>(r: R, docs: [Doc], path: str) ->
 /// Back from nested elements to the distinct parent documents, or to ancestors at `path`.
 priv fn reverse_docs(docs: [Doc], path: str) -> Vec<Doc> {
     let out: Vec<Doc> = []
+    if path.is_empty() {
+        let parents: Set<u32> = Set.new()
+        for d in docs {
+            if parents.insert(d.id) {
+                out.push(root_doc(d.id, d.score))
+            }
+        }
+        return out
+    }
     let seen: Set<str> = Set.new()
     for d in docs {
         let target = root_doc(d.id, d.score)
-        if !path.is_empty() {
-            for a in d.up {
-                if a.path == path {
-                    target = a.clone()
-                    for b in d.up {
-                        if b.path.len() < path.len() {
-                            target.up.push(b.clone())
-                        }
+        for a in d.up {
+            if a.path == path {
+                target = a.clone()
+                for b in d.up {
+                    if b.path.len() < path.len() {
+                        target.up.push(b.clone())
                     }
                 }
             }

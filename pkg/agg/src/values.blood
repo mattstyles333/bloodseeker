@@ -10,6 +10,15 @@ priv struct Doc {
     up: Vec<Doc>,
 }
 
+/// What one `accumulate_shard` call reads from its shard at most once.
+priv struct Cache {
+    mapping: seeker_core.IndexMapping,
+    /// `_source` by doc id.
+    sources: Map<u32, seeker_core.JsonVal>,
+    /// External id by doc id, filled alongside `sources`.
+    ids: Map<u32, str>,
+}
+
 /// How one field is read.
 priv struct Field {
     name: str,
@@ -17,11 +26,10 @@ priv struct Field {
     missing: Option<seeker_core.DocValue>,
 }
 
-priv fn field_of<R: seeker_core.ShardReader>(r: R, params: seeker_core.JsonVal) -> Field fails { seeker_core.SeekerError } {
+priv fn field_of(cache: Cache, params: seeker_core.JsonVal) -> Field fails { seeker_core.SeekerError } {
     let name = p_str(params, "field", "")
-    let mapping = r.mapping()
     let ftype: Option<seeker_core.FieldType> = .None
-    if mapping.lookup_field(name) is .Some(m) {
+    if cache.mapping.lookup_field(name) is .Some(m) {
         ftype = .Some(m.field_type)
     }
     let missing: Option<seeker_core.DocValue> = .None
@@ -31,8 +39,8 @@ priv fn field_of<R: seeker_core.ShardReader>(r: R, params: seeker_core.JsonVal) 
     Field { name, ftype, missing }
 }
 
-priv fn named_field<R: seeker_core.ShardReader>(r: R, name: str) -> Field fails { seeker_core.SeekerError } {
-    field_of(r, seeker_core.json_obj([("field", seeker_core.json_str(name))]))?
+priv fn named_field(cache: Cache, name: str) -> Field fails { seeker_core.SeekerError } {
+    field_of(cache, seeker_core.json_obj([("field", seeker_core.json_str(name))]))?
 }
 
 priv fn is_date(f: Field) -> bool {
@@ -103,9 +111,13 @@ priv fn collect_leaves(v: seeker_core.JsonVal, path: str, mut out: Vec<seeker_co
         out.push(v.clone())
         return
     }
-    if v.get(path) is .Some(found) {
-        collect_leaves(found, "", mut out)
-        return
+    // Matched in place: `JsonVal.get` would clone the member before its leaves are cloned again.
+    let .Object { fields } = v else { return }
+    for f in fields {
+        if f.0 == path {
+            collect_leaves(f.1, "", mut out)
+            return
+        }
     }
     let at_at: Option<u64> = try path.find(".")
     if at_at is .Some(at) {
