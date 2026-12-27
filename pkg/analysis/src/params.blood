@@ -1,0 +1,85 @@
+namespace seeker_analysis
+
+fn p_str(p: seeker_core.JsonVal, key: str, fallback: str) -> str {
+    let .Some(v) = p.get(key) else { return fallback.clone() }
+    match v {
+        .Str { val } => val.clone(),
+        .Int { val } => "$val",
+        _ => fallback.clone(),
+    }
+}
+
+fn p_u64(p: seeker_core.JsonVal, key: str, fallback: u64) -> u64 fails { seeker_core.SeekerError } {
+    let .Some(v) = p.get(key) else { return fallback }
+    let n: Option<i64> = match v {
+        .Str { val } => try std.num.parse_i64(val),
+        _ => v.as_i64(),
+    }
+    let .Some(x) = n else { fail seeker_core.SeekerError.bad_request("failed to parse [$key] as an integer") }
+    if x < 0 || x > 1000000000 {
+        fail seeker_core.SeekerError.bad_request("[$key] is out of range")
+    }
+    x.to_u64()
+}
+
+fn p_bool(p: seeker_core.JsonVal, key: str, fallback: bool) -> bool {
+    let .Some(v) = p.get(key) else { return fallback }
+    match v {
+        .Bool { val } => val,
+        .Str { val } => val == "true",
+        _ => fallback,
+    }
+}
+
+/// A string or array of strings; a string is one item.
+fn p_list(p: seeker_core.JsonVal, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = p.get(key) else { return out }
+    match v {
+        .Str { val } => out.push(val.clone()),
+        .Array { items } => {
+            for item in items {
+                if item.as_str() is .Some(s) {
+                    out.push(s.clone())
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+fn word_set(words: Vec<str>, fold: bool) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for w in words {
+        let item = if fold { lower_text(w) } else { w.clone() }
+        let _ = out.insert(move item)
+    }
+    out
+}
+
+fn english_stopwords() -> Vec<str> {
+    "a an and are as at be but by for if in into is it no not of on or such that the their then there these they this to was will with".split(" ")
+}
+
+/// The `stopwords` parameter, expanding `_english_` and `_none_`.
+fn stopword_list(p: seeker_core.JsonVal, fallback: str) -> Vec<str> fails { seeker_core.SeekerError } {
+    if p.get("stopwords_path") is .Some(_) {
+        fail seeker_core.SeekerError.bad_request("stopwords_path is not supported; use stopwords")
+    }
+    let given = p_list(p, "stopwords")
+    if p.get("stopwords") is .None {
+        given.push(fallback.clone())
+    }
+    let out: Vec<str> = []
+    for w in given {
+        if w == "_english_" {
+            for e in english_stopwords() {
+                out.push(e.clone())
+            }
+        } else if w != "_none_" {
+            out.push(w.clone())
+        }
+    }
+    out
+}

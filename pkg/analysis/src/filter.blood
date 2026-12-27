@@ -1,0 +1,646 @@
+namespace seeker_analysis
+
+enum TokenFilter {
+    Lowercase,
+    Uppercase,
+    AsciiFolding { preserve: bool },
+    Stop { words: Set<str>, fold: bool },
+    Porter,
+    Light { language: str },
+    Override { rules: Map<str, str> },
+    IcuFolding,
+    IcuNormalizer,
+    Kstem,
+    Plural,
+    Possessive,
+    StemExclusion { words: Set<str> },
+    Synonym { rules: Synonyms, graph: bool },
+    Shingle { min: u64, max: u64, unigrams: bool, separator: str, filler: str },
+    NGram { min: u64, max: u64, edge: bool, preserve: bool },
+    Length { min: u64, max: u64 },
+    Truncate { length: u64 },
+    Trim,
+    Unique { same_position: bool },
+    Reverse,
+    Delimiter { options: WordDelimiter },
+    Elision { articles: Set<str>, fold: bool },
+    PatternReplace { matcher: regex.Matcher, replacement: str, all: bool },
+    Keep { words: Set<str>, fold: bool },
+    KeepTypes { types: Set<str>, include: bool },
+    Limit { max: u64 },
+    Phonetic { encoder: str, replace: bool },
+    Fingerprint { separator: str, max_size: u64 },
+    Identity,
+}
+
+struct WordDelimiter {
+    words: bool,
+    numbers: bool,
+    cat_words: bool,
+    cat_numbers: bool,
+    cat_all: bool,
+    on_case: bool,
+    on_numerics: bool,
+    preserve: bool,
+    possessive: bool,
+    protected: Set<str>,
+}
+
+fn reword(t: seeker_core.Token, term: str) -> seeker_core.Token {
+    let out = t.clone()
+    out.term = term.clone()
+    out
+}
+
+fn each_term(tokens: Vec<seeker_core.Token>, f: str -> str) -> Vec<seeker_core.Token> {
+    let out: Vec<seeker_core.Token> = []
+    for t in tokens {
+        out.push(reword(t, f(t.term)))
+    }
+    out
+}
+
+fn possessive(term: str) -> str {
+    for suffix in ["'s", "'S", "’s", "’S", "＇s", "＇S"] {
+        if term.ends_with(suffix) {
+            return cut(term, 0, term.len() - suffix.len())
+        }
+    }
+    term.clone()
+}
+
+fn reversed(term: str) -> str {
+    let cs = decode(term)
+    let out = ""
+    let i = cs.len()
+    while i > 0 {
+        i -= 1
+        std.text.push_scalar(mut out, cs[i].c)
+    }
+    out
+}
+
+fn elide(term: str, articles: Set<str>, fold: bool) -> str {
+    for mark in ["'", "’"] {
+        let at: Option<u64> = try term.find(mark)
+        if at is .Some(i) {
+            let head = cut(term, 0, i)
+            if articles.contains(if fold { lower_text(head) } else { head.clone() }) {
+                return cut(term, i + mark.len(), term.len())
+            }
+        }
+    }
+    term.clone()
+}
+
+fn regex_replace(term: str, matcher: regex.Matcher, replacement: str, all: bool) -> str {
+    let out = ""
+    let last: u64 = 0
+    for caps in matcher.captures_all(term) {
+        let .Some(span) = caps.get(0) else { continue }
+        if span.lo < last {
+            continue
+        }
+        out.push(cut(term, last, span.lo))
+        expand(term, caps, replacement, mut out)
+        last = span.hi
+        if !all {
+            break
+        }
+    }
+    out.push(cut(term, last, term.len()))
+    out
+}
+
+priv fn ngram_tokens(tokens: Vec<seeker_core.Token>, min: u64, max: u64, edge: bool, preserve: bool) -> Vec<seeker_core.Token> {
+    let out: Vec<seeker_core.Token> = []
+    for t in tokens {
+        let cs = decode(t.term)
+        let n = cs.len()
+        let whole = false
+        for s in 0..n {
+            if (edge && s > 0) || out.len() >= MAX_GRAMS {
+                break
+            }
+            for size in min..=max {
+                if s + size > n || out.len() >= MAX_GRAMS {
+                    break
+                }
+                if size == n {
+                    whole = true
+                }
+                out.push(reword(t, cut(t.term, cs[s].at, byte_at(cs, s + size, t.term.len()))))
+            }
+        }
+        if preserve && !whole {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// Joins runs of up to `max` positions; gaps left by removed tokens become `filler`.
+fn shingles(tokens: Vec<seeker_core.Token>, min: u64, max: u64, unigrams: bool, separator: str, filler: str) -> Vec<seeker_core.Token> {
+    let slots: Vec<seeker_core.Token> = []
+    let next: u64 = 0
+    for t in tokens {
+        if !slots.is_empty() {
+            if t.position < next {
+                continue
+            }
+            let gap = next
+            while gap < t.position {
+                slots.push(seeker_core.Token { term: filler.clone(), start_offset: t.start_offset, end_offset: t.start_offset, position: gap, position_length: 1, token_type: "filler" })
+                gap += 1
+            }
+        }
+        slots.push(t.clone())
+        next = t.position + 1
+    }
+    let out: Vec<seeker_core.Token> = []
+    for i in 0..slots.len() {
+        let real = slots[i].token_type != "filler"
+        if unigrams && real {
+            out.push(slots[i].clone())
+        }
+        for size in min..=max {
+            if i + size > slots.len() || out.len() >= MAX_GRAMS {
+                break
+            }
+            let term = slots[i].term.clone()
+            let words: u64 = if real { 1 } else { 0 }
+            for k in 1..size {
+                term.push(separator)
+                term.push(slots[i + k].term)
+                if slots[i + k].token_type != "filler" {
+                    words += 1
+                }
+            }
+            if words == 0 {
+                continue
+            }
+            out.push(seeker_core.Token { term: move term, start_offset: slots[i].start_offset, end_offset: slots[i + size - 1].end_offset, position: slots[i].position, position_length: size, token_type: "shingle" })
+        }
+    }
+    out
+}
+
+/// One delimiter-separated part of a token, as byte bounds within its term.
+@derive(Copy)
+struct Part { lo: u64, hi: u64, numeric: bool }
+
+fn is_upper(c: u32) -> bool {
+    lower_scalar(c) != c
+}
+
+fn is_lower(c: u32) -> bool {
+    upper_scalar(c) != c
+}
+
+fn is_alnum(c: u32) -> bool {
+    is_letter(c) || is_digit(c)
+}
+
+fn delimiter_parts(term: str, w: WordDelimiter) -> Vec<Part> {
+    let cs = decode(term)
+    let out: Vec<Part> = []
+    let i: u64 = 0
+    while i < cs.len() {
+        if !is_alnum(cs[i].c) {
+            i += 1
+            continue
+        }
+        let numeric = is_digit(cs[i].c)
+        let j = i + 1
+        while j < cs.len() && is_alnum(cs[j].c) {
+            let prev = cs[j - 1].c
+            let here = cs[j].c
+            if w.on_numerics && is_digit(prev) != is_digit(here) {
+                break
+            }
+            if w.on_case && is_upper(here) {
+                if is_lower(prev) {
+                    break
+                }
+                // `HTMLParser`: the last capital starts the next word.
+                if is_upper(prev) && j + 1 < cs.len() && is_lower(cs[j + 1].c) {
+                    break
+                }
+            }
+            if !is_digit(here) {
+                numeric = false
+            }
+            j += 1
+        }
+        out.push(Part { lo: cs[i].at, hi: byte_at(cs, j, term.len()), numeric })
+        // A trailing possessive is not a part of its own.
+        if w.possessive && j + 1 < cs.len() && (cs[j].c == '\'' || cs[j].c == 0x2019) && (cs[j + 1].c == 's' || cs[j + 1].c == 'S') && (j + 2 >= cs.len() || !is_alnum(cs[j + 2].c)) {
+            j += 2
+        }
+        i = j
+    }
+    out
+}
+
+fn part_token(t: seeker_core.Token, term: str, lo: u64, hi: u64, position: u64, length: u64) -> seeker_core.Token {
+    // Offsets are only narrowed while the term still matches its source span.
+    let exact = t.end_offset - t.start_offset == t.term.len()
+    seeker_core.Token {
+        term: term.clone(),
+        start_offset: if exact { t.start_offset + lo } else { t.start_offset },
+        end_offset: if exact { t.start_offset + hi } else { t.end_offset },
+        position,
+        position_length: length,
+        token_type: t.token_type.clone(),
+    }
+}
+
+/// Catenates runs of parts that `pick` selects (1 numbers, 0 words, 2 all).
+fn catenate(t: seeker_core.Token, parts: Vec<Part>, pick: u8, base: u64, mut out: Vec<seeker_core.Token>) {
+    let i: u64 = 0
+    while i < parts.len() {
+        if pick != 2 && parts[i].numeric != (pick == 1) {
+            i += 1
+            continue
+        }
+        let term = ""
+        let j = i
+        while j < parts.len() && (pick == 2 || parts[j].numeric == (pick == 1)) {
+            term.push(cut(t.term, parts[j].lo, parts[j].hi))
+            j += 1
+        }
+        out.push(part_token(t, term, parts[i].lo, parts[j - 1].hi, base + i, j - i))
+        i = j
+    }
+}
+
+fn word_delimiter(tokens: Vec<seeker_core.Token>, w: WordDelimiter) -> Vec<seeker_core.Token> {
+    let out: Vec<seeker_core.Token> = []
+    let shift: u64 = 0
+    for t in tokens {
+        let base = t.position + shift
+        if w.protected.contains(t.term) {
+            let kept = t.clone()
+            kept.position = base
+            out.push(move kept)
+            continue
+        }
+        let parts = delimiter_parts(t.term, w)
+        let group: Vec<seeker_core.Token> = []
+        if w.preserve {
+            group.push(part_token(t, t.term, 0, t.term.len(), base, if parts.len() > 1 { parts.len() } else { 1 }))
+        }
+        if w.cat_all {
+            catenate(t, parts, 2, base, mut group)
+        }
+        if w.cat_words {
+            catenate(t, parts, 0, base, mut group)
+        }
+        if w.cat_numbers {
+            catenate(t, parts, 1, base, mut group)
+        }
+        for i in 0..parts.len() {
+            if (parts[i].numeric && w.numbers) || (!parts[i].numeric && w.words) {
+                group.push(part_token(t, cut(t.term, parts[i].lo, parts[i].hi), parts[i].lo, parts[i].hi, base + i, 1))
+            }
+        }
+        group.sort_by({ a, b => by_position(a, b) })
+        let seen: Set<str> = Set.new()
+        for g in group {
+            if seen.insert("${g.position}:${g.term}") {
+                out.push(g.clone())
+            }
+        }
+        if parts.len() > 1 {
+            shift += parts.len() - 1
+        }
+    }
+    out
+}
+
+fn fingerprint(tokens: Vec<seeker_core.Token>, separator: str, max_size: u64) -> Vec<seeker_core.Token> {
+    let seen: Set<str> = Set.new()
+    let terms: Vec<str> = []
+    let end: u64 = 0
+    for t in tokens {
+        if t.end_offset > end {
+            end = t.end_offset
+        }
+        if seen.insert(t.term.clone()) {
+            terms.push(t.term.clone())
+        }
+    }
+    let out: Vec<seeker_core.Token> = []
+    if terms.is_empty() {
+        return out
+    }
+    terms.sort()
+    let joined = std.text.join(terms, separator)
+    if joined.len() <= max_size {
+        out.push(token(joined, 0, end, 0, "fingerprint"))
+    }
+    out
+}
+
+fn TokenFilter.apply(f: TokenFilter, tokens: Vec<seeker_core.Token>) -> Vec<seeker_core.Token> {
+    match f {
+        .Lowercase => each_term(tokens, { s => lower_text(s) }),
+        .Uppercase => each_term(tokens, { s => upper_text(s) }),
+        .AsciiFolding { preserve } => {
+            let out: Vec<seeker_core.Token> = []
+            for t in tokens {
+                let folded = fold_ascii(t.term)
+                let changed = folded != t.term
+                out.push(reword(t, folded))
+                if preserve && changed {
+                    out.push(t.clone())
+                }
+            }
+            out
+        },
+        .Stop { words, fold } => {
+            let out: Vec<seeker_core.Token> = []
+            for t in tokens {
+                if !words.contains(if fold { lower_text(t.term) } else { t.term.clone() }) {
+                    out.push(t.clone())
+                }
+            }
+            out
+        },
+        .Porter => stem_each(tokens, { s => porter2(s) }),
+        .Light { language } => stem_each(tokens, { s => light_stem(s, language) }),
+        .Override { rules } => override_tokens(tokens, rules),
+        .IcuFolding => each_term(tokens, { s => icu_fold(s) }),
+        .IcuNormalizer => each_term(tokens, { s => normalize_compat(s) }),
+        .Kstem => stem_each(tokens, { s => kstem(s) }),
+        .Plural => stem_each(tokens, { s => plural_stem(s) }),
+        .Possessive => each_term(tokens, { s => possessive(s) }),
+        .StemExclusion { words } => {
+            let out: Vec<seeker_core.Token> = []
+            for t in tokens {
+                out.push(reword(t, if words.contains(t.term) || is_keyword(t) { t.term.clone() } else { porter2(t.term) }))
+            }
+            out
+        },
+        .Synonym { rules, graph } => rules.apply(tokens, graph),
+        .Shingle { min, max, unigrams, separator, filler } => shingles(tokens, min, max, unigrams, separator, filler),
+        .NGram { min, max, edge, preserve } => ngram_tokens(tokens, min, max, edge, preserve),
+        .Length { min, max } => {
+            let out: Vec<seeker_core.Token> = []
+            for t in tokens {
+                let n = scalar_count(t.term)
+                if n >= min && n <= max {
+                    out.push(t.clone())
+                }
+            }
+            out
+        },
+        .Truncate { length } => {
+            let out: Vec<seeker_core.Token> = []
+            for t in tokens {
+                let cs = decode(t.term)
+                out.push(reword(t, cut(t.term, 0, byte_at(cs, length, t.term.len()))))
+            }
+            out
+        },
+        .Trim => each_term(tokens, { s => s.trim().clone() }),
+        .Unique { same_position } => {
+            let seen: Set<str> = Set.new()
+            let out: Vec<seeker_core.Token> = []
+            for t in tokens {
+                let key = if same_position { "${t.position}:${t.term}" } else { t.term.clone() }
+                if seen.insert(move key) {
+                    out.push(t.clone())
+                }
+            }
+            out
+        },
+        .Reverse => each_term(tokens, { s => reversed(s) }),
+        .Delimiter { options } => word_delimiter(tokens, options),
+        .Elision { articles, fold } => {
+            let out: Vec<seeker_core.Token> = []
+            for t in tokens {
+                out.push(reword(t, elide(t.term, articles, fold)))
+            }
+            out
+        },
+        .PatternReplace { matcher, replacement, all } => {
+            let out: Vec<seeker_core.Token> = []
+            for t in tokens {
+                out.push(reword(t, regex_replace(t.term, matcher, replacement, all)))
+            }
+            out
+        },
+        .Keep { words, fold } => {
+            let out: Vec<seeker_core.Token> = []
+            for t in tokens {
+                if words.contains(if fold { lower_text(t.term) } else { t.term.clone() }) {
+                    out.push(t.clone())
+                }
+            }
+            out
+        },
+        .KeepTypes { types, include } => {
+            let out: Vec<seeker_core.Token> = []
+            for t in tokens {
+                if types.contains(unmarked([t.clone()])[0].token_type) == include {
+                    out.push(t.clone())
+                }
+            }
+            out
+        },
+        .Limit { max } => {
+            let out: Vec<seeker_core.Token> = []
+            for t in tokens {
+                if out.len() >= max {
+                    break
+                }
+                out.push(t.clone())
+            }
+            out
+        },
+        .Phonetic { encoder, replace } => {
+            let out: Vec<seeker_core.Token> = []
+            for t in tokens {
+                let code = if encoder == "soundex" { soundex(t.term) } else { metaphone(t.term) }
+                if code.is_empty() {
+                    out.push(t.clone())
+                    continue
+                }
+                let differs = code != t.term
+                out.push(reword(t, code))
+                if !replace && differs {
+                    out.push(t.clone())
+                }
+            }
+            out
+        },
+        .Fingerprint { separator, max_size } => fingerprint(tokens, separator, max_size),
+        .Identity => tokens.clone(),
+    }
+}
+
+fn stemmer_for(language: str) -> TokenFilter fails { seeker_core.SeekerError } {
+    let out: TokenFilter = match language {
+        "english" | "porter" | "porter2" | "English" | "Porter" | "Porter2" => .Porter,
+        "light_english" | "kstem" => .Kstem,
+        "minimal_english" | "plural_stemmer" => .Plural,
+        "possessive_english" => .Possessive,
+        _ => {
+            let base = base_language(language)
+            if !base.is_empty() {
+                .Light { language: base }
+            } else if unchanged_language(language) {
+                .Identity
+            } else {
+                fail seeker_core.SeekerError.bad_request("unsupported stemmer language [$language]")
+            }
+        },
+    }
+    out
+}
+
+fn words_param(p: seeker_core.JsonVal, key: str, fallback: str) -> Vec<str> {
+    if p.get(key) is .None {
+        return fallback.split(" ")
+    }
+    p_list(p, key)
+}
+
+/// Builds a filter of `kind`; synonym rules are analyzed by `prior`, the chain before them.
+fn build_filter(kind: str, p: seeker_core.JsonVal, tokenizer: Tokenizer, prior: Vec<TokenFilter>) -> TokenFilter fails { seeker_core.SeekerError } {
+    let out: TokenFilter = match kind {
+        "lowercase" => .Lowercase,
+        "uppercase" => .Uppercase,
+        "asciifolding" => .AsciiFolding { preserve: p_bool(p, "preserve_original", false) },
+        "stop" => {
+            let fold = p_bool(p, "ignore_case", false)
+            .Stop { words: word_set(stopword_list(p, "_english_")?, fold), fold }
+        },
+        "porter_stem" | "english" => .Porter,
+        "stemmer" => stemmer_for(p_str(p, "language", p_str(p, "name", "english")))?,
+        "stemmer_override" => .Override { rules: override_rules(p)? },
+        "remove_duplicates" => .Unique { same_position: true },
+        "icu_folding" => .IcuFolding,
+        "icu_normalizer" => .IcuNormalizer,
+        "snowball" => stemmer_for(p_str(p, "language", "english"))?,
+        "kstem" => .Kstem,
+        "possessive_english" => .Possessive,
+        "synonym" | "synonym_graph" => .Synonym { rules: build_synonyms(p, tokenizer, prior)?, graph: kind == "synonym_graph" },
+        "shingle" => {
+            let min = p_u64(p, "min_shingle_size", 2)?
+            let max = p_u64(p, "max_shingle_size", 2)?
+            if min < 2 || max < min || max > 32 {
+                fail seeker_core.SeekerError.bad_request("need 2 <= min_shingle_size <= max_shingle_size <= 32")
+            }
+            .Shingle { min, max, unigrams: p_bool(p, "output_unigrams", true), separator: p_str(p, "token_separator", " "), filler: p_str(p, "filler_token", "_") }
+        },
+        "ngram" | "nGram" | "edge_ngram" | "edgeNGram" => {
+            let (min, max) = gram_bounds(p, 1, 2)?
+            .NGram { min, max, edge: kind == "edge_ngram" || kind == "edgeNGram", preserve: p_bool(p, "preserve_original", false) }
+        },
+        "length" => .Length { min: p_u64(p, "min", 0)?, max: p_u64(p, "max", 1000000000)? },
+        "truncate" => .Truncate { length: p_u64(p, "length", 10)? },
+        "trim" => .Trim,
+        "unique" => .Unique { same_position: p_bool(p, "only_on_same_position", false) },
+        "reverse" => .Reverse,
+        "word_delimiter" | "word_delimiter_graph" => .Delimiter {
+            options: WordDelimiter {
+                words: p_bool(p, "generate_word_parts", true),
+                numbers: p_bool(p, "generate_number_parts", true),
+                cat_words: p_bool(p, "catenate_words", false),
+                cat_numbers: p_bool(p, "catenate_numbers", false),
+                cat_all: p_bool(p, "catenate_all", false),
+                on_case: p_bool(p, "split_on_case_change", true),
+                on_numerics: p_bool(p, "split_on_numerics", true),
+                preserve: p_bool(p, "preserve_original", false),
+                possessive: p_bool(p, "stem_english_possessive", true),
+                protected: word_set(p_list(p, "protected_words"), false),
+            },
+        },
+        "elision" => {
+            let fold = p_bool(p, "articles_case", false)
+            .Elision { articles: word_set(words_param(p, "articles", "l m t qu n s j d c lorsqu puisqu jusqu quoiqu"), fold), fold }
+        },
+        "pattern_replace" => .PatternReplace { matcher: compile(p_str(p, "pattern", ""), p_str(p, "flags", ""))?, replacement: p_str(p, "replacement", ""), all: p_bool(p, "all", true) },
+        "keep" => {
+            let fold = p_bool(p, "keep_words_case", false)
+            .Keep { words: word_set(p_list(p, "keep_words"), fold), fold }
+        },
+        "keep_types" => .KeepTypes { types: word_set(p_list(p, "types"), false), include: p_str(p, "mode", "include") != "exclude" },
+        "limit" => .Limit { max: p_u64(p, "max_token_count", 1)? },
+        "phonetic" => {
+            let encoder = p_str(p, "encoder", "metaphone")
+            if encoder != "soundex" && encoder != "metaphone" && encoder != "double_metaphone" && encoder != "beider_morse" {
+                fail seeker_core.SeekerError.bad_request("unsupported phonetic encoder [$encoder]")
+            }
+            .Phonetic { encoder, replace: p_bool(p, "replace", true) }
+        },
+        "fingerprint" => .Fingerprint { separator: p_str(p, "separator", " "), max_size: p_u64(p, "max_output_size", 255)? },
+        "flatten_graph" => .Identity,
+        _ => fail seeker_core.SeekerError.bad_request("unknown token filter type [$kind]"),
+    }
+    out
+}
+
+fn phrase(text: str, tokenizer: Tokenizer, prior: Vec<TokenFilter>) -> Vec<str> {
+    let tokens = tokenizer.tokenize(text.trim())
+    for f in prior {
+        tokens = f.apply(tokens)
+    }
+    let out: Vec<str> = []
+    let next: u64 = 0
+    for t in tokens {
+        // One term per position: stacked alternatives would corrupt the phrase.
+        if out.is_empty() || t.position >= next {
+            out.push(t.term.clone())
+            next = t.position + 1
+        }
+    }
+    out
+}
+
+/// Solr rules: `a, b => c, d` maps, `a, b` are equivalent (only `a` is emitted when `expand` is off).
+fn build_synonyms(p: seeker_core.JsonVal, tokenizer: Tokenizer, prior: Vec<TokenFilter>) -> Synonyms fails { seeker_core.SeekerError } {
+    if p.get("synonyms_path") is .Some(_) || p.get("synonyms_set") is .Some(_) || p_str(p, "format", "solr") != "solr" {
+        fail seeker_core.SeekerError.bad_request("only inline Solr-format synonyms are supported")
+    }
+    let out = Synonyms { by_first: Map.new() }
+    let expand_all = p_bool(p, "expand", true)
+    let lenient = p_bool(p, "lenient", false)
+    for rule in p_list(p, "synonyms") {
+        if rule.trim().is_empty() || rule.trim().starts_with("#") {
+            continue
+        }
+        let sides = rule.split("=>")
+        let groups: Vec<Vec<Vec<str>>> = []
+        for side in sides {
+            let phrases: Vec<Vec<str>> = []
+            for item in side.split(",") {
+                let words = phrase(item, tokenizer, prior)
+                if !words.is_empty() {
+                    phrases.push(move words)
+                }
+            }
+            groups.push(move phrases)
+        }
+        if groups.len() > 2 || groups[0].is_empty() || (groups.len() == 2 && groups[1].is_empty()) {
+            if lenient {
+                continue
+            }
+            fail seeker_core.SeekerError.bad_request("invalid synonym rule [$rule]")
+        }
+        for input in groups[0] {
+            let outputs: Vec<Vec<str>> = []
+            if groups.len() == 2 {
+                outputs = groups[1].clone()
+            } else if expand_all {
+                outputs = groups[0].clone()
+            } else {
+                outputs.push(groups[0][0].clone())
+            }
+            out.add(input, outputs)
+        }
+    }
+    out
+}

@@ -1,0 +1,170 @@
+namespace seeker_analysis
+
+/// ASCII letters of `word`, uppercased after folding diacritics.
+fn letters_of(word: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let folded = fold_ascii(word)
+    for i in 0..folded.len() {
+        let b = folded.byte(i)
+        if std.text.is_ascii_alpha(b) {
+            out.push(std.text.ascii_upper(b))
+        }
+    }
+    out
+}
+
+fn letter_str(b: u8) -> str {
+    char_str(b.to_u64().to_u32())
+}
+
+fn soundex_digit(b: u8) -> u32 {
+    let s = letter_str(b)
+    if "BFPV".contains(s) { '1' }
+    else if "CGJKQSXZ".contains(s) { '2' }
+    else if "DT".contains(s) { '3' }
+    else if "L".contains(s) { '4' }
+    else if "MN".contains(s) { '5' }
+    else if "R".contains(s) { '6' }
+    else { '0' }
+}
+
+fn soundex(word: str) -> str {
+    let w = letters_of(word)
+    if w.is_empty() {
+        return ""
+    }
+    let out = letter_str(w[0])
+    let last = soundex_digit(w[0])
+    for i in 1..w.len() {
+        if out.len() == 4 {
+            break
+        }
+        // H and W do not separate equal codes.
+        if w[i] == 'H' || w[i] == 'W' {
+            continue
+        }
+        let d = soundex_digit(w[i])
+        if d != '0' && d != last {
+            std.text.push_scalar(mut out, d)
+        }
+        last = d
+    }
+    while out.len() < 4 {
+        out.push("0")
+    }
+    out
+}
+
+fn at_or(w: Vec<u8>, i: u64) -> u8 {
+    if i < w.len() { w[i] } else { 0 }
+}
+
+fn metaphone_vowel(b: u8) -> bool {
+    b == 'A' || b == 'E' || b == 'I' || b == 'O' || b == 'U'
+}
+
+fn front_vowel(b: u8) -> bool {
+    b == 'E' || b == 'I' || b == 'Y'
+}
+
+/// The code of the letter at `i`, given its neighbours.
+fn metaphone_code(w: Vec<u8>, i: u64) -> str {
+    let c = w[i]
+    let prev: u8 = if i > 0 { w[i - 1] } else { 0 }
+    let next = at_or(w, i + 1)
+    let after = at_or(w, i + 2)
+    if c == 'A' || c == 'E' || c == 'I' || c == 'O' || c == 'U' {
+        return if i == 0 { letter_str(c) } else { "" }
+    }
+    if c == 'B' {
+        return if prev == 'M' && i + 1 == w.len() { "" } else { "B" }
+    }
+    if c == 'C' {
+        if next == 'H' {
+            return if prev == 'S' { "K" } else { "X" }
+        }
+        if next == 'I' && after == 'A' {
+            return "X"
+        }
+        if front_vowel(next) {
+            return if prev == 'S' { "" } else { "S" }
+        }
+        return "K"
+    }
+    if c == 'D' {
+        return if next == 'G' && front_vowel(after) { "J" } else { "T" }
+    }
+    if c == 'G' {
+        if (next == 'H' && !metaphone_vowel(after)) || (next == 'N' && (i + 2 == w.len() || after == 'E')) || (prev == 'D' && front_vowel(next)) {
+            return ""
+        }
+        return if front_vowel(next) && prev != 'G' { "J" } else { "K" }
+    }
+    if c == 'H' {
+        return if metaphone_vowel(next) && !(prev == 'C' || prev == 'G' || prev == 'P' || prev == 'S' || prev == 'T') { "H" } else { "" }
+    }
+    if c == 'K' {
+        return if prev == 'C' { "" } else { "K" }
+    }
+    if c == 'P' {
+        return if next == 'H' { "F" } else { "P" }
+    }
+    if c == 'Q' {
+        return "K"
+    }
+    if c == 'S' {
+        return if next == 'H' || (next == 'I' && (after == 'O' || after == 'A')) { "X" } else { "S" }
+    }
+    if c == 'T' {
+        if next == 'I' && (after == 'O' || after == 'A') {
+            return "X"
+        }
+        if next == 'H' {
+            return "0"
+        }
+        return if next == 'C' && after == 'H' { "" } else { "T" }
+    }
+    if c == 'V' {
+        return "F"
+    }
+    if c == 'W' || c == 'Y' {
+        return if metaphone_vowel(next) { letter_str(c) } else { "" }
+    }
+    if c == 'X' {
+        return "KS"
+    }
+    if c == 'Z' {
+        return "S"
+    }
+    letter_str(c)
+}
+
+/// Original Metaphone, codes capped at four characters.
+fn metaphone(word: str) -> str {
+    let w = letters_of(word)
+    if w.is_empty() {
+        return ""
+    }
+    let out = ""
+    let i: u64 = 0
+    let a = w[0]
+    let b = at_or(w, 1)
+    if ((a == 'K' || a == 'G' || a == 'P') && b == 'N') || (a == 'A' && b == 'E') || (a == 'W' && b == 'R') {
+        i = 1
+    } else if a == 'X' {
+        out.push("S")
+        i = 1
+    } else if a == 'W' && b == 'H' {
+        out.push("W")
+        i = 2
+    }
+    while i < w.len() && out.len() < 4 {
+        if i > 0 && w[i] == w[i - 1] && w[i] != 'C' {
+            i += 1
+            continue
+        }
+        out.push(metaphone_code(w, i))
+        i += 1
+    }
+    if out.len() > 4 { cut(out, 0, 4) } else { out }
+}

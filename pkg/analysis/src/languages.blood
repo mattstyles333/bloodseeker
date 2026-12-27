@@ -1,0 +1,154 @@
+namespace seeker_analysis
+
+/// Set on the type of a token that `stemmer_override` protects from later stemmers.
+const KEYWORD_MARK: str = "#keyword"
+
+fn is_keyword(t: seeker_core.Token) -> bool {
+    t.token_type.ends_with(KEYWORD_MARK)
+}
+
+fn unmarked(tokens: Vec<seeker_core.Token>) -> Vec<seeker_core.Token> {
+    let out: Vec<seeker_core.Token> = []
+    for t in tokens {
+        let copy = t.clone()
+        if is_keyword(t) {
+            copy.token_type = cut(t.token_type, 0, t.token_type.len() - KEYWORD_MARK.len())
+        }
+        out.push(move copy)
+    }
+    out
+}
+
+/// Stems every token that is not protected.
+fn stem_each(tokens: Vec<seeker_core.Token>, f: str -> str) -> Vec<seeker_core.Token> {
+    let out: Vec<seeker_core.Token> = []
+    for t in tokens {
+        if is_keyword(t) {
+            out.push(t.clone())
+        } else {
+            out.push(reword(t, f(t.term)))
+        }
+    }
+    out
+}
+
+/// Drops the first suffix of the space-separated `list` that leaves at least `keep` scalars.
+fn drop_suffix(word: str, list: str, keep: u64) -> str {
+    for suffix in list.split(" ") {
+        if word.ends_with(suffix) {
+            let head = cut(word, 0, word.len() - suffix.len())
+            if scalar_count(head) >= keep {
+                return head
+            }
+        }
+    }
+    word.clone()
+}
+
+/// Light inflection stripping for the non-English languages; a rule subset, not full Snowball.
+fn light_stem(word: str, language: str) -> str {
+    match language {
+        "french" => {
+            let w = drop_suffix(word, "issements issement atrices atrice ateurs ateur ations ation ements ement euses euse ments ment ités ité ives ive ifs if", 3)
+            if w.ends_with("aux") && scalar_count(w) > 4 {
+                let head = cut(w, 0, w.len() - 3)
+                return "${head}al"
+            }
+            drop_suffix(drop_suffix(w, "s x", 3), "er ée é e", 3)
+        },
+        "german" => {
+            let folded = fold_ascii(word.replace("ae", "ä").replace("oe", "ö").replace("ue", "ü").replace("ß", "ss"))
+            drop_suffix(drop_suffix(folded, "ern em er en es", 3), "nd st e s n", 3)
+        },
+        "spanish" => drop_suffix(drop_suffix(word, "es s", 3), "os as o a e", 3),
+        "italian" => drop_suffix(word, "ie he hi i e a o", 3),
+        "portuguese" => drop_suffix(drop_suffix(word, "es s", 3), "os as o a e", 3),
+        "dutch" => drop_suffix(word, "heden ingen ing eren en es e s", 3),
+        _ => word.clone(),
+    }
+}
+
+/// The language behind a stemmer name such as `light_french` or `german2`.
+fn base_language(name: str) -> str {
+    for language in ["french", "german", "spanish", "italian", "portuguese", "dutch"] {
+        if name.contains(language) {
+            return language.clone()
+        }
+    }
+    if name == "galician" || name == "brazilian" {
+        return "portuguese"
+    }
+    if name == "kp" {
+        return "dutch"
+    }
+    ""
+}
+
+/// Snowball and light stemmers that are accepted but leave words unchanged.
+fn unchanged_language(name: str) -> bool {
+    for known in ["arabic", "armenian", "basque", "bengali", "bulgarian", "catalan", "czech", "danish", "estonian", "finnish", "greek", "hindi", "hungarian", "indonesian", "irish", "latvian", "lithuanian", "norwegian", "romanian", "russian", "serbian", "sorani", "swedish", "turkish"] {
+        if name.contains(known) {
+            return true
+        }
+    }
+    false
+}
+
+/// `a, b => c` rules of `stemmer_override`.
+fn override_rules(p: seeker_core.JsonVal) -> Map<str, str> fails { seeker_core.SeekerError } {
+    if p.get("rules_path") is .Some(_) {
+        fail seeker_core.SeekerError.bad_request("rules_path is not supported; use rules")
+    }
+    let out: Map<str, str> = Map.new()
+    for rule in p_list(p, "rules") {
+        let sides = rule.split("=>")
+        if sides.len() != 2 || sides[1].trim().is_empty() {
+            fail seeker_core.SeekerError.bad_request("invalid stemmer override rule [$rule]")
+        }
+        for word in sides[0].split(",") {
+            out.insert(word.trim().clone(), sides[1].trim().clone())
+        }
+    }
+    out
+}
+
+fn override_tokens(tokens: Vec<seeker_core.Token>, rules: Map<str, str>) -> Vec<seeker_core.Token> {
+    let out: Vec<seeker_core.Token> = []
+    for t in tokens {
+        let copy = t.clone()
+        if !is_keyword(t) {
+            if rules.lookup(t.term) is .Some(stem) {
+                copy.term = stem.clone()
+                copy.token_type.push(KEYWORD_MARK)
+            }
+        }
+        out.push(move copy)
+    }
+    out
+}
+
+/// NFKC-style case folding: lowercase, narrow fullwidth forms, split ligatures; accents stay.
+fn normalize_compat(word: str) -> str {
+    let out = ""
+    for c in word.chars() {
+        if c >= 0xFF01 && c <= 0xFF5E {
+            std.text.push_scalar(mut out, lower_scalar(c - 0xFEE0))
+        } else if c == 0xDF {
+            out.push("ss")
+        } else if c >= 0xFB00 && c <= 0xFB06 {
+            out.push(fold_ascii(char_str(c)))
+        } else if c == 0xA0 || c == 0x3000 {
+            out.push(" ")
+        } else if c == 0xAD || c == 0x200B || c == 0x200C || c == 0x200D || c == 0xFEFF {
+            continue
+        } else {
+            std.text.push_scalar(mut out, lower_scalar(c))
+        }
+    }
+    out
+}
+
+/// Accent and case folding, as `icu_folding`.
+fn icu_fold(word: str) -> str {
+    lower_text(fold_ascii(normalize_compat(word)))
+}

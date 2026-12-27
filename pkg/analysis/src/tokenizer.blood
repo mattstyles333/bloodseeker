@@ -1,0 +1,351 @@
+namespace seeker_analysis
+
+enum Tokenizer {
+    Standard { max_len: u64 },
+    Whitespace { max_len: u64 },
+    Letter,
+    Lowercase,
+    Keyword,
+    NGram { min: u64, max: u64, edge: bool, classes: Vec<str>, custom: str },
+    PathHierarchy { delimiter: u32, replacement: u32, reverse: bool, skip: u64 },
+    UaxUrlEmail { url: regex.Matcher, email: regex.Matcher, max_len: u64 },
+    Pattern { matcher: regex.Matcher, group: Option<u64> },
+    CharGroup { on: Vec<str>, max_len: u64 },
+}
+
+fn token(term: str, start: u64, end: u64, position: u64, kind: str) -> seeker_core.Token {
+    seeker_core.Token { term: term.clone(), start_offset: start, end_offset: end, position, position_length: 1, token_type: kind.clone() }
+}
+
+fn push_slice(mut out: Vec<seeker_core.Token>, text: str, lo: u64, hi: u64, kind: str) {
+    if hi > lo {
+        let position = out.len()
+        out.push(token(cut(text, lo, hi), lo, hi, position, kind))
+    }
+}
+
+/// Splits on scalars rejected by `keep`, breaking runs longer than `max_len` scalars.
+fn split_runs(text: str, max_len: u64, keep: u32 -> bool, mut out: Vec<seeker_core.Token>) {
+    let start: u64 = 0
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        if !keep(d.c) {
+            if count > 0 {
+                push_slice(mut out, text, start, at, "word")
+            }
+            count = 0
+        } else {
+            if count == max_len {
+                push_slice(mut out, text, start, at, "word")
+                count = 0
+            }
+            if count == 0 {
+                start = at
+            }
+            count += 1
+        }
+        at += d.len
+    }
+    if count > 0 {
+        push_slice(mut out, text, start, text.len(), "word")
+    }
+}
+
+fn is_ideograph(c: u32) -> bool {
+    (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x20000 && c <= 0x3FFFF)
+}
+
+fn is_hiragana(c: u32) -> bool {
+    c >= 0x3041 && c <= 0x309F
+}
+
+fn is_emoji(c: u32) -> bool {
+    c >= 0x1F300 && c <= 0x1FAFF
+}
+
+fn is_word_part(c: u32) -> bool {
+    !is_ideograph(c) && !is_hiragana(c) && !is_emoji(c) && regex.is_word_scalar(c)
+}
+
+/// UAX #29 mid-word punctuation: kept when both neighbours are of the same class.
+fn joins(left: u32, mid: u32, right: u32) -> bool {
+    if is_digit(left) && is_digit(right) {
+        return mid == '.' || mid == ',' || mid == '\'' || mid == ';' || mid == 0x2019
+    }
+    is_letter(left) && is_letter(right) && (mid == '.' || mid == '\'' || mid == ':' || mid == 0x2019 || mid == 0xB7)
+}
+
+/// Appends the words of `text[from..to]`.
+fn standard_words(text: str, from: u64, to: u64, max_len: u64, mut out: Vec<seeker_core.Token>) {
+    let part = cut(text, from, to)
+    let cs = decode(part)
+    let total = part.len()
+    let i: u64 = 0
+    while i < cs.len() {
+        let c = cs[i].c
+        if is_ideograph(c) || is_hiragana(c) || is_emoji(c) {
+            let kind = if is_ideograph(c) { "<IDEOGRAPHIC>" } else if is_hiragana(c) { "<HIRAGANA>" } else { "<EMOJI>" }
+            push_slice(mut out, text, from + cs[i].at, from + cs[i].at + cs[i].len, kind)
+            i += 1
+            continue
+        }
+        if !is_word_part(c) {
+            i += 1
+            continue
+        }
+        let j = i
+        let solid = false
+        let numeric = true
+        while j < cs.len() && j - i < max_len {
+            let x = cs[j].c
+            if is_word_part(x) {
+                if x != '_' {
+                    solid = true
+                }
+                if is_letter(x) {
+                    numeric = false
+                }
+                j += 1
+            } else if j > i && j + 1 < cs.len() && j + 1 - i < max_len && joins(cs[j - 1].c, x, cs[j + 1].c) {
+                j += 1
+            } else {
+                break
+            }
+        }
+        if solid {
+            push_slice(mut out, text, from + cs[i].at, from + byte_at(cs, j, total), if numeric { "<NUM>" } else { "<ALPHANUM>" })
+        }
+        i = j
+    }
+}
+
+fn in_class(c: u32, class: str, custom: str) -> bool {
+    match class {
+        "letter" => is_letter(c),
+        "digit" => is_digit(c),
+        "whitespace" => is_space(c),
+        "punctuation" => is_punct(c),
+        "symbol" => is_symbol(c),
+        "custom" => custom.contains(char_str(c)),
+        _ => class == char_str(c),
+    }
+}
+
+fn in_any(c: u32, classes: Vec<str>, custom: str) -> bool {
+    for class in classes {
+        if in_class(c, class, custom) {
+            return true
+        }
+    }
+    false
+}
+
+/// Most grams one tokenizer run may produce, so a wide gram range cannot exhaust memory.
+const MAX_GRAMS: u64 = 100000
+
+fn grams(text: str, cs: Vec<Ch>, lo: u64, hi: u64, min: u64, max: u64, edge: bool, mut out: Vec<seeker_core.Token>) {
+    for s in lo..hi {
+        if (edge && s > lo) || out.len() >= MAX_GRAMS {
+            break
+        }
+        for n in min..=max {
+            if s + n > hi || out.len() >= MAX_GRAMS {
+                break
+            }
+            push_slice(mut out, text, cs[s].at, byte_at(cs, s + n, text.len()), "word")
+        }
+    }
+}
+
+fn path_tokens(text: str, delimiter: u32, replacement: u32, reverse: bool, skip: u64, mut out: Vec<seeker_core.Token>) {
+    let cs = decode(text)
+    // Scalar indexes where each part begins: a delimiter opens a part, or closes it in reverse.
+    let starts: Vec<u64> = []
+    for i in 0..cs.len() {
+        if i == 0 || (!reverse && cs[i].c == delimiter) || (reverse && cs[i - 1].c == delimiter) {
+            starts.push(i)
+        }
+    }
+    let parts = starts.len()
+    if skip >= parts {
+        return
+    }
+    let total = text.len()
+    let count = parts - skip
+    for k in 0..count {
+        if out.len() >= 1000 {
+            break
+        }
+        let lo = if reverse { starts[k] } else { starts[skip] }
+        let end_part = if reverse { count } else { skip + k + 1 }
+        let hi = if end_part < parts { starts[end_part] } else { cs.len() }
+        let term = ""
+        for i in lo..hi {
+            std.text.push_scalar(mut term, if cs[i].c == delimiter { replacement } else { cs[i].c })
+        }
+        out.push(token(term, byte_at(cs, lo, total), byte_at(cs, hi, total), 0, "word"))
+    }
+}
+
+/// Trims sentence punctuation that trails a URL.
+fn url_end(text: str, lo: u64, hi: u64) -> u64 {
+    let end = hi
+    while end > lo {
+        let b = text.byte(end - 1)
+        if b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == ')' || b == ']' || b == '\'' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    end
+}
+
+fn match_spans(text: str, matcher: regex.Matcher) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for caps in matcher.captures_all(text) {
+        if caps.get(0) is .Some(span) {
+            out.push((span.lo, span.hi))
+        }
+    }
+    out
+}
+
+fn url_email_tokens(text: str, url: regex.Matcher, email: regex.Matcher, max_len: u64, mut out: Vec<seeker_core.Token>) {
+    let urls = match_spans(text, url)
+    let emails = match_spans(text, email)
+    let u: u64 = 0
+    let e: u64 = 0
+    let done: u64 = 0
+    while u < urls.len() || e < emails.len() {
+        let is_url = e >= emails.len() || (u < urls.len() && urls[u].0 <= emails[e].0)
+        let span = if is_url { urls[u] } else { emails[e] }
+        if is_url {
+            u += 1
+        } else {
+            e += 1
+        }
+        if span.0 < done || !text.is_char_boundary(span.0) || !text.is_char_boundary(span.1) {
+            continue
+        }
+        let end = if is_url { url_end(text, span.0, span.1) } else { span.1 }
+        standard_words(text, done, span.0, max_len, mut out)
+        push_slice(mut out, text, span.0, end, if is_url { "<URL>" } else { "<EMAIL>" })
+        done = end
+    }
+    standard_words(text, done, text.len(), max_len, mut out)
+}
+
+fn pattern_tokens(text: str, matcher: regex.Matcher, group: Option<u64>, mut out: Vec<seeker_core.Token>) {
+    let last: u64 = 0
+    for caps in matcher.captures_all(text) {
+        let .Some(whole) = caps.get(0) else { continue }
+        match group {
+            .Some(g) => {
+                if caps.get(g) is .Some(span) {
+                    push_slice(mut out, text, span.lo, span.hi, "word")
+                }
+            },
+            .None => {
+                if whole.hi > whole.lo && whole.lo >= last {
+                    push_slice(mut out, text, last, whole.lo, "word")
+                    last = whole.hi
+                }
+            },
+        }
+    }
+    if group is .None {
+        push_slice(mut out, text, last, text.len(), "word")
+    }
+}
+
+fn Tokenizer.tokenize(t: Tokenizer, text: str) -> Vec<seeker_core.Token> {
+    let out: Vec<seeker_core.Token> = []
+    match t {
+        .Standard { max_len } => standard_words(text, 0, text.len(), max_len, mut out),
+        .Whitespace { max_len } => split_runs(text, max_len, { c => !is_space(c) }, mut out),
+        .Letter => split_runs(text, 255, { c => is_letter(c) }, mut out),
+        .Lowercase => {
+            split_runs(text, 255, { c => is_letter(c) }, mut out)
+            for i in 0..out.len() {
+                let lowered = lower_text(out[i].term)
+                out[i].term = lowered
+            }
+        },
+        .Keyword => out.push(token(text, 0, text.len(), 0, "word")),
+        .NGram { min, max, edge, classes, custom } => {
+            let cs = decode(text)
+            let lo: u64 = 0
+            for i in 0..=cs.len() {
+                if i < cs.len() && (classes.is_empty() || in_any(cs[i].c, classes, custom)) {
+                    continue
+                }
+                grams(text, cs, lo, i, min, max, edge, mut out)
+                lo = i + 1
+            }
+        },
+        .PathHierarchy { delimiter, replacement, reverse, skip } => path_tokens(text, delimiter, replacement, reverse, skip, mut out),
+        .UaxUrlEmail { url, email, max_len } => url_email_tokens(text, url, email, max_len, mut out),
+        .Pattern { matcher, group } => pattern_tokens(text, matcher, group, mut out),
+        .CharGroup { on, max_len } => split_runs(text, max_len, { c => !in_any(c, on, "") }, mut out),
+    }
+    out
+}
+
+fn first_scalar(s: str, fallback: u32) -> u32 {
+    for c in s.chars() {
+        return c
+    }
+    fallback
+}
+
+fn gram_bounds(p: seeker_core.JsonVal, min_default: u64, max_default: u64) -> (u64, u64) fails { seeker_core.SeekerError } {
+    let min = p_u64(p, "min_gram", min_default)?
+    let max = p_u64(p, "max_gram", max_default)?
+    if min < 1 || max < min || max > 1024 {
+        fail seeker_core.SeekerError.bad_request("need 1 <= min_gram <= max_gram <= 1024")
+    }
+    (min, max)
+}
+
+fn max_token_length(p: seeker_core.JsonVal) -> u64 fails { seeker_core.SeekerError } {
+    let n = p_u64(p, "max_token_length", 255)?
+    if n < 1 {
+        fail seeker_core.SeekerError.bad_request("max_token_length must be greater than zero")
+    }
+    n
+}
+
+fn build_tokenizer(kind: str, p: seeker_core.JsonVal) -> Tokenizer fails { seeker_core.SeekerError } {
+    let out: Tokenizer = match kind {
+        "standard" | "icu_tokenizer" => .Standard { max_len: max_token_length(p)? },
+        "whitespace" => .Whitespace { max_len: max_token_length(p)? },
+        "letter" => .Letter,
+        "lowercase" => .Lowercase,
+        "keyword" => .Keyword,
+        "ngram" | "nGram" | "edge_ngram" | "edgeNGram" => {
+            let (min, max) = gram_bounds(p, 1, 2)?
+            .NGram { min, max, edge: kind == "edge_ngram" || kind == "edgeNGram", classes: p_list(p, "token_chars"), custom: p_str(p, "custom_token_chars", "") }
+        },
+        "path_hierarchy" | "PathHierarchy" => {
+            let delimiter = first_scalar(p_str(p, "delimiter", "/"), '/')
+            .PathHierarchy { delimiter, replacement: first_scalar(p_str(p, "replacement", ""), delimiter), reverse: p_bool(p, "reverse", false), skip: p_u64(p, "skip", 0)? }
+        },
+        "uax_url_email" => .UaxUrlEmail {
+            url: compile(r"(?:(?:https?|ftp|file)://|www\.)[^\s<>\x22]+", "CASE_INSENSITIVE")?,
+            email: compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+", "")?,
+            max_len: max_token_length(p)?,
+        },
+        "pattern" => {
+            let group: Option<u64> = if p_str(p, "group", "-1") == "-1" { .None } else { .Some(p_u64(p, "group", 0)?) }
+            .Pattern { matcher: compile(p_str(p, "pattern", r"\W+"), p_str(p, "flags", ""))?, group }
+        },
+        "simple_pattern" => .Pattern { matcher: compile(p_str(p, "pattern", ""), "")?, group: .Some(0) },
+        "simple_pattern_split" => .Pattern { matcher: compile(p_str(p, "pattern", ""), "")?, group: .None },
+        "char_group" => .CharGroup { on: p_list(p, "tokenize_on_chars"), max_len: max_token_length(p)? },
+        _ => fail seeker_core.SeekerError.bad_request("unknown tokenizer type [$kind]"),
+    }
+    out
+}

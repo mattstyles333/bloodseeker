@@ -1,0 +1,331 @@
+namespace seeker_analysis
+
+enum CharFilter {
+    HtmlStrip { escaped: Set<str> },
+    Mapping { from: Vec<str>, to: Vec<str> },
+    Icu { fold: bool },
+    PatternReplace { matcher: regex.Matcher, replacement: str },
+}
+
+/// Filtered text with, for each output byte, the source span it came from.
+struct Mapped {
+    text: str,
+    starts: Vec<u64>,
+    ends: Vec<u64>,
+}
+
+fn Mapped.new() -> Mapped {
+    Mapped { text: "", starts: [], ends: [] }
+}
+
+/// Appends `piece`, attributing all of it to source bytes `lo..hi`.
+fn Mapped.put(mut m: Mapped, piece: str, lo: u64, hi: u64) {
+    m.text.push(piece)
+    for _ in 0..piece.len() {
+        m.starts.push(lo)
+        m.ends.push(hi)
+    }
+}
+
+/// Appends an unchanged source slice, keeping byte-exact offsets.
+fn Mapped.keep(mut m: Mapped, src: str, lo: u64, hi: u64) {
+    m.text.push(cut(src, lo, hi))
+    for i in lo..hi {
+        m.starts.push(i)
+        m.ends.push(i + 1)
+    }
+}
+
+/// Translates a span of the filtered text back to the source.
+fn Mapped.span(m: Mapped, lo: u64, hi: u64, source_len: u64) -> (u64, u64) {
+    let start = if lo < m.starts.len() { m.starts[lo] } else { source_len }
+    let end = if hi > lo && hi <= m.ends.len() { m.ends[hi - 1] } else { start }
+    (start, if end < start { start } else { end })
+}
+
+fn CharFilter.apply(f: CharFilter, src: str) -> Mapped {
+    match f {
+        .HtmlStrip { escaped } => html_strip(src, escaped),
+        .Mapping { from, to } => map_chars(src, from, to),
+        .Icu { fold } => {
+            let out = Mapped.new()
+            let at: u64 = 0
+            while at < src.len() {
+                let step = std.text.decode_char(src, at).len
+                let one = cut(src, at, at + step)
+                out.put(if fold { icu_fold(one) } else { normalize_compat(one) }, at, at + step)
+                at += step
+            }
+            out
+        },
+        .PatternReplace { matcher, replacement } => {
+            let out = Mapped.new()
+            let last: u64 = 0
+            for caps in matcher.captures_all(src) {
+                let .Some(span) = caps.get(0) else { continue }
+                if span.lo < last || !src.is_char_boundary(span.lo) || !src.is_char_boundary(span.hi) {
+                    continue
+                }
+                out.keep(src, last, span.lo)
+                let piece = ""
+                expand(src, caps, replacement, mut piece)
+                out.put(piece, span.lo, span.hi)
+                last = span.hi
+            }
+            out.keep(src, last, src.len())
+            out
+        },
+    }
+}
+
+fn map_chars(src: str, from: Vec<str>, to: Vec<str>) -> Mapped {
+    let out = Mapped.new()
+    let at: u64 = 0
+    while at < src.len() {
+        let best: u64 = 0
+        let len: u64 = 0
+        for i in 0..from.len() {
+            if from[i].len() > len && std.text.matches_at(src, at, from[i]) {
+                best = i
+                len = from[i].len()
+            }
+        }
+        if len > 0 {
+            out.put(to[best], at, at + len)
+            at += len
+        } else {
+            let step = std.text.decode_char(src, at).len
+            out.keep(src, at, at + step)
+            at += step
+        }
+    }
+    out
+}
+
+fn is_block_tag(name: str) -> bool {
+    match name {
+        "p" | "div" | "br" | "li" | "ul" | "ol" | "tr" | "td" | "th" | "table" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "hr" | "blockquote" | "pre" | "section" | "article" | "header" | "footer" | "nav" | "title" | "body" | "html" | "head" | "script" | "style" => true,
+        _ => false,
+    }
+}
+
+fn find_byte(src: str, needle: str, from: u64) -> Option<u64> {
+    let out: Option<u64> = try src.find_from(needle, from)
+    out
+}
+
+/// The byte after the `>` closing a tag, skipping quoted attribute values.
+fn tag_end(src: str, from: u64) -> Option<u64> {
+    let quote: u8 = 0
+    let i = from
+    while i < src.len() {
+        let b = src.byte(i)
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+            }
+        } else if (b == '"' || b == '\'') && i > from && src.byte(i - 1) == '=' {
+            quote = b
+        } else if b == '>' {
+            return .Some(i + 1)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn html_strip(src: str, escaped: Set<str>) -> Mapped {
+    let out = Mapped.new()
+    let lowered = std.text.ascii_lower_str(src)
+    let at: u64 = 0
+    // Once a closer is missing it stays missing, which keeps the scan linear.
+    let no_tag_end = false
+    let no_comment_end = false
+    while at < src.len() {
+        let b = src.byte(at)
+        if b == '<' && at + 1 < src.len() {
+            let next = src.byte(at + 1)
+            if std.text.matches_at(src, at, "<!--") && !no_comment_end {
+                if find_byte(src, "-->", at + 4) is .Some(close) {
+                    at = close + 3
+                    continue
+                }
+                no_comment_end = true
+            }
+            if !no_tag_end && (std.text.is_ascii_alpha(next) || next == '/' || next == '!' || next == '?') {
+                if tag_end(src, at + 1) is .Some(end) {
+                    let start = if next == '/' { at + 2 } else { at + 1 }
+                    let stop = start
+                    while stop < end && (std.text.is_ascii_alpha(src.byte(stop)) || (stop > start && src.byte(stop) >= '0' && src.byte(stop) <= '9')) {
+                        stop += 1
+                    }
+                    let name = cut(lowered, start, stop)
+                    if escaped.contains(name) {
+                        out.keep(src, at, end)
+                        at = end
+                        continue
+                    }
+                    if is_block_tag(name) {
+                        out.put("\n", at, end)
+                    }
+                    at = end
+                    if next != '/' && (name == "script" || name == "style") {
+                        let closer = "</$name"
+                        at = find_byte(lowered, closer, end) ?? src.len()
+                    }
+                    continue
+                }
+                no_tag_end = true
+            }
+        }
+        if b == '&' {
+            if entity_at(src, at) is .Some(found) {
+                out.put(char_str(found.0), at, found.1)
+                at = found.1
+                continue
+            }
+        }
+        let step = std.text.decode_char(src, at).len
+        out.keep(src, at, at + step)
+        at += step
+    }
+    out
+}
+
+/// Decodes the entity starting at `at`: its scalar and the byte after `;`.
+fn entity_at(src: str, at: u64) -> Option<(u32, u64)> {
+    let end = at + 1
+    while end < src.len() && end - at <= 10 && src.byte(end) != ';' {
+        end += 1
+    }
+    if end >= src.len() || src.byte(end) != ';' || end == at + 1 {
+        return .None
+    }
+    let body = cut(src, at + 1, end)
+    let code: u32 = if body.byte(0) == '#' {
+        numeric_entity(body)?
+    } else {
+        named_entity(body)?
+    }
+    .Some((code, end + 1))
+}
+
+fn hex_value(d: u32) -> Option<u32> {
+    if d >= '0' && d <= '9' {
+        .Some(d - '0')
+    } else if d >= 'a' && d <= 'f' {
+        .Some(d - 'a' + 10)
+    } else if d >= 'A' && d <= 'F' {
+        .Some(d - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// The scalar of `#123` or `#x7B`.
+fn numeric_entity(body: str) -> Option<u32> {
+    let cs = decode(body)
+    let hex = cs.len() > 1 && (cs[1].c == 'x' || cs[1].c == 'X')
+    let first: u64 = if hex { 2 } else { 1 }
+    if first >= cs.len() {
+        return .None
+    }
+    let radix: u32 = if hex { 16 } else { 10 }
+    let value: u32 = 0
+    for i in first..cs.len() {
+        let digit = hex_value(cs[i].c)?
+        if digit >= radix {
+            return .None
+        }
+        value = value * radix + digit
+        if value > 0x10FFFF {
+            return .None
+        }
+    }
+    if value == 0 || (value >= 0xD800 && value <= 0xDFFF) {
+        return .None
+    }
+    .Some(value)
+}
+
+fn named_entity(name: str) -> Option<u32> {
+    let code: u32 = match name {
+        "amp" => 38, "lt" => 60, "gt" => 62, "quot" => 34, "apos" => 39, "nbsp" => 160,
+        "iexcl" => 161, "cent" => 162, "pound" => 163, "curren" => 164, "yen" => 165, "sect" => 167,
+        "copy" => 169, "laquo" => 171, "reg" => 174, "deg" => 176, "plusmn" => 177, "micro" => 181,
+        "para" => 182, "middot" => 183, "raquo" => 187, "frac14" => 188, "frac12" => 189, "frac34" => 190,
+        "iquest" => 191, "Agrave" => 192, "Aacute" => 193, "Acirc" => 194, "Atilde" => 195, "Auml" => 196,
+        "Aring" => 197, "AElig" => 198, "Ccedil" => 199, "Egrave" => 200, "Eacute" => 201, "Ecirc" => 202,
+        "Euml" => 203, "Iacute" => 205, "Ntilde" => 209, "Oacute" => 211, "Ouml" => 214, "times" => 215,
+        "Oslash" => 216, "Uacute" => 218, "Uuml" => 220, "szlig" => 223, "agrave" => 224, "aacute" => 225,
+        "acirc" => 226, "atilde" => 227, "auml" => 228, "aring" => 229, "aelig" => 230, "ccedil" => 231,
+        "egrave" => 232, "eacute" => 233, "ecirc" => 234, "euml" => 235, "igrave" => 236, "iacute" => 237,
+        "icirc" => 238, "iuml" => 239, "ntilde" => 241, "ograve" => 242, "oacute" => 243, "ocirc" => 244,
+        "otilde" => 245, "ouml" => 246, "divide" => 247, "oslash" => 248, "ugrave" => 249, "uacute" => 250,
+        "ucirc" => 251, "uuml" => 252, "yacute" => 253, "yuml" => 255, "ndash" => 8211, "mdash" => 8212,
+        "lsquo" => 8216, "rsquo" => 8217, "ldquo" => 8220, "rdquo" => 8221, "bull" => 8226,
+        "hellip" => 8230, "euro" => 8364, "trade" => 8482,
+        _ => return .None,
+    }
+    .Some(code)
+}
+
+/// Unescapes `\n`, `\t`, `\s` and `\uXXXX` in a mapping rule side.
+fn unescape(s: str) -> str {
+    let cs = decode(s)
+    let out = ""
+    let i: u64 = 0
+    while i < cs.len() {
+        if cs[i].c != '\\' || i + 1 >= cs.len() {
+            std.text.push_scalar(mut out, cs[i].c)
+            i += 1
+            continue
+        }
+        let e = cs[i + 1].c
+        i += 2
+        if e == 'n' {
+            out.push("\n")
+        } else if e == 't' {
+            out.push("\t")
+        } else if e == 's' {
+            out.push(" ")
+        } else if e == 'u' && i + 4 <= cs.len() {
+            let value: u32 = 0
+            for j in i..i + 4 {
+                value = value * 16 + (hex_value(cs[j].c) ?? 0)
+            }
+            std.text.push_scalar(mut out, value)
+            i += 4
+        } else {
+            std.text.push_scalar(mut out, e)
+        }
+    }
+    out
+}
+
+fn build_char_filter(kind: str, p: seeker_core.JsonVal) -> CharFilter fails { seeker_core.SeekerError } {
+    let out: CharFilter = match kind {
+        "html_strip" => .HtmlStrip { escaped: word_set(p_list(p, "escaped_tags"), true) },
+        "mapping" => {
+            if p.get("mappings_path") is .Some(_) {
+                fail seeker_core.SeekerError.bad_request("mappings_path is not supported; use mappings")
+            }
+            let from: Vec<str> = []
+            let to: Vec<str> = []
+            for rule in p_list(p, "mappings") {
+                let sides = rule.split("=>")
+                if sides.len() != 2 || sides[0].trim().is_empty() {
+                    fail seeker_core.SeekerError.bad_request("invalid mapping rule [$rule]")
+                }
+                from.push(unescape(sides[0].trim()))
+                to.push(unescape(sides[1].trim()))
+            }
+            .Mapping { from, to }
+        },
+        "pattern_replace" => .PatternReplace { matcher: compile(p_str(p, "pattern", ""), p_str(p, "flags", ""))?, replacement: p_str(p, "replacement", "") },
+        "icu_normalizer" => .Icu { fold: false },
+        "icu_folding" => .Icu { fold: true },
+        _ => fail seeker_core.SeekerError.bad_request("unknown char_filter type [$kind]"),
+    }
+    out
+}

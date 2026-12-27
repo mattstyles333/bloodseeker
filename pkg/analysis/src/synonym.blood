@@ -1,0 +1,164 @@
+namespace seeker_analysis
+
+/// One synonym rule: an input phrase and the phrases emitted for it.
+struct SynRule {
+    input: Vec<str>,
+    outputs: Vec<Vec<str>>,
+}
+
+/// Rules indexed by the first input term.
+struct Synonyms {
+    by_first: Map<str, Vec<SynRule>>,
+}
+
+fn same_words(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Appends the phrases of `extra` that `into` lacks.
+fn add_phrases(mut into: Vec<Vec<str>>, extra: Vec<Vec<str>>) {
+    for phrase in extra {
+        let seen = false
+        for have in into {
+            if same_words(have, phrase) {
+                seen = true
+            }
+        }
+        if !seen {
+            into.push(phrase.clone())
+        }
+    }
+}
+
+fn Synonyms.add(mut s: Synonyms, input: Vec<str>, outputs: Vec<Vec<str>>) {
+    if input.is_empty() {
+        return
+    }
+    let rules = s.by_first.lookup(input[0]) ?? []
+    let found = false
+    for i in 0..rules.len() {
+        if same_words(rules[i].input, input) {
+            add_phrases(mut rules[i].outputs, outputs)
+            found = true
+        }
+    }
+    if !found {
+        let kept: Vec<Vec<str>> = []
+        add_phrases(mut kept, outputs)
+        rules.push(SynRule { input: input.clone(), outputs: move kept })
+    }
+    s.by_first.insert(input[0].clone(), move rules)
+}
+
+/// The longest rule matching consecutive positions from token `i`.
+fn Synonyms.match_at(s: Synonyms, tokens: Vec<seeker_core.Token>, i: u64) -> Option<SynRule> {
+    let .Some(rules) = s.by_first.lookup(tokens[i].term) else { return .None }
+    let best: Option<SynRule> = .None
+    let best_len: u64 = 0
+    for rule in rules {
+        let n = rule.input.len()
+        if n <= best_len || i + n > tokens.len() {
+            continue
+        }
+        let ok = for k in 1..n {
+            if tokens[i + k].term != rule.input[k] || tokens[i + k].position != tokens[i + k - 1].position + 1 {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            best = .Some(rule.clone())
+            best_len = n
+        }
+    }
+    best
+}
+
+fn by_position(a: seeker_core.Token, b: seeker_core.Token) -> Ordering {
+    if a.position < b.position { .Less } else if a.position > b.position { .Greater } else { .Equal }
+}
+
+/// Applies the rules. With `graph`, each alternative gets its own path and later tokens move;
+/// without it, alternatives are stacked on the following positions.
+fn Synonyms.apply(s: Synonyms, tokens: Vec<seeker_core.Token>, graph: bool) -> Vec<seeker_core.Token> {
+    let out: Vec<seeker_core.Token> = []
+    let shift: u64 = 0
+    let pull: u64 = 0
+    let i: u64 = 0
+    while i < tokens.len() {
+        let matched = s.match_at(tokens, i)
+        let .Some(rule) = matched else {
+            let t = tokens[i].clone()
+            t.position = t.position + shift - pull
+            out.push(move t)
+            i += 1
+            continue
+        }
+        let n = rule.input.len()
+        let start = tokens[i].start_offset
+        let end = tokens[i + n - 1].end_offset
+        let first = tokens[i].position
+        let span = tokens[i + n - 1].position + tokens[i + n - 1].position_length - first
+        let base = first + shift - pull
+        let extra: u64 = 0
+        for o in rule.outputs {
+            extra += if o.len() > 0 { o.len() - 1 } else { 0 }
+        }
+        let target = base + 1 + extra
+        let node = base + 1
+        let added: Vec<seeker_core.Token> = []
+        for o in rule.outputs {
+            let k = o.len()
+            let original = same_words(o, rule.input)
+            let from = base
+            for t in 0..k {
+                let to: u64 = from + 1
+                if graph {
+                    if t + 1 == k {
+                        to = target
+                    } else {
+                        to = node
+                        node += 1
+                    }
+                } else if t + 1 == k && base + span > from + 1 {
+                    to = base + span
+                }
+                added.push(seeker_core.Token {
+                    term: o[t].clone(),
+                    start_offset: if original { tokens[i + t].start_offset } else { start },
+                    end_offset: if original { tokens[i + t].end_offset } else { end },
+                    position: from,
+                    position_length: to - from,
+                    token_type: if original { tokens[i + t].token_type.clone() } else { "SYNONYM" },
+                })
+                from = to
+            }
+        }
+        added.sort_by({ a, b => by_position(a, b) })
+        for t in added {
+            out.push(t.clone())
+        }
+        if graph {
+            let width = 1 + extra
+            if width >= span {
+                shift += width - span
+            } else {
+                pull += span - width
+            }
+        }
+        i += n
+    }
+    if !graph {
+        out.sort_by({ a, b => by_position(a, b) })
+    }
+    out
+}
