@@ -37,28 +37,76 @@ fn settings_body(settings: seeker_core.IndexSettings, uuid: str, created_ms: i64
     out
 }
 
-/// One index's entry of a `_settings` reply, reduced to the setting names asked for.
-fn settings_entry(full: seeker_core.JsonVal, pattern: str) -> seeker_core.JsonVal {
-    let settings = full.clone()
-    if !pattern.is_empty() && pattern != "_all" && pattern != "*" {
-        let kept = jobj0()
-        for leaf in settings.flatten_leaves("") {
+/// Setting names and values, with arrays kept whole.
+priv fn setting_leaves(v: seeker_core.JsonVal, prefix: str, mut out: Vec<(str, seeker_core.JsonVal)>) {
+    if v.as_object() is .Some(fields) {
+        for f in fields {
+            let path: str = if prefix.is_empty() { f.0.clone() } else { "$prefix.${f.0}" }
+            setting_leaves(f.1, path, mut out)
+        }
+    } else {
+        out.push((prefix.clone(), v.clone()))
+    }
+}
+
+/// `full` reduced to the setting names asked for, with dotted keys when `flat`.
+priv fn shape_settings(full: seeker_core.JsonVal, pattern: str, flat: bool) -> seeker_core.JsonVal {
+    let all = pattern.is_empty() || pattern == "_all" || pattern == "*"
+    if all && !flat {
+        return full.clone()
+    }
+    let leaves: Vec<(str, seeker_core.JsonVal)> = []
+    setting_leaves(full, "", mut leaves)
+    let kept = jobj0()
+    for leaf in leaves {
+        let wanted = all
+        if !all {
             for p in pattern.split(",") {
                 if seeker_query.glob_match(p, leaf.0) {
-                    kept.set_path(leaf.0, leaf.1.clone())
+                    wanted = true
                 }
             }
         }
-        settings = kept
+        if !wanted {
+            continue
+        }
+        if flat {
+            kept.set_field(leaf.0, leaf.1.clone())
+        } else {
+            kept.set_path(leaf.0, leaf.1.clone())
+        }
     }
-    jo([("settings", move settings)])
+    kept
 }
 
-pub fn BloodseekerEngine.settings_json(e: BloodseekerEngine, expr: str, pattern: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+/// One index's entry of a `_settings` reply, shaped by the name filter and `flat_settings`.
+/// `include_defaults` lists only the inner result window, the one setting stored only when set.
+/// Without it, an index with no matching setting has no entry.
+fn settings_entry(full: seeker_core.JsonVal, pattern: str, flags: SettingsFlags) -> Option<seeker_core.JsonVal> {
+    let settings = shape_settings(full, pattern, flags.flat)
+    if !flags.include_defaults && fields_of(settings).is_empty() {
+        return .None
+    }
+    let out = jo([("settings", move settings)])
+    if flags.include_defaults {
+        let defaults = jobj0()
+        let index = full.get("index") ?? jobj0()
+        if index.get("max_inner_result_window") is .None {
+            defaults.set_path("index.max_inner_result_window", js("100"))
+        }
+        out.set_field("defaults", shape_settings(defaults, pattern, flags.flat))
+    }
+    .Some(move out)
+}
+
+pub fn BloodseekerEngine.settings_json(e: BloodseekerEngine, expr: str, pattern: str, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let flags = settings_flags(q)?
     let out: Vec<(str, seeker_core.JsonVal)> = []
     for name in e.resolve(expr)? {
         let i = e.need(name)?
-        out.push((name.clone(), settings_entry(e.settings_of(i), pattern)))
+        if settings_entry(e.settings_of(i), pattern, flags) is .Some(entry) {
+            out.push((name.clone(), entry.clone()))
+        }
     }
     jo(move out)
 }
@@ -131,7 +179,9 @@ pub fn BloodseekerEngine.put_settings(mut e: BloodseekerEngine, expr: str, body:
         let i = e.need(name)?
         let current = flat_settings(seeker_core.IndexSettings.to_json(e.indices[i].settings))
         let merged = seeker_core.JsonVal.deep_merge(current, patch)
-        reset_inner_window(mut merged)
+        if patch.get("max_inner_result_window") is .Some(_) {
+            reset_inner_window(mut merged)
+        }
         // A null result window resets it: without the key, parsing applies the default.
         if merged.get("max_result_window") is .Some(v) && v.is_null() {
             let _ = merged.remove_field("max_result_window")

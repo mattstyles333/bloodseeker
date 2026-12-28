@@ -1,0 +1,109 @@
+namespace seeker_http
+
+/// What only the `_search` paths refuse about `allow_partial_search_results`: the key in the
+/// body, and a last URL value that is empty. `search_request` refuses other bad URL values.
+fn check_search_flags(body: seeker_core.JsonVal, q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
+    if body.get("allow_partial_search_results") is .Some(v) {
+        let kind: str = match v {
+            .Null => "VALUE_NULL",
+            .Bool { .. } => "VALUE_BOOLEAN",
+            .Str { .. } => "VALUE_STRING",
+            .Array { .. } => "START_ARRAY",
+            .Object { .. } => "START_OBJECT",
+            _ => "VALUE_NUMBER",
+        }
+        fail seeker_core.SeekerError.parse_error("Unknown key for a $kind in [allow_partial_search_results].")
+    }
+    if last_param(q, "allow_partial_search_results") is .Some(v) {
+        if v.is_empty() {
+            fail bad_boolean(v)
+        }
+    }
+}
+
+/// Every `_msearch` header line, before the URL parameters and the first item: a repeated key,
+/// one that does not parse, a misspelled partial-results key, or a value that is not `true` or
+/// `false` (boolean or exact string) refuses the whole request.
+fn check_msearch_headers(lines: Vec<view str>) fails { seeker_core.SeekerError } {
+    let at: u64 = 0
+    while at + 1 < lines.len() {
+        if repeated_key(std.bytes.of_str(lines[at])) is .Some(name) {
+            fail seeker_core.SeekerError.new(400, "json_parse_exception", "Duplicate field '$name'")
+        }
+        let header = seeker_core.JsonVal.parse(lines[at])?
+        for name in ["ALLOW_PARTIAL_SEARCH_RESULTS", "allowPartialSearchResults"] {
+            if header.get(name) is .Some(_) {
+                fail seeker_core.SeekerError.bad_request("key [$name] is not supported in the metadata section")
+            }
+        }
+        if header.get("allow_partial_search_results") is .Some(v) {
+            let text = v.as_str() ?? v.to_json()
+            if text != "true" && text != "false" {
+                fail seeker_core.SeekerError.bad_request("Could not convert [null] to boolean")
+            }
+        }
+        at += 2
+    }
+}
+
+/// The first top-level key, escapes decoded, that an object line repeats. A line that stops
+/// scanning before that is left to the parser.
+fn repeated_key(line: Vec<u8>) -> Option<str> {
+    let found: Result<Option<str>, std.json.Bad> = try scan_keys(line)
+    match found {
+        .Ok(name) => name.clone(),
+        .Err(_) => .None,
+    }
+}
+
+fn scan_keys(line: Vec<u8>) -> Option<str> fails { std.json.Bad } {
+    let cur = std.json.Pull.new(line.view_of())
+    if !(cur.peek_kind()? is .Object) {
+        return .None
+    }
+    let keys: Set<str> = Set.new()
+    cur.enter_object()?
+    while cur.next_field_key()? is .Some(raw) {
+        let name = std.json.key_str(raw)?
+        if !keys.insert(name.clone()) {
+            return .Some(move name)
+        }
+        cur.skip_value()?
+    }
+    .None
+}
+
+/// The response flags of a `_settings` read.
+@derive(Copy)
+struct SettingsFlags {
+    flat: bool,
+    include_defaults: bool,
+}
+
+/// Each flag's last URL value: absent is false, bare or empty is true, and anything but
+/// `true` or `false` refuses the request.
+fn settings_flags(q: Vec<(str, str)>) -> SettingsFlags fails { seeker_core.SeekerError } {
+    SettingsFlags { include_defaults: last_bool(q, "include_defaults")?, flat: last_bool(q, "flat_settings")? }
+}
+
+priv fn last_bool(q: Vec<(str, str)>, key: str) -> bool fails { seeker_core.SeekerError } {
+    let .Some(v) = last_param(q, key) else { return false }
+    if !v.is_empty() && v != "true" && v != "false" {
+        fail bad_boolean(v)
+    }
+    v != "false"
+}
+
+fn last_param(q: Vec<(str, str)>, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for p in q {
+        if p.0 == key {
+            found = .Some(p.1.clone())
+        }
+    }
+    found
+}
+
+fn bad_boolean(v: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.bad_request("Failed to parse value [$v] as only [true] or [false] are allowed.")
+}

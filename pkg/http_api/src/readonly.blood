@@ -11,7 +11,7 @@ fn is_concurrent_read(c: Call) -> bool {
     }
     let first = c.segs[0].clone()
     let second: str = if n > 1 { c.segs[1].clone() } else { "" }
-    if first.starts_with("_") {
+    if first.starts_with("_") && !is_all_settings(c) {
         return match first {
             "_search" | "_count" | "_msearch" | "_mget" | "_analyze" => query && n == 1 && param(c.q, "scroll") is .None,
             "_mapping" | "_settings" | "_alias" | "_aliases" | "_stats" | "_cat" | "_nodes" | "_ui" => get,
@@ -58,7 +58,7 @@ priv fn BloodseekerEngine.route_read(e: BloodseekerEngine, aux: std.sync.Shared<
     if c.segs.is_empty() {
         return .Some(ok(banner(e)))
     }
-    if first.starts_with("_") {
+    if first.starts_with("_") && !is_all_settings(c) {
         let out = match first {
             "_search" => return e.search_read(aux, "", body, c.q)?,
             "_count" => return e.count_read(aux, "", body, c.q)?,
@@ -66,7 +66,7 @@ priv fn BloodseekerEngine.route_read(e: BloodseekerEngine, aux: std.sync.Shared<
             "_mget" => e.mget_reply("", parse_body(body)?, c.q)?,
             "_analyze" => ok(e.analyze("", parse_body(body)?)?),
             "_mapping" => ok(e.mapping_json("")?),
-            "_settings" => ok(e.settings_json("", second)?),
+            "_settings" => ok(e.settings_json("", second, c.q)?),
             "_alias" => e.alias_reply(c, "", second)?,
             "_aliases" => e.alias_reply(c, "", "")?,
             "_stats" => ok(e.stats_json("")?),
@@ -120,7 +120,7 @@ priv fn BloodseekerEngine.route_read(e: BloodseekerEngine, aux: std.sync.Shared<
             source_get_reply(target, third, found, spec, c.method == "HEAD")?
         },
         "_mapping" | "_mappings" => ok(e.mapping_json(target)?),
-        "_settings" => ok(e.settings_json(target, third)?),
+        "_settings" => ok(e.settings_json(target, third, c.q)?),
         "_stats" => ok(e.stats_json(target)?),
         "_alias" | "_aliases" => e.alias_reply(c, target, third)?,
         _ => return .None,
@@ -229,6 +229,7 @@ priv fn BloodseekerEngine.search_read(e: BloodseekerEngine, aux: std.sync.Shared
     }
     let parsed = parse_body(body)?
     check_window(parsed, q)?
+    check_search_flags(parsed, q)?
     let req = search_request(parsed, q)?
     let .Some(resp) = e.run_search_read(aux, expr, parsed, req)? else { return .None }
     let complete = resp.failures.is_empty()
@@ -255,6 +256,7 @@ priv fn BloodseekerEngine.count_read(e: BloodseekerEngine, aux: std.sync.Shared<
 priv fn BloodseekerEngine.msearch_read(e: BloodseekerEngine, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, default_index: str, body: [u8], q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let body_text = std.text.from_utf8_lossy(body)
     let lines = lines_of(body_text)
+    check_msearch_headers(lines)?
     let params = msearch_params(default_index, q)?
     check_msearch_window(lines, params)?
     let responses: Vec<seeker_core.JsonVal> = []
