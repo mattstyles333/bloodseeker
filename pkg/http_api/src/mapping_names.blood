@@ -1,0 +1,67 @@
+namespace seeker_http
+
+/// Refuses field names in an incoming mapping definition that both reference engines refuse.
+/// Only for live create and PUT requests: stored mappings, replay and templates are not held to it.
+fn check_mapping_names(mapping: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    check_properties(mapping, true)?
+}
+
+/// The explicit-create form. A create refused for its name keeps that error, so nothing is checked.
+fn BloodseekerEngine.check_create_mapping_names(e: BloodseekerEngine, name: str, body: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    check_index_name(name)?
+    if e.find(name) is .Some(_) {
+        return
+    }
+    for a in e.cm.cluster.aliases {
+        if a.alias == name {
+            return
+        }
+    }
+    if body.get("mappings") is .Some(m) {
+        check_mapping_names(m)?
+    }
+}
+
+priv fn check_properties(spec: seeker_core.JsonVal, top: bool) fails { seeker_core.SeekerError } {
+    let .Some(properties) = spec.get("properties") else { return }
+    for field in properties.as_object() ?? [] {
+        check_path_name(field.0, top)?
+        check_properties(field.1, false)?
+        check_multi_fields(field.0, field.1)?
+    }
+}
+
+priv fn check_multi_fields(parent: str, spec: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let .Some(fields) = spec.get("fields") else { return }
+    for field in fields.as_object() ?? [] {
+        if field.0.contains(".") {
+            fail seeker_core.SeekerError.mapper_error("Field name [${field.0}] which is a multi field of [$parent] cannot contain '.'")
+        }
+        check_properties(field.1, false)?
+        check_multi_fields(field.0, field.1)?
+    }
+}
+
+/// A property name is a dotted path, split as OpenSearch does: trailing dots are dropped and every
+/// remaining part must be non-empty. An empty name is refused only at the top level.
+priv fn check_path_name(name: str, top: bool) fails { seeker_core.SeekerError } {
+    if name.is_empty() {
+        if top {
+            fail seeker_core.SeekerError.mapper_error("name cannot be empty string")
+        }
+        return
+    }
+    let end = name.len()
+    while end > 0 && name.byte(end - 1) == '.' {
+        end -= 1
+    }
+    if end == 0 {
+        fail seeker_core.SeekerError.mapper_error("Invalid field name $name")
+    }
+    let path = name[0..end].clone()
+    for part in path.split(".") {
+        if part.is_empty() {
+            fail seeker_core.SeekerError.mapper_error("name cannot be empty string")
+        }
+    }
+}

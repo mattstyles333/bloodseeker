@@ -292,6 +292,10 @@ pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u
     let id = seg(c, 2)
     if op.is_empty() {
         if c.method == "PUT" {
+            // A replayed write (`replicate` off) was accepted by its origin node.
+            if e.replicate {
+                e.check_create_mapping_names(target, parse_body(body)?)?
+            }
             e.create_index(target, parse_body(body)?)?
             e.replicate_op(("PUT", "/$target", ""), parse_body(body)?.to_json())
             return ok(jo([("acknowledged", jb(true)), ("shards_acknowledged", jb(true)), ("index", js(target))]))
@@ -392,8 +396,21 @@ pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u
         "_mapping" | "_mappings" => {
             if writes(c.method) {
                 let request = parse_body(body)?
-                e.put_mapping(target, request)?
-                e.replicate_op(("PUT", "/$target/_mapping", ""), request.to_json())
+                let skip_missing = e.skips_missing_targets(target, c.q)
+                e.put_mapping(target, request, c.q, skip_missing)?
+                // A replica replays the same list, so it needs the same leave to skip
+                // and to match nothing. As at the origin, any value but `false` allows that.
+                let query: str = if skip_missing { "ignore_unavailable=true" } else { "" }
+                for p in c.q {
+                    if p.0 == "allow_no_indices" && p.1 != "false" {
+                        if !query.is_empty() {
+                            query.push("&")
+                        }
+                        query.push("allow_no_indices=true")
+                        break
+                    }
+                }
+                e.replicate_op(("PUT", "/$target/_mapping", query), request.to_json())
                 return ok(ack())
             }
             ok(e.mapping_json(target)?)
