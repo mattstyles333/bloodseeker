@@ -28,14 +28,16 @@ Responses carry `X-Elastic-Product: Elasticsearch` for official client libraries
 - **The OpenSearch PIT open route is not implemented.** `POST /{index}/_search/point_in_time` runs an ordinary search and returns no `pit_id`. `POST /{index}/_pit?keep_alive=1m` opens the handle described above.
 - **A scroll holds at most 100,000 hits.** It ends there even if more documents match. Use `_count` for totals.
 - **`_reindex` has no remote source.** `source.remote` is ignored, so the request reads an index of that name on the Bloodseeker node. See the migration steps below.
-- **`_reindex` and the by-query APIs stop at 1,000,000 documents** unless `max_docs` sets another limit. They run synchronously. `wait_for_completion`, `slices`, `conflicts` and throttling options have no effect.
+- **`_reindex` and the by-query APIs stop at 1,000,000 documents** unless `max_docs` **in the request body** sets another limit. `?max_docs=` on the URL is ignored, so `_delete_by_query?max_docs=10` deletes every match up to 1,000,000. They run synchronously. `wait_for_completion`, `slices`, `conflicts` and throttling options have no effect.
 - **`_reindex` does not carry over routing or versions,** and ignores `dest.routing` and `dest.version_type`.
+- **Scripts cannot change the operation.** `ctx.op` is ignored by `_update_by_query` and `_reindex`: `ctx.op = 'delete'` keeps the document and counts it as updated, and `ctx.op = 'noop'` does not stop a write or copy. Use a narrower query or `_delete_by_query` instead.
+- **Sliced scroll is not implemented.** `slice` is ignored, so each slice is likely to return every match.
 - **`GET /{index}/_search_shards` returns index statistics,** not shard routing.
 
 ### Search results and analysis
 
 - Do not assume the same scores, ranking or tokens as OpenSearch. Analyzers, stemming, BM25 statistics and tie order are independent implementations. Compare your own queries, including the order of the first page.
-- Scripts support a subset of Painless. Stored scripts are not supported in ingest processors.
+- Scripts support a subset of Painless. There is no `_scripts` API, so stored scripts are not available.
 - Analysis files (`stopwords_path`, `mappings_path`, `rules_path`) are not read; use inline lists.
 - Plugins cannot be installed. `_nodes` lists `analysis-icu` and `analysis-phonetic` so clients that check for them proceed; that does not mean every option of those plugins exists.
 - A result window (`from` + `size`) is limited by `index.max_result_window`, 10,000 by default.
@@ -60,7 +62,7 @@ export SRC=http://localhost:9200
 export DST=http://localhost:9201   # set http.port: 9201 in the Bloodseeker config
 ```
 
-Add your own authentication options if the source needs them.
+Add your own authentication options to the `curl` commands if the source needs them. The copy script below sends no credentials, so add an `Authorization` header in its `call` function if either side requires one.
 
 ### 2. Recreate the schema
 
@@ -100,7 +102,7 @@ Recreate templates, pipelines and ISM policies you need, and review each respons
 Stop all writes to the source, then refresh it. Save this as `copy_index.py`. It needs only Python 3, reads with the source's scroll API (so Bloodseeker's scroll limit does not apply) and writes with `_bulk`:
 
 ```python
-import json, sys, urllib.request
+import json, sys, urllib.error, urllib.request
 
 src, dst, index = sys.argv[1:4]
 
@@ -112,6 +114,11 @@ def call(url, body, kind="application/json"):
 def check_read(page):
     if page.get("timed_out") or page["_shards"]["failed"]:
         sys.exit("incomplete read from the source")
+
+try:
+    urllib.request.urlopen(urllib.request.Request(f"{dst}/{index}", method="HEAD")).close()
+except urllib.error.HTTPError as error:
+    sys.exit(f"destination index check failed ({error.code}): create the index first")
 
 query = {"size": 500, "sort": ["_doc"], "query": {"match_all": {}}}
 page = call(f"{src}/{index}/_search?scroll=5m", json.dumps(query).encode())
@@ -142,7 +149,7 @@ curl -X POST "$DST/books/_refresh"
 
 It stops at the first failure. To start again, delete the destination index and recreate it. Lower `size` if documents are large.
 
-Limits: the index needs `_source` enabled with no includes or excludes. `_seq_no`, `_primary_term` and `_version` start afresh. Python rewrites the JSON, so source bytes can differ even though the values are the same. For data streams, parent/child joins or external versioning, use your original ingestion source and test it separately.
+Limits: the index needs `_source` enabled with no includes or excludes. `_seq_no`, `_primary_term` and `_version` start afresh. Python rewrites the JSON, so source bytes can differ. Very precise decimals can be rounded, and Bloodseeker reads integers outside the signed 64-bit range as floating point. For data streams, parent/child joins or external versioning, use your original ingestion source and test it separately.
 
 ### 4. Check before switching
 
