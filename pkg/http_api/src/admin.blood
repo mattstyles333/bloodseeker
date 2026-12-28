@@ -64,15 +64,19 @@ pub fn BloodseekerEngine.settings_json(e: BloodseekerEngine, expr: str, pattern:
 }
 
 pub fn BloodseekerEngine.put_mapping(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    seeker_core.IndexMapping.check_source_input(body)?
     let incoming = seeker_core.IndexMapping.from_json(body)?
     let names = e.resolve(expr)?
-    // A refused `term_vector` change must leave every target untouched, so all are checked first.
+    // A refused `term_vector` or `_source` change must leave every target untouched, so all are checked first.
     for name in names {
         let i = e.need(name)?
         seeker_core.IndexMapping.check_term_vectors(e.indices[i].mapping, incoming)?
+        seeker_core.IndexMapping.check_source(e.indices[i].mapping, incoming)?
         // Dynamic fields live only in their shard's mapping.
         for s in 0..e.indices[i].shards.len() {
-            seeker_core.IndexMapping.check_term_vectors(e.indices[i].shards[s].shard.current_mapping(), incoming)?
+            let current = e.indices[i].shards[s].shard.current_mapping()
+            seeker_core.IndexMapping.check_term_vectors(current, incoming)?
+            seeker_core.IndexMapping.check_source(current, incoming)?
         }
     }
     for name in names {

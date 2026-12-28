@@ -668,6 +668,48 @@ priv fn check_vector_modes(base: Vec<FieldMapping>, patch: Vec<FieldMapping>) fa
     }
 }
 
+/// Fails when the body of a mapping update carries a malformed `_source`. `from_json` stays
+/// lenient, because persisted mappings, creation and templates read through it.
+pub fn IndexMapping.check_source_input(body: JsonVal) fails { SeekerError } {
+    let .Some(source) = body.get("_source") else { return }
+    let .Some(params) = source.as_object() else { fail SeekerError.mapper_error("[_source] config must be an object") }
+    for p in params {
+        match p.0 {
+            "enabled" => {
+                let ok = match p.1 {
+                    .Bool { .. } => true,
+                    .Str { val } => val == "true" || val == "false",
+                    _ => false,
+                }
+                if !ok {
+                    fail SeekerError.mapper_error("[_source.enabled] must be [true] or [false]")
+                }
+            },
+            "includes" | "excludes" => {
+                let .Some(items) = p.1.as_array() else { fail SeekerError.mapper_error("[_source.${p.0}] must be an array of strings") }
+                for item in items {
+                    if item.as_str() is .None {
+                        fail SeekerError.mapper_error("[_source.${p.0}] must be an array of strings")
+                    }
+                }
+            },
+            other => fail SeekerError.mapper_error("unknown parameter [$other] on metadata field [_source]"),
+        }
+    }
+}
+
+/// Fails when a mapping update supplies a `_source` that differs from the current one once
+/// defaults are filled in; lists compare in order. A patch without `_source` keeps it. Not part
+/// of `merge`, which creation, templates and recovery also run.
+pub fn IndexMapping.check_source(m: IndexMapping, patch: IndexMapping) fails { SeekerError } {
+    if !patch.source_set {
+        return
+    }
+    if m.source_enabled != patch.source_enabled || m.source_includes != patch.source_includes || m.source_excludes != patch.source_excludes {
+        fail SeekerError.bad_request("Mapper for [_source] conflicts with existing mapper: cannot update parameters [enabled], [includes] or [excludes]")
+    }
+}
+
 priv fn mode_is_no(mode: str) -> bool {
     mode.is_empty() || mode == "no"
 }
