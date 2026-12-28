@@ -9,8 +9,9 @@ fn check_window(body: seeker_core.JsonVal, q: Vec<(str, str)>) fails { seeker_co
 }
 
 /// `check_window` for every `_msearch` line pair, before the first one runs. A body that does
-/// not parse is left to its own item, and a header that does not parse ends the scan so the
-/// caller's loop refuses the request as it always has.
+/// not parse refuses the whole request, and a header that does not parse ends the scan so the
+/// caller's loop refuses the request as it always has. Trailing bytes after a complete JSON
+/// value keep their item error. The URL window is checked after every body has parsed.
 fn check_msearch_window(lines: Vec<view str>, q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
     let at: u64 = 0
     while at + 1 < lines.len() {
@@ -18,15 +19,80 @@ fn check_msearch_window(lines: Vec<view str>, q: Vec<(str, str)>) fails { seeker
         if header is .None {
             return
         }
-        let body: Option<seeker_core.JsonVal> = try seeker_core.JsonVal.parse(lines[at + 1])
-        if body is .Some(parsed) {
-            check_body_window(drop_empty_inner_hits(parsed))?
-            check_stored_fields(parsed)?
-            check_include_unmapped(parsed)?
+        let parsed = parse_msearch_body(lines[at + 1])?
+        if parsed is .Some(body) {
+            check_body_window(drop_empty_inner_hits(body))?
+            check_stored_fields(body)?
+            check_include_unmapped(body)?
         }
-        check_url_window(q)?
         at += 2
     }
+    if at > 0 {
+        check_url_window(q)?
+    }
+}
+
+/// One `_msearch` body line, refusing the whole request when it is not valid JSON. A complete
+/// value with trailing bytes is left to its item, as before. The error class is the one the
+/// references measure: input ending inside a value is `json_e_o_f_exception`, other malformed
+/// JSON is `json_parse_exception`.
+priv fn parse_msearch_body(line: str) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse(line)
+    match parsed {
+        .Ok(v) => .Some(v),
+        .Err(err) => {
+            if err.reason.starts_with("invalid JSON: trailing content") {
+                return .None
+            }
+            let kind: str = if json_input_ended(line) { "json_e_o_f_exception" } else { "json_parse_exception" }
+            fail seeker_core.SeekerError.new(400, kind, err.reason)
+        },
+    }
+}
+
+/// Whether parse failure of `line` is input ending inside a JSON value: at end of input, or
+/// inside an unclosed string, but not merely after a trailing comma.
+priv fn json_input_ended(line: str) -> bool {
+    if line_ends_in_string(line) {
+        return true
+    }
+    let ended = false
+    try {
+        let cur = std.json.Pull.new(std.bytes.of_str(line))
+        if cur.next_doc()? is .Some(_) {
+            cur.skip_value()?
+        }
+    } catch {
+        std.json.Bad { found, .. } => if found is .End && !line_ends_with_comma(line) { ended = true },
+    }
+    ended
+}
+
+/// Whether `line` ends inside a JSON string literal.
+priv fn line_ends_in_string(line: str) -> bool {
+    let inside = false
+    let escaped = false
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if inside {
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                inside = false
+            }
+        } else if c == '"' {
+            inside = true
+        }
+        i += 1
+    }
+    inside
+}
+
+priv fn line_ends_with_comma(line: str) -> bool {
+    line.len() > 0 && line.byte(line.len() - 1) == ','
 }
 
 priv fn check_body_window(body: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
