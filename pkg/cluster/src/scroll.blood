@@ -5,7 +5,6 @@ const MAX_KEEP_ALIVE_MS: i64 = 86400000
 
 priv struct ScrollContext {
     page_size: u64,
-    at: u64,
     expires_ms: i64,
     keep_alive_ms: i64,
     result: seeker_core.SearchResponse,
@@ -34,15 +33,16 @@ priv fn missing_context(id: str) -> seeker_core.SeekerError {
     seeker_core.SeekerError.new(404, "search_context_missing_exception", "No search context found for id [$id]")
 }
 
-priv fn page(full: seeker_core.SearchResponse, at: u64, size: u64, id: str) -> seeker_core.SearchResponse {
-    let out = full.clone()
-    let hits: Vec<seeker_core.SearchHit> = []
-    let i = at
-    while i < full.hits.len() && hits.len() < size {
-        hits.push(full.hits[i].clone())
+priv fn page(mut ctx: ScrollContext, id: str) -> seeker_core.SearchResponse {
+    let remaining = std.mem.take(mut ctx.result.hits)
+    let out = ctx.result.clone()
+    let i: u64 = 0
+    while i < ctx.page_size {
+        let .Some(hit) = remaining.try_pop() else { break }
+        out.hits.push(move hit)
         i += 1
     }
-    out.hits = hits
+    ctx.result.hits = remaining
     out.scroll_id = .Some(id.clone())
     out
 }
@@ -56,23 +56,23 @@ pub fn ScrollStore.open(mut s: ScrollStore, move full: seeker_core.SearchRespons
     }
     s.counter += 1
     let id = context_id("scroll", s.counter, now_ms)
-    let first = page(full, 0, page_size, id)
-    s.contexts.insert(id.clone(), ScrollContext { page_size, at: first.hits.len(), expires_ms: now_ms + keep_alive_ms, keep_alive_ms, result: full })
+    full.hits.reverse()
+    let ctx = ScrollContext { page_size, expires_ms: now_ms + keep_alive_ms, keep_alive_ms, result: full }
+    let first = page(mut ctx, id)
+    s.contexts.insert(id.clone(), move ctx)
     first
 }
 
 pub fn ScrollStore.next(mut s: ScrollStore, id: str, keep_alive_ms: Option<i64>, now_ms: i64) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
-    let .Some(found) = s.contexts.remove(id.clone()) else { fail missing_context(id) }
-    if found.expires_ms <= now_ms {
+    let .Some(ctx) = s.contexts.remove(id.clone()) else { fail missing_context(id) }
+    if ctx.expires_ms <= now_ms {
         fail missing_context(id)
     }
-    let ctx = found.clone()
     if keep_alive_ms is .Some(ms) {
         check_keep_alive(ms)?
         ctx.keep_alive_ms = ms
     }
-    let out = page(ctx.result, ctx.at, ctx.page_size, id)
-    ctx.at += out.hits.len()
+    let out = page(mut ctx, id)
     ctx.expires_ms = now_ms + ctx.keep_alive_ms
     s.contexts.insert(id.clone(), move ctx)
     out
