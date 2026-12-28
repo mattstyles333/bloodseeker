@@ -231,6 +231,16 @@ priv fn any_glob(patterns: Vec<str>, text: str) -> bool {
     false
 }
 
+/// True when some pattern names `path` or a dotted ancestor of it, so a literal `a.b` key sits under `a`.
+priv fn selects(patterns: Vec<str>, path: str) -> bool {
+    for at in 1..path.len() {
+        if path.byte(at) == '.' && any_glob(patterns, path[0..at].clone()) {
+            return true
+        }
+    }
+    any_glob(patterns, path)
+}
+
 /// A `_source` path pattern, where only `*` is a wildcard.
 priv fn path_match(pattern: str, path: str) -> bool {
     glob_match(pattern.replace("\\", "\\\\").replace("?", "\\?"), path)
@@ -265,10 +275,10 @@ priv fn prune(v: seeker_core.JsonVal, path: str, includes: Vec<str>, excludes: V
             let out: Vec<(str, seeker_core.JsonVal)> = []
             for f in fields {
                 let full = if path.is_empty() { f.0.clone() } else { "$path.${f.0}" }
-                if any_glob(excludes, full) {
+                if selects(excludes, full) {
                     continue
                 }
-                let hit = inside || includes.is_empty() || any_glob(includes, full)
+                let hit = inside || includes.is_empty() || selects(includes, full)
                 if !hit && !may_contain(includes, full) {
                     continue
                 }
