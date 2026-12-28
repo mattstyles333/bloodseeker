@@ -31,13 +31,24 @@ fn check_stored_fields(body: seeker_core.JsonVal) fails { seeker_core.SeekerErro
     }
 }
 
-/// Refuses a top-level boolean `include_unmapped` on a `_search` body, before caching or
-/// execution. A `fields` entry may carry its own `include_unmapped`, so only the root key is
-/// refused; other root value types keep their existing parser behaviour.
+/// The parser token name for a JSON value, as OpenSearch names it in an unknown-key error.
+priv fn json_value_token(v: seeker_core.JsonVal) -> str {
+    match v {
+        .Null => "VALUE_NULL",
+        .Bool { .. } => "VALUE_BOOLEAN",
+        .Str { .. } => "VALUE_STRING",
+        .Array { .. } => "START_ARRAY",
+        .Object { .. } => "START_OBJECT",
+        _ => "VALUE_NUMBER",
+    }
+}
+
+/// Refuses a top-level `include_unmapped` of any JSON type on a `_search` body, before caching
+/// or execution. A `fields` entry may carry its own `include_unmapped`, so only the root key is
+/// refused.
 fn check_include_unmapped(body: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
     if body.get("include_unmapped") is .Some(v) {
-        if v is .Bool { .. } {
-            fail seeker_core.SeekerError.parse_error("Unknown key for a VALUE_BOOLEAN in [include_unmapped].")
-        }
+        let kind = json_value_token(v)
+        fail seeker_core.SeekerError.parse_error("Unknown key for a $kind in [include_unmapped].")
     }
 }
