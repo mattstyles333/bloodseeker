@@ -319,7 +319,7 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
         }
         let refused: Option<seeker_core.SeekerError> = .None
         if source_checked(req) {
-            refused = index_window_refusal(req, local, specs.view_of(), max_window, inner_window)
+            refused = index_inner_refusal(req, local, specs.view_of(), inner_window)
             let bounds = seeker_query.malformed_range_bounds(local.query, local.post_filter)
             if refused is .None && !bounds.is_empty() {
                 let mappings: Vec<seeker_core.IndexMapping> = []
@@ -330,6 +330,9 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
                     std.sync.Shared.with(x.published, { p => mappings.push(p.mapping.clone()) })
                 })
                 refused = bound_refusal(bounds.view_of(), mappings.view_of())
+            }
+            if refused is .None {
+                refused = index_root_refusal(req, max_window)
             }
         }
         refusals.push(move refused)
@@ -424,6 +427,8 @@ priv fn view_cache_key(v: View, endpoint: str, expr: str, body: [u8], q: Vec<(st
 
 priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
+    let raw = parse_body(body)?
+    check_stored_fields(raw)?
     let key = view_cache_key(v, "search", expr, body, q)
     if cached_read(ctx.aux, key) is .Some(found) {
         // A cached reply still respects a pending refresh.
@@ -437,7 +442,7 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
         })
         return .Some(json_reply(with_took(move found, ns / 1_000_000)))
     }
-    let parsed = drop_empty_inner_hits(parse_body(body)?)
+    let parsed = drop_empty_inner_hits(raw)
     check_window(parsed, q)?
     check_search_flags(parsed, q)?
     let req = search_request(parsed, q)?
