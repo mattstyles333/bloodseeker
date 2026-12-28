@@ -1,0 +1,67 @@
+namespace seeker_http
+
+/// A shard whose index stores no source for the selector the request named.
+struct BlockedShard {
+    pub index: str,
+    pub shard: u32,
+}
+
+/// Whether showing a hit of `reader` fails: an HTTP search names source paths and the index
+/// keeps no source. Scroll, hybrid subrequests and top-level `knn` searches are left alone.
+fn source_blocked<R: ?Discard + seeker_core.ShardReader>(reader: R, req: seeker_core.SearchRequest) -> bool {
+    req.read_view && req.scroll_ttl_ms is .None && req.rank is .None && req.knn is .None
+        && seeker_core.source_selector_active(req.source_filter) && !req.stored_fields.contains("_none_")
+        && !reader.source_unfiltered() && !reader.mapping().source_enabled
+}
+
+/// Fails the shards that supplied a hit of this page they cannot show. Their hits are dropped
+/// without a refill; totals, maximum score and aggregations stay. `origins` holds each hit's
+/// shard position in `blocked`, which has every searched shard.
+fn drop_blocked(mut resp: seeker_core.SearchResponse, origins: Vec<u64>, blocked: Vec<Option<BlockedShard>>, allow_partial: bool, node: str) -> () fails { seeker_core.SeekerError } {
+    let hits = std.mem.replace(mut resp.hits, [])
+    let failed: Vec<bool> = []
+    for _ in blocked {
+        failed.push(false)
+    }
+    for k in 0..hits.len() {
+        let at = origins[k]
+        if blocked[at] is .Some(_) {
+            failed[at] = true
+        } else {
+            resp.hits.push(hits[k].clone())
+        }
+    }
+    let count: u32 = 0
+    let listed = Set.new()
+    let first = ""
+    let entries: Vec<seeker_core.JsonVal> = []
+    for at in 0..blocked.len() {
+        if !failed[at] {
+            continue
+        }
+        let .Some(part) = blocked[at] else { continue }
+        count += 1
+        if !listed.insert(part.index.clone()) {
+            continue
+        }
+        let reason = "unable to fetch fields from _source field: _source is disabled in the mappings for index [${part.index}]"
+        if first.is_empty() {
+            first = reason.clone()
+        }
+        let cause = jo([("type", js("illegal_argument_exception")), ("reason", js(reason))])
+        entries.push(jo([("shard", ju(part.shard.to_u64())), ("index", js(part.index)), ("node", js(node)), ("reason", move cause)]))
+    }
+    if count == 0 {
+        return
+    }
+    let total = resp.shards.total
+    if count == total || !allow_partial {
+        // A lone shard answers the query and fetch phases as one.
+        let phase: str = if total == 1 { "query" } else { "fetch" }
+        let err = seeker_core.SeekerError.with_search_failures(bad(first), phase, move entries)
+        fail if count == total { move err } else { seeker_core.SeekerError.as_partial_search_failure(move err) }
+    }
+    resp.shards.successful = total - count
+    resp.shards.failed = count
+    resp.failures = move entries
+}
