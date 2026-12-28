@@ -283,6 +283,29 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
         refusals.push(move refused)
         locals.push(move local)
     }
+    if req.nested_count_read {
+        let shape = nested_count_path_sort(req)
+        let ready = shape is .Some(_) && !nested_count_alias_blocked(e.cm.cluster.aliases, expr, names)
+        if ready {
+            let path: str = ""
+            let sort_fields: Vec<str> = []
+            if shape is .Some(found) {
+                path = found.0
+                sort_fields = found.1
+            }
+            for t in targets {
+                if !seeker_query.nested_counts_shard_ready(e.indices[t.1].shards[t.2], path, sort_fields.view_of()) {
+                    ready = false
+                    break
+                }
+            }
+        }
+        if !ready {
+            for k in 0..locals.len() {
+                locals[k].nested_count_read = false
+            }
+        }
+    }
     (move locals, move targets, move refusals)
 }
 
@@ -511,10 +534,17 @@ pub fn BloodseekerEngine.search_api_bytes(mut e: BloodseekerEngine, expr: str, b
     e.search_api_bytes_reply(expr, body, req, q)?
 }
 
-/// Single GET/POST `_search` as wire bytes, applying a valid URL `stored_fields` override.
+/// Single GET/POST `_search` as wire bytes, applying a valid URL `stored_fields` override
+/// and arming nested count reads for an eligible isolated read.
 pub fn BloodseekerEngine.search_api_bytes_single(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let req = single_search_request(body, q)?
+    let req = arm_nested_count_read(move single_search_request(body, q)?, body, q)
     e.search_api_bytes_reply(expr, body, req, q)?
+}
+
+/// `_search` and `_msearch` items: an isolated read that may use nested count rows.
+pub fn BloodseekerEngine.search_api_read(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let req = arm_nested_count_read(move search_request(body, q)?, body, q)
+    search_json(e.run_search(expr, body, req, q)?, req.track_total_hits)
 }
 
 /// One `_search`, including hybrid RRF, scroll and PIT.
@@ -611,7 +641,7 @@ pub fn BloodseekerEngine.count(mut e: BloodseekerEngine, expr: str, body: seeker
 
 /// A `_count` body as a search that only counts.
 fn count_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
-    let req = search_request(body, q)?
+    let req = arm_nested_count_read(move search_request(body, q)?, body, q)
     if req.pit_id is .Some(_) {
         fail bad("point in time is only supported by _search")
     }

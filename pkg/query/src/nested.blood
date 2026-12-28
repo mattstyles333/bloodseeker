@@ -293,6 +293,70 @@ priv fn single_leaf(q: Query) -> Option<(Query, f64)> {
     }
 }
 
+/// Whether an ancestor of `path` is itself mapped `nested`.
+priv fn nested_ancestor<R: ?Discard + seeker_core.ShardReader>(r: R, path: str) -> bool {
+    let parts = path.split(".")
+    if parts.len() <= 1 {
+        return false
+    }
+    let prefix: str = ""
+    for i in 0..parts.len() - 1 {
+        if i > 0 {
+            prefix.push(".")
+        }
+        prefix.push(parts[i])
+        if r.field_mapping(prefix.clone()) is .Some(f) && f.field_type == .Nested {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a shard can answer a disabled-source nested count read from stored count rows.
+/// Enabled-source shards keep their own path and need no check here.
+pub fn nested_counts_shard_ready<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, sort_fields: [str]) -> bool {
+    if r.mapping().source_enabled {
+        return true
+    }
+    if !r.has_nested_columns(path) || nested_ancestor(r, path) {
+        return false
+    }
+    for f in sort_fields {
+        let .Some(fm) = r.field_mapping(f) else { return false }
+        if fm.field_type == .Object || fm.field_type == .Nested || fm.field_type == .Flattened {
+            return false
+        }
+        if nested_ancestor(r, f) {
+            return false
+        }
+    }
+    for d in r.live_doc_ids() {
+        if r.nested_elem_count_row(path, d) is .None {
+            return false
+        }
+    }
+    true
+}
+
+/// The eligible direct disabled-source single-level literal `nested` `match_all` with
+/// simple `inner_hits` request that stored count rows can answer.
+priv fn simple_count_nested<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, query: Vec<Query>, score_mode: str, inner_hits: Option<seeker_core.JsonVal>, boost: f64) -> bool {
+    if inner_hits is .None || score_mode != "avg" || boost != 1.0 {
+        return false
+    }
+    if r.mapping().source_enabled || !r.has_nested_columns(path) || nested_ancestor(r, path) {
+        return false
+    }
+    if query.len() != 1 {
+        return false
+    }
+    let only = query[0].clone()
+    match only {
+        .MatchAll { boost: mb } => mb == 1.0,
+        _ => false,
+    }
+}
+
 /// A `nested` query over the shard, or over `within` only; records one set per inner `_name`.
 priv fn nested_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let .Nested { path, query, score_mode, inner_hits, boost } = q else { return [] }
@@ -305,6 +369,17 @@ priv fn nested_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, withi
     let found: Vec<Hit> = []
     // Nothing is under a path the mapping lacks.
     if field_of(r, path, mut ctx) is .Some(_) {
+        if ctx.nested_count_read && simple_count_nested(r, path, query.clone(), score_mode, inner_hits, boost) {
+            for d in r.live_doc_ids() {
+                let .Some(row) = r.nested_elem_count_row(path, d) else { fail seeker_core.SeekerError.internal("nested count row missing for live document") }
+                if within is .Some(w) && !w.contains(d) {
+                    continue
+                }
+                if row > 0 {
+                    found.push(Hit { doc: d, score: 1.0 })
+                }
+            }
+        } else {
         // One predicate cannot be split across elements, so the index alone decides. `sum` counts elements.
         let decided: Option<Vec<u32>> = .None
         let leaf_score: f64 = 0.0
@@ -357,6 +432,7 @@ priv fn nested_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, withi
                     keep_record(move record, mut ctx)
                 }
             }
+        }
         }
     }
     for i in 0..named.len() {
