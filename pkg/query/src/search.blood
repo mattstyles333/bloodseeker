@@ -906,9 +906,33 @@ priv fn element_missing<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey,
 }
 
 /// Adds the `inner_hits` of `q` for the element `scope` (the whole document at the root).
-priv fn nested_inner_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, id: str, scope: seeker_core.JsonVal, parent: str, above: Vec<(str, u64)>, mut ctx: Ctx, mut out: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
-    let .Nested { path, query, inner_hits, .. } = q else { return }
+priv fn nested_inner_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, id: str, doc_id: u32, scope: seeker_core.JsonVal, parent: str, above: Vec<(str, u64)>, mut ctx: Ctx, mut out: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
+    let .Nested { path, query, score_mode, inner_hits, boost } = q else { return }
     let options = inner_hits ?? seeker_core.json_obj([])
+    if ctx.nested_count_read && parent.is_empty() && above.is_empty() && simple_count_nested(r, path, query.clone(), score_mode, inner_hits, boost) {
+        let .Some(raw_count) = r.nested_elem_count_row(path, doc_id) else { fail seeker_core.SeekerError.internal("nested count row missing for live document") }
+        let count = raw_count.to_u64()
+        let from = opt_count(options, "from", 0)
+        let size = opt_count(options, "size", 3)
+        let sort = options.get("sort")
+        let by_score = sort is .Some(s) && s.to_json() == "[\"_score\"]"
+        let past_end = (sort is .None || by_score) && size > 0 && from > 0 && from >= count
+        let total: u64 = if past_end { 0 } else { count }
+        let max: Option<f64> = .None
+        if count > 0 && !(size == 0 && (by_score || (sort is .None && from == 0))) {
+            max = .Some(1.0)
+        }
+        let hits: Vec<seeker_core.JsonVal> = []
+        for i in from..count {
+            if hits.len() >= size {
+                break
+            }
+            let hit = seeker_core.json_obj([("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(id)), ("_nested", nested_identity([(path.clone(), i)])), ("_score", seeker_core.json_float(1.0))])
+            hits.push(move hit)
+        }
+        out.set_field(opt_str(options, "name", path), hits_block(total, max, move hits))
+        return
+    }
     let matches: Vec<(Vec<(str, u64)>, seeker_core.JsonVal, f64)> = []
     inner_matches(r, scope, parent, above, path, query[0], mut ctx, mut matches)?
     let order: Vec<(u64, f64)> = []
@@ -980,7 +1004,7 @@ priv fn nested_inner_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query,
             element.set_path(path, matches[at].1.clone())
             let below = seeker_core.json_obj([])
             for child in children {
-                nested_inner_hits(r, child, id, element, path, matches[at].0, mut ctx, mut below)?
+                nested_inner_hits(r, child, id, doc_id, element, path, matches[at].0, mut ctx, mut below)?
             }
             hit.set_field("inner_hits", move below)
         }
@@ -1160,6 +1184,7 @@ priv fn select_docs<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_cor
 
 pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, now_ms: i64) -> ShardSearchOutput fails { seeker_core.SeekerError } {
     let ctx = new_ctx(r, now_ms)
+    ctx.nested_count_read = req.nested_count_read
     check_docvalue_formats(r, req, mut ctx)?
     let (query, hits, allowed) = select_docs(r, req, mut ctx)?
     // Aggregations run over the matches before `post_filter`; nothing else reads them.
@@ -1303,7 +1328,7 @@ pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_c
         }
         let extra = seeker_core.json_obj([])
         for q in inner {
-            nested_inner_hits(r, q, record.id, record.source, "", [], mut ctx, mut extra)?
+            nested_inner_hits(r, q, record.id, doc_id, record.source, "", [], mut ctx, mut extra)?
         }
         if !collapse_field.is_empty() {
             let group = members.lookup(group_keys[position]) ?? []

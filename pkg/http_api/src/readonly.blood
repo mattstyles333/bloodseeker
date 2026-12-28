@@ -260,7 +260,7 @@ priv fn BloodseekerEngine.search_read(e: BloodseekerEngine, aux: std.sync.Shared
     let parsed = drop_empty_inner_hits(raw)
     check_window(parsed, q)?
     check_search_flags(parsed, q)?
-    let req = single_search_request(parsed, q)?
+    let req = arm_nested_count_read(move single_search_request(parsed, q)?, parsed, q)
     let .Some(resp) = e.run_search_read(aux, expr, parsed, req, q)? else { return .None }
     let complete = resp.failures.is_empty()
     let out = json_reply(seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0))
@@ -294,7 +294,8 @@ priv fn BloodseekerEngine.msearch_read(e: BloodseekerEngine, aux: std.sync.Share
         let index = msearch_index(header, default_index)
         let text = lines[at + 1]
         at += 2
-        let result: Result<Option<seeker_core.JsonVal>, seeker_core.SeekerError> = try e.one_search_read(aux, index, text, msearch_line_params(header, params))
+        let allow_nested = param(q, "scroll") is .None && param(q, "scroll_id") is .None && param(q, "pit") is .None
+        let result: Result<Option<seeker_core.JsonVal>, seeker_core.SeekerError> = try e.one_search_read(aux, index, text, msearch_line_params(header, params), allow_nested)
         match result {
             .Ok(found) => {
                 let .Some(v) = found else { return .None }
@@ -306,9 +307,9 @@ priv fn BloodseekerEngine.msearch_read(e: BloodseekerEngine, aux: std.sync.Share
     .Some(ok(jo([("took", ji(0)), ("responses", ja(move responses))])))
 }
 
-priv fn BloodseekerEngine.one_search_read(e: BloodseekerEngine, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, index: str, text: str, q: Vec<(str, str)>) -> Option<seeker_core.JsonVal> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.one_search_read(e: BloodseekerEngine, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, index: str, text: str, q: Vec<(str, str)>, allow_nested: bool) -> Option<seeker_core.JsonVal> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let body = drop_empty_inner_hits(seeker_core.JsonVal.parse(text)?)
-    let req = search_request(body, q)?
+    let req = if allow_nested { arm_nested_count_read(move search_request(body, q)?, body, q) } else { search_request(body, q)? }
     let req = select_shards_from_query(move req, q)
     let .Some(resp) = e.run_search_read(aux, index, body, req, q)? else { return .None }
     .Some(search_json(resp, req.track_total_hits))

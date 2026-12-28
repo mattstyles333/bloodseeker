@@ -441,7 +441,8 @@ pub fn BloodseekerEngine.msearch(mut e: BloodseekerEngine, default_index: str, b
         let text = lines[at + 1]
         at += 2
         let index = msearch_index(header, default_index)
-        let result: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.one_search(index, text, msearch_line_params(header, params))
+        let allow_nested = param(q, "scroll") is .None && param(q, "scroll_id") is .None && param(q, "pit") is .None
+        let result: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.one_search(index, text, msearch_line_params(header, params), allow_nested)
         match result {
             .Ok(v) => responses.push(msearch_item(.Ok(v.clone()))),
             .Err(err) => responses.push(msearch_item(.Err(err.clone()))),
@@ -595,8 +596,13 @@ fn msearch_item(result: Result<seeker_core.JsonVal, seeker_core.SeekerError>) ->
     }
 }
 
-pub fn BloodseekerEngine.one_search(mut e: BloodseekerEngine, index: str, text: str, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    e.search_api(index, drop_empty_inner_hits(seeker_core.JsonVal.parse(text)?), q)?
+pub fn BloodseekerEngine.one_search(mut e: BloodseekerEngine, index: str, text: str, q: Vec<(str, str)>, allow_nested: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let body = drop_empty_inner_hits(seeker_core.JsonVal.parse(text)?)
+    if allow_nested {
+        e.search_api_read(index, body, q)?
+    } else {
+        e.search_api(index, body, q)?
+    }
 }
 
 /// A missing or expired scroll context is reported inside a search phase, as PIT does.
