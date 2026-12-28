@@ -125,9 +125,14 @@ priv fn accumulate_top_hits<R: ?Discard + seeker_core.ShardReader>(r: R, mut cac
     entries.sort_by({ (a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> Ordering => cmp_hits(order, a, b) })
     let keep = p_u64(spec.params, "from", 0) + p_u64(spec.params, "size", 3)
     let hits: Vec<seeker_core.JsonVal> = []
+    let selective = cache.check_source && selects_source(spec.params)
     for i in 0..std.num.min(keep, total) {
         let entry = entries[i].clone()
         let d = docs[u_of(entry, "i")].clone()
+        if selective && d.path.is_empty() && source_disabled(r, d.id) {
+            let reason = "unable to fetch fields from _source field: _source is disabled in the mappings for index [${r.index_name()}]"
+            fail seeker_core.SeekerError.bad_request(reason).with_index(r.index_name()).in_search_phase()
+        }
         if hit_json(r, mut cache, spec, d, entry) is .Some(hit) {
             entry.set_field("hit", hit.clone())
         }
@@ -183,6 +188,33 @@ priv fn pattern_list(v: seeker_core.JsonVal) -> Vec<str> {
         }
     }
     out
+}
+
+/// Whether the `_source` option names fields, not only shows or hides the whole source.
+priv fn selects_source(params: seeker_core.JsonVal) -> bool {
+    let .Some(filter) = params.get("_source") else { return false }
+    if names_fields(filter) {
+        return true
+    }
+    for key in ["includes", "include", "excludes", "exclude"] {
+        if filter.get(key) is .Some(patterns) && names_fields(patterns) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn names_fields(v: seeker_core.JsonVal) -> bool {
+    for pattern in pattern_list(v) {
+        if !pattern.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn source_disabled<R: ?Discard + seeker_core.ShardReader>(r: R, doc_id: u32) -> bool {
+    !r.source_unfiltered() && r.doc_for_output(doc_id) is .Some(found) && found.1 is .Disabled
 }
 
 /// `*` wildcard match over bytes.
