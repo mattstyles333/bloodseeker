@@ -36,7 +36,12 @@ priv fn meta_text(meta: seeker_core.JsonVal, key: str, fallback: str) -> str {
 
 /// NDJSON bulk; a failing item is reported in place and the rest still run.
 pub fn BloodseekerEngine.bulk(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
-    let text = std.text.from_utf8_lossy(body)
+    // Refused whole: a replaced byte would be stored as something the client never sent.
+    let text = try {
+        std.text.from_utf8_slice(body)?
+    } catch {
+        std.Malformed { .. } => fail bad("request body is not valid UTF-8"),
+    }
     let lines = lines_of(text)
     if lines.is_empty() {
         fail bad("request body is required")
