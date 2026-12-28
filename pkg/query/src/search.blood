@@ -745,21 +745,45 @@ priv fn hits_block(total: u64, max: Option<f64>, move hits: Vec<seeker_core.Json
     seeker_core.json_obj([("hits", seeker_core.json_obj([("total", count), ("max_score", max_json), ("hits", seeker_core.json_arr(move hits))]))])
 }
 
-/// The outermost `inner_hits` clauses at or below `q`; a `nested` clause without them is transparent.
-priv fn direct_inner(q: Query, mut out: Vec<Query>) {
+/// The outermost `inner_hits` clauses at or below `q` whose path lies under `parent`;
+/// a `nested` clause without them is transparent.
+priv fn child_inner(q: Query, parent: str, mut out: Vec<Query>) {
     if q is .Nested { .. } {
-        let .Nested { query, inner_hits, .. } = q else { return }
-        if inner_hits is .Some(_) {
+        let .Nested { path, query, inner_hits, .. } = q else { return }
+        if inner_hits is .None {
+            child_inner(query[0], parent, mut out)
+        } else if path.starts_with("$parent.") {
             out.push(q.clone())
-        } else {
-            direct_inner(query[0], mut out)
         }
         return
     }
     let children = sub_queries(q)
     for c in children {
         if c.0 != "must_not" {
-            direct_inner(c.1, mut out)
+            child_inner(c.1, parent, mut out)
+        }
+    }
+}
+
+/// The `inner_hits` clauses shown on the hit itself: those with no `inner_hits` clause around
+/// them, and those whose path is not under the nearest one's (`anchor`).
+priv fn root_inner(q: Query, anchor: str, mut out: Vec<Query>) {
+    if q is .Nested { .. } {
+        let .Nested { path, query, inner_hits, .. } = q else { return }
+        if inner_hits is .None {
+            root_inner(query[0], anchor, mut out)
+            return
+        }
+        if anchor.is_empty() || !path.starts_with("$anchor.") {
+            out.push(q.clone())
+        }
+        root_inner(query[0], path, mut out)
+        return
+    }
+    let children = sub_queries(q)
+    for c in children {
+        if c.0 != "must_not" {
+            root_inner(c.1, anchor, mut out)
         }
     }
 }
@@ -825,7 +849,7 @@ priv fn nested_inner_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query,
     let size = opt_count(options, "size", 3)
     let filter = options.get("_source") ?? seeker_core.json_bool(true)
     let children: Vec<Query> = []
-    direct_inner(query[0], mut children)
+    child_inner(query[0], path, mut children)
     let hits: Vec<seeker_core.JsonVal> = []
     let max: Option<f64> = .None
     if !order.is_empty() {
@@ -1058,9 +1082,9 @@ pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_c
         order = collapse_rows(r, rows, collapse_field, mut group_keys, mut members)
     }
     let inner: Vec<Query> = []
-    direct_inner(query, mut inner)
+    root_inner(query, "", mut inner)
     if req.post_filter is .Some(filter) {
-        direct_inner(parse_query(filter)?, mut inner)
+        root_inner(parse_query(filter)?, "", mut inner)
     }
     // Plain hits take the stored `_source` bytes and never parse them.
     let show_source = req.stored_fields.is_empty() || req.stored_fields.contains("_source")
