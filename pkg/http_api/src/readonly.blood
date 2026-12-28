@@ -63,7 +63,7 @@ priv fn BloodseekerEngine.route_read(e: BloodseekerEngine, aux: std.sync.Shared<
             "_search" => return e.search_read(aux, "", body, c.q)?,
             "_count" => return e.count_read(aux, "", body, c.q)?,
             "_msearch" => return e.msearch_read(aux, "", body, c.q)?,
-            "_mget" => ok(e.mget("", parse_body(body)?, c.q)?),
+            "_mget" => e.mget_reply("", parse_body(body)?, c.q)?,
             "_analyze" => ok(e.analyze("", parse_body(body)?)?),
             "_mapping" => ok(e.mapping_json("")?),
             "_settings" => ok(e.settings_json("", second)?),
@@ -105,23 +105,19 @@ priv fn BloodseekerEngine.route_read(e: BloodseekerEngine, aux: std.sync.Shared<
             let .Some(resp) = e.run_search_read(aux, target, request, req)? else { return .None }
             json_reply(seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0))
         },
-        "_mget" => ok(e.mget(target, parse_body(body)?, c.q)?),
+        "_mget" => e.mget_reply(target, parse_body(body)?, c.q)?,
         "_analyze" => ok(e.analyze(target, parse_body(body)?)?),
         "_doc" => {
             let i = e.single(target)?
-            let filter = read_source(c.q)?
-            let (doc, status) = e.doc_json(i, third, param(c.q, "routing") ?? "", filter)
-            if c.method == "HEAD" { exists(status == 200) } else { coded(status, doc) }
+            let spec = read_source(c.q)?
+            let found = e.realtime_get(i, third, param(c.q, "routing") ?? "")?
+            doc_get_reply(e.indices[i].name, third, found, spec, c.method == "HEAD")?
         },
         "_source" => {
-            let spec = endpoint_source(c.q)?
             let i = e.single(target)?
-            let found = e.get_record(i, third, param(c.q, "routing") ?? "")
-            if c.method == "HEAD" {
-                exists(found is .Some(_))
-            } else {
-                source_reply(target, third, found, spec)?
-            }
+            let spec = endpoint_source(c.q)?
+            let found = e.realtime_get(i, third, param(c.q, "routing") ?? "")?
+            source_get_reply(target, third, found, spec, c.method == "HEAD")?
         },
         "_mapping" | "_mappings" => ok(e.mapping_json(target)?),
         "_settings" => ok(e.settings_json(target, third)?),
