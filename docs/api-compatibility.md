@@ -199,11 +199,20 @@ curl 'localhost:9200/notes/_mtermvectors?ids=1,2&fields=body'
 
 1. Stop writes, stop every node, and copy each data directory. Keep the copies and the old binary.
 2. Upgrade all nodes before starting any writes.
-3. Rebuild text indices: create new indices and load them from your original source (or `_reindex`, subject to the limits above), check them, then switch aliases.
+3. Before creating indices, re-submit affected templates (see [Templates and result windows](#templates-and-result-windows)).
+4. Rebuild text indices: create new indices and load them from your original source (or `_reindex`, subject to the limits above), check them, then switch aliases.
 
 Rebuilding is required for indices using the `english` analyzer, Porter stemmers (including `stemmer` with `language: english`), `word_delimiter`, `word_delimiter_graph` or `shingle`: old segments keep old terms and positions while new writes and queries use new ones, and nothing detects the mix. It is also needed for matching relevance scores wherever tokens share a position (for example synonyms).
 
 To roll back, stop every node and start the old binary on the **untouched copies**, then replay the writes made since.
+
+### Templates and result windows
+
+Before creating indices, re-submit affected templates that overlap another template to the API that originally created them: `_template` for legacy templates and `_index_template` for composable templates. Use the original definitions, re-submit component templates first, and keep legacy and composable names distinct (one name holds one template). Do not rebuild templates from GET responses: both list APIs can return either kind without identifying the original API. When older stored templates do not record their kind, an ambiguous overlap keeps the previous priority-only selection; once affected templates are re-submitted, composable templates take precedence over legacy ones before priority is compared.
+
+An omitted `max_result_window` inherits from a lower template layer or leaves the 10,000 default; explicit `10000` overrides it with 10,000; `null` resets it to 10,000 and reads back as `null`. Some older stored templates do not distinguish omission from explicit `10000` (both read `10000`), so restore the original definition if inheritance matters. Some older builds reject `null` in a template; submit it again after upgrading if needed.
+
+Re-submitting templates does not change existing indices or their limits, including after restart. Snapshot restore does not restore templates: restoring an old index, even under a new name, keeps its saved settings rather than current templates. Back up data directories before upgrading, and test restored or renamed copies before switching clients.
 
 ## Moving from a single OpenSearch node
 
