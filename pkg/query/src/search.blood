@@ -907,7 +907,7 @@ priv fn nested_inner_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query,
         }
         let at = order[i].0
         let hit = seeker_core.json_obj([("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(id)), ("_nested", nested_identity(matches[at].0)), ("_score", seeker_core.json_float(matches[at].2))])
-        if filter_source(matches[at].1, filter) is .Some(s) {
+        if element_source(r, path, matches[at].1, filter) is .Some(s) {
             hit.set_field("_source", s.clone())
         }
         if !keys.is_empty() {
@@ -929,6 +929,21 @@ priv fn nested_inner_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query,
         hits.push(move hit)
     }
     out.set_field(opt_str(options, "name", path), hits_block(total, max, move hits))
+}
+
+/// The `_source` of the nested hit `element` at `path`. The mapping's filter, then the request
+/// selector `filter`, see it at its absolute path. `element` comes from the matched record, not
+/// from a filtered view, whose arrays lose elements and so no longer agree with its offset.
+priv fn element_source<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, element: seeker_core.JsonVal, filter: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> {
+    let document = seeker_core.json_obj([])
+    document.set_path(path, element.clone())
+    let .Some(readable) = r.read_projection(document) else { return .None }
+    let .Some(shown) = filter_source(readable, filter) else { return .None }
+    let at = move shown
+    for part in path.split(".") {
+        at = at.get(part) ?? seeker_core.json_obj([])
+    }
+    .Some(move at)
 }
 
 /// A hit's `_source` under the request selector `filter`; `.None` when it shows none.
