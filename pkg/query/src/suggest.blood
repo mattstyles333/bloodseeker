@@ -39,6 +39,11 @@ priv fn corrections<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, wor
     out
 }
 
+/// The length of `text` as the REST API counts it.
+priv fn utf16_len(text: str) -> u64 {
+    seeker_analysis.Utf16Map.new(text).offset(text, text.len())
+}
+
 priv fn entry_of(text: str, offset: u64, length: u64, move options: Vec<seeker_core.JsonVal>) -> seeker_core.JsonVal {
     seeker_core.json_obj([("text", seeker_core.json_str(text)), ("offset", seeker_core.json_int(offset.to_i64())), ("length", seeker_core.json_int(length.to_i64())), ("options", seeker_core.json_arr(move options))])
 }
@@ -49,6 +54,7 @@ priv fn term_suggest<R: ?Discard + seeker_core.ShardReader>(r: R, text: str, opt
     let mode = opt_str(options, "suggest_mode", "missing")
     let out: Vec<seeker_core.JsonVal> = []
     let tokens = r.analyze_field(field, text, true)
+    let map = seeker_analysis.Utf16Map.new(text)
     for t in tokens {
         let have = r.term_stats(field, t.term).df
         let found: Vec<seeker_core.JsonVal> = []
@@ -64,7 +70,8 @@ priv fn term_suggest<R: ?Discard + seeker_core.ShardReader>(r: R, text: str, opt
                 found.push(seeker_core.json_obj([("text", seeker_core.json_str(c.0)), ("score", seeker_core.json_float(c.1)), ("freq", seeker_core.json_int(c.2.to_i64()))]))
             }
         }
-        out.push(entry_of(t.term, t.start_offset, t.end_offset - t.start_offset, move found))
+        let start = map.offset(text, t.start_offset)
+        out.push(entry_of(t.term, start, map.offset(text, t.end_offset) - start, move found))
     }
     out
 }
@@ -194,7 +201,7 @@ priv fn phrase_suggest<R: ?Discard + seeker_core.ShardReader>(r: R, text: str, o
         }
         found.push(move option)
     }
-    [entry_of(text, 0, text.len(), move found)]
+    [entry_of(text, 0, utf16_len(text), move found)]
 }
 
 priv fn joined_words(words: Vec<str>) -> str {
@@ -270,7 +277,7 @@ priv fn completion_suggest<R: ?Discard + seeker_core.ShardReader>(r: R, prefix: 
         }
         out.push(move option)
     }
-    [entry_of(prefix, 0, prefix.len(), move out)]
+    [entry_of(prefix, 0, utf16_len(prefix), move out)]
 }
 
 pub fn run_suggesters<R: ?Discard + seeker_core.ShardReader>(r: R, suggest_json: seeker_core.JsonVal, now_ms: i64) -> seeker_core.JsonVal {
@@ -291,7 +298,7 @@ pub fn run_suggesters<R: ?Discard + seeker_core.ShardReader>(r: R, suggest_json:
             found = match phrases {
                 .Ok(entries) => entries.clone(),
                 // A `collate` template that is not a query leaves the suggestion empty.
-                .Err(_) => [entry_of(text, 0, text.len(), [])],
+                .Err(_) => [entry_of(text, 0, utf16_len(text), [])],
             }
         } else if spec.get("completion") is .Some(options) {
             found = completion_suggest(r, text, options)
