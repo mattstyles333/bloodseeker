@@ -80,7 +80,7 @@ priv fn shape_settings(full: seeker_core.JsonVal, pattern: str, flat: bool) -> s
 }
 
 /// One index's entry of a `_settings` reply, shaped by the name filter and `flat_settings`.
-/// `include_defaults` lists only the inner result window, the one setting stored only when set.
+/// `include_defaults` lists only the result windows, which are stored only when set.
 /// Without it, an index with no matching setting has no entry.
 fn settings_entry(full: seeker_core.JsonVal, pattern: str, flags: SettingsFlags) -> Option<seeker_core.JsonVal> {
     let settings = shape_settings(full, pattern, flags.flat)
@@ -91,6 +91,9 @@ fn settings_entry(full: seeker_core.JsonVal, pattern: str, flags: SettingsFlags)
     if flags.include_defaults {
         let defaults = jobj0()
         let index = full.get("index") ?? jobj0()
+        if index.get("max_result_window") is .None {
+            defaults.set_path("index.max_result_window", js("10000"))
+        }
         if index.get("max_inner_result_window") is .None {
             defaults.set_path("index.max_inner_result_window", js("100"))
         }
@@ -187,6 +190,10 @@ pub fn BloodseekerEngine.put_settings(mut e: BloodseekerEngine, expr: str, body:
             let _ = merged.remove_field("max_result_window")
         }
         let next = seeker_core.IndexSettings.from_json(merged)?
+        // An update that does not name the window keeps its origin; a null one removes it.
+        if patch.get("max_result_window") is .None {
+            next.window_origin = e.indices[i].settings.window_origin
+        }
         check_counts(next)?
         if next.number_of_shards != e.indices[i].settings.number_of_shards {
             fail bad("final index setting [index.number_of_shards], not updateable")

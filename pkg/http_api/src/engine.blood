@@ -228,9 +228,12 @@ pub fn BloodseekerEngine.save_meta(e: BloodseekerEngine, i: u64) needs { std.sys
         ("uuid", js(e.indices[i].uuid)),
         ("created_ms", ji(e.indices[i].created_ms)),
         ("closed", jb(e.indices[i].closed)),
-        ("settings", seeker_core.IndexSettings.to_json(e.indices[i].settings)),
+        ("settings", seeker_core.IndexSettings.to_storage_json(e.indices[i].settings)),
         ("mapping", seeker_core.IndexMapping.to_json(e.merged_mapping(i))),
     ])
+    if seeker_core.IndexSettings.window_marker(e.indices[i].settings) is .Some(marker) {
+        meta.set_field("max_result_window_origin", js(marker))
+    }
     let path = std.path.join(index_root(e.config.data_dir, e.indices[i].name), "meta.json")
     write_file_atomic(path, std.bytes.of_str(meta.to_json()))?
 }
@@ -402,7 +405,7 @@ pub fn BloodseekerEngine.load_index(mut e: BloodseekerEngine, name: str) -> bool
         std.sys.IoError { .. } => fail io_err("cannot create $root"),
     }
     let .Some(meta) = read_json(std.path.join(root, "meta.json"))? else { return false }
-    let settings = seeker_core.IndexSettings.from_json(meta.get("settings") ?? jobj0())?
+    let settings = seeker_core.IndexSettings.from_storage(meta.get("settings") ?? jobj0(), meta.get("max_result_window_origin"))?
     let mapping = seeker_core.IndexMapping.from_json(meta.get("mapping") ?? jobj0())?
     let analyzer = seeker_analysis.AnalyzerRegistry.from_settings(settings.analysis)?
     let shards = open_shards(e.config.data_dir, name, settings.number_of_shards, mapping, settings, analyzer)?
@@ -474,6 +477,10 @@ pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body:
     // A null inner result window, inherited or requested, is kept on the new index.
     flat = seeker_core.JsonVal.deep_merge(flat, requested)
     let settings = seeker_core.IndexSettings.from_json(flat)?
+    // An inherited legacy default must not turn explicit by passing through JSON.
+    if templated && requested.get("max_result_window") is .None {
+        settings.window_origin = resolved.0.window_origin
+    }
     check_counts(settings)?
     if body.get("mappings") is .Some(m) {
         seeker_core.IndexMapping.merge(mut mapping, seeker_core.IndexMapping.from_json(m)?)?
