@@ -440,6 +440,14 @@ pub fn Shard.r_nested_elem_count(s: Shard, path: str, doc_id: u32) -> u32 {
         })) ?? 0
 }
 
+/// The stored nested count row, preserving an explicit zero; `.None` when no row is stored.
+pub fn Shard.r_nested_elem_count_row(s: Shard, path: str, doc_id: u32) -> Option<u32> {
+    let .Some(at) = s.locate(doc_id) else { return .None }
+    std.sync.Shared.with(s.segments[at.0], { seg =>
+            if seg.table_at.lookup(path) is .Some(k) { seg.reading({ m => seg.tables[k].count_row(m.view_of(), doc_id) }) } else { Option.None }
+        })
+}
+
 pub fn Shard.r_nested_elem_values(s: Shard, path: str, doc_id: u32, elem_idx: u32, field: str) -> Vec<seeker_core.DocValue> {
     let .Some(at) = s.locate(doc_id) else { return [] }
     let out = std.sync.Shared.with(s.segments[at.0], { seg =>
@@ -704,6 +712,7 @@ impl<A: seeker_core.TextAnalyzer> seeker_core.ShardReader for ShardView<A> {
     fn doc_values_batch(r: ShardView<A>, field: str, doc_ids: [u32]) -> seeker_core.TypedCol { r.shard.r_doc_values_batch(field, doc_ids) }
     fn has_nested_columns(r: ShardView<A>, path: str) -> bool { r.shard.r_has_nested_columns(path) }
     fn nested_elem_count(r: ShardView<A>, path: str, doc_id: u32) -> u32 { r.shard.r_nested_elem_count(path, doc_id) }
+    fn nested_elem_count_row(r: ShardView<A>, path: str, doc_id: u32) -> Option<u32> { r.shard.r_nested_elem_count_row(path, doc_id) }
     fn nested_elem_values(r: ShardView<A>, path: str, doc_id: u32, elem_idx: u32, field: str) -> Vec<seeker_core.DocValue> { r.shard.r_nested_elem_values(path, doc_id, elem_idx, field) }
     fn nested_batch(r: ShardView<A>, path: str, fields: [str], doc_ids: [u32]) -> seeker_core.NestedBatch { r.shard.r_nested_batch(path, fields, doc_ids) }
     fn range_i64(r: ShardView<A>, field: str, lo: Option<i64>, lo_inc: bool, hi: Option<i64>, hi_inc: bool) -> Vec<u32> { r.shard.r_range_i64(field, RangeI64 { lo, lo_inc, hi, hi_inc }) }
