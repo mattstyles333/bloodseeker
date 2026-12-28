@@ -1,7 +1,18 @@
 namespace seeker_http
 
-/// Builds a request from the body and the URI search parameters.
+/// Builds a request from the body and the URI search parameters; a URL source
+/// selector replaces the body's `_source`.
 pub fn search_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
+    let selected = body.clone()
+    if url_source(q)? is .Some(spec) {
+        selected = if body is .Object { .. } { body.clone() } else { jobj0() }
+        selected.set_field("_source", spec.clone())
+    }
+    uri_request(selected, q)?
+}
+
+/// `search_request` without the source selector, for callers that never return hits.
+priv fn uri_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
     let merged = if body is .Object { .. } { body.clone() } else { jobj0() }
     if param(q, "q") is .Some(text) {
         let qs = jo([("query", js(text)), ("default_operator", js(param(q, "default_operator") ?? "OR"))])
@@ -30,17 +41,6 @@ pub fn search_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_c
             }
         }
         merged.set_field("sort", ja(move sorts))
-    }
-    if param(q, "_source") is .Some(s) {
-        if s == "true" || s == "false" {
-            merged.set_field("_source", jb(s == "true"))
-        } else {
-            let names: Vec<seeker_core.JsonVal> = []
-            for n in s.split(",") {
-                names.push(js(n))
-            }
-            merged.set_field("_source", ja(move names))
-        }
     }
     let req = seeker_core.SearchRequest.from_json([], merged)?
     // A `pit` without a usable id must not turn into a search of the live indices.
@@ -347,7 +347,7 @@ pub fn BloodseekerEngine.matching(mut e: BloodseekerEngine, expr: str, query: se
 }
 
 pub fn BloodseekerEngine.by_query(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, delete: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let req = search_request(body, q)?
+    let req = uri_request(body, q)?
     if req.pit_id is .Some(_) {
         fail bad("point in time is only supported by _search")
     }
