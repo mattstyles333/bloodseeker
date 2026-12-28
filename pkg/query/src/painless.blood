@@ -428,6 +428,8 @@ priv struct Env {
     doc: seeker_core.JsonVal
     steps: u64
     signal: u8
+    /// Update scripts refuse non-boolean conditions instead of reading them as false.
+    strict: bool
 }
 
 priv fn slot(env: Env, name: str) -> Option<u64> {
@@ -451,6 +453,16 @@ priv fn bind(mut env: Env, name: str, move value: seeker_core.JsonVal) {
 }
 
 priv fn truth(v: seeker_core.JsonVal) -> bool { v.as_bool() ?? false }
+
+priv fn condition(v: seeker_core.JsonVal, strict: bool) -> bool fails { seeker_core.SeekerError } {
+    if v.as_bool() is .Some(b) {
+        return b
+    }
+    if strict {
+        fail script_error("expected a boolean, got ${v.to_json()}")
+    }
+    false
+}
 
 priv fn number(v: seeker_core.JsonVal) -> f64 fails { seeker_core.SeekerError } {
     let .Some(n) = v.as_f64() else { fail script_error("expected a number, got ${v.to_json()}") }
@@ -795,7 +807,7 @@ priv fn eval_node(n: Node, mut env: Env) -> seeker_core.JsonVal fails { seeker_c
         "unary" => {
             let v = eval_node(n.kids[0], mut env)?
             if n.text == "!" {
-                seeker_core.json_bool(!truth(v))
+                seeker_core.json_bool(!condition(v, env.strict)?)
             } else if v is .Int { .. } {
                 integral(0.0 - number(v)?)
             } else {
@@ -805,19 +817,19 @@ priv fn eval_node(n: Node, mut env: Env) -> seeker_core.JsonVal fails { seeker_c
         "binary" => {
             let left = eval_node(n.kids[0], mut env)?
             if n.text == "&&" {
-                return seeker_core.json_bool(truth(left) && truth(eval_node(n.kids[1], mut env)?))
+                return seeker_core.json_bool(condition(left, env.strict)? && condition(eval_node(n.kids[1], mut env)?, env.strict)?)
             }
             if n.text == "||" {
-                if truth(left) {
+                if condition(left, env.strict)? {
                     return seeker_core.json_bool(true)
                 }
-                return seeker_core.json_bool(truth(eval_node(n.kids[1], mut env)?))
+                return seeker_core.json_bool(condition(eval_node(n.kids[1], mut env)?, env.strict)?)
             }
             let right = eval_node(n.kids[1], mut env)?
             arithmetic(n.text, left, right)?
         },
         "ternary" => {
-            if truth(eval_node(n.kids[0], mut env)?) {
+            if condition(eval_node(n.kids[0], mut env)?, env.strict)? {
                 eval_node(n.kids[1], mut env)?
             } else {
                 eval_node(n.kids[2], mut env)?
@@ -853,7 +865,7 @@ priv fn eval_node(n: Node, mut env: Env) -> seeker_core.JsonVal fails { seeker_c
             last
         },
         "if" => {
-            if truth(eval_node(n.kids[0], mut env)?) {
+            if condition(eval_node(n.kids[0], mut env)?, env.strict)? {
                 eval_node(n.kids[1], mut env)?
             } else {
                 eval_node(n.kids[2], mut env)?
@@ -862,7 +874,7 @@ priv fn eval_node(n: Node, mut env: Env) -> seeker_core.JsonVal fails { seeker_c
         "for" => {
             let _ = eval_node(n.kids[0], mut env)?
             let out = seeker_core.json_null()
-            while truth(eval_node(n.kids[1], mut env)?) {
+            while condition(eval_node(n.kids[1], mut env)?, env.strict)? {
                 let v = eval_node(n.kids[3], mut env)?
                 if env.signal == 1 {
                     out = v
@@ -939,7 +951,7 @@ priv fn eval_call(n: Node, mut env: Env) -> seeker_core.JsonVal fails { seeker_c
 /// Runs an already parsed script; returns its value and the (possibly updated) `ctx._source`.
 priv fn run_script(program: Node, doc: seeker_core.JsonVal, params: seeker_core.JsonVal, score: f64) -> (seeker_core.JsonVal, seeker_core.JsonVal) fails { seeker_core.SeekerError } {
     let ctx = seeker_core.json_obj([("_source", doc.clone()), ("op", seeker_core.json_str("index"))])
-    let env = Env { names: ["params", "_score", "ctx"], values: [params.clone(), seeker_core.json_float(score), move ctx], doc: doc.clone(), steps: MAX_STEPS, signal: 0 }
+    let env = Env { names: ["params", "_score", "ctx"], values: [params.clone(), seeker_core.json_float(score), move ctx], doc: doc.clone(), steps: MAX_STEPS, signal: 0, strict: false }
     let out = eval_node(program, mut env)?
     let after = env.values[2].get("_source") ?? doc.clone()
     (move out, move after)
