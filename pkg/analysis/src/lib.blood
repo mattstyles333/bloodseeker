@@ -70,6 +70,27 @@ fn Chain.run_traced(c: Chain, text: str, explain: bool, mut trace: Trace) -> Vec
     unmarked(move tokens)
 }
 
+/// Whether token lengths form a graph for indexing and queries; as in OpenSearch, a
+/// shingle chain's do not (`_analyze` still reports them).
+fn Chain.is_graph(c: Chain) -> bool {
+    for f in c.filters {
+        if f is .Shingle { .. } {
+            return false
+        }
+    }
+    true
+}
+
+fn Chain.analyze(c: Chain, text: str) -> Vec<seeker_core.Token> {
+    let tokens = c.run(text)
+    if !c.is_graph() {
+        for i in 0..tokens.len() {
+            tokens[i].position_length = 1
+        }
+    }
+    tokens
+}
+
 fn named(defs: Vec<(str, seeker_core.JsonVal)>, name: str) -> Option<seeker_core.JsonVal> {
     for d in defs {
         if d.0 == name {
@@ -168,7 +189,7 @@ fn builtin(kind: str, p: seeker_core.JsonVal) -> Option<Chain> fails { seeker_co
         "snowball" => {
             filters.push(TokenFilter.Lowercase)
             stop_filter(p, "_english_", mut filters)?
-            filters.push(stemmer_for(p_str(p, "language", "english"))?)
+            filters.push(snowball_for(p_str(p, "language", "english"))?)
             .Standard { max_len: 255 }
         },
         "fingerprint" => {
@@ -248,10 +269,10 @@ impl seeker_core.TextAnalyzer for AnalyzerRegistry {
     /// Unknown analyzer names fall back to `standard`.
     fn analyze(a: Self, analyzer_name: str, text: str) -> Vec<seeker_core.Token> {
         if a.analyzers.get_view(analyzer_name) is .Some(chain) {
-            return chain.run(text)
+            return chain.analyze(text)
         }
         if a.analyzers.get_view("standard") is .Some(standard) {
-            return standard.run(text)
+            return standard.analyze(text)
         }
         []
     }

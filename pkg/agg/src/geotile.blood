@@ -1,0 +1,196 @@
+namespace seeker_agg
+
+// `geotile_grid`, following OpenSearch 2.19: web-mercator `zoom/x/y` cells.
+
+priv const MAX_ZOOM: u64 = 29
+
+/// An inclusive bounding box; `left > right` crosses the date line.
+@derive(Copy)
+priv struct TileBounds {
+    top: f64,
+    left: f64,
+    bottom: f64,
+    right: f64,
+}
+
+/// `precision` as a zoom level: a number or numeric string from 0 to 29, default 7.
+priv fn tile_precision(spec: AggSpec) -> u64 fails { seeker_core.SeekerError } {
+    let .Some(v) = spec.params.get("precision") else { return 7 }
+    let .Some(x) = num_of(v) else { fail bad("invalid [precision] for [${spec.name}]") }
+    let z = std.f64.trunc(x)
+    if !(z >= 0.0 && z <= MAX_ZOOM.to_f64()) {
+        let shown = canon_num(z).to_json()
+        fail bad("Invalid geotile_grid precision of $shown. Must be between 0 and $MAX_ZOOM.")
+    }
+    z.to_u64()
+}
+
+priv fn positive_param(spec: AggSpec, key: str) fails { seeker_core.SeekerError } {
+    let .Some(v) = spec.params.get(key) else { return }
+    let .Some(x) = num_of(v) else { fail bad("invalid [$key] for [${spec.name}]") }
+    if !(x >= 1.0) {
+        let shown = canon_num(x).to_json()
+        fail bad("[$key] must be greater than 0. Found [$shown] in [${spec.name}]")
+    }
+}
+
+priv fn validate_geotile(spec: AggSpec) fails { seeker_core.SeekerError } {
+    need(spec, "field")?
+    let _ = tile_precision(spec)?
+    positive_param(spec, "size")?
+    // Accepted for compatibility: shards return every cell, so counts are exact without it.
+    positive_param(spec, "shard_size")?
+    let _ = tile_bounds(spec)?
+}
+
+priv fn bad_bounds() -> seeker_core.SeekerError {
+    parse_fail("failed to parse bounding box")
+}
+
+priv fn edge(v: seeker_core.JsonVal, key: str) -> Option<f64> {
+    let .Some(x) = v.get(key) else { return .None }
+    num_of(x)
+}
+
+priv fn corner(v: seeker_core.JsonVal, key: str) -> Option<seeker_core.GeoPoint> fails { seeker_core.SeekerError } {
+    let .Some(p) = v.get(key) else { return .None }
+    .Some(seeker_core.parse_geo_point(p)?)
+}
+
+/// `BBOX (min_lon, max_lon, max_lat, min_lat)`.
+priv fn wkt_bounds(text: str) -> TileBounds fails { seeker_core.SeekerError } {
+    let open: Option<u64> = try text.find("(")
+    let close: Option<u64> = try text.find(")")
+    let .Some(from) = open else { fail bad_bounds() }
+    let .Some(to) = close else { fail bad_bounds() }
+    if to <= from || !(text[0..from].trim() == "BBOX") {
+        fail bad_bounds()
+    }
+    let numbers: Vec<f64> = []
+    let inner = text[from + 1..to].clone()
+    for part in inner.split(",") {
+        let .Some(x) = num_of(seeker_core.json_str(part.trim())) else { fail bad_bounds() }
+        numbers.push(x)
+    }
+    if numbers.len() != 4 {
+        fail bad_bounds()
+    }
+    TileBounds { top: numbers[2], left: numbers[0], bottom: numbers[3], right: numbers[1] }
+}
+
+/// `bounds` as two opposite corners, four edges or a WKT `BBOX`.
+priv fn tile_bounds(spec: AggSpec) -> Option<TileBounds> fails { seeker_core.SeekerError } {
+    let .Some(v) = spec.params.get("bounds") else { return .None }
+    if v.as_object() is .None {
+        fail bad_bounds()
+    }
+    if v.get("wkt") is .Some(w) {
+        let .Some(text) = w.as_str() else { fail bad_bounds() }
+        return .Some(wkt_bounds(text)?)
+    }
+    let top = edge(v, "top")
+    let left = edge(v, "left")
+    let bottom = edge(v, "bottom")
+    let right = edge(v, "right")
+    if corner(v, "top_left")? is .Some(p) {
+        top = .Some(p.lat)
+        left = .Some(p.lon)
+    }
+    if corner(v, "bottom_right")? is .Some(p) {
+        bottom = .Some(p.lat)
+        right = .Some(p.lon)
+    }
+    if corner(v, "top_right")? is .Some(p) {
+        top = .Some(p.lat)
+        right = .Some(p.lon)
+    }
+    if corner(v, "bottom_left")? is .Some(p) {
+        bottom = .Some(p.lat)
+        left = .Some(p.lon)
+    }
+    let .Some(t) = top else { fail bad_bounds() }
+    let .Some(l) = left else { fail bad_bounds() }
+    let .Some(b) = bottom else { fail bad_bounds() }
+    let .Some(r) = right else { fail bad_bounds() }
+    .Some(TileBounds { top: t, left: l, bottom: b, right: r })
+}
+
+priv fn in_bounds(b: TileBounds, pt: seeker_core.GeoPoint) -> bool {
+    if !(pt.lat >= b.bottom && pt.lat <= b.top) {
+        return false
+    }
+    if b.left <= b.right {
+        pt.lon >= b.left && pt.lon <= b.right
+    } else {
+        pt.lon >= b.left || pt.lon <= b.right
+    }
+}
+
+/// A tile index clipped to `0..tiles`; the poles and longitude 180 fall outside it.
+priv fn clip_tile(x: f64, tiles: u64) -> u64 {
+    let at = std.f64.floor(x)
+    if !(at > 0.0) {
+        0
+    } else if at >= tiles.to_f64() {
+        tiles - 1
+    } else {
+        at.to_u64()
+    }
+}
+
+/// The cell of a point as `x << 29 | y`, which orders as OpenSearch's cell hash does at one zoom.
+priv fn tile_of(pt: seeker_core.GeoPoint, zoom: u64) -> u64 {
+    let tiles: u64 = 1 << zoom
+    let n = tiles.to_f64()
+    let x = clip_tile((pt.lon + 180.0) / 360.0 * n, tiles)
+    let s = std.f64.cos(std.f64.HALF_PI - pt.lat * std.f64.PI / 180.0)
+    let y = clip_tile((0.5 - std.f64.ln((1.0 + s) / (1.0 - s)) / (4.0 * std.f64.PI)) * n, tiles)
+    (x << MAX_ZOOM) | y
+}
+
+/// Counts each document once per cell, however many of its points fall there.
+priv fn group_geotile<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let f = field_of(r, mut cache, spec.params)?
+    let zoom = tile_precision(spec)?
+    let bounds = tile_bounds(spec)?
+    let g = new_groups()
+    for d in docs {
+        let seen: Set<u64> = Set.new()
+        for v in values(r, d, f)? {
+            let found: Option<seeker_core.GeoPoint> = match v {
+                .Geo { pt } => .Some(pt),
+                .Str { val } => .Some(seeker_core.parse_geo_point(seeker_core.json_str(val))?),
+                _ => .None,
+            }
+            let .Some(pt) = found else { continue }
+            if bounds is .Some(b) && !in_bounds(b, pt) {
+                continue
+            }
+            let cell = tile_of(pt, zoom)
+            if seen.insert(cell) {
+                put(mut g, jint(cell), d)?
+            }
+        }
+    }
+    let buckets = emit(r, mut cache, spec, g, now_ms)?
+    multi_state(move buckets, [])
+}
+
+/// Cells by descending count, then descending `(x, y)`, cut to `size`.
+priv fn finalize_geotile(spec: AggSpec, state: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let zoom = tile_precision(spec)?
+    let states = p_arr(state, "b")
+    states.sort_by({ (a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> Ordering =>
+        let o = cmp_u(u_of(b, "n"), u_of(a, "n"))
+        if o is .Equal { cmp_u(u_of(b, "k"), u_of(a, "k")) } else { o }
+    })
+    let size = std.num.min(p_u64(spec.params, "size", 10000), states.len())
+    let buckets: Vec<seeker_core.JsonVal> = []
+    for i in 0..size {
+        let cell = u_of(states[i], "k")
+        let x = cell >> MAX_ZOOM
+        let y = cell & ((1 << MAX_ZOOM) - 1)
+        buckets.push(make_bucket(spec, [("key", seeker_core.json_str("$zoom/$x/$y"))], states[i], 0, 0)?)
+    }
+    wrap_buckets(spec, move buckets, [], false)?
+}
