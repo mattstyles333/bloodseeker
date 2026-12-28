@@ -53,73 +53,82 @@ fn is_point_read(c: Call) -> bool {
     (n == 1 && c.segs[0] == "_stats") || (n == 2 && index && c.segs[1] == "_stats")
 }
 
-/// The record with `_id`, as `BloodseekerEngine.get_record` finds it. `None` when the index
-/// has writes its snapshot lacks, or is closed, so only its writer can tell.
-priv fn view_record(v: View, i: u64, id: str, routing: str) -> Option<Option<seeker_core.DocRecord>> {
-    let out: Option<Option<seeker_core.DocRecord>> = .None
+/// The concrete name and latest copy of `_id`, as `BloodseekerEngine.realtime_get` finds it.
+/// `None` when the snapshot has writes or a mapping change to catch up with, or the index is
+/// closed, so only the engine can tell.
+priv fn view_realtime(v: View, i: u64, id: str, routing: str) -> Option<(str, Option<seeker_index.RealtimeDoc>)> fails { seeker_core.SeekerError } {
+    let name = ""
+    let out: Option<Result<Option<seeker_index.RealtimeDoc>, seeker_core.SeekerError>> = .None
     std.sync.Shared.with(v.indices[i], { x =>
         if !x.dirty && !x.closed {
             std.sync.Shared.with(x.published, { p =>
-                let count = p.shards.len()
-                let first = shard_at(count, id, routing)
-                let found = snapshot_record(p, first, id)
-                if found is .None && routing.is_empty() {
-                    for s in 0..count {
-                        if found is .None && s != first {
-                            found = snapshot_record(p, s, id)
-                        }
-                    }
+                if p.schema == x.schema && !p.closed {
+                    name = x.name.clone()
+                    let done: Result<Option<seeker_index.RealtimeDoc>, seeker_core.SeekerError> = try published_get(p, id, routing)
+                    out = .Some(move done)
                 }
-                out = Option.Some(move found)
             })
         }
     })
-    out
+    let .Some(done) = std.mem.replace(mut out, .None) else { return .None }
+    match move done {
+        .Ok(found) => .Some((move name, move found)),
+        .Err(err) => fail err.clone(),
+    }
 }
 
-priv fn snapshot_record(p: PublishedIndex, s: u64, id: str) -> Option<seeker_core.DocRecord> {
-    let .Some(doc) = p.shards[s].doc_id_for_external_id(id) else { return .None }
-    p.shards[s].doc_by_id(doc)
+priv fn published_get(p: PublishedIndex, id: str, routing: str) -> Option<seeker_index.RealtimeDoc> fails { seeker_core.SeekerError } {
+    let count = p.shards.len()
+    let first = shard_at(count, id, routing)
+    let found = p.shards[first].snap.get_realtime(id)?
+    if found is .None && routing.is_empty() {
+        for s in 0..count {
+            if found is .None && s != first {
+                found = p.shards[s].snap.get_realtime(id)?
+            }
+        }
+    }
+    move found
 }
 
 priv fn view_doc(v: View, c: Call) -> Option<HttpResponseData> fails { seeker_core.SeekerError } {
     let target = c.segs[0].clone()
     let id = c.segs[2].clone()
     let i = v.single(target)?
-    let filter = if c.segs[1] == "_source" { endpoint_source(c.q)? } else { read_source(c.q)? }
-    let .Some(found) = view_record(v, i, id, param(c.q, "routing") ?? "") else { return .None }
-    if c.method == "HEAD" {
-        return .Some(exists(found is .Some(_)))
-    }
+    let spec = if c.segs[1] == "_source" { endpoint_source(c.q)? } else { read_source(c.q)? }
+    let .Some(read) = view_realtime(v, i, id, param(c.q, "routing") ?? "")? else { return .None }
+    let (name, found) = move read
     if c.segs[1] == "_source" {
-        return .Some(source_reply(target, id, found, filter)?)
+        return .Some(source_get_reply(target, id, found, spec, c.method == "HEAD")?)
     }
-    let name = ""
-    std.sync.Shared.with(v.indices[i], { x => name = x.name.clone() })
-    let (out, status) = doc_reply(name, id, found, filter)
-    .Some(coded(status, out))
+    .Some(doc_get_reply(name, id, found, spec, c.method == "HEAD")?)
+}
+
+/// One `_mget` result from the view. `None` when the engine is needed.
+priv fn view_mget_item(v: View, index: str, w: seeker_core.JsonVal, base: seeker_core.JsonVal) -> Option<std.bytes.Bytes> fails { seeker_core.SeekerError } {
+    let i = v.single(index)?
+    let id = sget(w, "_id")
+    let .Some(read) = view_realtime(v, i, id, sget(w, "routing"))? else { return .None }
+    let (name, found) = move read
+    .Some(mget_entry(name, id, found, w.get("_source") ?? base)?)
 }
 
 priv fn view_mget(v: View, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> Option<HttpResponseData> fails { seeker_core.SeekerError } {
     let wanted = mget_specs(body)?
     let base = read_source(q)?
-    let docs: Vec<seeker_core.JsonVal> = []
-    for w in wanted {
-        let index = meta_text(w, "_index", default_index)
-        let id = sget(w, "_id")
-        let found: Result<u64, seeker_core.SeekerError> = try v.single(index)
-        match found {
-            .Ok(i) => {
-                let .Some(record) = view_record(v, i, id, sget(w, "routing")) else { return .None }
-                let name = ""
-                std.sync.Shared.with(v.indices[i], { x => name = x.name.clone() })
-                let (doc, _) = doc_reply(name, id, record, w.get("_source") ?? base)
-                docs.push(doc)
+    let out = mget_open()
+    for k in 0..wanted.len() {
+        let index = meta_text(wanted[k], "_index", default_index)
+        let item: Result<Option<std.bytes.Bytes>, seeker_core.SeekerError> = try view_mget_item(v, index, wanted[k], base)
+        match move item {
+            .Ok(found) => {
+                let .Some(written) = move found else { return .None }
+                mget_push(mut out, k, index, sget(wanted[k], "_id"), .Ok(move written))
             },
-            .Err(err) => docs.push(mget_error(index, id, err)),
+            .Err(err) => mget_push(mut out, k, index, sget(wanted[k], "_id"), .Err(err.clone())),
         }
     }
-    .Some(ok(jo([("docs", ja(move docs))])))
+    .Some(mget_close(move out))
 }
 
 priv fn view_cat_indices(v: View, c: Call) -> HttpResponseData fails { seeker_core.SeekerError } {

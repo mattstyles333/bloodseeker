@@ -1,0 +1,112 @@
+namespace seeker_index
+
+/// Include and exclude patterns, each also naming everything below what it matches.
+struct SourcePatterns {
+    includes: Vec<str>,
+    excludes: Vec<str>,
+}
+
+/// `_source.includes` / `excludes` as a read applies them, with OpenSearch's container rules:
+/// arrays are filtered element by element and lose elements left empty; an object or array
+/// that only holds matches, or could, is dropped when nothing survives. A subtree no exclude
+/// can reach is copied whole. A non-object passes through. Keys stay in document order.
+pub fn filter_source(v: seeker_core.JsonVal, includes: Vec<str>, excludes: Vec<str>) -> seeker_core.JsonVal {
+    if includes.is_empty() && excludes.is_empty() {
+        return v.clone()
+    }
+    let p = SourcePatterns { includes: with_descendants(includes), excludes: with_descendants(excludes) }
+    match v {
+        .Object { fields } => seeker_core.JsonVal.obj(filter_fields(fields, "", includes.is_empty(), p)),
+        _ => v.clone(),
+    }
+}
+
+fn with_descendants(patterns: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for pattern in patterns {
+        out.push(pattern.clone())
+        out.push("$pattern.*")
+    }
+    move out
+}
+
+/// Whether some path starting with `prefix` could match one of `patterns`.
+fn may_match_below(patterns: Vec<str>, prefix: str) -> bool {
+    for pattern in patterns {
+        let i: u64 = 0
+        while i < prefix.len() && i < pattern.len() && pattern.byte(i) != '*' && pattern.byte(i) == prefix.byte(i) {
+            i += 1
+        }
+        if i == prefix.len() || (i < pattern.len() && pattern.byte(i) == '*') {
+            return true
+        }
+    }
+    false
+}
+
+/// `included` is true once the includes have matched an ancestor, or there are none.
+fn filter_fields(fields: Vec<(str, seeker_core.JsonVal)>, prefix: str, included: bool, p: SourcePatterns) -> Vec<(str, seeker_core.JsonVal)> {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for field in fields {
+        let path = if prefix.is_empty() { field.0.clone() } else { "$prefix.${field.0}" }
+        if matches_any(p.excludes, path) {
+            continue
+        }
+        let full = included || matches_any(p.includes, path)
+        let below = "$path."
+        if full && !may_match_below(p.excludes, below) {
+            out.push((field.0.clone(), field.1.clone()))
+            continue
+        }
+        if !full && !may_match_below(p.includes, below) {
+            continue
+        }
+        match field.1 {
+            .Object { fields: inner } => {
+                let child = filter_fields(inner, path, full, p)
+                if full || !child.is_empty() {
+                    out.push((field.0.clone(), seeker_core.JsonVal.obj(move child)))
+                }
+            }
+            .Array { items } => {
+                let child = filter_items(items, path, full, p)
+                if full || !child.is_empty() {
+                    out.push((field.0.clone(), seeker_core.JsonVal.arr(move child)))
+                }
+            }
+            _ => {
+                if full {
+                    out.push((field.0.clone(), field.1.clone()))
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// Array elements share the array's path.
+fn filter_items(items: Vec<seeker_core.JsonVal>, path: str, included: bool, p: SourcePatterns) -> Vec<seeker_core.JsonVal> {
+    let out: Vec<seeker_core.JsonVal> = []
+    for item in items {
+        match item {
+            .Object { fields } => {
+                let child = filter_fields(fields, path, included, p)
+                if !child.is_empty() {
+                    out.push(seeker_core.JsonVal.obj(move child))
+                }
+            }
+            .Array { items: inner } => {
+                let child = filter_items(inner, path, included, p)
+                if !child.is_empty() {
+                    out.push(seeker_core.JsonVal.arr(move child))
+                }
+            }
+            _ => {
+                if included {
+                    out.push(item.clone())
+                }
+            }
+        }
+    }
+    move out
+}
