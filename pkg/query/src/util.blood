@@ -224,22 +224,36 @@ priv fn first_of(v: seeker_core.JsonVal, a: str, b: str) -> Option<seeker_core.J
 
 priv fn any_glob(patterns: Vec<str>, text: str) -> bool {
     for p in patterns {
-        if glob_match(p, text) {
+        if path_match(p, text) {
             return true
         }
     }
     false
 }
 
+/// A `_source` path pattern, where only `*` is a wildcard.
+priv fn path_match(pattern: str, path: str) -> bool {
+    glob_match(pattern.replace("\\", "\\\\").replace("?", "\\?"), path)
+}
+
 /// True when some include pattern could match a path below `path`.
 priv fn may_contain(patterns: Vec<str>, path: str) -> bool {
     let under = "$path."
     for p in patterns {
-        if p.starts_with(under) || p.starts_with("*") {
-            return true
-        }
-        if p.contains("*") && glob_match(p, under) {
-            return true
+        let star: Option<u64> = try p.find("*")
+        match star {
+            // A `*` absorbs the rest of any path that agrees with what precedes it.
+            .Some(at) => {
+                let head: str = p[0..at].clone()
+                if under.starts_with(head) || head.starts_with(under) {
+                    return true
+                }
+            },
+            .None => {
+                if p.starts_with(under) {
+                    return true
+                }
+            },
         }
     }
     false
@@ -272,7 +286,11 @@ priv fn prune(v: seeker_core.JsonVal, path: str, includes: Vec<str>, excludes: V
             let out: Vec<seeker_core.JsonVal> = []
             for item in items {
                 if prune(item, path, includes, excludes, inside) is .Some(kept) {
-                    out.push(kept.clone())
+                    // An object the excludes emptied leaves its array; one stored empty stays.
+                    let emptied = kept is .Object { .. } && (kept.as_object() ?? []).is_empty() && !(item.as_object() ?? []).is_empty()
+                    if !emptied {
+                        out.push(kept.clone())
+                    }
                 }
             }
             if out.is_empty() && !inside { .None } else { .Some(seeker_core.json_arr(move out)) }

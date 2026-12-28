@@ -86,14 +86,13 @@ priv fn view_doc(v: View, c: Call) -> Option<HttpResponseData> fails { seeker_co
     let target = c.segs[0].clone()
     let id = c.segs[2].clone()
     let i = v.single(target)?
-    let filter = search_request(jobj0(), c.q)?.source_filter
+    let filter = if c.segs[1] == "_source" { endpoint_source(c.q)? } else { read_source(c.q)? }
     let .Some(found) = view_record(v, i, id, param(c.q, "routing") ?? "") else { return .None }
     if c.method == "HEAD" {
         return .Some(exists(found is .Some(_)))
     }
     if c.segs[1] == "_source" {
-        let .Some(d) = found else { fail seeker_core.SeekerError.doc_missing(target, id) }
-        return .Some(ok(d.source))
+        return .Some(source_reply(target, id, found, filter)?)
     }
     let name = ""
     std.sync.Shared.with(v.indices[i], { x => name = x.name.clone() })
@@ -103,7 +102,7 @@ priv fn view_doc(v: View, c: Call) -> Option<HttpResponseData> fails { seeker_co
 
 priv fn view_mget(v: View, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> Option<HttpResponseData> fails { seeker_core.SeekerError } {
     let wanted = mget_specs(body)?
-    let base = search_request(jobj0(), q)?.source_filter
+    let base = read_source(q)?
     let docs: Vec<seeker_core.JsonVal> = []
     for w in wanted {
         let index = meta_text(w, "_index", default_index)

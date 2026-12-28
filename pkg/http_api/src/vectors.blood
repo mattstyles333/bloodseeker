@@ -9,16 +9,6 @@ struct TermSeen {
     pub tokens: Vec<seeker_core.JsonVal>,
 }
 
-priv fn asked(body: seeker_core.JsonVal, q: Vec<(str, str)>, key: str, fallback: bool) -> bool {
-    if body.get(key) is .Some(v) {
-        return v.as_bool() ?? fallback
-    }
-    if param(q, key) is .Some(v) {
-        return v != "false"
-    }
-    fallback
-}
-
 priv fn texts_of(v: seeker_core.JsonVal) -> Vec<str> {
     let out: Vec<str> = []
     if v.as_str() is .Some(s) {
@@ -57,7 +47,8 @@ priv fn inline_value(doc: seeker_core.JsonVal, field: str) -> Vec<str> {
     []
 }
 
-priv fn wanted_fields(body: seeker_core.JsonVal, q: Vec<(str, str)>, doc: seeker_core.JsonVal) -> Vec<str> {
+/// The `fields` of the body, else of the URL; empty when neither names any.
+priv fn named_fields(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> Vec<str> {
     let out: Vec<str> = []
     if body.get("fields") is .Some(list) {
         for f in list.as_array() ?? [] {
@@ -67,10 +58,27 @@ priv fn wanted_fields(body: seeker_core.JsonVal, q: Vec<(str, str)>, doc: seeker
         for f in spec.split(",") {
             out.push(f.clone())
         }
-    } else {
-        for f in fields_of(doc) {
-            if !texts_of(f.1).is_empty() {
-                out.push(f.0.clone())
+    }
+    out
+}
+
+/// The named fields, else every string field of `doc` with its mapped multi-fields.
+priv fn wanted_fields<R: ?Discard + seeker_core.ShardReader>(shard: R, body: seeker_core.JsonVal, q: Vec<(str, str)>, doc: seeker_core.JsonVal) -> Vec<str> {
+    let named = named_fields(body, q)
+    if body.get("fields") is .Some(_) || param(q, "fields") is .Some(_) {
+        return named
+    }
+    let out: Vec<str> = []
+    for f in fields_of(doc) {
+        if texts_of(f.1).is_empty() {
+            continue
+        }
+        out.push(f.0.clone())
+        if shard.field_mapping(f.0) is .Some(m) {
+            for sub in m.sub_fields {
+                if sub.index && (sub.field_type == .Text || sub.field_type == .Keyword) {
+                    out.push("${f.0}.${sub.name}")
+                }
             }
         }
     }
@@ -89,7 +97,7 @@ priv fn field_totals<R: ?Discard + seeker_core.ShardReader>(shard: R, field: str
     out
 }
 
-priv fn seen_in<R: ?Discard + seeker_core.ShardReader>(shard: R, field: str, texts: Vec<str>) -> Vec<TermSeen> {
+priv fn seen_in<R: ?Discard + seeker_core.ShardReader>(shard: R, field: str, texts: Vec<str>, flags: VectorFlags) -> Vec<TermSeen> {
     let seen: Vec<TermSeen> = []
     let at: Map<str, u64> = Map.new()
     let position_base: u64 = 0
@@ -104,7 +112,7 @@ priv fn seen_in<R: ?Discard + seeker_core.ShardReader>(shard: R, field: str, tex
                 seen.push(TermSeen { term: t.term.clone(), tokens: [] })
                 seen.len() - 1
             }
-            seen[slot].tokens.push(jo([("position", ju(position_base + t.position)), ("start_offset", ju(offset_base + t.start_offset)), ("end_offset", ju(offset_base + t.end_offset))]))
+            seen[slot].tokens.push(token_json(position_base + t.position, offset_base + t.start_offset, offset_base + t.end_offset, flags))
             last = std.num.max(last, t.position)
         }
         position_base += last + 1 + VALUE_GAP
@@ -115,50 +123,109 @@ priv fn seen_in<R: ?Discard + seeker_core.ShardReader>(shard: R, field: str, tex
 }
 
 /// `_termvectors` of an inline `doc`: analyzed, never indexed, with statistics from the index.
+/// `took` is for the caller to overwrite.
 fn artificial_vectors<R: ?Discard + seeker_core.ShardReader>(shards: [R], index: str, doc: seeker_core.JsonVal, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal {
-    let term_statistics = asked(body, q, "term_statistics", false)
-    let field_statistics = asked(body, q, "field_statistics", true)
+    let flags = vector_flags(body, q)
     let out: Vec<(str, seeker_core.JsonVal)> = []
-    for field in wanted_fields(body, q, doc) {
+    let done: Set<str> = Set.new()
+    let fields: Vec<str> = if shards.len() == 0 { [] } else { wanted_fields(shards[0], body, q, doc) }
+    for field in fields {
         let texts = inline_value(doc, field)
-        if texts.is_empty() || shards.len() == 0 {
+        if texts.is_empty() || !done.insert(field.clone()) {
             continue
         }
         let terms: Vec<(str, seeker_core.JsonVal)> = []
-        for one in seen_in(shards[0], field, texts) {
-            let entry = jo([("term_freq", ju(one.tokens.len())), ("tokens", ja(one.tokens.clone()))])
-            if term_statistics {
-                let df: u64 = 0
-                let ttf: u64 = 0
+        for one in seen_in(shards[0], field, texts, flags) {
+            let df: u64 = 0
+            let ttf: u64 = 0
+            if flags.term_statistics {
                 for s in 0..shards.len() {
                     let stats = shards[s].term_stats(field, one.term)
                     df += stats.df
                     ttf += stats.ttf
                 }
-                entry.set_field("doc_freq", ju(df))
-                entry.set_field("ttf", ju(ttf))
             }
-            terms.push((one.term.clone(), move entry))
+            terms.push((one.term.clone(), term_entry(df, ttf, one.tokens)))
         }
         if terms.is_empty() {
             continue
         }
-        let block = jo([("terms", jo(move terms))])
-        if field_statistics {
-            let docs: u64 = 0
+        let totals: Vec<u64> = []
+        if flags.field_statistics {
+            totals = [0, 0, 0]
+            for s in 0..shards.len() {
+                let shard_totals = field_totals(shards[s], field)
+                for k in 0..3 {
+                    totals[k] += shard_totals[k]
+                }
+            }
+        }
+        out.push((field.clone(), field_block(totals, move terms)))
+    }
+    jo([("_index", js(index)), ("_version", ju(0)), ("found", jb(true)), ("took", ju(0)), ("term_vectors", jo(java_field_order(out)))])
+}
+
+/// A stored token from `Shard.termvectors`, keeping what was asked for.
+priv fn kept_token(token: seeker_core.JsonVal, flags: VectorFlags) -> seeker_core.JsonVal {
+    let out = token.clone()
+    if !flags.positions {
+        let _ = out.remove_field("position")
+    }
+    if !flags.offsets {
+        let _ = out.remove_field("start_offset")
+        let _ = out.remove_field("end_offset")
+    }
+    out
+}
+
+/// `_termvectors` of a stored `_id` in the shard that holds it, with that shard's statistics;
+/// `.None` when `slot` does not hold it. `totals` carries field totals across one request and
+/// must not outlive it. `took` is for the caller to overwrite.
+///
+/// Without `fields` every indexed field is listed: the mapping does not keep `term_vector`.
+pub fn stored_vectors(slot: ShardSlot, shard_no: u64, id: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, mut totals: Map<str, Vec<u64>>) -> Option<seeker_core.JsonVal> {
+    if !slot.shard.exists_doc(id) {
+        return .None
+    }
+    let .Some(record) = slot.shard.get_doc(id) else { return .None }
+    let flags = vector_flags(body, q)
+    let fields = named_fields(body, q)
+    let raw = slot.shard.termvectors(id, fields.view_of())
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for block in fields_of(raw.get("term_vectors") ?? jobj0()) {
+        let field: str = block.0.clone()
+        let entries = fields_of(block.1.get("terms") ?? jobj0())
+        entries.sort_by({ a, b => a.0.cmp(b.0) })
+        let terms: Vec<(str, seeker_core.JsonVal)> = []
+        for entry in entries {
             let df: u64 = 0
             let ttf: u64 = 0
-            for s in 0..shards.len() {
-                let totals = field_totals(shards[s], field)
-                docs += totals[0]
-                df += totals[1]
-                ttf += totals[2]
+            if flags.term_statistics {
+                let stats = slot.term_stats(field, entry.0)
+                df = stats.df
+                ttf = stats.ttf
             }
-            block.set_field("field_statistics", jo([("doc_count", ju(docs)), ("sum_doc_freq", ju(df)), ("sum_ttf", ju(ttf))]))
+            let tokens: Vec<seeker_core.JsonVal> = []
+            if entry.1.get("tokens") is .Some(list) {
+                for token in list.as_array() ?? [] {
+                    tokens.push(kept_token(token, flags))
+                }
+            }
+            terms.push((entry.0.clone(), term_entry(df, ttf, tokens)))
         }
-        out.push((field.clone(), move block))
+        let counts: Vec<u64> = []
+        if flags.field_statistics {
+            let key = "${record.index}\x01$shard_no\x01$field"
+            if totals.lookup(key) is .Some(found) {
+                counts = found.clone()
+            } else {
+                counts = field_totals(slot, field)
+                totals.insert(key.clone(), counts.clone())
+            }
+        }
+        out.push((field.clone(), field_block(counts, move terms)))
     }
-    jo([("_index", js(index)), ("found", jb(true)), ("term_vectors", jo(move out))])
+    .Some(jo([("_index", js(record.index)), ("_id", js(id)), ("_version", ju(record.version)), ("found", jb(true)), ("took", ju(0)), ("term_vectors", jo(java_field_order(out)))]))
 }
 
 /// The `_mtermvectors` request as one body per document.

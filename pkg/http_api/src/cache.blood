@@ -65,6 +65,16 @@ fn cache_part(mut key: str, text: str) {
     key.push(text)
 }
 
+/// Whether a body names `pit` through JSON escapes, which `volatile_text` cannot see.
+priv fn escaped_pit(body: [u8], raw: str) -> bool {
+    if !raw.contains("\\u") {
+        return false
+    }
+    let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try parse_body(body)
+    let .Ok(value) = parsed else { return false }
+    value.get("pit") is .Some(_)
+}
+
 /// The parts of a cache key that need no index: the text before the generations and the body
 /// after them. `None` when the reply must not be cached or reused.
 fn cache_prefix(endpoint: str, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<(str, str)> {
@@ -73,7 +83,7 @@ fn cache_prefix(endpoint: str, expr: str, body: [u8], q: Vec<(str, str)>) -> Opt
     }
     let text: Option<str> = try std.text.from_utf8_slice(body)
     let .Some(raw) = text else { return .None }
-    if volatile_text(raw) {
+    if volatile_text(raw) || escaped_pit(body, raw) {
         return .None
     }
     let params: Vec<str> = []

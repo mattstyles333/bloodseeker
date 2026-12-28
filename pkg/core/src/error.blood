@@ -9,10 +9,12 @@ pub struct SeekerError {
     pub index: Option<str>,
     pub shard: Option<u32>,
     pub caused_by: Option<str>,
+    /// The failure is reported inside a `search_phase_execution_exception`, as the root cause.
+    pub search_phase: bool,
 }
 
 pub fn SeekerError.new(status: u16, err_type: str, reason: str) -> SeekerError {
-    SeekerError { status, err_type: err_type.clone(), reason: reason.clone(), index: .None, shard: .None, caused_by: .None }
+    SeekerError { status, err_type: err_type.clone(), reason: reason.clone(), index: .None, shard: .None, caused_by: .None, search_phase: false }
 }
 
 pub fn SeekerError.with_index(move e: SeekerError, index: str) -> SeekerError {
@@ -30,6 +32,12 @@ pub fn SeekerError.with_shard(move e: SeekerError, shard: u32) -> SeekerError {
 pub fn SeekerError.with_cause(move e: SeekerError, cause: str) -> SeekerError {
     let out = e
     out.caused_by = .Some(cause.clone())
+    out
+}
+
+pub fn SeekerError.in_search_phase(move e: SeekerError) -> SeekerError {
+    let out = e
+    out.search_phase = true
     out
 }
 
@@ -94,7 +102,11 @@ pub fn SeekerError.to_es_json(e: SeekerError) -> JsonVal {
     if e.shard is .Some(shard) {
         cause.push(("shard", json_int(shard.to_i64())))
     }
-    let error = cause.clone()
+    let error: Vec<(str, JsonVal)> = if e.search_phase {
+        [("type", json_str("search_phase_execution_exception")), ("reason", json_str("all shards failed")), ("phase", json_str("query")), ("grouped", json_bool(true))]
+    } else {
+        cause.clone()
+    }
     if e.caused_by is .Some(why) {
         error.push(("caused_by", json_obj([("type", json_str("exception")), ("reason", json_str(why))])))
     }

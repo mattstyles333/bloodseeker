@@ -29,9 +29,11 @@ struct PitContext {
 struct PitStore {
     pub contexts: Vec<PitContext>,
     pub counter: u64,
+    /// Ids of contexts released because an index was deleted, with its name. Holds no data.
+    pub lost: Vec<(str, str)>,
 }
 
-fn PitStore.new() -> PitStore { PitStore { contexts: Vec.new_linear(), counter: 0 } }
+fn PitStore.new() -> PitStore { PitStore { contexts: Vec.new_linear(), counter: 0, lost: [] } }
 
 priv fn PitIndex.close(move i: PitIndex) {
     let PitIndex { name: _, uuid: _, gen: _, schema: _, frozen } = move i
@@ -46,7 +48,7 @@ priv fn PitContext.close(move c: PitContext) {
 }
 
 fn PitStore.close(move s: PitStore) {
-    let PitStore { contexts, counter: _ } = move s
+    let PitStore { contexts, counter: _, lost: _ } = move s
     std.Vec.drain_with(move contexts, { move c => PitContext.close(move c) })
 }
 
@@ -76,8 +78,46 @@ priv fn put(cell: std.sync.Shared<std.sync.Atomic<u64>>, value: u64) {
     std.sync.Shared.with(cell, { a => a.store(value, std.sync.Ordering.Release) })
 }
 
+/// Stores `value` unless a longer keep-alive is already there, and returns the one kept.
+priv fn raise(cell: std.sync.Shared<std.sync.Atomic<u64>>, value: u64) -> u64 {
+    let kept = value
+    std.sync.Shared.with(cell, { a =>
+        loop (seen: u64 = a.load(std.sync.Ordering.Acquire)) {
+            if seen >= value {
+                kept = seen
+                break
+            }
+            let (found, swapped) = a.compare_exchange(seen, value, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+            if swapped {
+                break
+            }
+            continue(found)
+        }
+    })
+    kept
+}
+
+/// Rejects text that cannot be an id issued here (a SHA-256 in hex).
+priv fn check_pit_id(id: str) fails { seeker_core.SeekerError } {
+    let valid = id.len() == 64 && for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            break false
+        }
+    } else {
+        true
+    }
+    if !valid {
+        fail bad("invalid point in time id [$id]")
+    }
+}
+
+priv fn invalid_request(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "action_request_validation_exception", reason)
+}
+
 priv fn pit_missing(id: str) -> seeker_core.SeekerError {
-    seeker_core.SeekerError.new(404, "search_context_missing_exception", "No search context found for id [$id]")
+    seeker_core.SeekerError.in_search_phase(seeker_core.SeekerError.new(404, "search_context_missing_exception", "No search context found for id [$id]"))
 }
 
 priv fn pit_keep_alive(text: str) -> i64 fails { seeker_core.SeekerError } {
@@ -86,6 +126,36 @@ priv fn pit_keep_alive(text: str) -> i64 fails { seeker_core.SeekerError } {
         fail bad("keep alive must be between 1ms and 24h")
     }
     ms
+}
+
+/// The first of the context's indices that has since been deleted, even if the name was reused.
+priv fn BloodseekerEngine.pit_lost_index(e: BloodseekerEngine, k: u64) -> Option<str> {
+    for n in 0..e.pits.contexts[k].indices.len() {
+        let name = e.pits.contexts[k].indices[n].name.clone()
+        let kept = if e.find(name) is .Some(i) { e.indices[i].uuid == e.pits.contexts[k].indices[n].uuid } else { false }
+        if !kept {
+            return .Some(move name)
+        }
+    }
+    .None
+}
+
+/// Remembers why a context was released, forgetting the oldest beyond the context limit.
+priv fn PitStore.note_lost(mut s: PitStore, id: str, index: str) {
+    if s.lost.len() >= MAX_PITS {
+        s.lost = s.lost.slice(1, s.lost.len())
+    }
+    s.lost.push((id.clone(), index.clone()))
+}
+
+priv fn PitStore.lost_index(s: PitStore, id: str) -> Option<str> {
+    for k in 0..s.lost.len() {
+        let (gone, index) = s.lost[k]
+        if gone == id {
+            return .Some(index.clone())
+        }
+    }
+    .None
 }
 
 /// Expired, or one of its indices has since been deleted or closed.
@@ -117,6 +187,10 @@ fn BloodseekerEngine.reap_pits(mut e: BloodseekerEngine, now: i64) {
     while k > 0 {
         k -= 1
         if e.pit_dead(k, now) {
+            if e.pit_lost_index(k) is .Some(index) {
+                let id = e.pits.contexts[k].id.clone()
+                e.pits.note_lost(id, index)
+            }
             e.pits.remove_at(k)
         }
     }
@@ -124,7 +198,7 @@ fn BloodseekerEngine.reap_pits(mut e: BloodseekerEngine, now: i64) {
 
 /// Freezes every open index behind `expr` as a search would see it now.
 priv fn BloodseekerEngine.open_pit(mut e: BloodseekerEngine, expr: str, q: Vec<(str, str)>) -> (str, u64, i64) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let .Some(text) = param(q, "keep_alive") else { fail bad("point in time requires [keep_alive]") }
+    let .Some(text) = param(q, "keep_alive") else { fail invalid_request("point in time requires [keep_alive]") }
     let keep = pit_keep_alive(text)?
     let now = now_ms()
     e.reap_pits(now)
@@ -231,15 +305,17 @@ fn BloodseekerEngine.delete_pits(mut e: BloodseekerEngine, all: bool, body: [u8]
         }
     } else {
         ids = given_ids(body, "pit_id")?
+        for id in ids {
+            check_pit_id(id)?
+        }
     }
     let out: Vec<seeker_core.JsonVal> = []
     for id in ids {
-        let found = false
+        // Closing an id that is already gone succeeds, as it does in OpenSearch.
         if e.pits.position(id) is .Some(k) {
             e.pits.remove_at(k)
-            found = true
         }
-        out.push(jo([("pit_id", js(id)), ("successful", jb(found))]))
+        out.push(jo([("pit_id", js(id)), ("successful", jb(true))]))
     }
     ok(jo([("pits", ja(move out))]))
 }
@@ -263,7 +339,7 @@ fn BloodseekerEngine.pit_search(e: BloodseekerEngine, expr: str, body: seeker_co
     let now = now_ms()
     let .Some(id) = req.pit_id else { fail seeker_core.SeekerError.internal("search has no point in time") }
     if !expr.is_empty() {
-        fail bad("[indices] cannot be used with point in time")
+        fail invalid_request("[indices] cannot be used with point in time")
     }
     if req.routing is .Some(_) {
         fail bad("[routing] cannot be used with point in time")
@@ -271,15 +347,27 @@ fn BloodseekerEngine.pit_search(e: BloodseekerEngine, expr: str, body: seeker_co
     if req.scroll_ttl_ms is .Some(_) {
         fail bad("using [point in time] is not allowed in a scroll context")
     }
-    let .Some(k) = e.pits.position(id) else { fail pit_missing(id) }
+    check_pit_id(id)?
+    let .Some(k) = e.pits.position(id) else {
+        if e.pits.lost_index(id) is .Some(index) {
+            fail seeker_core.SeekerError.index_not_found(index)
+        }
+        fail pit_missing(id)
+    }
+    if e.pit_lost_index(k) is .Some(index) {
+        fail seeker_core.SeekerError.index_not_found(index)
+    }
     if e.pit_dead(k, now) {
         fail pit_missing(id)
     }
     let keep = peek(e.pits.contexts[k].keep_alive_ms)
     if body.get_path("pit.keep_alive") is .Some(given) {
         let .Some(text) = given.as_str() else { fail bad("[pit.keep_alive] must be a time value") }
-        keep = pit_keep_alive(text)?.to_u64()
-        put(e.pits.contexts[k].keep_alive_ms, keep)
+        let parsed: Result<i64, seeker_core.SeekerError> = try seeker_core.parse_interval_ms(text)
+        if parsed is .Err(_) {
+            fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[pit.keep_alive] must be a time value")
+        }
+        keep = raise(e.pits.contexts[k].keep_alive_ms, pit_keep_alive(text)?.to_u64())
     }
     put(e.pits.contexts[k].expires_ms, now.to_u64() + keep)
     let resp = seeker_core.SearchResponse.new(0)
