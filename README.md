@@ -2,8 +2,7 @@
 
 A distributed search, analytics and vector engine with an Elasticsearch 8.x / OpenSearch 2.x style REST API, written from scratch in [Blood](https://github.com/anomalyco/blood) `0.0.25`.
 
-> **Status: pre-release, under construction. Do not use it for data you care about.**
-> The repository is being built in waves. Until `v1.0.0` is tagged, the features, commands and examples below describe the design target, and some or all may not work yet.
+> **Status: young.** `v1.0.0` is tagged and `main` has moved on since. It is not a full drop-in replacement for OpenSearch or Elasticsearch: some routes and options differ or are missing, and Blood itself is young. Keep your source cluster and data until you have checked your own workload. Read [the limits](docs/api-compatibility.md#known-limits) first.
 
 Bloodseeker is an independent project. It is not affiliated with or endorsed by Elastic or the OpenSearch project.
 
@@ -25,25 +24,16 @@ Bloodseeker is an independent project. It is not affiliated with or endorsed by 
 
 The workspace has 12 packages. See [docs/architecture.md](docs/architecture.md).
 
-## API compatibility (v1.0 target)
+## API compatibility
 
-| Capability | Elasticsearch 8.x | OpenSearch 2.x |
-|---|---|---|
-| Document, `_bulk`, `_mget`, `_msearch` APIs | yes | yes |
-| Query DSL, aggregations, highlighting, scroll / PIT | yes | yes |
-| k-NN and hybrid (RRF) search | `knn` search | k-NN; not every plugin syntax |
-| SQL | `/_sql` | `/_plugins/_sql` |
-| PPL | n/a | `/_plugins/_ppl` |
-| EQL | `/_eql/search` | n/a |
-| Lifecycle | ILM | ISM |
-| Scripting | Painless subset | Painless subset |
-| Node protocol, plugins, Lucene files | no | no |
+The REST API follows the OpenSearch 2.x / Elasticsearch 8.x shapes for documents, bulk, search, aggregations, aliases, templates, ingest and more. `GET /` reports OpenSearch `2.19.0`. A route being present does not mean every option or edge case behaves the same, and unrecognised options are often ignored rather than rejected.
 
-Full matrix: [docs/api-compatibility.md](docs/api-compatibility.md).
+- [Support matrix and known limits](docs/api-compatibility.md)
+- [Moving from a single OpenSearch node](docs/api-compatibility.md#moving-from-a-single-opensearch-node)
 
 ## Quickstart: single node
 
-Needs Linux x86-64, Blood `0.0.25`, `clang` and `lld`. x86-64 builds target `x86-64-v3` by default; set `BLOOD_CPU=native` to tune for the build machine, or a Clang CPU name such as `neoverse-v2` (Graviton4) when building on Arm. The binary may then not run on older CPUs.
+Needs Linux (x86-64 or ARM64), Blood `0.0.25`, `clang` and `lld`. x86-64 builds target `x86-64-v3` by default; set `BLOOD_CPU=native` to tune for the build machine, or a Clang CPU name such as `neoverse-v2` (Graviton4) when building on Arm. The binary may then not run on older CPUs.
 
 ```sh
 git clone https://github.com/mattstyles333/bloodseeker && cd bloodseeker
