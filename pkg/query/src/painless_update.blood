@@ -1,0 +1,67 @@
+namespace seeker_query
+
+/// Method and `Math` function names the evaluator implements.
+priv fn known_method(name: str) -> bool {
+    for known in ["contains", "startsWith", "endsWith", "length", "toLowerCase", "toUpperCase", "trim", "isEmpty", "equals", "toString", "indexOf", "size", "get", "add", "remove", "containsKey", "getOrDefault", "put", "log", "log10", "log1p", "exp", "sqrt", "pow", "min", "max", "abs", "floor", "ceil", "round"] {
+        if name == known {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_update_field(name: str) -> bool { name == "_source" || name == "op" }
+
+/// Refuses, before anything runs, calls and variables an update script cannot
+/// have. Reading an unsupplied `ctx` field would give null and could select a delete.
+priv fn check_update_names(t: Vec<Sym>) -> () fails { seeker_core.SeekerError } {
+    for i in 0..t.len() {
+        if t[i].kind != 'w' {
+            continue
+        }
+        let word = t[i].text.clone()
+        let before = if i == 0 { "" } else { peek(t, i - 1) }
+        let after = peek(t, i + 1)
+        if before == "." || before == "?." {
+            if after == "(" && !known_method(word) {
+                fail script_error("unknown method [$word]")
+            }
+        } else if word == "ctx" {
+            let dotted = (after == "." || after == "?.") && is_update_field(peek(t, i + 2))
+            let keyed = after == "[" && i + 3 < t.len() && t[i + 2].kind == 's' && is_update_field(t[i + 2].text) && peek(t, i + 3) == "]"
+            if !dotted && !keyed {
+                fail script_error("only [ctx._source] and [ctx.op] are supported")
+            }
+        } else if word == "doc" || word == "_score" {
+            fail script_error("unknown variable [$word]")
+        } else if after == "(" && before != "new" && word != "if" && word != "for" && word != "while" && word != "return" && word != "in" {
+            fail script_error("unknown function [$word]")
+        }
+    }
+}
+
+priv fn run_update(source: str, doc: seeker_core.JsonVal, params: seeker_core.JsonVal, initial_op: str) -> (str, seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    check_update_names(lex_script(source)?)?
+    let program = parse_script(source)?
+    let ctx = seeker_core.json_obj([("_source", doc.clone()), ("op", seeker_core.json_str(initial_op))])
+    let env = Env { names: ["params", "ctx"], values: [params.clone(), move ctx], doc: seeker_core.json_null(), steps: MAX_STEPS, signal: 0, strict: true }
+    let _ = eval_node(program, mut env)?
+    let .Some(op) = env.values[1].get("op") else { fail script_error("script removed [ctx.op]") }
+    let .Some(name) = op.as_str() else { fail script_error("[ctx.op] must be a string, got ${op.to_json()}") }
+    let .Some(after) = env.values[1].get("_source") else { fail script_error("script removed [ctx._source]") }
+    if !(after is .Object { .. }) {
+        fail script_error("[ctx._source] must be an object")
+    }
+    (name.clone(), after.clone())
+}
+
+/// Runs an update script and returns the final `ctx.op`, unvalidated, with the
+/// new source. The caller decides which operations it allows. The inputs are not
+/// changed, and every failure is a 400 `illegal_argument_exception`.
+pub fn eval_update_painless(source: str, doc: seeker_core.JsonVal, params: seeker_core.JsonVal, initial_op: str) -> (str, seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let out: Result<(str, seeker_core.JsonVal), seeker_core.SeekerError> = try run_update(source, doc, params, initial_op)
+    match out {
+        .Ok(done) => (done.0.clone(), done.1.clone()),
+        .Err(e) => fail seeker_core.SeekerError.new(400, "illegal_argument_exception", e.reason),
+    }
+}
