@@ -1,13 +1,13 @@
 # REST API compatibility
 
-Checked by reading the source at `e00b765`. Nothing here is certified against the OpenSearch or Elasticsearch test suites. "Supported" means the route exists with the usual request and response shapes, not that every parameter or edge case matches. Unrecognised options are often ignored without an error, so an HTTP 200 is not proof that an option took effect.
+Checked by reading the source at `f40279259c107e639817c76caa4b3c111b257b46`, not by running it against a reference engine. Nothing here is certified against the OpenSearch or Elasticsearch test suites. "Supported" means the route exists with the usual request and response shapes, not that every parameter or edge case matches. Unrecognised options are often ignored without an error, so an HTTP 200 is not proof that an option took effect.
 
 ## Supported routes
 
 | Area | Endpoints |
 |---|---|
 | Documents | `/{index}/_doc/{id}`, `_create`, `_update`, `_source`, `_bulk`, `_mget` |
-| Search | `_search`, `_msearch`, `_count`, `_explain`, `_validate`, `_field_caps`, `_termvectors`, scroll, `/{index}/_pit` |
+| Search | `_search`, `_msearch`, `_count`, `_explain`, `_validate`, `_field_caps`, `_termvectors`, scroll, point in time (`/{index}/_search/point_in_time`, `/{index}/_pit`) |
 | By query | `_reindex` (local only), `_update_by_query`, `_delete_by_query` |
 | Indices | create, delete, open, close, `_mapping`, `_settings`, `_refresh`, `_flush`, `_forcemerge`, `_analyze`, `_rollover` |
 | Templates and aliases | `_template`, `_index_template`, `_component_template`, `_aliases`, `_data_stream` |
@@ -20,23 +20,75 @@ Checked by reading the source at `e00b765`. Nothing here is certified against th
 
 Responses carry `X-Elastic-Product: Elasticsearch` for official client libraries. gzip is supported.
 
+## Destructive gaps: read before writing
+
+These requests can remove or overwrite data that OpenSearch would have kept. Until they are fixed, validate write requests in your application and do not point an untrusted or unchecked client at data you cannot rebuild.
+
+- **A missing or misspelt delete query deletes everything.** `_delete_by_query` with no body, `{}`, or a misspelt key (`qeury`) matches every document in the target, up to 1,000,000. Other unsupported keys such as `from` do not narrow it. OpenSearch rejects these.
+- **`?max_docs=` on the URL is ignored.** `_delete_by_query?max_docs=10` deletes every match up to 1,000,000. Only `max_docs` **in the request body** sets a limit.
+- **Filtered aliases are not applied through wildcards.** A by-query request whose wildcard matches a filtered alias can change documents outside the filter.
+- **A missing index in a list is not an error.** `_delete_by_query` on `present,missing` changes `present`; OpenSearch rejects the request.
+- **External versions do not guard deletes.** `DELETE /{index}/_doc/{id}?version=5&version_type=external` removes a document at version 10.
+- **A malformed bulk action does not stop the actions before it.** They are applied.
+- **`require_alias` is ignored,** so a write meant for an alias can go to, or create, a concrete index.
+
 ## Known limits
 
 ### Silent differences: check these first
 
-- **Point in time does not freeze data.** A PIT remembers which indices it covers. Later writes, updates and deletes become visible to searches that use it after a refresh. Do not rely on it for consistent pagination or export while writing.
-- **The OpenSearch PIT open route is not implemented.** `POST /{index}/_search/point_in_time` runs an ordinary search and returns no `pit_id`. `POST /{index}/_pit?keep_alive=1m` opens the handle described above.
 - **A scroll holds at most 100,000 hits.** It ends there even if more documents match. Use `_count` for totals.
 - **`_reindex` has no remote source.** `source.remote` is ignored, so the request reads an index of that name on the Bloodseeker node. See the migration steps below.
-- **`_reindex` and the by-query APIs stop at 1,000,000 documents** unless `max_docs` **in the request body** sets another limit. `?max_docs=` on the URL is ignored, so `_delete_by_query?max_docs=10` deletes every match up to 1,000,000. They run synchronously. `wait_for_completion`, `slices`, `conflicts` and throttling options have no effect.
+- **`_reindex` and the by-query APIs stop at 1,000,000 documents** unless `max_docs` in the request body sets another limit. They run synchronously. `wait_for_completion`, `slices`, `conflicts` and throttling options have no effect.
 - **`_reindex` does not carry over routing or versions,** and ignores `dest.routing` and `dest.version_type`.
 - **Scripts cannot change the operation.** `ctx.op` is ignored by `_update_by_query` and `_reindex`: `ctx.op = 'delete'` keeps the document and counts it as updated, and `ctx.op = 'noop'` does not stop a write or copy. Use a narrower query or `_delete_by_query` instead.
 - **Sliced scroll is not implemented.** `slice` is ignored, so each slice is likely to return every match.
 - **`GET /{index}/_search_shards` returns index statistics,** not shard routing.
+- **`_source_includes` and `_source_excludes` are not always applied.** `_doc`, `_source` and `_mget` honour them when served from refreshed data, but not while the index has writes that are not yet refreshed. On `_search` URLs they are ignored; put `_source` in the body.
+
+### Point in time
+
+`POST /{index}/_search/point_in_time?keep_alive=1m` (OpenSearch) and `POST /{index}/_pit?keep_alive=1m` (Elasticsearch) freeze the documents visible when opened. Later writes, updates, deletes and refreshes do not change what searches on that id return.
+
+```sh
+curl -X PUT localhost:9200/editions -H 'Content-Type: application/json' -d '{
+  "mappings": {"properties": {"isbn": {"type": "keyword"}, "year": {"type": "integer"}}}}'
+curl -X POST 'localhost:9200/editions/_doc?refresh=true' -H 'Content-Type: application/json' -d '{"isbn": "a1", "year": 1965}'
+curl -X POST 'localhost:9200/editions/_search/point_in_time?keep_alive=1m'
+
+# Use the returned pit_id. No index in the search path.
+curl localhost:9200/_search -H 'Content-Type: application/json' -d '{
+  "pit": {"id": "PIT_ID", "keep_alive": "1m"},
+  "size": 100, "sort": [{"year": "asc"}, {"isbn": "asc"}]}'
+# Next page: the same request plus "search_after": the last hit's "sort" array.
+
+curl localhost:9200/_search/point_in_time/_all
+curl -X DELETE localhost:9200/_search/point_in_time -H 'Content-Type: application/json' -d '{"pit_id": ["PIT_ID"]}'
+```
+
+- A point in time lives on the node that opened it and is lost on restart. Send every request for it to that node.
+- `keep_alive` is required to open, at most 24h, and a shorter renewal does not shorten it. A node holds at most 300.
+- Deleting or closing one of its indices ends it. Open contexts keep old data in memory, so close them.
+- A search with `pit` cannot name an index or use `routing` or scroll. `_count` and by-query requests do not accept `pit`.
+- `from` + `size` is still limited by `index.max_result_window`. Page with `search_after` and end the sort with a unique field: `_shard_doc` does not break ties across shards.
+- A missing or expired id is a 404 `search_context_missing_exception`; OpenSearch wraps it in `search_phase_execution_exception`.
+
+### Sorting and paging
+
+- Sorting on an unmapped field is a 400 unless `unmapped_type` names a real type (or, for a geo distance sort, `ignore_unmapped` is set). Across several indices, one index without the field fails the whole request.
+- `search_after` needs a sort with the same number of values and is rejected in a scroll. `from` is still accepted with it.
+- Sorting on a `text` field is accepted even without `fielddata`; OpenSearch rejects it.
+
+### Other behaviour to know
+
+- Unknown paths under `_search`, `_count` and `_doc` (including `_search/template`) are rejected rather than running the parent route. Do not rely on this for malformed `_bulk` paths.
+- `GET` and `HEAD` on a missing alias name return 404.
+- `_cat/indices` and `_cat/shards` count nested rows, as `_stats` does; `_cat/count` counts root documents.
+- `geotile_grid` takes `precision` 0–29 (default 7), `bounds` and `size` (default 10,000). A shard with more than 65,536 cells fails the request.
+- Ingest `sort` works as in OpenSearch. `uri_parts` is an Elasticsearch processor: OpenSearch 2.19.2 does not have it, so a pipeline using it cannot be shared with OpenSearch.
 
 ### Search results and analysis
 
-- Do not assume the same scores, ranking or tokens as OpenSearch. Analyzers, stemming, BM25 statistics and tie order are independent implementations. Compare your own queries, including the order of the first page.
+- Do not assume the same scores, ranking or tokens as OpenSearch. BM25 statistics, length norms, synonym scoring, the `english` / Porter stemmers, word delimiter and shingle filters follow OpenSearch 2.x behaviour more closely than before, but are independent implementations and tie order can differ. Compare your own queries, including the order of the first page.
 - Scripts support a subset of Painless. There is no `_scripts` API, so stored scripts are not available.
 - Analysis files (`stopwords_path`, `mappings_path`, `rules_path`) are not read; use inline lists.
 - Plugins cannot be installed. `_nodes` lists `analysis-icu` and `analysis-phonetic` so clients that check for them proceed; that does not mean every option of those plugins exists.
@@ -47,7 +99,19 @@ Responses carry `X-Elastic-Product: Elasticsearch` for official client libraries
 - Request bodies are limited to 100 MB by default (`http.max_content_length`).
 - No Java transport protocol: Bloodseeker cannot join an OpenSearch cluster, open its data directory or Lucene files, or restore its snapshots.
 - Security is off by default, and TLS should end at a proxy. See the [README](../README.md#security-and-tls).
-- Upgrading segments from an older Bloodseeker version is one-way. Back up the data directory first.
+- Upgrades are one-way. See [Upgrading Bloodseeker](#upgrading-bloodseeker).
+
+## Upgrading Bloodseeker
+
+**Never mix binary generations on a data directory after writes.** A newer binary reads older data, but stores text field lengths that an older one misreads without reporting an error. Once a newer binary has written, do not start an older one on that directory, and do not do a rolling upgrade of a cluster that is taking writes.
+
+1. Stop writes, stop every node, and copy each data directory. Keep the copies and the old binary.
+2. Upgrade all nodes before starting any writes.
+3. Rebuild text indices: create new indices and load them from your original source (or `_reindex`, subject to the limits above), check them, then switch aliases.
+
+Rebuilding is required for indices using the `english` analyzer, Porter stemmers, `word_delimiter`, `word_delimiter_graph` or `shingle`: old segments keep old terms and positions while new writes and queries use new ones, and nothing detects the mix. It is also needed for matching relevance scores wherever tokens share a position (for example synonyms).
+
+To roll back, stop every node and start the old binary on the **untouched copies**, then replay the writes made since.
 
 ## Moving from a single OpenSearch node
 
@@ -62,7 +126,7 @@ export SRC=http://localhost:9200
 export DST=http://localhost:9201   # set http.port: 9201 in the Bloodseeker config
 ```
 
-Add your own authentication options to the `curl` commands if the source needs them. The copy script below sends no credentials, so add an `Authorization` header in its `call` function if either side requires one.
+If either side needs Basic authentication, add `-u user:password` to its `curl` commands and set `SRC_AUTH` / `DST_AUTH` to `user:password` for the copy script. Use TLS when credentials cross a network.
 
 ### 2. Recreate the schema
 
@@ -102,13 +166,19 @@ Recreate templates, pipelines and ISM policies you need, and review each respons
 Stop all writes to the source, then refresh it. Save this as `copy_index.py`. It needs only Python 3, reads with the source's scroll API (so Bloodseeker's scroll limit does not apply) and writes with `_bulk`:
 
 ```python
-import json, sys, urllib.error, urllib.request
+import base64, json, os, sys, urllib.error, urllib.request
 
 src, dst, index = sys.argv[1:4]
 
+def send(url, body=None, method=None, kind="application/json"):
+    request = urllib.request.Request(url, data=body, method=method, headers={"Content-Type": kind})
+    auth = os.environ.get("SRC_AUTH" if url.startswith(src + "/") else "DST_AUTH")
+    if auth:
+        request.add_header("Authorization", "Basic " + base64.b64encode(auth.encode()).decode())
+    return urllib.request.urlopen(request)
+
 def call(url, body, kind="application/json"):
-    request = urllib.request.Request(url, data=body, headers={"Content-Type": kind})
-    with urllib.request.urlopen(request) as response:
+    with send(url, body, kind=kind) as response:
         return json.load(response)
 
 def check_read(page):
@@ -116,7 +186,7 @@ def check_read(page):
         sys.exit("incomplete read from the source")
 
 try:
-    urllib.request.urlopen(urllib.request.Request(f"{dst}/{index}", method="HEAD")).close()
+    send(f"{dst}/{index}", method="HEAD").close()
 except urllib.error.HTTPError as error:
     sys.exit(f"destination index check failed ({error.code}): create the index first")
 
