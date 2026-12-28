@@ -196,6 +196,29 @@ fn BloodseekerEngine.reap_pits(mut e: BloodseekerEngine, now: i64) {
     }
 }
 
+/// Releases at once every context holding `name`, with all its indices, so that no snapshot
+/// outlives a removed or closed index until the next reap. Only a removal is remembered.
+fn BloodseekerEngine.release_pits(mut e: BloodseekerEngine, name: str, removed: bool) {
+    let k = e.pits.contexts.len()
+    while k > 0 {
+        k -= 1
+        let holds = for n in 0..e.pits.contexts[k].indices.len() {
+            if e.pits.contexts[k].indices[n].name == name {
+                break true
+            }
+        } else {
+            false
+        }
+        if holds {
+            if removed {
+                let id = e.pits.contexts[k].id.clone()
+                e.pits.note_lost(id, name)
+            }
+            e.pits.remove_at(k)
+        }
+    }
+}
+
 /// Freezes every open index behind `expr` as a search would see it now.
 priv fn BloodseekerEngine.open_pit(mut e: BloodseekerEngine, expr: str, q: Vec<(str, str)>) -> (str, u64, i64) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let .Some(text) = param(q, "keep_alive") else { fail invalid_request("point in time requires [keep_alive]") }
