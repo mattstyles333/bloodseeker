@@ -36,13 +36,25 @@ struct FieldIndex {
     pub vectors: Vec<Vec<f32>>,
 }
 
-/// The postings of one field while its segment is being built, in first-seen term order.
+/// One term while its segment is being built. Until it repeats, its only posting stays in
+/// `FieldBuild.first`, ending where the next new term's starts.
+@derive(Copy)
+struct TermBuild {
+    pub start: u64,
+    /// Index into `FieldBuild.repeated`; meaningful once `df` is above one.
+    pub more: u64,
+    pub df: u32,
+    pub last: u32,
+}
+
+/// The postings of one field while its segment is being built. `term_at` owns each term once;
+/// its values index `terms`, in first-seen order.
 struct FieldBuild {
-    pub terms: Vec<str>,
     pub term_at: Map<str, u64>,
-    pub data: Vec<Vec<u8>>,
-    pub df: Vec<u32>,
-    pub last: Vec<u32>,
+    pub terms: Vec<TermBuild>,
+    /// The first posting of every term, back to back.
+    pub first: Vec<u8>,
+    pub repeated: Vec<Vec<u8>>,
 }
 
 /// A segment being built in memory; `write_segment` turns it into the searchable form.
@@ -77,7 +89,7 @@ fn MemSegment.field_slot(mut s: MemSegment, name: str) -> u64 {
     }
     let i = s.fields.len()
     s.fields.push(FieldIndex.new(name))
-    s.building.push(FieldBuild { terms: [], term_at: Map.new(), data: [], df: [], last: [] })
+    s.building.push(FieldBuild { term_at: Map.new(), terms: [], first: [], repeated: [] })
     s.field_at.insert(name.clone(), i)
     i
 }
@@ -90,21 +102,34 @@ fn MemSegment.add_doc(mut s: MemSegment, move d: StoredDoc) {
 
 /// Documents must be added in ascending `doc_id` order.
 fn MemSegment.add_posting(mut s: MemSegment, field: u64, term: str, doc_id: u32, payload: [u8]) {
-    let at: u64 = s.building[field].terms.len()
-    if s.building[field].term_at.lookup(term) is .Some(i) {
-        at = i
-    } else {
-        s.building[field].terms.push(term.clone())
-        s.building[field].data.push([])
-        s.building[field].df.push(0)
-        s.building[field].last.push(0)
-        s.building[field].term_at.insert(term.clone(), at)
+    let next = s.building[field].terms.len()
+    let at = s.building[field].term_at.ensure_str(term, next)
+    if at == next {
+        let start = s.building[field].first.len()
+        s.building[field].terms.push(TermBuild { start, more: 0, df: 1, last: doc_id })
+        push_n(mut s.building[field].first, doc_id.to_u64())
+        s.building[field].first.push_bytes(payload)
+        return
     }
-    let delta = doc_id - s.building[field].last[at]
-    push_n(mut s.building[field].data[at], delta.to_u64())
-    s.building[field].data[at].push_bytes(payload)
-    s.building[field].df[at] += 1
-    s.building[field].last[at] = doc_id
+    if s.building[field].terms[at].df == 1 {
+        let start = s.building[field].terms[at].start
+        let end = s.building[field].first_end(at)
+        let data: Vec<u8> = Vec.with_capacity((end - start) * 2)
+        data.push_bytes(s.building[field].first[start..end])
+        s.building[field].terms[at].more = s.building[field].repeated.len()
+        s.building[field].repeated.push(data)
+    }
+    let more = s.building[field].terms[at].more
+    let delta = doc_id - s.building[field].terms[at].last
+    push_n(mut s.building[field].repeated[more], delta.to_u64())
+    s.building[field].repeated[more].push_bytes(payload)
+    s.building[field].terms[at].df += 1
+    s.building[field].terms[at].last = doc_id
+}
+
+/// Where term `at`'s first posting ends in `first`.
+fn FieldBuild.first_end(b: FieldBuild, at: u64) -> u64 {
+    if at + 1 < b.terms.len() { b.terms[at + 1].start } else { b.first.len() }
 }
 
 fn MemSegment.add_parsed(mut s: MemSegment, doc_id: u32, p: ParsedDoc) {
@@ -152,18 +177,21 @@ fn FieldIndex.add_term(mut f: FieldIndex, term: [u8], df: u32, data: [u8]) {
 fn MemSegment.seal(mut s: MemSegment) {
     let building = std.mem.take(mut s.building)
     for i in 0..building.len() {
-        building[i].term_at = Map.new()
-        let terms = std.mem.take(mut building[i].terms)
-        if terms.is_empty() {
+        // Moved out, so no term is copied; each entry's value is its index in `terms`.
+        let order = std.mem.take(mut building[i].term_at).into_entries()
+        if order.is_empty() {
             continue
         }
-        let order: Vec<(str, u64)> = Vec.with_capacity(terms.len())
         let term_len: u64 = 0
         let post_len: u64 = 0
-        for t in 0..terms.len() {
-            term_len += terms[t].len()
-            post_len += building[i].data[t].len()
-            order.push((std.mem.take(mut terms[t]), t))
+        for o in 0..order.len() {
+            term_len += order[o].0.len()
+            let t = order[o].1
+            post_len += if building[i].terms[t].df == 1 {
+                building[i].first_end(t) - building[i].terms[t].start
+            } else {
+                building[i].repeated[building[i].terms[t].more].len()
+            }
         }
         order.sort_unstable()
         s.fields[i].term_bytes = Vec.with_capacity(term_len)
@@ -172,15 +200,26 @@ fn MemSegment.seal(mut s: MemSegment) {
         s.fields[i].term_df = Vec.with_capacity(order.len())
         s.fields[i].term_start = Vec.with_capacity(order.len())
         s.fields[i].posts = Vec.with_capacity(post_len)
+        // Reused, so writing a term out allocates nothing.
+        let term = std.bytes.Bytes.new()
         for o in 0..order.len() {
             let t = order[o].1
-            // Taken, so each posting buffer is freed as soon as it is copied.
-            let data = std.mem.take(mut building[i].data[t])
-            s.fields[i].add_term(std.bytes.of_str(order[o].0).view_of(), building[i].df[t], data.view_of())
+            let df = building[i].terms[t].df
+            term.clear()
+            term.push_str(order[o].0)
+            if df == 1 {
+                let start = building[i].terms[t].start
+                let end = building[i].first_end(t)
+                s.fields[i].add_term(term.view_of(), df, building[i].first[start..end])
+            } else {
+                // Taken, so each posting buffer is freed as soon as it is copied.
+                let data = std.mem.take(mut building[i].repeated[building[i].terms[t].more])
+                s.fields[i].add_term(term.view_of(), df, data.view_of())
+            }
         }
-        building[i].data = []
-        building[i].df = []
-        building[i].last = []
+        building[i].terms = []
+        building[i].first = []
+        building[i].repeated = []
     }
     for i in 0..s.fields.len() {
         s.fields[i].order()
