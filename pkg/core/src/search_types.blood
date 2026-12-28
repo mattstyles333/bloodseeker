@@ -46,6 +46,8 @@ pub struct SearchRequest {
     /// Hits show `_source` as a read does. Only HTTP search reads set it; anything that
     /// rewrites documents from hits leaves it false.
     pub read_view: bool,
+    /// The request accepts a response from only some of its shards.
+    pub allow_partial: bool,
 }
 
 pub struct Explanation {
@@ -93,6 +95,8 @@ pub struct SearchResponse {
     pub scroll_id: Option<str>,
     pub pit_id: Option<str>,
     pub profile: Option<JsonVal>,
+    /// `_shards.failures` entries, left out when empty; `shards` holds the counts.
+    pub failures: Vec<JsonVal>,
 }
 
 /// `match_all`, 10 hits, full `_source`.
@@ -132,6 +136,7 @@ pub fn SearchRequest.new(move indices: Vec<str>) -> SearchRequest {
         version: false,
         seq_no_primary_term: false,
         read_view: false,
+        allow_partial: true,
     }
 }
 
@@ -362,7 +367,16 @@ pub fn SearchResponse.new(shards: u32) -> SearchResponse {
         scroll_id: .None,
         pit_id: .None,
         profile: .None,
+        failures: [],
     }
+}
+
+priv fn shards_json(r: SearchResponse) -> JsonVal {
+    let out = ShardSummary.to_json(r.shards)
+    if !r.failures.is_empty() {
+        out.set_field("failures", json_arr(r.failures.clone()))
+    }
+    out
 }
 
 pub fn SearchResponse.to_es_json(r: SearchResponse) -> JsonVal {
@@ -374,7 +388,7 @@ pub fn SearchResponse.to_es_json(r: SearchResponse) -> JsonVal {
     let out: Vec<(str, JsonVal)> = [
         ("took", json_int(r.took_ms.to_i64())),
         ("timed_out", json_bool(r.timed_out)),
-        ("_shards", ShardSummary.to_json(r.shards)),
+        ("_shards", shards_json(r)),
         ("hits", json_obj([("total", total), ("max_score", score_json(r.max_score)), ("hits", json_arr(move hits))])),
     ]
     if r.aggregations is .Some(aggs) {
@@ -490,7 +504,7 @@ pub fn SearchResponse.to_es_json_bytes(r: SearchResponse, include_total: bool) -
     out.push_str("{\"took\":")
     out.push_i64(r.took_ms.to_i64())
     put_member(mut out, "timed_out", json_bool(r.timed_out))
-    put_member(mut out, "_shards", ShardSummary.to_json(r.shards))
+    put_member(mut out, "_shards", shards_json(r))
     put_key(mut out, "hits")
     out.push_byte('{')
     if include_total {
