@@ -86,10 +86,10 @@ priv fn negative_window(name: str, n: i64) -> seeker_core.SeekerError {
     seeker_core.SeekerError.new(400, "illegal_argument_exception", "[$name] parameter cannot be negative, found [$n]")
 }
 
-/// Why an index with these windows refuses the search, checked before any of its shards runs:
-/// two nested `inner_hits` of one name, then nested `inner_hits`, then `top_hits`, then the request's own `from` and `size`. `req` is the
-/// whole request, `local` the one the index's shards would run.
-fn index_window_refusal(req: seeker_core.SearchRequest, local: seeker_core.SearchRequest, specs: [seeker_agg.AggSpec], max_window: u64, inner_window: u64) -> Option<seeker_core.SeekerError> {
+/// Why an index with this inner window refuses the search, checked before any of its shards
+/// runs: two nested `inner_hits` of one name, then nested `inner_hits`, then `top_hits`. `req`
+/// is the whole request, `local` the one the index's shards would run.
+fn index_inner_refusal(req: seeker_core.SearchRequest, local: seeker_core.SearchRequest, specs: [seeker_agg.AggSpec], inner_window: u64) -> Option<seeker_core.SeekerError> {
     if duplicate_inner_hit(req) is .Some(name) {
         return .Some(window_refusal("[inner_hits] already contains an entry for key [$name]"))
     }
@@ -105,6 +105,12 @@ fn index_window_refusal(req: seeker_core.SearchRequest, local: seeker_core.Searc
             return .Some(window_refusal("Top hits result window is too large, the top hits aggregator [${w.0}]'s from + size must be less than or equal to: [$inner_window] but was [$n]. This limit can be set by changing the [index.max_inner_result_window] index level setting."))
         }
     }
+    .None
+}
+
+/// Why an index with this root window refuses the search's own `from` and `size`, checked after
+/// its inner windows and any malformed numeric bound.
+fn index_root_refusal(req: seeker_core.SearchRequest, max_window: u64) -> Option<seeker_core.SeekerError> {
     let n = req.from.saturating_add(req.size)
     if n > max_window {
         return .Some(window_refusal("Result window is too large, from + size must be less than or equal to: [$max_window] but was [$n]. See the scroll api for a more efficient way to request large data sets. This limit can be set by changing the [index.max_result_window] index level setting."))

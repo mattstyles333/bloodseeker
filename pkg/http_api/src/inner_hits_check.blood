@@ -101,17 +101,49 @@ priv fn check_inner_hits(options: seeker_core.JsonVal) fails { seeker_core.Seeke
                 _ => {},
             }
         } else if f.0 == "sort" {
-            match f.1 {
-                .Null => fail malformed_inner_hits("sort doesn't support values of type: VALUE_NULL"),
-                .Str { .. } => fail malformed_inner_hits("sort doesn't support values of type: VALUE_STRING"),
-                .Array { items } => for item in items {
-                    if item is .Null {
-                        fail malformed_inner_hits("failed to parse field [sort]")
-                    }
-                },
+            check_inner_sort(f.1)?
+        }
+    }
+}
+
+/// The `sort` of `inner_hits`: a number, or an array element that is not a field name, is
+/// malformed. Every field's order must be `asc` or `desc`.
+priv fn check_inner_sort(value: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    match value {
+        .Null => fail malformed_inner_hits("sort doesn't support values of type: VALUE_NULL"),
+        .Str { .. } => fail malformed_inner_hits("sort doesn't support values of type: VALUE_STRING"),
+        .Int { .. } | .Float { .. } => fail malformed_inner_hits("sort doesn't support values of type: VALUE_NUMBER"),
+        .Array { items } => for item in items {
+            match item {
+                .Null | .Int { .. } | .Float { .. } => fail malformed_inner_hits("failed to parse field [sort]"),
+                .Object { .. } => check_sort_fields(item)?,
                 _ => {},
             }
+        },
+        .Object { .. } => check_sort_fields(value)?,
+        _ => {},
+    }
+}
+
+priv fn check_sort_fields(spec: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let .Some(fields) = spec.as_object() else { return }
+    for f in fields {
+        match f.1 {
+            .Str { val } => check_sort_order(val)?,
+            .Object { .. } => if f.1.get("order") is .Some(order) {
+                if order is .Str { val } {
+                    check_sort_order(val)?
+                }
+            },
+            _ => {},
         }
+    }
+}
+
+priv fn check_sort_order(order: str) fails { seeker_core.SeekerError } {
+    let lower = std.text.lower(order)
+    if lower != "asc" && lower != "desc" {
+        fail malformed_inner_hits("failed to parse field [sort]")
     }
 }
 
