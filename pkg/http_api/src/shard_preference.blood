@@ -1,7 +1,45 @@
 namespace seeker_http
 
-// Parses a search `preference` value for `_shards:` narrowing. Inert: the caller passes the
-// raw preference text; nothing here reads requests, shards or placement.
+// Parses a search `preference` value for `_shards:` narrowing and selects a request's shards.
+// Placement is unchanged: explicit routing intersects the existing `shard_at` placement.
+
+/// Marks an HTTP search, count or `_msearch` pair for shard narrowing, recording the last
+/// `preference` query value for parsing once its targets resolve.
+fn select_shards_from_query(move req: seeker_core.SearchRequest, q: Vec<(str, str)>) -> seeker_core.SearchRequest {
+    req.shard_select = true
+    if last_param(q, "preference") is .Some(text) {
+        req.shard_preference_text = .Some(text)
+    }
+    req
+}
+
+/// Parsed ordinals for a request that opted into shard narrowing, or `None` unrestricted.
+fn request_shard_selection(req: seeker_core.SearchRequest) -> Option<Vec<u32>> fails { seeker_core.SeekerError } {
+    if !req.shard_select {
+        return .None
+    }
+    let .Some(text) = req.shard_preference_text else { return .None }
+    shard_preference(text)?
+}
+
+/// Whether `shard` of a concrete `shards`-shard index is selected by a narrowed request.
+/// Explicit routing intersects the selected ordinals at the existing placement shard.
+fn shard_selected(req: seeker_core.SearchRequest, selection: Option<Vec<u32>>, shards: u64, shard: u64) -> bool {
+    if !req.shard_select {
+        return true
+    }
+    if selection is .Some(ordinals) {
+        if !ordinals.contains(shard.to_u32()) {
+            return false
+        }
+    }
+    if req.routing is .Some(route) {
+        if !route.is_empty() && shard_at(shards, "", route) != shard {
+            return false
+        }
+    }
+    true
+}
 
 /// Shard ordinals that a `preference` value narrows a search to. `None` leaves shard selection
 /// unrestricted; `Some` with no ordinals selects no shards. Follows OpenSearch's `_shards:`

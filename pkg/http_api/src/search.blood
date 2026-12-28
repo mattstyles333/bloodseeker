@@ -177,7 +177,8 @@ pub fn search_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_c
 /// URL parameters (`_msearch`) keep `search_request`.
 pub fn single_search_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
     let selected = source_overridden_body(body, q)?
-    finish_search_request(apply_url_stored_fields(selected, q), q)?
+    let req = finish_search_request(apply_url_stored_fields(selected, q), q)?
+    select_shards_from_query(move req, q)
 }
 
 /// `search_request` without the source selector, for callers that never return hits.
@@ -236,23 +237,37 @@ fn alias_filter(defs: Vec<seeker_core.AliasDef>, expr: str, index: str) -> Optio
     if filters.is_empty() { .None } else { .Some(jo([("bool", jo([("should", ja(move filters)), ("minimum_should_match", ji(1))]))])) }
 }
 
-/// The indices behind `expr`, once each accepts the requested window. An HTTP search is checked
-/// per index instead, by `search_targets`.
-fn BloodseekerEngine.search_names(e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest) -> Vec<str> fails { seeker_core.SeekerError } {
-    let names = e.resolve(expr)?
-    for name in names {
+/// The indices behind `expr` with at least one selected shard and the parsed selection. Each
+/// active index must accept the requested window. An HTTP search is checked per index instead,
+/// by `search_targets`.
+fn BloodseekerEngine.search_names(e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest) -> (Vec<str>, Option<Vec<u32>>) fails { seeker_core.SeekerError } {
+    let resolved = e.resolve(expr)?
+    let selection = request_shard_selection(req)?
+    let names: Vec<str> = []
+    for name in resolved {
         let i = e.need(name)?
+        let shards = e.indices[i].shards.len()
+        let active = false
+        for s in 0..shards {
+            if shard_selected(req, selection, shards, s) {
+                active = true
+            }
+        }
+        if !active {
+            continue
+        }
         let window = e.indices[i].settings.max_result_window
         if !source_checked(req) && req.scroll_ttl_ms is .None && (req.from > window || req.size > window - req.from) {
             fail bad("Result window is too large, from + size must be less than or equal to: [$window]")
         }
+        names.push(name.clone())
     }
-    names
+    (move names, selection)
 }
 
-/// One request per open index, every `(request, index, shard)` it has to search, and for each
-/// request why its index refuses the window.
-fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest, names: Vec<str>, specs: [seeker_agg.AggSpec]) -> (Vec<seeker_core.SearchRequest>, Vec<(u64, u64, u64)>, Vec<Option<seeker_core.SeekerError>>) fails { seeker_core.SeekerError } {
+/// One request per open index with selected shards, every `(request, index, shard)` it has to
+/// search, and for each request why its index refuses the window.
+fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest, names: Vec<str>, specs: [seeker_agg.AggSpec], selection: Option<Vec<u32>>) -> (Vec<seeker_core.SearchRequest>, Vec<(u64, u64, u64)>, Vec<Option<seeker_core.SeekerError>>) fails { seeker_core.SeekerError } {
     let locals: Vec<seeker_core.SearchRequest> = []
     let targets: Vec<(u64, u64, u64)> = []
     let refusals: Vec<Option<seeker_core.SeekerError>> = []
@@ -261,8 +276,18 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
         if e.indices[i].closed {
             continue
         }
+        let shards = e.indices[i].shards.len()
+        let selected: Vec<u64> = []
+        for s in 0..shards {
+            if shard_selected(req, selection, shards, s) {
+                selected.push(s)
+            }
+        }
+        if selected.is_empty() {
+            continue
+        }
         let local = local_request(e.cm.cluster.aliases, expr, name, req)
-        for s in 0..e.indices[i].shards.len() {
+        for s in selected {
             targets.push((locals.len(), i, s))
         }
         let refused: Option<seeker_core.SeekerError> = .None
@@ -271,8 +296,10 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
             let bounds = seeker_query.malformed_range_bounds(local.query, local.post_filter)
             if refused is .None && !bounds.is_empty() {
                 let mappings: Vec<seeker_core.IndexMapping> = [e.indices[i].mapping.clone()]
-                for s in 0..e.indices[i].shards.len() {
-                    mappings.push(e.indices[i].shards[s].shard.current_mapping())
+                for s in 0..shards {
+                    if shard_selected(req, selection, shards, s) {
+                        mappings.push(e.indices[i].shards[s].shard.current_mapping())
+                    }
                 }
                 refused = bound_refusal(bounds.view_of(), mappings.view_of())
             }
@@ -284,6 +311,27 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
         locals.push(move local)
     }
     (move locals, move targets, move refusals)
+}
+
+/// Makes only the selected dirty shards of index `i` searchable.
+fn BloodseekerEngine.prepare_search_shards(mut e: BloodseekerEngine, i: u64, req: seeker_core.SearchRequest, selection: Option<Vec<u32>>) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let shards = e.indices[i].shards.len()
+    for s in 0..shards {
+        if shard_selected(req, selection, shards, s) && e.indices[i].shards[s].dirty {
+            let analyzer = e.indices[i].analyzer.clone()
+            e.indices[i].shards[s].restamp()
+            e.indices[i].shards[s].shard.maybe_tiered_merge(analyzer)?
+            e.indices[i].shards[s].dirty = false
+        }
+    }
+}
+
+/// Parses query and post_filter so malformed DSL still fails when no shard is selected.
+fn check_search_dsl(req: seeker_core.SearchRequest) fails { seeker_core.SeekerError } {
+    let _ = seeker_query.parse_query(req.query)?
+    if req.post_filter is .Some(filter) {
+        let _ = seeker_query.parse_query(filter)?
+    }
 }
 
 /// The request one index's shards run: its own window, and the alias filter if it has one.
@@ -426,16 +474,19 @@ pub fn BloodseekerEngine.search(mut e: BloodseekerEngine, expr: str, req: seeker
     }
     let started = std.sys.Clock.now()
     let now = now_ms()
-    let names = e.search_names(expr, req)?
+    let (names, selection) = e.search_names(expr, req)?
     let has_aggs = !fields_of(req.aggs).is_empty()
     let specs = seeker_agg.parse_aggs(req.aggs)?
     for name in names {
         let i = e.need(name)?
         if !e.indices[i].closed {
-            e.prepare(i)?
+            e.prepare_search_shards(i, req, selection)?
         }
     }
-    let (locals, targets, refusals) = e.search_targets(expr, req, names, specs.view_of())?
+    let (locals, targets, refusals) = e.search_targets(expr, req, names, specs.view_of(), selection)?
+    if targets.is_empty() {
+        check_search_dsl(req)?
+    }
     let expands = expands_groups(req)
     if expands && targets.len() > 1 {
         for i in 0..locals.len() {
@@ -496,6 +547,7 @@ pub fn hit_source(h: seeker_core.SearchHit) -> Option<seeker_core.JsonVal> {
 /// The `_search` endpoint as a JSON tree.
 pub fn BloodseekerEngine.search_api(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let req = search_request(body, q)?
+    let req = select_shards_from_query(move req, q)
     search_json(e.run_search(expr, body, req, q)?, req.track_total_hits)
 }
 
@@ -523,6 +575,7 @@ priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: 
         if num_or_scroll(q) is .Some(_) {
             fail bad("using [point in time] is not allowed in a scroll context")
         }
+        check_search_dsl(req)?
         let frozen = e.pit_search(expr, body, req, q)?
         e.search_total += 1
         return move frozen
@@ -547,7 +600,12 @@ priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: 
         full.size = 100000
         full.scroll_ttl_ms = .Some(keep)
         let all = e.search(target, full)?
-        resp = e.cm.scroll_open(move all, req.size, keep, now_ms())?
+        if all.shards.total == 0 {
+            // OpenSearch opens no context and returns no cursor when no shard is selected.
+            resp = all.clone()
+        } else {
+            resp = e.cm.scroll_open(move all, req.size, keep, now_ms())?
+        }
     } else {
         resp = e.search(target, req)?
     }
@@ -620,7 +678,7 @@ fn count_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.S
     req.size = 0
     req.track_total_hits = std.i64.MAX
     req.aggs = jobj0()
-    req
+    select_shards_from_query(move req, q)
 }
 
 /// Every matching hit as `(index, id, source)`, for reindex and the by-query APIs.

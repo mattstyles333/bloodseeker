@@ -497,7 +497,33 @@ fn msearch_request_params(default_index: str, body: [u8], lines: Vec<view str>, 
     check_msearch_frame(body, lines)?
     check_msearch_headers(lines)?
     check_msearch_window(lines, q)?
-    msearch_params(default_index, q)?
+    let params = msearch_params(default_index, q)?
+    check_msearch_dsl(lines)?
+    params
+}
+
+/// Parses each complete `_msearch` body's query DSL so a malformed query fails the whole
+/// request before any item runs. Unparseable lines stay for their existing path.
+fn check_msearch_dsl(lines: Vec<view str>) fails { seeker_core.SeekerError } {
+    let at: u64 = 0
+    while at + 1 < lines.len() {
+        let header: Option<seeker_core.JsonVal> = try seeker_core.JsonVal.parse(lines[at])
+        if header is .Some(_) {
+            let parsed: Option<seeker_core.JsonVal> = try seeker_core.JsonVal.parse(lines[at + 1])
+            if parsed is .Some(value) {
+                if value is .Object { .. } {
+                    let body = drop_empty_inner_hits(value)
+                    if body.get("query") is .Some(query) {
+                        let _ = seeker_query.parse_query(query)?
+                    }
+                    if body.get("post_filter") is .Some(filter) {
+                        let _ = seeker_query.parse_query(filter)?
+                    }
+                }
+            }
+        }
+        at += 2
+    }
 }
 
 /// The URL parameters each `_msearch` line inherits. Every `_msearch` path calls this before its
@@ -526,12 +552,29 @@ fn msearch_params(default_index: str, q: Vec<(str, str)>) -> Vec<(str, str)> fai
 }
 
 /// The URL parameters of one line pair, plus its header's `allow_partial_search_results`,
-/// which `check_msearch_headers` has already checked.
+/// which `check_msearch_headers` has already checked, and string `preference`/`routing`.
 fn msearch_line_params(header: seeker_core.JsonVal, params: Vec<(str, str)>) -> Vec<(str, str)> {
     let name = "allow_partial_search_results"
     let line = params.clone()
     if header.get(name) is .Some(v) {
         line.push((name.clone(), v.as_str() ?? v.to_json()))
+    }
+    if header.get("preference") is .Some(v) {
+        if v.as_str() is .Some(text) {
+            line.push(("preference", text.clone()))
+        }
+    }
+    if header.get("routing") is .Some(v) {
+        if v.as_str() is .Some(text) {
+            let kept: Vec<(str, str)> = []
+            for p in line {
+                if p.0 != "routing" {
+                    kept.push(p.clone())
+                }
+            }
+            line = kept
+            line.push(("routing", text.clone()))
+        }
     }
     line
 }

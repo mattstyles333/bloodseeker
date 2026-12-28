@@ -303,14 +303,32 @@ priv fn view_shard(v: View, t: (u64, u64, u64), local: seeker_core.SearchRequest
 priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.SearchRequest) -> Option<seeker_core.SearchResponse> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
     let now = now_ms()
-    let names = v.resolve(expr)?
-    for name in names {
+    let resolved = v.resolve(expr)?
+    let selection = request_shard_selection(req)?
+    let names: Vec<str> = []
+    for name in resolved {
         let i = v.need(name)?
+        let shards: u64 = 0
         let window: u64 = 0
-        std.sync.Shared.with(v.indices[i], { x => window = x.window })
+        std.sync.Shared.with(v.indices[i], { x =>
+            window = x.window
+            if !x.closed {
+                shards = x.shard_mappings.len()
+            }
+        })
+        let active = false
+        for s in 0..shards {
+            if shard_selected(req, selection, shards, s) {
+                active = true
+            }
+        }
+        if !active {
+            continue
+        }
         if !source_checked(req) && req.scroll_ttl_ms is .None && (req.from > window || req.size > window - req.from) {
             fail bad("Result window is too large, from + size must be less than or equal to: [$window]")
         }
+        names.push(name.clone())
     }
     if !readable(v, names, ctx)? {
         return .None
@@ -338,8 +356,17 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
         if shards == 0 {
             continue
         }
-        let local = local_request(v.cluster.aliases, expr, name, req)
+        let selected: Vec<u64> = []
         for s in 0..shards {
+            if shard_selected(req, selection, shards, s) {
+                selected.push(s)
+            }
+        }
+        if selected.is_empty() {
+            continue
+        }
+        let local = local_request(v.cluster.aliases, expr, name, req)
+        for s in selected {
             targets.push((locals.len(), i, s))
             windows.push(max_window)
         }
@@ -350,8 +377,8 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
             if refused is .None && !bounds.is_empty() {
                 let mappings: Vec<seeker_core.IndexMapping> = []
                 std.sync.Shared.with(v.indices[i], { x =>
-                    for found in x.shard_mappings {
-                        mappings.push(found.clone())
+                    for s in selected {
+                        mappings.push(x.shard_mappings[s].clone())
                     }
                     std.sync.Shared.with(x.published, { p => mappings.push(p.mapping.clone()) })
                 })
@@ -363,6 +390,9 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
         }
         refusals.push(move refused)
         locals.push(move local)
+    }
+    if targets.is_empty() {
+        check_search_dsl(req)?
     }
     // Snapshots can change between the two passes of an expansion, so the engine serves those
     // over several shards, and words the refusals.
@@ -501,6 +531,7 @@ priv fn view_count_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Ve
 priv fn view_one_search(v: View, ctx: ReadContext, index: str, text: str, q: Vec<(str, str)>) -> Option<seeker_core.JsonVal> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let body = drop_empty_inner_hits(seeker_core.JsonVal.parse(text)?)
     let req = search_request(body, q)?
+    let req = select_shards_from_query(move req, q)
     let .Some(resp) = view_run(v, ctx, index, body, req)? else { return .None }
     .Some(search_json(resp, req.track_total_hits))
 }
