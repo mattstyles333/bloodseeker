@@ -432,7 +432,7 @@ fn mget_error(index: str, id: str, err: seeker_core.SeekerError) -> seeker_core.
 pub fn BloodseekerEngine.msearch(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let body_text = std.text.from_utf8_lossy(body)
     let lines = lines_of(body_text)
-    let params = msearch_params(q)
+    let params = msearch_params(default_index, q)?
     let responses: Vec<seeker_core.JsonVal> = []
     let at: u64 = 0
     while at + 1 < lines.len() {
@@ -462,8 +462,21 @@ fn msearch_index(header: seeker_core.JsonVal, default_index: str) -> str {
     v.as_str() ?? ""
 }
 
-/// The URL parameters each `_msearch` line inherits.
-fn msearch_params(q: Vec<(str, str)>) -> Vec<(str, str)> {
+/// The URL parameters each `_msearch` line inherits. Every `_msearch` path calls this before its
+/// first line, so a URL source selector refuses the whole request; line bodies keep their own.
+fn msearch_params(default_index: str, q: Vec<(str, str)>) -> Vec<(str, str)> fails { seeker_core.SeekerError } {
+    let unknown: Vec<str> = []
+    for name in ["_source", "_source_excludes", "_source_includes"] {
+        if param(q, name) is .Some(_) {
+            unknown.push("[$name]")
+        }
+    }
+    if !unknown.is_empty() {
+        let path: str = if default_index.is_empty() { "/_msearch" } else { "/$default_index/_msearch" }
+        let noun: str = if unknown.len() == 1 { "parameter" } else { "parameters" }
+        let list = std.text.join(unknown, ", ")
+        fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "request [$path] contains unrecognized $noun: $list")
+    }
     let params: Vec<(str, str)> = []
     for p in q {
         if p.0 != "filter_path" && p.0 != "scroll" {
