@@ -60,18 +60,52 @@ priv fn aliases_at(v: seeker_core.JsonVal) -> Vec<seeker_core.AliasDef> {
     out
 }
 
-priv fn index_template_to_json(t: seeker_core.IndexTemplateDef) -> seeker_core.JsonVal {
-    seeker_core.json_obj([("name", seeker_core.json_str(t.name)), ("index_patterns", strings_json(t.index_patterns)), ("priority", seeker_core.json_int(t.priority)), ("composed_of", strings_json(t.composed_of)), ("settings", seeker_core.IndexSettings.to_json(t.settings)), ("mappings", seeker_core.IndexMapping.to_json(t.mapping)), ("aliases", aliases_to_json(t.aliases))])
+/// Template settings. The stored form carries the window origin beside them, never inside.
+priv fn push_settings(mut out: Vec<(str, seeker_core.JsonVal)>, s: seeker_core.IndexSettings, stored: bool) {
+    if !stored {
+        out.push(("settings", seeker_core.IndexSettings.to_json(s)))
+        return
+    }
+    out.push(("settings", seeker_core.IndexSettings.to_storage_json(s)))
+    if seeker_core.IndexSettings.window_marker(s) is .Some(marker) {
+        out.push(("max_result_window_origin", seeker_core.json_str(marker)))
+    }
+}
+
+priv fn index_template_to_json(t: seeker_core.IndexTemplateDef, stored: bool) -> seeker_core.JsonVal {
+    let out: Vec<(str, seeker_core.JsonVal)> = [("name", seeker_core.json_str(t.name)), ("index_patterns", strings_json(t.index_patterns)), ("priority", seeker_core.json_int(t.priority)), ("composed_of", strings_json(t.composed_of))]
+    push_settings(mut out, t.settings, stored)
+    out.push(("mappings", seeker_core.IndexMapping.to_json(t.mapping)))
+    out.push(("aliases", aliases_to_json(t.aliases)))
+    if stored {
+        match t.kind {
+            .Legacy => out.push(("legacy_template", seeker_core.json_bool(true))),
+            .Composable => out.push(("legacy_template", seeker_core.json_bool(false))),
+            .Unknown => {},
+        }
+    }
+    seeker_core.json_obj(move out)
+}
+
+priv fn template_kind_at(v: seeker_core.JsonVal) -> seeker_core.IndexTemplateKind {
+    match v.get("legacy_template") {
+        .Some(x) => match x.as_bool() {
+            .Some(true) => .Legacy,
+            .Some(false) => .Composable,
+            .None => .Unknown,
+        },
+        .None => .Unknown,
+    }
 }
 
 priv fn index_template_from_json(v: seeker_core.JsonVal) -> seeker_core.IndexTemplateDef fails { seeker_core.SeekerError } {
-    seeker_core.IndexTemplateDef { name: text_at(v, "name"), index_patterns: strings_at(v, "index_patterns"), priority: int_at(v, "priority", 0), composed_of: strings_at(v, "composed_of"), settings: seeker_core.IndexSettings.from_json(v.get("settings") ?? seeker_core.json_obj([]))?, mapping: seeker_core.IndexMapping.from_json(v.get("mappings") ?? seeker_core.json_obj([]))?, aliases: aliases_at(v) }
+    seeker_core.IndexTemplateDef { name: text_at(v, "name"), index_patterns: strings_at(v, "index_patterns"), priority: int_at(v, "priority", 0), composed_of: strings_at(v, "composed_of"), settings: seeker_core.IndexSettings.from_storage(v.get("settings") ?? seeker_core.json_obj([]), v.get("max_result_window_origin"))?, mapping: seeker_core.IndexMapping.from_json(v.get("mappings") ?? seeker_core.json_obj([]))?, aliases: aliases_at(v), kind: template_kind_at(v) }
 }
 
-priv fn component_to_json(t: seeker_core.ComponentTemplateDef) -> seeker_core.JsonVal {
+priv fn component_to_json(t: seeker_core.ComponentTemplateDef, stored: bool) -> seeker_core.JsonVal {
     let out: Vec<(str, seeker_core.JsonVal)> = [("name", seeker_core.json_str(t.name)), ("aliases", aliases_to_json(t.aliases))]
     if t.settings is .Some(s) {
-        out.push(("settings", seeker_core.IndexSettings.to_json(s)))
+        push_settings(mut out, s, stored)
     }
     if t.mapping is .Some(m) {
         out.push(("mappings", seeker_core.IndexMapping.to_json(m)))
@@ -81,7 +115,7 @@ priv fn component_to_json(t: seeker_core.ComponentTemplateDef) -> seeker_core.Js
 
 priv fn component_from_json(v: seeker_core.JsonVal) -> seeker_core.ComponentTemplateDef fails { seeker_core.SeekerError } {
     let settings: Option<seeker_core.IndexSettings> = match v.get("settings") {
-        .Some(s) => .Some(seeker_core.IndexSettings.from_json(s)?),
+        .Some(s) => .Some(seeker_core.IndexSettings.from_storage(s, v.get("max_result_window_origin"))?),
         .None => .None,
     }
     let mapping: Option<seeker_core.IndexMapping> = match v.get("mappings") {
@@ -91,7 +125,17 @@ priv fn component_from_json(v: seeker_core.JsonVal) -> seeker_core.ComponentTemp
     seeker_core.ComponentTemplateDef { name: text_at(v, "name"), settings, mapping, aliases: aliases_at(v) }
 }
 
+/// The public form, as `_cluster/state` shows it.
 pub fn cluster_state_to_json(s: seeker_core.ClusterState) -> seeker_core.JsonVal {
+    encode_state(s, false)
+}
+
+/// The form written to disk and read back by `cluster_state_from_json`.
+pub fn cluster_state_to_storage_json(s: seeker_core.ClusterState) -> seeker_core.JsonVal {
+    encode_state(s, true)
+}
+
+priv fn encode_state(s: seeker_core.ClusterState, stored: bool) -> seeker_core.JsonVal {
     let nodes: Vec<seeker_core.JsonVal> = []
     for n in s.nodes {
         nodes.push(node_to_json(n))
@@ -102,11 +146,11 @@ pub fn cluster_state_to_json(s: seeker_core.ClusterState) -> seeker_core.JsonVal
     }
     let templates: Vec<seeker_core.JsonVal> = []
     for t in s.index_templates {
-        templates.push(index_template_to_json(t))
+        templates.push(index_template_to_json(t, stored))
     }
     let components: Vec<seeker_core.JsonVal> = []
     for t in s.component_templates {
-        components.push(component_to_json(t))
+        components.push(component_to_json(t, stored))
     }
     let pipelines: Vec<seeker_core.JsonVal> = []
     for p in s.pipelines {
