@@ -61,8 +61,24 @@ fn is_hiragana(c: u32) -> bool {
     c >= 0x3041 && c <= 0x309F
 }
 
+/// Scalars with the Emoji property that UAX #29 does not also class as letters or digits.
 fn is_emoji(c: u32) -> bool {
-    c >= 0x1F300 && c <= 0x1FAFF
+    if c >= 0x1F300 {
+        return c <= 0x1FAFF
+    }
+    if c < 0x2300 {
+        return c == 0xA9 || c == 0xAE || c == 0x203C || c == 0x2049 || c == 0x2122 || (c >= 0x2194 && c <= 0x2199) || c == 0x21A9 || c == 0x21AA
+    }
+    if c < 0x2600 {
+        return c == 0x231A || c == 0x231B || c == 0x2328 || c == 0x23CF || (c >= 0x23E9 && c <= 0x23F3) || (c >= 0x23F8 && c <= 0x23FA) || c == 0x25AA || c == 0x25AB || c == 0x25B6 || c == 0x25C0 || (c >= 0x25FB && c <= 0x25FE)
+    }
+    if c < 0x2700 {
+        return (c >= 0x2600 && c <= 0x2604) || c == 0x260E || c == 0x2611 || c == 0x2614 || c == 0x2615 || c == 0x2618 || c == 0x261D || c == 0x2620 || c == 0x2622 || c == 0x2623 || c == 0x2626 || c == 0x262A || c == 0x262E || c == 0x262F || (c >= 0x2638 && c <= 0x263A) || c == 0x2640 || c == 0x2642 || (c >= 0x2648 && c <= 0x2653) || c == 0x265F || c == 0x2660 || c == 0x2663 || c == 0x2665 || c == 0x2666 || c == 0x2668 || c == 0x267B || c == 0x267E || c == 0x267F || (c >= 0x2692 && c <= 0x2697) || c == 0x2699 || c == 0x269B || c == 0x269C || c == 0x26A0 || c == 0x26A1 || c == 0x26A7 || c == 0x26AA || c == 0x26AB || c == 0x26B0 || c == 0x26B1 || c == 0x26BD || c == 0x26BE || c == 0x26C4 || c == 0x26C5 || c == 0x26C8 || c == 0x26CE || c == 0x26CF || c == 0x26D1 || c == 0x26D3 || c == 0x26D4 || c == 0x26E9 || c == 0x26EA || (c >= 0x26F0 && c <= 0x26F5) || (c >= 0x26F7 && c <= 0x26FA) || c == 0x26FD
+    }
+    if c < 0x2900 {
+        return c == 0x2702 || c == 0x2705 || (c >= 0x2708 && c <= 0x270D) || c == 0x270F || c == 0x2712 || c == 0x2714 || c == 0x2716 || c == 0x271D || c == 0x2721 || c == 0x2728 || c == 0x2733 || c == 0x2734 || c == 0x2744 || c == 0x2747 || c == 0x274C || c == 0x274E || (c >= 0x2753 && c <= 0x2755) || c == 0x2757 || c == 0x2763 || c == 0x2764 || (c >= 0x2795 && c <= 0x2797) || c == 0x27A1 || c == 0x27B0 || c == 0x27BF
+    }
+    c == 0x2934 || c == 0x2935 || (c >= 0x2B05 && c <= 0x2B07) || c == 0x2B1B || c == 0x2B1C || c == 0x2B50 || c == 0x2B55 || c == 0x3030 || c == 0x303D || c == 0x3297 || c == 0x3299 || c == 0x1F004 || c == 0x1F0CF
 }
 
 fn is_word_part(c: u32) -> bool {
@@ -72,9 +88,9 @@ fn is_word_part(c: u32) -> bool {
 /// UAX #29 mid-word punctuation: kept when both neighbours are of the same class.
 fn joins(left: u32, mid: u32, right: u32) -> bool {
     if is_digit(left) && is_digit(right) {
-        return mid == '.' || mid == ',' || mid == '\'' || mid == ';' || mid == 0x2019
+        return mid == '.' || mid == ',' || mid == '\'' || mid == ';' || mid == 0x2018 || mid == 0x2019
     }
-    is_letter(left) && is_letter(right) && (mid == '.' || mid == '\'' || mid == ':' || mid == 0x2019 || mid == 0xB7)
+    is_letter(left) && is_letter(right) && (mid == '.' || mid == '\'' || mid == ':' || mid == 0x2018 || mid == 0x2019 || mid == 0xB7)
 }
 
 /// Appends the words of `text[from..to]`.
@@ -87,8 +103,10 @@ fn standard_words(text: str, from: u64, to: u64, max_len: u64, mut out: Vec<seek
         let c = cs[i].c
         if is_ideograph(c) || is_hiragana(c) || is_emoji(c) {
             let kind = if is_ideograph(c) { "<IDEOGRAPHIC>" } else if is_hiragana(c) { "<HIRAGANA>" } else { "<EMOJI>" }
-            push_slice(mut out, text, from + cs[i].at, from + cs[i].at + cs[i].len, kind)
-            i += 1
+            // The emoji presentation selector stays with its emoji.
+            let next = if is_emoji(c) && i + 1 < cs.len() && cs[i + 1].c == 0xFE0F { i + 2 } else { i + 1 }
+            push_slice(mut out, text, from + cs[i].at, from + byte_at(cs, next, total), kind)
+            i = next
             continue
         }
         if !is_word_part(c) {
