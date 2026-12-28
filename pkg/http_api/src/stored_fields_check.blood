@@ -1,11 +1,32 @@
 namespace seeker_http
 
-/// Refuses an explicit top-level `stored_fields: null` on a `_search` body, before caching or
-/// execution. Absent, array and scalar selectors keep their existing parser behaviour.
+/// Whether a body `stored_fields` selector names both `_none_` and another nonempty field as
+/// an all-string array, in either order.
+priv fn mixed_none_stored_fields(v: seeker_core.JsonVal) -> bool {
+    let .Array { items } = v else { return false }
+    let has_none = false
+    let has_other = false
+    for item in items {
+        let .Str { val } = item else { return false }
+        if val == "_none_" {
+            has_none = true
+        } else if !val.is_empty() {
+            has_other = true
+        }
+    }
+    has_none && has_other
+}
+
+/// Refuses an explicit top-level `stored_fields: null` or a mixed `_none_` selector array on a
+/// `_search` body, before caching or execution. Absent, singleton, duplicate-only and non-string
+/// selectors keep their existing parser behaviour.
 fn check_stored_fields(body: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
     if body.get("stored_fields") is .Some(v) {
         if v is .Null {
             fail seeker_core.SeekerError.parse_error("stored_fields doesn't support values of type: VALUE_NULL")
+        }
+        if mixed_none_stored_fields(v) {
+            fail seeker_core.SeekerError.bad_request("cannot combine _none_ with other fields")
         }
     }
 }
