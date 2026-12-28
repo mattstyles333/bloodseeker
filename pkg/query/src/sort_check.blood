@@ -1,0 +1,83 @@
+namespace seeker_query
+
+/// Rejects a key on a field with no mapping, unless `unmapped_type` (or, for a geo
+/// distance, `ignore_unmapped`) says to treat it as missing.
+priv fn check_sort_field<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey, spec: seeker_core.JsonVal, mut ctx: Ctx) -> () fails { seeker_core.SeekerError } {
+    if k.kind != "field" && k.kind != "geo" {
+        return
+    }
+    let entries = spec.as_object() ?? []
+    let options = if entries.len() == 1 { entries[0].1.clone() } else { seeker_core.json_null() }
+    let name = real_field(r, k.field, mut ctx)
+    if k.kind == "geo" {
+        if field_type(r, name, mut ctx) is .Some(t) {
+            if t != .GeoPoint {
+                fail seeker_core.SeekerError.bad_request("unable to retrieve geo points from field [${k.field}]")
+            }
+        } else if !opt_bool(options, "ignore_unmapped", false) {
+            fail seeker_core.SeekerError.new(400, "query_shard_exception", "failed to find mapper for [${k.field}] for geo distance based sort")
+        }
+        return
+    }
+    if !never_present(r, name, mut ctx) {
+        return
+    }
+    let unmapped = opt_str(options, "unmapped_type", "")
+    if unmapped.is_empty() {
+        fail seeker_core.SeekerError.new(400, "query_shard_exception", "No mapping found for [${k.field}] in order to sort on")
+    }
+    if seeker_core.FieldType.from_name(unmapped) is .None {
+        fail seeker_core.SeekerError.bad_request("No mapper found for type [$unmapped]")
+    }
+}
+
+/// Checks `search_after` against the sort and returns it in the types the keys compare.
+priv fn after_values<R: ?Discard + seeker_core.ShardReader>(r: R, keys: Vec<SortKey>, req: seeker_core.SearchRequest, mut ctx: Ctx) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let out: Vec<seeker_core.JsonVal> = []
+    if req.search_after.is_empty() {
+        return out
+    }
+    if keys.is_empty() {
+        fail seeker_core.SeekerError.bad_request("Sort must contain at least one field.")
+    }
+    if req.search_after.len() != keys.len() {
+        fail seeker_core.SeekerError.bad_request("search_after has ${req.search_after.len()} value(s) but sort has ${keys.len()}.")
+    }
+    if req.scroll_ttl_ms is .Some(_) {
+        fail seeker_core.SeekerError.bad_request("`search_after` cannot be used in a scroll context.")
+    }
+    for i in 0..keys.len() {
+        let value = req.search_after[i].clone()
+        if value is .Object { .. } || value is .Array { .. } {
+            fail seeker_core.SeekerError.bad_request("search_after values must be scalars")
+        }
+        let kind = keys[i].kind.clone()
+        let ftype: Option<seeker_core.FieldType> = if kind == "field" { field_type(r, real_field(r, keys[i].field, mut ctx), mut ctx) } else { .None }
+        let numeric = kind == "score" || kind == "doc" || kind == "geo" || (ftype is .Some(t) && is_number_type(t))
+        if value.is_null() {
+            if kind == "score" {
+                fail seeker_core.SeekerError.bad_request("search_after on a score sort needs a number")
+            }
+        } else if ftype is .Some(t) && t == .Date {
+            if date_ms(value, ctx.now_ms, false) is .Some(ms) {
+                value = seeker_core.json_int(ms)
+            } else if num_of(value) is .None {
+                fail seeker_core.SeekerError.bad_request("failed to parse date field [${scalar_text(value)}] in search_after")
+            }
+        } else if numeric && value is .Str { .. } {
+            let text = scalar_text(value)
+            let whole: Option<i64> = try std.num.parse_i64(text)
+            if whole is .Some(n) {
+                value = seeker_core.json_int(n)
+            } else if num_of(value) is .Some(n) {
+                value = seeker_core.json_float(n)
+            } else {
+                fail seeker_core.SeekerError.bad_request("failed to parse [$text] in search_after as a number")
+            }
+        } else if kind == "score" && num_of(value) is .None {
+            fail seeker_core.SeekerError.bad_request("search_after on a score sort needs a number")
+        }
+        out.push(move value)
+    }
+    out
+}
