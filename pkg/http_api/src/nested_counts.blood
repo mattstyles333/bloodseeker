@@ -169,18 +169,48 @@ fn nested_count_body_shape(body: seeker_core.JsonVal) -> Option<(str, Vec<str>)>
     .Some((move path, move sort_fields))
 }
 
-/// Whether `body` and validated `q` form a fully eligible HTTP nested count read. An empty
-/// `q` is accepted, as is a single `request_cache` set to exactly `true` or `false`.
-pub fn nested_count_eligible(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> bool {
-    if q.len() > 1 {
+/// Whether `text` is exactly one valid `_shards:` preference with no chained preference.
+/// Ordinal parsing matches the search preference parser, including empty and no-match lists.
+fn nested_count_shard_preference(text: str) -> bool {
+    if !text.starts_with("_shards:") || text.contains("|") {
         return false
     }
-    if q.len() == 1 {
-        if q[0].0 != "request_cache" || (q[0].1 != "true" && q[0].1 != "false") {
+    let parsed: Result<Option<Vec<u32>>, seeker_core.SeekerError> = try shard_preference(text)
+    match parsed {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+}
+
+/// Whether validated URL parameters `q` are empty or a single valid `_shards:` preference beside
+/// an optional `request_cache` set to exactly `true` or `false`.
+fn nested_count_params_eligible(q: Vec<(str, str)>) -> bool {
+    if q.len() > 2 {
+        return false
+    }
+    let seen_preference = false
+    let seen_request_cache = false
+    for p in q {
+        if p.0 == "preference" {
+            if seen_preference || !nested_count_shard_preference(p.1) {
+                return false
+            }
+            seen_preference = true
+        } else if p.0 == "request_cache" {
+            if seen_request_cache || (p.1 != "true" && p.1 != "false") {
+                return false
+            }
+            seen_request_cache = true
+        } else {
             return false
         }
     }
-    nested_count_body_shape(body) is .Some(_)
+    true
+}
+
+/// Whether `body` and validated `q` form a fully eligible HTTP nested count read.
+pub fn nested_count_eligible(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> bool {
+    nested_count_params_eligible(q) && nested_count_body_shape(body) is .Some(_)
 }
 
 /// Arms `req` only for an eligible isolated HTTP read; every other caller keeps it false.
@@ -210,8 +240,9 @@ pub fn nested_count_path_sort(req: seeker_core.SearchRequest) -> Option<(str, Ve
 }
 
 /// Whether `expr` is one or more explicit, unpadded comma-separated literal concrete index names
-/// resolving one-to-one in order. Root/implicit, alias, data stream, glob, `_all`, duplicate,
-/// empty, exclusion and whitespace-normalised expressions are ineligible.
+/// resolving in order. `names` may omit concrete targets whose shards a valid preference excludes,
+/// but every resolved name must match a part in order. Root/implicit, alias, data stream, glob,
+/// `_all`, duplicate, empty, exclusion and whitespace-normalised expressions are ineligible.
 pub fn nested_count_concrete_target(defs: Vec<seeker_core.AliasDef>, expr: str, names: Vec<str>) -> bool {
     if expr.is_empty() || expr.trim() != expr {
         return false
@@ -220,26 +251,46 @@ pub fn nested_count_concrete_target(defs: Vec<seeker_core.AliasDef>, expr: str, 
         return false
     }
     let parts = expr.split(",")
-    if parts.is_empty() || parts.len() != names.len() {
+    if parts.is_empty() || names.is_empty() || names.len() > parts.len() {
         return false
     }
     let seen: Set<str> = Set.new()
     for k in 0..parts.len() {
         let part = parts[k].clone()
-        let name = names[k].clone()
-        if part.is_empty() || name.is_empty() || part.trim() != part || name.trim() != name {
+        if part.is_empty() || part.trim() != part || !seen.insert(part.clone()) {
             return false
         }
-        if part != name || !seen.insert(part.clone()) {
-            return false
-        }
-        if part == "_all" || part == "*" || part.starts_with("-") || part.contains("*") || part.contains("?") || part.starts_with(".ds-") || name.starts_with(".ds-") {
+        if part == "_all" || part == "*" || part.starts_with("-") || part.contains("*") || part.contains("?") || part.starts_with(".ds-") {
             return false
         }
         for d in defs {
-            if d.alias == part || d.alias == name {
+            if d.alias == part {
                 return false
             }
+        }
+    }
+    let at: u64 = 0
+    for k in 0..names.len() {
+        let name = names[k].clone()
+        if name.is_empty() || name.trim() != name || name.starts_with(".ds-") {
+            return false
+        }
+        for d in defs {
+            if d.alias == name {
+                return false
+            }
+        }
+        let matched = false
+        while at < parts.len() {
+            let part = parts[at].clone()
+            at += 1
+            if part == name {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            return false
         }
     }
     true
