@@ -176,8 +176,8 @@ priv fn check_index_name(name: str) -> () fails { seeker_core.SeekerError } {
     }
 }
 
-/// Refuses an invalid inner result window and stores a valid one as a string. Null stays,
-/// for the caller to drop once the layers are merged.
+/// Refuses an invalid inner result window and stores a valid one as a string. Null stays:
+/// creation keeps a requested one, and an update resets on it.
 pub fn check_inner_window(mut settings: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
     let .Some(v) = settings.get("max_inner_result_window") else { return }
     if v.is_null() {
@@ -472,7 +472,10 @@ pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body:
     let requested = flat_settings(body.get("settings") ?? jobj0())
     check_inner_window(mut requested)?
     flat = seeker_core.JsonVal.deep_merge(flat, requested)
-    reset_inner_window(mut flat)
+    // A requested null is a setting of its own; only a template's is dropped.
+    if requested.get("max_inner_result_window") is .None {
+        reset_inner_window(mut flat)
+    }
     let settings = seeker_core.IndexSettings.from_json(flat)?
     check_counts(settings)?
     if body.get("mappings") is .Some(m) {
