@@ -108,7 +108,9 @@ pub fn BloodseekerEngine.template_route(mut e: BloodseekerEngine, c: Call, body:
             let settings: Option<seeker_core.IndexSettings> = .None
             let mapping: Option<seeker_core.IndexMapping> = .None
             if inner.get("settings") is .Some(s) {
-                settings = .Some(seeker_core.IndexSettings.from_json(s)?)
+                let parsed = seeker_core.IndexSettings.from_json(s)?
+                check_inner_window(mut parsed.extra)?
+                settings = .Some(move parsed)
             }
             if inner.get("mappings") is .Some(m) {
                 mapping = .Some(seeker_core.IndexMapping.from_json(m)?)
@@ -126,12 +128,23 @@ pub fn BloodseekerEngine.template_route(mut e: BloodseekerEngine, c: Call, body:
             if patterns.is_empty() {
                 fail bad("index_patterns is missing")
             }
+            let settings = seeker_core.IndexSettings.from_json(inner.get("settings") ?? jobj0())?
+            try {
+                check_inner_window(mut settings.extra)?
+            } catch {
+                seeker_core.SeekerError { reason, .. } => {
+                    if kind != "_index_template" {
+                        fail bad(reason.clone())
+                    }
+                    fail seeker_core.SeekerError.new(400, "invalid_index_template_exception", "index_template [$name] invalid, cause [Validation Failed: 1: $reason;]")
+                },
+            }
             let def = seeker_core.IndexTemplateDef {
                 name: name.clone(),
                 index_patterns: move patterns,
                 priority: (request.get("priority") ?? (request.get("order") ?? ji(0))).as_i64() ?? 0,
                 composed_of: strings_of(request.get("composed_of")),
-                settings: seeker_core.IndexSettings.from_json(inner.get("settings") ?? jobj0())?,
+                settings: move settings,
                 mapping: seeker_core.IndexMapping.from_json(inner.get("mappings") ?? jobj0())?,
                 aliases: alias_defs(inner.get("aliases") ?? jobj0()),
             }
