@@ -1,0 +1,89 @@
+namespace seeker_http
+
+/// Keys OpenSearch reads in a `docs` entry and in `parameters`; `dfs` is refused on its own.
+priv fn mtv_known_key(key: str) -> bool {
+    match key {
+        "_index" | "_id" | "doc" | "routing" | "version" | "version_type" => true,
+        "fields" | "filter" | "offsets" | "positions" | "payloads" => true,
+        "term_statistics" | "termStatistics" | "field_statistics" | "fieldStatistics" => true,
+        "per_field_analyzer" | "perFieldAnalyzer" => true,
+        _ => false,
+    }
+}
+
+priv fn mtv_parse(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "parse_exception", reason)
+}
+
+priv fn mtv_illegal(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "illegal_argument_exception", reason)
+}
+
+/// One `docs` entry or `parameters`: known keys, a scalar `_id` and `_index`, not `_id` with `doc`.
+priv fn check_mtv_entry(entry: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    for f in fields_of(entry) {
+        if f.0 == "dfs" {
+            fail mtv_illegal("distributed frequencies is not supported anymore for term vectors")
+        }
+        if !mtv_known_key(f.0) {
+            fail mtv_parse("failed to parse term vectors request. unknown field [${f.0}]")
+        }
+        if (f.0 == "_id" || f.0 == "_index") && (f.1 is .Null || f.1 is .Array { .. } || f.1 is .Object { .. }) {
+            fail mtv_illegal("Expected text for [${f.0}]")
+        }
+    }
+    if entry.get("_id") is .Some(_) && entry.get("doc") is .Some(_) {
+        fail mtv_parse("failed to parse term vectors request. either [id] or [doc] can be specified, but not both!")
+    }
+}
+
+/// Refuses a malformed `_mtermvectors` body before any document is looked up. Blank ids,
+/// absent indices and unknown top-level keys pass.
+fn check_mtermvectors(body: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    for part in fields_of(body) {
+        let name: str = part.0.clone()
+        if name != "docs" && name != "ids" && name != "parameters" {
+            continue
+        }
+        if part.1 is .Array { .. } {
+            if name == "parameters" {
+                fail mtv_parse("no parameter named [$name] and type ARRAY")
+            }
+        } else if part.1 is .Object { .. } {
+            if name != "parameters" {
+                fail mtv_parse("no parameter named [$name] and type OBJECT")
+            }
+            check_mtv_entry(part.1)?
+        } else {
+            fail mtv_parse("_mtermvectors: Parameter [$name] not supported")
+        }
+        if name == "docs" {
+            for entry in part.1.as_array() ?? [] {
+                if !(entry is .Object { .. }) {
+                    fail mtv_illegal("docs array element should include an object")
+                }
+                check_mtv_entry(entry)?
+            }
+        } else if name == "ids" {
+            for id in part.1.as_array() ?? [] {
+                if id is .Null || id is .Array { .. } || id is .Object { .. } {
+                    fail mtv_illegal("ids array element should only contain ids")
+                }
+            }
+        }
+    }
+    // `parameters` may supply the id or inline document of every entry.
+    let shared = body.get("parameters") ?? jobj0()
+    if shared.get("_id") is .Some(_) || shared.get("doc") is .Some(_) {
+        return
+    }
+    let at: u64 = 0
+    if body.get("docs") is .Some(docs) {
+        for entry in docs.as_array() ?? [] {
+            if entry.get("_id") is .None && entry.get("doc") is .None {
+                fail seeker_core.SeekerError.new(400, "action_request_validation_exception", "Validation Failed: 1: id or doc is missing;2: at multi term vectors for doc $at;")
+            }
+            at += 1
+        }
+    }
+}
