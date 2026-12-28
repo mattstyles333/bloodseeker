@@ -110,6 +110,15 @@ priv fn shards_ok(n: u64) -> seeker_core.JsonVal {
     jo([("total", ju(n)), ("successful", ju(n)), ("failed", ji(0))])
 }
 
+priv fn BloodseekerEngine.has_unrefreshed(e: BloodseekerEngine, i: u64) -> bool {
+    for s in 0..e.indices[i].shards.len() {
+        if e.indices[i].shards[s].dirty {
+            return true
+        }
+    }
+    false
+}
+
 /// `_refresh`, `_flush`, `_forcemerge` and `_cache/clear`.
 pub fn BloodseekerEngine.maintain(mut e: BloodseekerEngine, expr: str, op: str, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let count: u64 = 0
@@ -122,6 +131,10 @@ pub fn BloodseekerEngine.maintain(mut e: BloodseekerEngine, expr: str, op: str, 
             continue
         }
         count += e.indices[i].shards.len()
+        // Nothing to make searchable: keeping the generation keeps every cached reply.
+        if op == "_refresh" && !e.has_unrefreshed(i) {
+            continue
+        }
         if op == "_flush" {
             e.flush_index(i)?
         } else if op == "_forcemerge" {
@@ -144,7 +157,15 @@ pub fn BloodseekerEngine.stats_json(e: BloodseekerEngine, expr: str) -> seeker_c
     let rows: Vec<IndexFigures> = []
     for name in e.resolve(expr)? {
         let i = e.need(name)?
-        rows.push(IndexFigures { name: name.clone(), uuid: e.indices[i].uuid.clone(), shards: e.indices[i].shards.len(), totals: e.totals(i) })
+        let totals = e.totals(i)
+        let docs: u64 = 0
+        let deleted: u64 = 0
+        for s in 0..e.indices[i].shards.len() {
+            let part = e.indices[i].shards[s].shard.stats_docs()
+            docs += part.0
+            deleted += part.1
+        }
+        rows.push(IndexFigures { name: name.clone(), uuid: e.indices[i].uuid.clone(), shards: e.indices[i].shards.len(), totals: (docs, deleted, totals.2, totals.3) })
     }
     stats_body(rows)
 }
