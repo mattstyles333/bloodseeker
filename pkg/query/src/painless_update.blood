@@ -1,58 +1,137 @@
 namespace seeker_query
 
-/// Method and `Math` function names the evaluator implements.
-priv fn known_method(name: str) -> bool {
-    for known in ["contains", "startsWith", "endsWith", "length", "toLowerCase", "toUpperCase", "trim", "isEmpty", "equals", "toString", "indexOf", "size", "get", "add", "remove", "containsKey", "getOrDefault", "put", "log", "log10", "log1p", "exp", "sqrt", "pow", "min", "max", "abs", "floor", "ceil", "round"] {
-        if name == known {
-            return true
-        }
-    }
-    false
+// Evaluates the update grammar of `check_update_script`. Only strings, booleans,
+// null and integers are read or written; any other value, or a comparison between
+// different types, fails the script instead of being coerced.
+
+priv fn is_plain(v: seeker_core.JsonVal) -> bool {
+    v is .Null || v is .Bool { .. } || v is .Int { .. } || v is .Str { .. }
 }
 
-priv fn is_update_field(name: str) -> bool { name == "_source" || name == "op" }
+/// Requires every `params` name the script mentions, in any branch, to be usable.
+priv fn check_params(n: Node, params: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
+    if n.op == "param" {
+        let .Some(v) = params.get(n.text) else { fail script_error("missing script parameter [${n.text}]") }
+        if !is_plain(v) {
+            fail script_error("script parameter [${n.text}] must be a string, boolean, null or integer")
+        }
+    }
+    if n.op == "add" || n.op == "sub" {
+        if n.kids[0].op == "param" && !((params.get(n.kids[0].text) ?? seeker_core.json_null()) is .Int { .. }) {
+            fail script_error("script parameter [${n.kids[0].text}] must be an integer")
+        }
+    }
+    for kid in n.kids {
+        check_params(kid, params)?
+    }
+}
 
-/// Refuses, before anything runs, calls and variables an update script cannot
-/// have. Reading an unsupplied `ctx` field would give null and could select a delete.
-priv fn check_update_names(t: Vec<Sym>) -> () fails { seeker_core.SeekerError } {
-    for i in 0..t.len() {
-        if t[i].kind != 'w' {
-            continue
+priv fn read_value(n: Node, source: seeker_core.JsonVal, params: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let v = if n.op == "field" {
+        source.get(n.text) ?? seeker_core.json_null()
+    } else if n.op == "param" {
+        params.get(n.text) ?? seeker_core.json_null()
+    } else {
+        n.val.clone()
+    }
+    if !is_plain(v) {
+        fail script_error("unsupported value in field [${n.text}]: only strings, booleans, null and integers")
+    }
+    v
+}
+
+priv fn compare(op: str, a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> bool fails { seeker_core.SeekerError } {
+    if op == "==" || op == "!=" {
+        let same = if a is .Null || b is .Null {
+            a is .Null && b is .Null
+        } else if (a is .Int { .. } && b is .Int { .. }) || (a is .Str { .. } && b is .Str { .. }) || (a is .Bool { .. } && b is .Bool { .. }) {
+            seeker_core.JsonVal.equals(a, b)
+        } else {
+            fail script_error("cannot compare ${a.to_json()} with ${b.to_json()}")
         }
-        let word = t[i].text.clone()
-        let before = if i == 0 { "" } else { peek(t, i - 1) }
-        let after = peek(t, i + 1)
-        if before == "." || before == "?." {
-            if after == "(" && !known_method(word) {
-                fail script_error("unknown method [$word]")
-            }
-        } else if word == "ctx" {
-            let dotted = (after == "." || after == "?.") && is_update_field(peek(t, i + 2))
-            let keyed = after == "[" && i + 3 < t.len() && t[i + 2].kind == 's' && is_update_field(t[i + 2].text) && peek(t, i + 3) == "]"
-            if !dotted && !keyed {
-                fail script_error("only [ctx._source] and [ctx.op] are supported")
-            }
-        } else if word == "doc" || word == "_score" {
-            fail script_error("unknown variable [$word]")
-        } else if after == "(" && before != "new" && word != "if" && word != "for" && word != "while" && word != "return" && word != "in" {
-            fail script_error("unknown function [$word]")
+        return same == (op == "==")
+    }
+    let .Int { val: x } = a else { fail script_error("[$op] requires integers, got ${a.to_json()}") }
+    let .Int { val: y } = b else { fail script_error("[$op] requires integers, got ${b.to_json()}") }
+    if op == "<" {
+        x < y
+    } else if op == "<=" {
+        x <= y
+    } else if op == ">" {
+        x > y
+    } else {
+        x >= y
+    }
+}
+
+priv fn holds(n: Node, source: seeker_core.JsonVal, params: seeker_core.JsonVal) -> bool fails { seeker_core.SeekerError } {
+    if n.op == "cmp" {
+        return compare(n.text, read_value(n.kids[0], source, params)?, read_value(n.kids[1], source, params)?)?
+    }
+    if n.op == "not" {
+        return !holds(n.kids[0], source, params)?
+    }
+    let any = n.op == "or"
+    for kid in n.kids {
+        if holds(kid, source, params)? == any {
+            return any
         }
+    }
+    !any
+}
+
+/// `x + y` or `x - y`, refusing overflow of `long`, and of `int` when both operands fit
+/// it, where Painless would wrap.
+priv fn step_integer(x: i64, y: i64, minus: bool) -> i64 fails { seeker_core.SeekerError } {
+    let over = if minus {
+        (y < 0 && x > std.i64.MAX + y) || (y > 0 && x < std.i64.MIN + y)
+    } else {
+        (y > 0 && x > std.i64.MAX - y) || (y < 0 && x < std.i64.MIN - y)
+    }
+    if over {
+        fail script_error("integer overflow")
+    }
+    let out = if minus { x - y } else { x + y }
+    if fits_int(x) && fits_int(y) && !fits_int(out) {
+        fail script_error("integer overflow")
+    }
+    out
+}
+
+priv fn apply_update(n: Node, mut source: seeker_core.JsonVal, params: seeker_core.JsonVal, mut op: str) -> () fails { seeker_core.SeekerError } {
+    if n.op == "block" {
+        for kid in n.kids {
+            apply_update(kid, mut source, params, mut op)?
+        }
+    } else if n.op == "if" {
+        let branch: u64 = if holds(n.kids[0], source, params)? { 1 } else { 2 }
+        apply_update(n.kids[branch], mut source, params, mut op)?
+    } else if n.op == "op" {
+        op = n.text.clone()
+    } else if n.op == "set" {
+        let value = read_value(n.kids[0], source, params)?
+        source.set_field(n.text, move value)
+    } else if n.op == "add" || n.op == "sub" {
+        let current = source.get(n.text) ?? seeker_core.json_null()
+        let .Int { val: x } = current else { fail script_error("arithmetic requires an integer in [ctx._source.${n.text}]") }
+        let delta = read_value(n.kids[0], source, params)?
+        let .Int { val: y } = delta else { fail script_error("arithmetic requires an integer operand") }
+        source.set_field(n.text, seeker_core.json_int(step_integer(x, y, n.op == "sub")?))
+    } else {
+        fail script_error("unsupported statement in update script")
     }
 }
 
 priv fn run_update(source: str, doc: seeker_core.JsonVal, params: seeker_core.JsonVal, initial_op: str) -> (str, seeker_core.JsonVal) fails { seeker_core.SeekerError } {
-    check_update_names(lex_script(source)?)?
-    let program = parse_script(source)?
-    let ctx = seeker_core.json_obj([("_source", doc.clone()), ("op", seeker_core.json_str(initial_op))])
-    let env = Env { names: ["params", "ctx"], values: [params.clone(), move ctx], doc: seeker_core.json_null(), steps: MAX_STEPS, signal: 0, strict: true }
-    let _ = eval_node(program, mut env)?
-    let .Some(op) = env.values[1].get("op") else { fail script_error("script removed [ctx.op]") }
-    let .Some(name) = op.as_str() else { fail script_error("[ctx.op] must be a string, got ${op.to_json()}") }
-    let .Some(after) = env.values[1].get("_source") else { fail script_error("script removed [ctx._source]") }
-    if !(after is .Object { .. }) {
+    let program = parse_update(source)?
+    check_params(program, params)?
+    if !(doc is .Object { .. }) {
         fail script_error("[ctx._source] must be an object")
     }
-    (name.clone(), after.clone())
+    let after = doc.clone()
+    let op: str = initial_op.clone()
+    apply_update(program, mut after, params, mut op)?
+    (move op, move after)
 }
 
 /// Runs an update script and returns the final `ctx.op`, unvalidated, with the

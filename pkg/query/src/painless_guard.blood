@@ -1,126 +1,308 @@
 namespace seeker_query
 
-/// Whether a token finishes an operand, so that another operand cannot follow it directly.
-priv fn ends_operand(s: Sym) -> bool {
-    if s.kind == 'n' || s.kind == 's' {
-        return true
-    }
-    if s.kind == 'w' {
-        return !is_type_name(s.text) && s.text != "return" && s.text != "else" && s.text != "new" && s.text != "in" && s.text != "instanceof"
-    }
-    s.text == ")" || s.text == "]" || s.text == "++" || s.text == "--"
-}
+// The grammar of scripts that select writes. It has its own lexer and parser so that
+// nothing the lenient evaluator accepts can reach an update unless it is listed here:
+//
+//   script    = { statement }
+//   statement = ";" | "if" "(" cond ")" body [ "else" (body | if) ] | write [ ";" ]
+//   body      = "{" { statement } "}" | write [ ";" ]
+//   write     = "ctx.op" "=" ("'index'" | "'noop'" | "'delete'")
+//             | field "=" value | field ("+=" | "-=") (integer | param)
+//             | field ("++" | "--") | ("++" | "--") field
+//   cond      = and { "||" and }          and = term { "&&" term }
+//   term      = "!" "(" cond ")" | "(" cond ")" | value ("=="|"!="|"<"|"<="|">"|">=") value
+//   value     = string | integer | "true" | "false" | "null" | param | field
+//   field     = "ctx._source." name       param = "params." name
+//
+// A `;` may be left out only before `}` or the end of the script.
 
-priv fn starts_operand(s: Sym) -> bool {
-    if s.kind == 'w' {
-        return s.text != "instanceof" && s.text != "in" && s.text != "else"
-    }
-    s.kind == 'n' || s.kind == 's' || s.text == "(" || s.text == "!" || s.text == "{"
-}
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
-/// Whether the `)` at `at` closes a statement head or a cast, which a statement may follow.
-priv fn closes_head(t: Vec<Sym>, at: u64) -> bool {
-    let depth: u64 = 0
-    let i = at
-    loop {
-        let text = peek(t, i)
-        if text == ")" {
-            depth += 1
-        } else if text == "(" {
-            depth -= 1
-            if depth == 0 {
-                break
+/// Lexes into words (`w`), numbers (`n`), strings (`s`) and punctuation (`p`).
+/// Strings may only escape a backslash or their own quote.
+priv fn lex_update(s: str) -> Vec<Sym> fails { seeker_core.SeekerError } {
+    if s.len() > 65535 {
+        fail script_error("script is too long")
+    }
+    let out: Vec<Sym> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1
+        } else if c == '/' && i + 1 < s.len() && s.byte(i + 1) == '/' {
+            while i < s.len() && s.byte(i) != '\n' && s.byte(i) != '\r' {
+                i += 1
             }
-        }
-        if i == 0 {
-            return false
-        }
-        i -= 1
-    }
-    let before = if i == 0 { "" } else { peek(t, i - 1) }
-    before == "if" || before == "while" || before == "for" || (i + 2 == at && is_type_name(peek(t, i + 1)))
-}
-
-/// The `ctx._source` path that starts at `at`, and the position after it.
-priv fn source_path_at(t: Vec<Sym>, at: u64) -> (str, u64) {
-    let path: str = ""
-    if peek(t, at) != "ctx" || peek(t, at + 1) != "." || peek(t, at + 2) != "_source" {
-        return (path, at)
-    }
-    let i = at + 3
-    while peek(t, i) == "." && i + 1 < t.len() && t[i + 1].kind == 'w' {
-        if !path.is_empty() {
-            path.push(".")
-        }
-        path.push(t[i + 1].text)
-        i += 2
-    }
-    (path, i)
-}
-
-/// A local declared `int` or `long` and never assigned again.
-priv fn counter(t: Vec<Sym>, name: str) -> bool {
-    let declared = false
-    for i in 0..t.len() {
-        if t[i].kind != 'w' || t[i].text != name {
-            continue
-        }
-        let before = if i == 0 { "" } else { peek(t, i - 1) }
-        if before == "int" || before == "long" {
-            declared = true
-        } else if peek(t, i + 1) == "=" {
-            return false
-        }
-    }
-    declared
-}
-
-/// Refuses script text the evaluator reads more leniently than Painless does, for scripts
-/// that select writes. Returns the `ctx._source` paths the script increments or decrements:
-/// the caller must see that each holds a number before and after the run.
-pub fn check_update_script(source: str) -> Vec<str> fails { seeker_core.SeekerError } {
-    let t = lex_script(source)?
-    let _ = parse_script(source)?
-    let paths: Vec<str> = []
-    for i in 0..t.len() {
-        let text = peek(t, i)
-        if (text == "." || text == "?.") && !(i + 1 < t.len() && t[i + 1].kind == 'w') {
-            fail script_error("expected a name after [.]")
-        }
-        if i + 1 < t.len() && ends_operand(t[i]) && starts_operand(t[i + 1]) {
-            let next = peek(t, i + 1)
-            // A call's `(` follows its name, and a block follows a head's `)`.
-            let call = next == "(" && t[i].kind == 'w'
-            let head = text == ")" && closes_head(t, i)
-            if !call && !head {
-                fail script_error("expected [;] or an operator after [${t[i].text}]")
-            }
-        }
-        if text != "++" && text != "--" {
-            continue
-        }
-        let prefix = i == 0 || !ends_operand(t[i - 1])
-        let start = i
-        if prefix {
-            start = i + 1
-        } else {
-            while start > 0 && (t[start - 1].kind == 'w' || peek(t, start - 1) == ".") {
-                start -= 1
-                if peek(t, start) == "ctx" {
+        } else if c == '\'' || c == '"' {
+            let text: str = ""
+            let from = i + 1
+            let end = from
+            loop {
+                if end >= s.len() {
+                    fail script_error("unterminated string")
+                }
+                let b = s.byte(end)
+                if b == c {
                     break
                 }
+                if b == '\\' {
+                    if end + 1 >= s.len() || (s.byte(end + 1) != '\\' && s.byte(end + 1) != c) {
+                        fail script_error("unsupported escape in string")
+                    }
+                    text.push(s[from..end])
+                    from = end + 1
+                    end += 2
+                } else {
+                    end += 1
+                }
             }
-        }
-        let (path, end) = source_path_at(t, start)
-        if !path.is_empty() && (prefix && peek(t, end) != "[" && peek(t, end) != "(" || !prefix && end == i) {
-            paths.push(move path)
-            continue
-        }
-        let local = if prefix { peek(t, i + 1) } else { peek(t, i - 1) }
-        let plain = if prefix { peek(t, i + 2) != "." && peek(t, i + 2) != "[" } else { i < 2 || peek(t, i - 2) != "." }
-        if !plain || !counter(t, local) {
-            fail script_error("[$text] is only supported on a numeric [ctx._source] field or a local [int] counter")
+            text.push(s[from..end])
+            out.push(Sym { kind: 's', text: move text })
+            i = end + 1
+        } else if is_word(c) {
+            let end = i
+            while end < s.len() && is_word(s.byte(end)) {
+                end += 1
+            }
+            out.push(Sym { kind: if is_digit(c) { 'n' } else { 'w' }, text: s[i..end].clone() })
+            i = end
+        } else {
+            let width: u64 = 0
+            if i + 1 < s.len() && s.is_char_boundary(i + 2) {
+                let pair: str = s[i..i + 2].clone()
+                for op in ["==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "++", "--"] {
+                    if pair == op {
+                        width = 2
+                    }
+                }
+            }
+            if width == 0 {
+                let single = c == '=' || c == '<' || c == '>' || c == '!' || c == '(' || c == ')' || c == '{' || c == '}' || c == ';' || c == '.' || c == '-'
+                if single {
+                    width = 1
+                }
+            }
+            if width == 0 {
+                fail script_error("unsupported character or operator in script")
+            }
+            out.push(Sym { kind: 'p', text: s[i..i + width].clone() })
+            i += width
         }
     }
-    paths
+    out
+}
+
+priv fn take_name(t: Vec<Sym>, mut at: u64) -> str fails { seeker_core.SeekerError } {
+    if at >= t.len() || t[at].kind != 'w' {
+        fail script_error("expected a name in script")
+    }
+    let name = t[at].text.clone()
+    at += 1
+    name
+}
+
+/// `ctx._source.name`, giving the name.
+priv fn parse_field(t: Vec<Sym>, mut at: u64) -> str fails { seeker_core.SeekerError } {
+    for part in ["ctx", ".", "_source", "."] {
+        expect(t, mut at, part)?
+    }
+    take_name(t, mut at)?
+}
+
+/// A decimal integer. Without an `L` suffix it must fit Painless `int`.
+priv fn parse_integer(t: Vec<Sym>, mut at: u64) -> Node fails { seeker_core.SeekerError } {
+    let sign: str = ""
+    if peek(t, at) == "-" {
+        sign = "-"
+        at += 1
+    }
+    if at >= t.len() || t[at].kind != 'n' {
+        fail script_error("expected an integer in script")
+    }
+    let text = t[at].text.clone()
+    at += 1
+    let long = text.ends_with("L") || text.ends_with("l")
+    let digits: str = if long { text[0..text.len() - 1].clone() } else { text.clone() }
+    let plain = digits.len() == 1 || digits.byte(0) != '0'
+    for i in 0..digits.len() {
+        if !is_digit(digits.byte(i)) {
+            fail script_error("unsupported number [$text]")
+        }
+    }
+    let parsed: Option<i64> = try std.num.parse_i64("$sign$digits")
+    let .Some(n) = parsed else { fail script_error("unsupported number [$text]") }
+    if !plain || (!long && !fits_int(n)) {
+        fail script_error("unsupported number [$text]")
+    }
+    literal(seeker_core.json_int(n))
+}
+
+priv fn fits_int(n: i64) -> bool { n >= -2147483648 && n <= 2147483647 }
+
+priv fn parse_value(t: Vec<Sym>, mut at: u64) -> Node fails { seeker_core.SeekerError } {
+    if at >= t.len() {
+        fail script_error("unexpected end of script")
+    }
+    if t[at].kind == 's' {
+        let text = t[at].text.clone()
+        at += 1
+        return literal(seeker_core.json_str(text))
+    }
+    let word = peek(t, at)
+    if word == "ctx" {
+        return node("field", parse_field(t, mut at)?, [])
+    }
+    if word == "params" {
+        at += 1
+        expect(t, mut at, ".")?
+        return node("param", take_name(t, mut at)?, [])
+    }
+    if word == "true" || word == "false" {
+        at += 1
+        return literal(seeker_core.json_bool(word == "true"))
+    }
+    if word == "null" {
+        at += 1
+        return literal(seeker_core.json_null())
+    }
+    parse_integer(t, mut at)?
+}
+
+priv fn parse_or(t: Vec<Sym>, mut at: u64, depth: u64) -> Node fails { seeker_core.SeekerError } {
+    if depth > MAX_NEST {
+        fail script_error("script is nested too deeply")
+    }
+    let kids: Vec<Node> = [parse_and(t, mut at, depth)?]
+    while peek(t, at) == "||" {
+        at += 1
+        kids.push(parse_and(t, mut at, depth)?)
+    }
+    node("or", "", move kids)
+}
+
+priv fn parse_and(t: Vec<Sym>, mut at: u64, depth: u64) -> Node fails { seeker_core.SeekerError } {
+    let kids: Vec<Node> = [parse_term(t, mut at, depth)?]
+    while peek(t, at) == "&&" {
+        at += 1
+        kids.push(parse_term(t, mut at, depth)?)
+    }
+    node("and", "", move kids)
+}
+
+priv fn parse_term(t: Vec<Sym>, mut at: u64, depth: u64) -> Node fails { seeker_core.SeekerError } {
+    let negated = peek(t, at) == "!"
+    if negated {
+        at += 1
+    }
+    if negated || peek(t, at) == "(" {
+        expect(t, mut at, "(")?
+        let inner = parse_or(t, mut at, depth + 1)?
+        expect(t, mut at, ")")?
+        return if negated { node("not", "", [move inner]) } else { inner }
+    }
+    let left = parse_value(t, mut at)?
+    let op = peek(t, at)
+    if op != "==" && op != "!=" && op != "<" && op != "<=" && op != ">" && op != ">=" {
+        fail script_error("a condition must be a comparison")
+    }
+    at += 1
+    let right = parse_value(t, mut at)?
+    node("cmp", op, [move left, move right])
+}
+
+priv fn end_write(t: Vec<Sym>, mut at: u64) -> () fails { seeker_core.SeekerError } {
+    if peek(t, at) == ";" {
+        at += 1
+    } else if at < t.len() && peek(t, at) != "}" {
+        fail script_error("expected [;] in script")
+    }
+}
+
+priv fn parse_write(t: Vec<Sym>, mut at: u64) -> Node fails { seeker_core.SeekerError } {
+    let first = peek(t, at)
+    let out = node("block", "", [])
+    if first == "++" || first == "--" {
+        at += 1
+        out = node(if first == "++" { "add" } else { "sub" }, parse_field(t, mut at)?, [literal(seeker_core.json_int(1))])
+    } else if first == "ctx" && peek(t, at + 1) == "." && peek(t, at + 2) == "op" {
+        at += 3
+        expect(t, mut at, "=")?
+        if at >= t.len() || t[at].kind != 's' || (t[at].text != "index" && t[at].text != "noop" && t[at].text != "delete") {
+            fail script_error("[ctx.op] must be set to 'index', 'noop' or 'delete'")
+        }
+        out = node("op", t[at].text, [])
+        at += 1
+    } else {
+        let name = parse_field(t, mut at)?
+        let op = peek(t, at)
+        at += 1
+        if op == "=" {
+            out = node("set", name, [parse_value(t, mut at)?])
+        } else if op == "++" || op == "--" {
+            out = node(if op == "++" { "add" } else { "sub" }, name, [literal(seeker_core.json_int(1))])
+        } else if op == "+=" || op == "-=" {
+            let delta = if peek(t, at) == "params" { parse_value(t, mut at)? } else { parse_integer(t, mut at)? }
+            out = node(if op == "+=" { "add" } else { "sub" }, name, [move delta])
+        } else {
+            fail script_error("unsupported statement in update script")
+        }
+    }
+    end_write(t, mut at)?
+    out
+}
+
+priv fn parse_body(t: Vec<Sym>, mut at: u64, depth: u64) -> Node fails { seeker_core.SeekerError } {
+    if peek(t, at) != "{" {
+        return node("block", "", [parse_write(t, mut at)?])
+    }
+    at += 1
+    let kids: Vec<Node> = []
+    while at < t.len() && peek(t, at) != "}" {
+        kids.push(parse_update_statement(t, mut at, depth + 1)?)
+    }
+    expect(t, mut at, "}")?
+    node("block", "", move kids)
+}
+
+priv fn parse_update_statement(t: Vec<Sym>, mut at: u64, depth: u64) -> Node fails { seeker_core.SeekerError } {
+    if depth > MAX_NEST {
+        fail script_error("script is nested too deeply")
+    }
+    if peek(t, at) == ";" {
+        at += 1
+        return node("block", "", [])
+    }
+    if peek(t, at) != "if" {
+        return parse_write(t, mut at)?
+    }
+    at += 1
+    expect(t, mut at, "(")?
+    let cond = parse_or(t, mut at, depth + 1)?
+    expect(t, mut at, ")")?
+    let then = parse_body(t, mut at, depth)?
+    let other = node("block", "", [])
+    if peek(t, at) == "else" {
+        at += 1
+        other = if peek(t, at) == "if" { parse_update_statement(t, mut at, depth + 1)? } else { parse_body(t, mut at, depth)? }
+    }
+    node("if", "", [move cond, move then, move other])
+}
+
+/// Parses the whole script, every branch included.
+priv fn parse_update(source: str) -> Node fails { seeker_core.SeekerError } {
+    let t = lex_update(source)?
+    let at: u64 = 0
+    let kids: Vec<Node> = []
+    while at < t.len() {
+        kids.push(parse_update_statement(t, mut at, 0)?)
+    }
+    node("block", "", move kids)
+}
+
+/// Refuses any script outside the update grammar, before documents are searched.
+/// The result is always empty: the evaluator checks numeric operands itself.
+pub fn check_update_script(source: str) -> Vec<str> fails { seeker_core.SeekerError } {
+    let _ = parse_update(source)?
+    []
 }
