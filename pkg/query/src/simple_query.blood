@@ -1,0 +1,344 @@
+namespace seeker_query
+
+/// `simple_query_string`, following the operator rules of Lucene's `SimpleQueryParser` and the
+/// leaf queries of OpenSearch 2.19.
+priv struct SimpleSpec {
+    text: str
+    fields: Vec<(str, f64)>
+    all: bool
+    prefix_length: u64
+    max_expansions: u64
+}
+
+/// The tree built so far at one level of parentheses.
+priv struct SimpleTree {
+    /// The only branch, until a second one arrives.
+    first: Vec<Query>
+    /// `m` or `s`, the operator of `clauses`; 0 while there is at most one branch.
+    last: u8
+    clauses: Vec<(u8, Query)>
+    /// The explicit operator waiting for the next branch, 0 if none.
+    pending: u8
+    /// How many `-` stand directly before the next branch.
+    negations: u64
+}
+
+priv fn simple_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+/// A character that ends an unquoted term.
+priv fn simple_end(c: u8) -> bool {
+    simple_space(c) || c == '"' || c == '|' || c == '+' || c == '(' || c == ')'
+}
+
+priv fn simple_bool(clauses: Vec<(u8, Query)>) -> Query {
+    let must: Vec<Query> = []
+    let should: Vec<Query> = []
+    for c in clauses {
+        if c.0 == 'm' {
+            must.push(c.1.clone())
+        } else {
+            should.push(c.1.clone())
+        }
+    }
+    .Bool { must: move must, filter: [], should: move should, must_not: [], msm: "", boost: 1.0 }
+}
+
+priv fn simple_top(tree: SimpleTree) -> Vec<Query> {
+    if tree.last == 0 {
+        return tree.first.clone()
+    }
+    [simple_bool(tree.clauses)]
+}
+
+/// Adds one term, phrase or group. `wraps` bounds the nesting that changes of operator add.
+priv fn simple_add(mut tree: SimpleTree, branch: Query, all: bool, mut wraps: u64) fails { seeker_core.SeekerError } {
+    let node: Query = if tree.negations % 2 == 1 {
+        .Bool { must: [], filter: [], should: [.MatchAll { boost: 1.0 }], must_not: [branch.clone()], msm: "", boost: 1.0 }
+    } else {
+        branch.clone()
+    }
+    if tree.first.is_empty() {
+        tree.first.push(move node)
+    } else {
+        let op: u8 = if tree.pending != 0 { tree.pending } else if all { 'm' } else { 's' }
+        if tree.last != op {
+            wraps += 1
+            if wraps > MAX_QUERY_DEPTH {
+                fail bad("[simple_query_string] changes operator too often")
+            }
+            let top = simple_top(tree)
+            tree.clauses = [(op, top[0].clone())]
+        }
+        tree.clauses.push((op, move node))
+        tree.last = op
+    }
+    tree.pending = 0
+}
+
+/// Position of the unescaped `"` or matching `)` at or after `from`, or `to`.
+priv fn simple_close(s: str, from: u64, to: u64, quote: bool) -> u64 {
+    let i = from
+    let open: u64 = 0
+    while i < to {
+        let c = s.byte(i)
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if quote {
+            if c == '"' {
+                return i
+            }
+        } else if c == '(' {
+            open += 1
+        } else if c == ')' {
+            if open == 0 {
+                return i
+            }
+            open -= 1
+        }
+        i += 1
+    }
+    to
+}
+
+priv fn simple_text(move raw: std.bytes.Bytes) -> str fails { seeker_core.SeekerError } {
+    let text: Result<str, std.Malformed> = try raw.to_str()
+    let .Ok(out) = text else { fail bad("[simple_query_string] query is not valid text") }
+    out.clone()
+}
+
+/// The number after the `~` at `at`; leaves `at` on the character that ended it. A bare `~`
+/// means 2 and anything that is not a number means 0.
+priv fn simple_tilde(s: str, mut at: u64, to: u64) -> u64 {
+    at += 1
+    let from = at
+    while at < to && !simple_end(s.byte(at)) {
+        at += 1
+    }
+    if at == from {
+        return 2
+    }
+    let n: u64 = 0
+    let i = from
+    if s.byte(i) == '+' {
+        i += 1
+    }
+    while i < at {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return 0
+        }
+        n = std.num.min(n * 10 + (c - '0').to_u64(), 1000)
+        i += 1
+    }
+    n
+}
+
+/// Spreads a leaf over the searched fields; `tie` 1 adds their scores, 0 takes the best.
+priv fn simple_fields(mut parts: Vec<Query>, tie: f64) -> Query {
+    if parts.len() == 1 {
+        return parts[0].clone()
+    }
+    .DisMax { queries: parts.clone(), tie_breaker: tie, boost: 1.0 }
+}
+
+priv fn simple_phrase(spec: SimpleSpec, text: str, slop: u64) -> Query {
+    let parts: Vec<Query> = []
+    for f in spec.fields {
+        parts.push(.MatchPhrase { field: f.0.clone(), text: text.clone(), slop, boost: f.1 })
+    }
+    simple_fields(mut parts, 0.0)
+}
+
+priv fn simple_match(spec: SimpleSpec, text: str) -> Query {
+    let parts: Vec<Query> = []
+    for f in spec.fields {
+        parts.push(.Match { field: f.0.clone(), text: text.clone(), require_all: spec.all, msm: "", fuzziness: "", prefix_length: 0, max_expansions: 50, analyzer: "", boost: f.1 })
+    }
+    simple_fields(mut parts, 1.0)
+}
+
+priv fn simple_prefix(spec: SimpleSpec, text: str) -> Query {
+    let value = std.text.lower(text)
+    let parts: Vec<Query> = []
+    for f in spec.fields {
+        parts.push(.Prefix { field: f.0.clone(), value: value.clone(), boost: f.1, ci: true })
+    }
+    simple_fields(mut parts, 1.0)
+}
+
+priv fn simple_fuzzy(spec: SimpleSpec, text: str, edits: u64) -> Query {
+    let value = std.text.lower(text)
+    let parts: Vec<Query> = []
+    for f in spec.fields {
+        parts.push(.Fuzzy { field: f.0.clone(), value: value.clone(), fuzziness: "$edits", prefix_length: spec.prefix_length, max_expansions: spec.max_expansions, boost: f.1 })
+    }
+    simple_fields(mut parts, 1.0)
+}
+
+/// Reads one unquoted term starting at `at`.
+priv fn simple_term(spec: SimpleSpec, mut at: u64, to: u64, mut tree: SimpleTree, mut wraps: u64) fails { seeker_core.SeekerError } {
+    let raw = std.bytes.Bytes.new()
+    let escaped = false
+    let prefix = false
+    let fuzzy = false
+    while at < to {
+        let c = spec.text.byte(at)
+        if !escaped {
+            if c == '\\' {
+                escaped = true
+                prefix = false
+                at += 1
+                continue
+            }
+            if simple_end(c) {
+                break
+            }
+            if c == '~' && !raw.is_empty() {
+                fuzzy = true
+                break
+            }
+            prefix = c == '*' && !raw.is_empty()
+        }
+        escaped = false
+        raw.push_byte(c)
+        at += 1
+    }
+    if raw.is_empty() {
+        return
+    }
+    let word = simple_text(move raw)?
+    let branch: Query = if fuzzy {
+        let edits = std.num.min(simple_tilde(spec.text, mut at, to), 2)
+        if edits == 0 { simple_match(spec, word) } else { simple_fuzzy(spec, word, edits) }
+    } else if prefix {
+        simple_prefix(spec, word[0..word.len() - 1])
+    } else {
+        simple_match(spec, word)
+    }
+    simple_add(mut tree, branch, spec.all, mut wraps)?
+}
+
+/// Reads the quoted phrase whose opening quote is at `at`. A quote with no partner is skipped.
+priv fn simple_quoted(spec: SimpleSpec, mut at: u64, to: u64, mut tree: SimpleTree, mut wraps: u64) fails { seeker_core.SeekerError } {
+    at += 1
+    let end = simple_close(spec.text, at, to, true)
+    if end >= to {
+        return
+    }
+    if end == at {
+        tree.pending = 0
+        at += 1
+        return
+    }
+    let raw = std.bytes.Bytes.new()
+    let escaped = false
+    while at < end {
+        let c = spec.text.byte(at)
+        at += 1
+        if c == '\\' && !escaped {
+            escaped = true
+            continue
+        }
+        escaped = false
+        raw.push_byte(c)
+    }
+    let phrase = simple_text(move raw)?
+    let slop: u64 = 0
+    if at + 1 < to && spec.text.byte(at + 1) == '~' {
+        at += 1
+        if at + 1 < to {
+            slop = simple_tilde(spec.text, mut at, to)
+        }
+    }
+    simple_add(mut tree, simple_phrase(spec, phrase, slop), spec.all, mut wraps)?
+    // As in Lucene, this also swallows the character that ended the slop.
+    at += 1
+}
+
+/// Parses `spec.text[from..to]`; empty when it holds no term.
+priv fn simple_range(spec: SimpleSpec, from: u64, to: u64, depth: u64, mut wraps: u64) -> Vec<Query> fails { seeker_core.SeekerError } {
+    let tree = SimpleTree { first: [], last: 0, clauses: [], pending: 0, negations: 0 }
+    let at = from
+    while at < to {
+        let c = spec.text.byte(at)
+        if c == '-' {
+            tree.negations += 1
+            at += 1
+            continue
+        }
+        if c == '(' {
+            at += 1
+            let end = simple_close(spec.text, at, to, false)
+            if end >= to {
+                // Unmatched: ignored.
+            } else if end == at {
+                tree.pending = 0
+                at += 1
+            } else {
+                if depth >= MAX_QUERY_DEPTH {
+                    fail bad("[simple_query_string] query is nested too deeply")
+                }
+                let inner = simple_range(spec, at, end, depth + 1, mut wraps)?
+                if !inner.is_empty() {
+                    simple_add(mut tree, inner[0], spec.all, mut wraps)?
+                }
+                at = end + 1
+            }
+        } else if c == '"' {
+            simple_quoted(spec, mut at, to, mut tree, mut wraps)?
+        } else if c == '+' || c == '|' {
+            if tree.pending == 0 && !tree.first.is_empty() {
+                tree.pending = if c == '+' { 'm' } else { 's' }
+            }
+            at += 1
+        } else if c == ')' || simple_space(c) {
+            at += 1
+        } else {
+            simple_term(spec, mut at, to, mut tree, mut wraps)?
+        }
+        tree.negations = 0
+    }
+    simple_top(tree)
+}
+
+/// Options that would change which documents match are refused rather than ignored.
+priv fn simple_options(v: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let fields = v.as_object() ?? []
+    for f in fields {
+        let key: str = f.0.clone()
+        if key == "query" || key == "fields" || key == "default_operator" || key == "boost" || key == "_name" || key == "lenient" || key == "locale" || key == "lowercase_expanded_terms" || key == "all_fields" || key == "fuzzy_prefix_length" || key == "fuzzy_max_expansions" {
+            continue
+        }
+        let value = scalar_text(f.1)
+        let same = (key == "flags" && (value == "ALL" || value == "-1")) || (key == "analyze_wildcard" && value == "false") || (key == "fuzzy_transpositions" && value == "true") || (key == "auto_generate_synonyms_phrase_query" && value == "true")
+        if !same {
+            fail bad("[simple_query_string] unsupported field or value [$key]")
+        }
+    }
+}
+
+priv fn parse_simple(v: seeker_core.JsonVal, text: str) -> Query fails { seeker_core.SeekerError } {
+    simple_options(v)?
+    let op = std.text.lower(opt_str(v, "default_operator", "or"))
+    if op != "or" && op != "and" {
+        fail bad("[simple_query_string] default_operator must be [and] or [or]")
+    }
+    if text.trim() == "*" {
+        return .MatchAll { boost: 1.0 }
+    }
+    let fields = boosted_fields(v.get("fields"))
+    if fields.is_empty() {
+        fields.push(("*", 1.0))
+    }
+    let spec = SimpleSpec { text: text.clone(), fields: move fields, all: op == "and", prefix_length: opt_count(v, "fuzzy_prefix_length", 0), max_expansions: opt_count(v, "fuzzy_max_expansions", 50) }
+    let wraps: u64 = 0
+    let found = simple_range(spec, 0, text.len(), 0, mut wraps)?
+    if found.is_empty() {
+        return .MatchNone
+    }
+    found[0].clone()
+}
