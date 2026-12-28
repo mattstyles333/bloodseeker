@@ -396,8 +396,11 @@ pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u
         "_mapping" | "_mappings" => {
             if writes(c.method) {
                 let request = parse_body(body)?
-                e.put_mapping(target, request)?
-                e.replicate_op(("PUT", "/$target/_mapping", ""), request.to_json())
+                let skip_missing = e.skips_missing_targets(target, c.q)
+                e.put_mapping(target, request, c.q, skip_missing)?
+                // A replica replays the same list, so it needs the same leave to skip.
+                let query: str = if skip_missing { "ignore_unavailable=true" } else { "" }
+                e.replicate_op(("PUT", "/$target/_mapping", query), request.to_json())
                 return ok(ack())
             }
             ok(e.mapping_json(target)?)
