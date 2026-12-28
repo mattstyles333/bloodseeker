@@ -2,7 +2,11 @@
 
 A distributed search, analytics and vector engine with an Elasticsearch 8.x / OpenSearch 2.x style REST API, written from scratch in [Blood](https://github.com/anomalyco/blood) `0.0.25`.
 
-> **Status: young.** `v1.0.0` is tagged and `main` has moved on since. It is not a full drop-in replacement for OpenSearch or Elasticsearch: some routes and options differ or are missing, and Blood itself is young. Keep your source cluster and data until you have checked your own workload. Read [the limits](docs/api-compatibility.md#known-limits) first.
+> **Status: young.** `v1.0.0` is tagged and `main` has moved on since. It is not a full drop-in replacement for OpenSearch or Elasticsearch: some routes and options differ or are missing, and Blood itself is young. Keep your source cluster and data until you have checked your own workload. Read [the destructive gaps](docs/api-compatibility.md#destructive-gaps-read-before-writing) and [the limits](docs/api-compatibility.md#known-limits) first.
+
+> **Data loss risk:** a `_delete_by_query` with a missing or misspelt query deletes every document in the target (up to 1,000,000), and `?max_docs=` on the URL is ignored.
+>
+> **Upgrading:** never run different binary generations on the same data after writes. [Copy the data and rebuild text indices](docs/api-compatibility.md#upgrading-bloodseeker).
 
 Bloodseeker is an independent project. It is not affiliated with or endorsed by Elastic or the OpenSearch project.
 
@@ -29,6 +33,7 @@ The workspace has 12 packages. See [docs/architecture.md](docs/architecture.md).
 The REST API follows the OpenSearch 2.x / Elasticsearch 8.x shapes for documents, bulk, search, aggregations, aliases, templates, ingest and more. `GET /` reports OpenSearch `2.19.0`. A route being present does not mean every option or edge case behaves the same, and unrecognised options are often ignored rather than rejected.
 
 - [Support matrix and known limits](docs/api-compatibility.md)
+- [Upgrading Bloodseeker](docs/api-compatibility.md#upgrading-bloodseeker)
 - [Moving from a single OpenSearch node](docs/api-compatibility.md#moving-from-a-single-opensearch-node)
 
 ## Quickstart: single node
