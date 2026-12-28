@@ -325,10 +325,33 @@ priv fn reap(gate: std.sync.Shared<std.sync.Mutex<GateState>>) needs { std.sys.C
     }
 }
 
+/// An action that takes no further path segment, given one. The routes ignore the extra
+/// segment, so it would run the parent action, a write included.
+priv fn suffixed_action(c: Call) -> bool {
+    let n = c.segs.len()
+    if n < 2 {
+        return false
+    }
+    if c.segs[0].starts_with("_") {
+        return match c.segs[0] {
+            "_bulk" | "_mget" | "_msearch" | "_reindex" | "_analyze" | "_refresh" | "_flush" | "_forcemerge" | "_mtermvectors" | "_field_caps" => true,
+            "_search" | "_count" | "_doc" => c.segs[1] == "_bulk" || c.segs[1] == "_mget",
+            _ => false,
+        }
+    }
+    n > 2 && match c.segs[1] {
+        "_bulk" | "_mget" | "_msearch" | "_refresh" | "_flush" | "_forcemerge" | "_mtermvectors" | "_field_caps" | "_analyze" | "_update_by_query" | "_delete_by_query" => true,
+        _ => false,
+    }
+}
+
 /// Searches, document reads and statistics come from the published view and take no lock on
 /// the engine. A write to one index takes only that index's cell. Catalog changes, and what
 /// neither covers, take the engine alone, which first takes every cell.
 priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, hub: std.sync.Shared<std.sync.Mutex<Hub>>, request: Inbound, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if request.early is .None && suffixed_action(request.call) {
+        return error_reply(unsupported(request.call))
+    }
     let ahead: Vec<Option<Ready>> = []
     let split = false
     let tries: u64 = 0
@@ -352,7 +375,7 @@ priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.S
             break
         }
         let cell: Option<std.sync.Shared<std.sync.Mutex<Cell>>> = if split { fast_cell(view, request, body) } else { Option.None }
-        if request.early is .None && request.call.segs.len() > 0 && request.call.segs.len() <= 2 && request.call.segs[request.call.segs.len() - 1] == "_bulk" {
+        if request.early is .None && request.call.segs.len() > 0 && request.call.segs.len() <= 2 && request.call.segs[request.call.segs.len() - 1] == "_bulk" && (request.call.segs.len() == 1 || !request.call.segs[0].starts_with("_")) {
             let target: str = if request.call.segs.len() == 2 { request.call.segs[0].clone() } else { "" }
             if request.unpacked is .Some(bytes) {
                 ahead = prepare_ahead(view, target, bytes.view_of(), request.call.q)
