@@ -1,0 +1,84 @@
+namespace seeker_http
+
+/// Refuses a negative integer `from` or `size`, at the root of a search body or in a
+/// `top_hits`, then in the URL. Only the `_search` and `_msearch` paths call this, before they
+/// run anything; other values keep the errors their own parsers give.
+fn check_window(body: seeker_core.JsonVal, q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
+    check_body_window(body)?
+    check_url_window(q)?
+}
+
+/// `check_window` for every `_msearch` line pair, before the first one runs. A body that does
+/// not parse is left to its own item, and a header that does not parse ends the scan so the
+/// caller's loop refuses the request as it always has.
+fn check_msearch_window(lines: Vec<view str>, q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
+    let at: u64 = 0
+    while at + 1 < lines.len() {
+        let header: Option<seeker_core.JsonVal> = try seeker_core.JsonVal.parse(lines[at])
+        if header is .None {
+            return
+        }
+        let body: Option<seeker_core.JsonVal> = try seeker_core.JsonVal.parse(lines[at + 1])
+        if body is .Some(parsed) {
+            check_body_window(parsed)?
+        }
+        check_url_window(q)?
+        at += 2
+    }
+}
+
+priv fn check_body_window(body: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let .Some(fields) = body.as_object() else { return }
+    for f in fields {
+        if f.0 == "aggs" || f.0 == "aggregations" {
+            check_agg_window(f.1)?
+        } else if f.0 == "from" || f.0 == "size" {
+            if negative_int(f.1) is .Some(n) {
+                fail negative_window(f.0, n)
+            }
+        }
+    }
+}
+
+/// Walks aggregation containers only: named aggregations, their sub-aggregations and `top_hits`.
+priv fn check_agg_window(aggs: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let .Some(named) = aggs.as_object() else { return }
+    for agg in named {
+        let .Some(entries) = agg.1.as_object() else { continue }
+        for entry in entries {
+            if entry.0 == "aggs" || entry.0 == "aggregations" {
+                check_agg_window(entry.1)?
+            } else if entry.0 == "top_hits" {
+                let .Some(options) = entry.1.as_object() else { continue }
+                for option in options {
+                    if option.0 == "from" || option.0 == "size" {
+                        if negative_int(option.1) is .Some(n) {
+                            fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "[${option.0}] must be greater than or equal to 0. Found [$n] in [${agg.0}]")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_url_window(q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
+    for name in ["from", "size"] {
+        let .Some(v) = param(q, name) else { continue }
+        let parsed: Option<i64> = try std.num.parse_i64(v)
+        if parsed is .Some(n) && n < 0 {
+            fail negative_window(name, n)
+        }
+    }
+}
+
+priv fn negative_int(v: seeker_core.JsonVal) -> Option<i64> {
+    match v {
+        .Int { val } => if val < 0 { .Some(val) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn negative_window(name: str, n: i64) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "illegal_argument_exception", "[$name] parameter cannot be negative, found [$n]")
+}

@@ -254,7 +254,7 @@ priv fn view_shard(v: View, t: (u64, u64, u64), local: seeker_core.SearchRequest
     std.sync.Shared.with(v.indices[t.1], { x =>
         std.sync.Shared.with(x.published, { p =>
             let done: Result<ShardOut, seeker_core.SeekerError> = std.sync.Shared.with(p.shards[t.2], { h =>
-                let ran: Result<ShardOut, seeker_core.SeekerError> = try search_reader(h, local, specs, has_aggs, now)
+                let ran: Result<ShardOut, seeker_core.SeekerError> = try search_reader(h, t.2.to_u32(), local, specs, has_aggs, now)
                 move ran
             })
             out = .Some(move done)
@@ -323,7 +323,7 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
             outs.push(view_shard(v, t, locals[t.0], specs, has_aggs, now)?)
         }
     }
-    let merged = finish_search(req, names.len(), specs, has_aggs, move outs)?
+    let merged = finish_search(req, names.len(), specs, has_aggs, v.cluster.master_node_id, move outs)?
     merged.took_ms = (std.sys.Clock.now() - started) / 1_000_000
     std.sync.Shared.with_mutex(ctx.aux, { mut a => a.search_total += 1 })
     .Some(move merged)
@@ -400,10 +400,12 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
         return .Some(json_reply(with_took(move found, ns / 1_000_000)))
     }
     let parsed = parse_body(body)?
+    check_window(parsed, q)?
     let req = search_request(parsed, q)?
     let .Some(resp) = view_run(v, ctx, expr, parsed, req)? else { return .None }
+    let complete = resp.failures.is_empty()
     let out = json_reply(seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0))
-    remember_read(ctx.aux, key, out.body, !req.profile && req.size <= 1000)
+    remember_read(ctx.aux, key, out.body, complete && !req.profile && req.size <= 1000)
     let us = (std.sys.Clock.now() - started) / 1000
     std.sync.Shared.with_mutex(ctx.aux, { mut a => a.latency.record(us) })
     .Some(move out)
@@ -435,13 +437,15 @@ priv fn view_msearch(v: View, ctx: ReadContext, default_index: str, body: [u8], 
     let body_text = std.text.from_utf8_lossy(body)
     let lines = lines_of(body_text)
     let params = msearch_params(default_index, q)?
+    check_msearch_window(lines, params)?
     let responses: Vec<seeker_core.JsonVal> = []
     let at: u64 = 0
     while at + 1 < lines.len() {
-        let index = msearch_index(seeker_core.JsonVal.parse_bytes(lines[at])?, default_index)
+        let header = seeker_core.JsonVal.parse_bytes(lines[at])?
+        let index = msearch_index(header, default_index)
         let text = lines[at + 1]
         at += 2
-        let result: Result<Option<seeker_core.JsonVal>, seeker_core.SeekerError> = try view_one_search(v, ctx, index, text, params)
+        let result: Result<Option<seeker_core.JsonVal>, seeker_core.SeekerError> = try view_one_search(v, ctx, index, text, msearch_line_params(header, params))
         match result {
             .Ok(found) => {
                 let .Some(item) = found else { return .None }

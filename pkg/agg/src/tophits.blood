@@ -125,9 +125,15 @@ priv fn accumulate_top_hits<R: ?Discard + seeker_core.ShardReader>(r: R, mut cac
     entries.sort_by({ (a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> Ordering => cmp_hits(order, a, b) })
     let keep = p_u64(spec.params, "from", 0) + p_u64(spec.params, "size", 3)
     let hits: Vec<seeker_core.JsonVal> = []
+    let selective = cache.check_source && spec.params.get("_source") is .Some(filter) && seeker_core.source_selector_active(filter)
     for i in 0..std.num.min(keep, total) {
         let entry = entries[i].clone()
         let d = docs[u_of(entry, "i")].clone()
+        if selective && d.path.is_empty() && source_off(r, mut cache) {
+            // The shard's whole answer is dropped, so no hit of it is read.
+            cache.source_refused = true
+            break
+        }
         if hit_json(r, mut cache, spec, d, entry) is .Some(hit) {
             entry.set_field("hit", hit.clone())
         }
@@ -183,6 +189,16 @@ priv fn pattern_list(v: seeker_core.JsonVal) -> Vec<str> {
         }
     }
     out
+}
+
+/// Whether the mapping stores no `_source`, asked once per shard.
+priv fn source_off<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache) -> bool {
+    if cache.source_off is .Some(off) {
+        return off
+    }
+    let off = !r.source_unfiltered() && !r.mapping().source_enabled
+    cache.source_off = .Some(off)
+    off
 }
 
 /// `*` wildcard match over bytes.
