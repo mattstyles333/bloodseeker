@@ -421,6 +421,12 @@ fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<se
 
 /// Runs one search over every shard behind `expr` and reduces hits and aggregations.
 pub fn BloodseekerEngine.search(mut e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    e.search_with_batch(expr, req, .None)?
+}
+
+/// `search` for a scroll opening with its original effective batch size, refused per index
+/// after the per-index requests are built.
+priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest, scroll_batch: Option<u64>) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     if req.pit_id is .Some(_) {
         fail bad("point in time is only supported by _search")
     }
@@ -435,7 +441,17 @@ pub fn BloodseekerEngine.search(mut e: BloodseekerEngine, expr: str, req: seeker
             e.prepare(i)?
         }
     }
-    let (locals, targets, refusals) = e.search_targets(expr, req, names, specs.view_of())?
+    let (locals, targets, base_refusals) = e.search_targets(expr, req, names, specs.view_of())?
+    let refusals: Vec<Option<seeker_core.SeekerError>> = []
+    for k in 0..base_refusals.len() {
+        let refused = base_refusals[k].clone()
+        if scroll_batch is .Some(batch) && refused is .None {
+            let name = locals[k].indices.get_cloned(0) ?? ""
+            let i = e.need(name)?
+            refused = scroll_batch_refusal(batch, e.indices[i].settings.max_result_window)
+        }
+        refusals.push(refused.clone())
+    }
     let expands = expands_groups(req)
     if expands && targets.len() > 1 {
         for i in 0..locals.len() {
@@ -495,7 +511,8 @@ pub fn hit_source(h: seeker_core.SearchHit) -> Option<seeker_core.JsonVal> {
 
 /// The `_search` endpoint as a JSON tree.
 pub fn BloodseekerEngine.search_api(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let req = search_request(body, q)?
+    let parsed = search_request(body, q)?
+    let req = if param(q, "scroll") is .Some(_) { scroll_open_request(body, q, parsed)? } else { parsed }
     search_json(e.run_search(expr, body, req, q)?, req.track_total_hits)
 }
 
@@ -507,13 +524,15 @@ priv fn BloodseekerEngine.search_api_bytes_reply(mut e: BloodseekerEngine, expr:
 
 /// The `_search` endpoint as wire bytes, with whether the request cache may keep them; stored `_source` is copied, not parsed.
 pub fn BloodseekerEngine.search_api_bytes(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let req = search_request(body, q)?
+    let parsed = search_request(body, q)?
+    let req = if param(q, "scroll") is .Some(_) { scroll_open_request(body, q, parsed)? } else { parsed }
     e.search_api_bytes_reply(expr, body, req, q)?
 }
 
 /// Single GET/POST `_search` as wire bytes, applying a valid URL `stored_fields` override.
 pub fn BloodseekerEngine.search_api_bytes_single(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let req = single_search_request(body, q)?
+    let parsed = single_search_request(body, q)?
+    let req = if param(q, "scroll") is .Some(_) { scroll_open_request(body, q, parsed)? } else { parsed }
     e.search_api_bytes_reply(expr, body, req, q)?
 }
 
@@ -546,7 +565,7 @@ priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: 
         full.from = 0
         full.size = 100000
         full.scroll_ttl_ms = .Some(keep)
-        let all = e.search(target, full)?
+        let all = e.search_with_batch(target, full, .Some(req.size))?
         resp = e.cm.scroll_open(move all, req.size, keep, now_ms())?
     } else {
         resp = e.search(target, req)?
