@@ -1,0 +1,273 @@
+namespace seeker_http
+
+// `_cat` tables: column selection, sorting, filtering and rendering. Rows hold raw values, so
+// that both read paths format alike and byte sizes sort by size.
+
+struct Table {
+    pub columns: Vec<str>,
+    pub rows: Vec<Vec<str>>,
+}
+
+fn table(columns: str) -> Table {
+    let names: Vec<str> = []
+    for c in columns.split(" ") {
+        names.push(c.clone())
+    }
+    Table { columns: move names, rows: [] }
+}
+
+/// The short names a column also answers to in `h` and `s`.
+priv fn cat_column_aliases(column: str) -> str {
+    match column {
+        "health" => "h",
+        "status" => "s",
+        "index" => "i,idx",
+        "uuid" => "id",
+        "pri" => "p,shards.primary,shardsPrimary",
+        "rep" => "r,shards.replica,shardsReplica",
+        "docs.count" => "dc,docsCount",
+        "docs.deleted" => "dd,docsDeleted",
+        "store.size" => "ss,storeSize",
+        "shard" => "s,sh",
+        "prirep" => "p,pr,primaryOrReplica",
+        "state" => "st",
+        "docs" => "d,dc",
+        "store" => "sto",
+        "node" => "n",
+        "count" => "dc,docs.count,docsCount",
+        _ => "",
+    }
+}
+
+priv fn column_named(t: Table, name: str) -> Option<u64> {
+    for k in 0..t.columns.len() {
+        if t.columns[k] == name {
+            return .Some(k)
+        }
+    }
+    for k in 0..t.columns.len() {
+        for alias in cat_column_aliases(t.columns[k]).split(",") {
+            if alias == name && !name.is_empty() {
+                return .Some(k)
+            }
+        }
+    }
+    .None
+}
+
+/// The columns to show as `(position, header)`; a named column keeps the name asked for.
+priv fn selected(t: Table, q: Vec<(str, str)>) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let .Some(spec) = param(q, "h") else {
+        for k in 0..t.columns.len() {
+            out.push((k, t.columns[k].clone()))
+        }
+        return out
+    }
+    for part in spec.split(",") {
+        let want = part.trim().clone()
+        if want.contains("*") {
+            for k in 0..t.columns.len() {
+                if seeker_query.glob_match(want, t.columns[k]) {
+                    out.push((k, t.columns[k].clone()))
+                }
+            }
+        } else if column_named(t, want) is .Some(k) {
+            out.push((k, want.clone()))
+        }
+    }
+    out
+}
+
+/// The `s` parameter as `(position, descending)` keys.
+priv fn sort_keys(t: Table, q: Vec<(str, str)>) -> Vec<(u64, bool)> fails { seeker_core.SeekerError } {
+    let keys: Vec<(u64, bool)> = []
+    let .Some(spec) = param(q, "s") else { return keys }
+    for part in spec.split(",") {
+        let name = part.trim().clone()
+        let desc = name.ends_with(":desc")
+        if desc {
+            name = name[0..name.len() - 5].clone()
+        } else if name.ends_with(":asc") {
+            name = name[0..name.len() - 4].clone()
+        }
+        if name.is_empty() {
+            continue
+        }
+        let .Some(k) = column_named(t, name) else { fail bad("Unable to sort by unknown sort key `$name`") }
+        keys.push((k, desc))
+    }
+    keys
+}
+
+priv fn number(s: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(s)
+    n
+}
+
+priv fn compare_cells(a: str, b: str) -> Ordering {
+    if number(a) is .Some(x) {
+        if number(b) is .Some(y) {
+            return x.cmp(y)
+        }
+    }
+    a.cmp(b)
+}
+
+/// Row positions in reply order: filtered by `health`, then sorted, ties in listing order.
+priv fn row_order(t: Table, q: Vec<(str, str)>) -> Vec<u64> fails { seeker_core.SeekerError } {
+    let health: Option<(u64, str)> = .None
+    if param(q, "health") is .Some(want) {
+        if column_named(t, "health") is .Some(k) {
+            if want != "green" && want != "yellow" && want != "red" {
+                fail bad("unknown health value [$want]")
+            }
+            health = .Some((k, want.clone()))
+        }
+    }
+    let order: Vec<u64> = []
+    for n in 0..t.rows.len() {
+        if health is .Some(h) {
+            if t.rows[n][h.0] != h.1 {
+                continue
+            }
+        }
+        order.push(n)
+    }
+    let keys = sort_keys(t, q)?
+    if !keys.is_empty() {
+        order.sort_by({ a, b =>
+            let found: Ordering = .Equal
+            for key in keys {
+                let next = compare_cells(t.rows[a][key.0], t.rows[b][key.0])
+                if next != .Equal {
+                    found = if !key.1 { next } else if next == .Less { .Greater } else { .Less }
+                    break
+                }
+            }
+            if found == .Equal { a.cmp(b) } else { found }
+        })
+    }
+    order
+}
+
+priv fn is_bytes(column: str) -> bool {
+    column == "store.size" || column == "pri.store.size" || column == "store" || column == "size" || column == "disk.indices"
+}
+
+priv fn is_numeric(column: str) -> bool {
+    is_bytes(column) || column == "pri" || column == "rep" || column == "docs.count" || column == "docs.deleted" || column == "docs" || column == "shards" || column == "count"
+}
+
+/// The divisor the `bytes` parameter names; zero asks for readable units.
+priv fn byte_unit(q: Vec<(str, str)>) -> u64 fails { seeker_core.SeekerError } {
+    let .Some(name) = param(q, "bytes") else { return 0 }
+    match name {
+        "b" => 1,
+        "k" | "kb" => 1024,
+        "m" | "mb" => 1048576,
+        "g" | "gb" => 1073741824,
+        "t" | "tb" => 1099511627776,
+        "p" | "pb" => 1125899906842624,
+        _ => fail bad("unknown byte size unit [$name]"),
+    }
+}
+
+/// `5201` as `5kb`, or with a `bytes` unit as a whole count of it. One decimal, truncated.
+priv fn byte_text(raw: str, unit: u64) -> str {
+    let .Some(n) = number(raw) else { return raw.clone() }
+    if unit > 0 {
+        return "${n / unit}"
+    }
+    let size: u64 = 1
+    let suffix: str = "b"
+    for name in ["kb", "mb", "gb", "tb", "pb"] {
+        if n / size < 1024 {
+            break
+        }
+        size = size * 1024
+        suffix = name.clone()
+    }
+    let tenths = n / size * 10 + n % size * 10 / size
+    if tenths % 10 == 0 { "${tenths / 10}$suffix" } else { "${tenths / 10}.${tenths % 10}$suffix" }
+}
+
+priv fn pad(s: str, width: u64, right: bool) -> str {
+    let fill = ""
+    while s.len() + fill.len() < width {
+        fill.push(" ")
+    }
+    if right {
+        fill.push(s)
+        return fill
+    }
+    let out = s.clone()
+    out.push(fill)
+    out
+}
+
+priv fn rendered(t: Table, q: Vec<(str, str)>) -> HttpResponseData fails { seeker_core.SeekerError } {
+    let picked = selected(t, q)
+    let order = row_order(t, q)?
+    let unit = byte_unit(q)?
+    let lines: Vec<Vec<str>> = []
+    for n in order {
+        let line: Vec<str> = []
+        for column in picked {
+            let k = column.0
+            line.push(if is_bytes(t.columns[k]) { byte_text(t.rows[n][k], unit) } else { t.rows[n][k].clone() })
+        }
+        lines.push(move line)
+    }
+    if (param(q, "format") ?? "") == "json" {
+        let out: Vec<seeker_core.JsonVal> = []
+        for line in lines {
+            let fields: Vec<(str, seeker_core.JsonVal)> = []
+            for k in 0..picked.len() {
+                fields.push((picked[k].1.clone(), js(line[k])))
+            }
+            out.push(jo(move fields))
+        }
+        return ok(ja(move out))
+    }
+    let header = flag(q, "v")
+    let widths: Vec<u64> = []
+    for k in 0..picked.len() {
+        let w: u64 = if header { picked[k].1.len() } else { 0 }
+        for line in lines {
+            if line[k].len() > w {
+                w = line[k].len()
+            }
+        }
+        widths.push(w)
+    }
+    let text = ""
+    if header {
+        for k in 0..picked.len() {
+            if k > 0 {
+                text.push(" ")
+            }
+            text.push(if k + 1 == picked.len() { picked[k].1.clone() } else { pad(picked[k].1, widths[k], false) })
+        }
+        text.push("\n")
+    }
+    for line in lines {
+        for k in 0..picked.len() {
+            if k > 0 {
+                text.push(" ")
+            }
+            let right = is_numeric(t.columns[picked[k].0])
+            text.push(if k + 1 == picked.len() && !right { line[k].clone() } else { pad(line[k], widths[k], right) })
+        }
+        text.push("\n")
+    }
+    reply(200, "text/plain; charset=UTF-8", text)
+}
+
+fn render(t: Table, q: Vec<(str, str)>) -> HttpResponseData {
+    let done: Result<HttpResponseData, seeker_core.SeekerError> = try rendered(t, q)
+    match move done {
+        .Ok(out) => out.clone(),
+        .Err(err) => error_reply(err.clone()),
+    }
+}
