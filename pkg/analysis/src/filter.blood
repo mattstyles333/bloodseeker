@@ -220,7 +220,9 @@ fn shingles(tokens: Vec<seeker_core.Token>, min: u64, max: u64, unigrams: bool, 
             has_word = has_word || slots[last].token_type != "filler"
             if size >= min && has_word {
                 let start = slots[i].start_offset
-                out.push(seeker_core.Token { term: term.clone(), start_offset: start, end_offset: std.num.max(start, slots[last].end_offset), position, position_length: size, token_type: "shingle" })
+                // Without unigrams Lucene counts lengths from the smallest shingle.
+                let length = if unigrams { size } else { size - min + 1 }
+                out.push(seeker_core.Token { term: term.clone(), start_offset: start, end_offset: std.num.max(start, slots[last].end_offset), position, position_length: length, token_type: "shingle" })
             }
         }
         if out.len() > before {
@@ -451,7 +453,32 @@ fn word_delimiter(tokens: Vec<seeker_core.Token>, w: WordDelimiter) -> Vec<seeke
             out.push(move made)
         }
     }
+    sort_positions(mut out)
     out
+}
+
+/// Restores position order after stacked inputs each added a graph; ties keep their order.
+fn sort_positions(mut tokens: Vec<seeker_core.Token>) {
+    let ordered = for i in 1..tokens.len() {
+        if tokens[i].position < tokens[i - 1].position {
+            break false
+        }
+    } else {
+        true
+    }
+    if ordered {
+        return
+    }
+    let order: Vec<(u64, u64)> = []
+    for i in 0..tokens.len() {
+        order.push((tokens[i].position, i))
+    }
+    order.sort()
+    let sorted: Vec<seeker_core.Token> = []
+    for o in order {
+        sorted.push(tokens[o.1].clone())
+    }
+    tokens = move sorted
 }
 
 fn fingerprint(tokens: Vec<seeker_core.Token>, separator: str, max_size: u64) -> Vec<seeker_core.Token> {
