@@ -1,0 +1,95 @@
+namespace seeker_agg
+
+/// One explicit numeric `docvalue_fields` entry of a root `top_hits` aggregation.
+priv struct TopHitField {
+    name: str,
+    target: str,
+}
+
+/// Whether `name` is, or is under, a `nested` mapping.
+priv fn top_field_under_nested<R: ?Discard + seeker_core.ShardReader>(r: R, name: str) -> bool {
+    for i in 0..name.len() {
+        if name.byte(i) == '.' && r.field_mapping(name[0..i].clone()) is .Some(f) && f.field_type == .Nested {
+            return true
+        }
+    }
+    false
+}
+
+priv fn top_field_numeric(t: seeker_core.FieldType) -> bool {
+    t == .Long || t == .Integer || t == .Short || t == .Byte || t == .Double || t == .Float || t == .RankFeature
+}
+
+/// The explicit, unformatted numeric fields a root `top_hits` body requests through
+/// `docvalue_fields`. Mixed `fields` requests, wildcards, formats and nested paths keep
+/// their existing behaviour.
+priv fn top_hit_fields<R: ?Discard + seeker_core.ShardReader>(r: R, params: seeker_core.JsonVal) -> Vec<TopHitField> {
+    let out: Vec<TopHitField> = []
+    if params.get("fields") is .Some(_) {
+        return out
+    }
+    let .Some(given) = params.get("docvalue_fields") else { return out }
+    let items = given.as_array() ?? [given.clone()]
+    for item in items {
+        let name = ""
+        if item.as_str() is .Some(s) {
+            name = s.clone()
+        } else if item.get("format") is .None {
+            if item.get("field") is .Some(field) {
+                name = field.as_str() ?? ""
+            }
+        }
+        if name.is_empty() || name.contains("*") {
+            continue
+        }
+        if top_field_under_nested(r, name) {
+            continue
+        }
+        let .Some(mapping) = r.field_mapping(name) else { continue }
+        let target = name.clone()
+        if mapping.field_type == .Alias {
+            if mapping.alias_path.is_empty() {
+                continue
+            }
+            let path = mapping.alias_path
+            let .Some(aliased) = r.field_mapping(path) else { continue }
+            if aliased.field_type == .Alias || top_field_under_nested(r, path) {
+                continue
+            }
+            target = path.clone()
+            mapping = aliased
+        }
+        if !mapping.doc_values || !top_field_numeric(mapping.field_type) {
+            continue
+        }
+        out.push(TopHitField { name: name.clone(), target: target.clone() })
+    }
+    out
+}
+
+/// The `fields` object of one kept root hit: real numeric doc values only, ascending,
+/// with duplicates and the sign of zero kept. `.None` when no requested field has values.
+priv fn top_hit_fields_json<R: ?Discard + seeker_core.ShardReader>(r: R, fields: [TopHitField], doc_id: u32) -> Option<seeker_core.JsonVal> {
+    let out = seeker_core.json_obj([])
+    let any = false
+    for f in fields {
+        let values: Vec<seeker_core.JsonVal> = []
+        for dv in r.doc_values(f.target, doc_id) {
+            match dv {
+                .Int { val } => values.push(seeker_core.json_int(val)),
+                .Float { val } => values.push(seeker_core.json_float(val)),
+                _ => {},
+            }
+        }
+        if values.is_empty() {
+            continue
+        }
+        values.sort_by { a, b =>
+            let order = seeker_core.compare_sort_numbers(a, b) ?? 0
+            if order < 0 { .Less } else if order > 0 { .Greater } else { .Equal }
+        }
+        out.set_field(f.name, seeker_core.json_arr(move values))
+        any = true
+    }
+    if any { .Some(out) } else { .None }
+}
