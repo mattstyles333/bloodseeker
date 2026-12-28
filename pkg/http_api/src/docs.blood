@@ -76,7 +76,7 @@ priv fn check_metadata(verb: str, meta: seeker_core.JsonVal, at: u64) fails { se
         }
         let text = field.1.as_str()
         let ok = if key == "_source" {
-            !((field.1 is .Int { .. }) || (field.1 is .Float { .. }) || (field.1 is .Null))
+            !((field.1 is .Int { .. }) || (field.1 is .Float { .. }))
         } else if key == "_index" {
             !(text ?? "").is_empty()
         } else if key == "_id" {
@@ -85,10 +85,10 @@ priv fn check_metadata(verb: str, meta: seeker_core.JsonVal, at: u64) fails { se
             let op = text ?? ""
             (verb == "index" && (op == "index" || op == "create")) || (verb == "create" && op == "create")
         } else if key == "require_alias" {
-            require_alias_value(field.1).is_some()
+            (field.1 is .Null) || require_alias_value(field.1).is_some()
         } else if key == "retry_on_conflict" {
-            let count: Option<u64> = try guard_number(key, field.1, MAX_SEQ)
-            count.is_some()
+            let count: Option<i64> = try std.num.parse_i64(text ?? "")
+            (field.1 is .Int { .. }) || count.is_some()
         } else if key == "routing" || key == "_routing" || key == "pipeline" {
             (field.1 is .Str { .. }) || (field.1 is .Int { .. }) || (field.1 is .Bool { .. })
         } else {
@@ -151,7 +151,8 @@ priv fn parse_actions(default_index: str, lines: Vec<view str>, q: Vec<(str, str
         }
         a.pipeline = meta_text(meta, "pipeline", param(q, "pipeline") ?? "")
         // The item's flag overrides the URL's, including with `false`; deletes have none.
-        let flagged = if meta.get("require_alias") is .Some(v) { require_alias_value(v) ?? false } else { require_alias }
+        // A null flag is unset, so the URL's applies; the metadata was type-checked above.
+        let flagged = if meta.get("require_alias") is .Some(v) { require_alias_value(v) ?? require_alias } else { require_alias }
         a.require_alias = verb != "delete" && flagged
         a.op_type = if verb == "create" { "create" } else { meta_text(meta, "op_type", "index") }
         let guards: Vec<(str, seeker_core.JsonVal)> = []
