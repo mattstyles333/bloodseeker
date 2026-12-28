@@ -3,6 +3,9 @@ namespace seeker_agg
 /// Most buckets one aggregation may produce.
 priv const MAX_BUCKETS: u64 = 65536
 
+/// The reference engines' reason for a `top_hits` that may keep no hit.
+priv const ZERO_HIT_WINDOW: str = "numHits must be > 0; please use TotalHitCountCollector if you just need the total hit count"
+
 /// One parsed aggregation and its sub-aggregations.
 pub struct AggSpec {
     pub name: str,
@@ -190,21 +193,46 @@ pub fn accumulate_shard<R: ?Discard + seeker_core.ShardReader>(r: R, specs: [Agg
     accumulate_shard_view(r, specs, matched_docs, now_ms, false)?
 }
 
+/// What one shard's aggregations came to in a search.
+pub enum ShardAggOutcome {
+    /// The shard's mergeable states.
+    Complete { state: ShardAggState },
+    /// `top_hits` asked for `_source` fields of a root hit it selects and the mapping disables
+    /// `_source`.
+    SourceDisabled,
+    /// A `top_hits` with `from` and `size` both 0 had a document to collect. `error` is the
+    /// shard's failure; the caller adds the shard number.
+    ZeroHitWindow { error: seeker_core.SeekerError },
+}
+
 /// `accumulate_shard` for a search whose `top_hits` may show `_source` as a read does
 /// (`SearchRequest.read_view`). Matching and values always use the record's source.
 pub fn accumulate_shard_view<R: ?Discard + seeker_core.ShardReader>(r: R, specs: [AggSpec], matched_docs: [(u32, f64)], now_ms: i64, read_view: bool) -> ShardAggState fails { seeker_core.SeekerError } {
-    let (state, _) = accumulate_checked(r, specs, matched_docs, now_ms, read_view, false)?
-    move state
+    match accumulate_checked(r, specs, matched_docs, now_ms, read_view, false)? {
+        .Complete { state } => state.clone(),
+        .ZeroHitWindow { error } => fail error.clone(),
+        .SourceDisabled => fail seeker_core.SeekerError.internal("unchecked aggregation refused a source"),
+    }
 }
 
 /// `accumulate_shard_view` that returns `.None`, the shard failing its search, when `top_hits`
 /// asks for `_source` fields of a root hit it selects and the mapping disables `_source`.
+/// A zero `top_hits` window fails; `accumulate_search_outcome` returns it instead.
 pub fn accumulate_search_shard<R: ?Discard + seeker_core.ShardReader>(r: R, specs: [AggSpec], matched_docs: [(u32, f64)], now_ms: i64, read_view: bool) -> Option<ShardAggState> fails { seeker_core.SeekerError } {
-    let (state, refused) = accumulate_checked(r, specs, matched_docs, now_ms, read_view, true)?
-    if refused { .None } else { .Some(move state) }
+    match accumulate_search_outcome(r, specs, matched_docs, now_ms, read_view)? {
+        .Complete { state } => .Some(state.clone()),
+        .SourceDisabled => .None,
+        .ZeroHitWindow { error } => fail error.clone(),
+    }
 }
 
-priv fn accumulate_checked<R: ?Discard + seeker_core.ShardReader>(r: R, specs: [AggSpec], matched_docs: [(u32, f64)], now_ms: i64, read_view: bool, check_source: bool) -> (ShardAggState, bool) fails { seeker_core.SeekerError } {
+/// `accumulate_search_shard` with each way a shard fails its search told apart, for a caller
+/// that answers with the other shards. A zero window wins over a disabled source.
+pub fn accumulate_search_outcome<R: ?Discard + seeker_core.ShardReader>(r: R, specs: [AggSpec], matched_docs: [(u32, f64)], now_ms: i64, read_view: bool) -> ShardAggOutcome fails { seeker_core.SeekerError } {
+    accumulate_checked(r, specs, matched_docs, now_ms, read_view, true)?
+}
+
+priv fn accumulate_checked<R: ?Discard + seeker_core.ShardReader>(r: R, specs: [AggSpec], matched_docs: [(u32, f64)], now_ms: i64, read_view: bool, check_source: bool) -> ShardAggOutcome fails { seeker_core.SeekerError } {
     let docs: Vec<Doc> = []
     for m in matched_docs {
         if r.is_live(m.0) {
@@ -213,9 +241,16 @@ priv fn accumulate_checked<R: ?Discard + seeker_core.ShardReader>(r: R, specs: [
     }
     check_mappings(r, specs)?
     // The reader is borrowed for the whole call, so its mapping cannot change under the cache.
-    let cache = Cache { fields: Map.new(), sources: Map.new(), ids: Map.new(), read_view, check_source, source_off: .None, source_refused: false }
+    let cache = Cache { fields: Map.new(), sources: Map.new(), ids: Map.new(), read_view, check_source, source_off: .None, source_refused: false, zero_window: false }
     let state = ShardAggState { state_json: accumulate_level(r, mut cache, specs, docs, now_ms)? }
-    (move state, cache.source_refused)
+    // Collection fails before any hit's source is fetched.
+    if cache.zero_window {
+        .ZeroHitWindow { error: seeker_core.SeekerError.bad_request(ZERO_HIT_WINDOW).with_index(r.index_name()).in_search_phase() }
+    } else if cache.source_refused {
+        .SourceDisabled
+    } else {
+        .Complete { state: move state }
+    }
 }
 
 /// Merges shard states and renders the `aggregations` response object, then applies pipelines.
