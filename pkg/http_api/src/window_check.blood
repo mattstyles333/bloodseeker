@@ -21,6 +21,7 @@ fn check_msearch_window(lines: Vec<view str>, q: Vec<(str, str)>) fails { seeker
         }
         let parsed = parse_msearch_body(lines[at + 1])?
         if parsed is .Some(body) {
+            require_msearch_body_object(body)?
             check_body_window(drop_empty_inner_hits(body))?
             check_stored_fields(body)?
             check_include_unmapped(body)?
@@ -48,6 +49,20 @@ priv fn parse_msearch_body(line: str) -> Option<seeker_core.JsonVal> fails { see
             fail seeker_core.SeekerError.new(400, kind, err.reason)
         },
     }
+}
+
+/// Refuses a complete `_msearch` body that is valid JSON but not an object, naming its token
+/// as the references do.
+priv fn require_msearch_body_object(body: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let token: str = match body {
+        .Object { .. } => return,
+        .Array { .. } => "START_ARRAY",
+        .Null => "VALUE_NULL",
+        .Bool { .. } => "VALUE_BOOLEAN",
+        .Str { .. } => "VALUE_STRING",
+        .Int { .. } | .Float { .. } => "VALUE_NUMBER",
+    }
+    fail seeker_core.SeekerError.new(400, "parsing_exception", "Expected [START_OBJECT] but found [$token]")
 }
 
 /// Whether parse failure of `line` is input ending inside a JSON value: at end of input, or
