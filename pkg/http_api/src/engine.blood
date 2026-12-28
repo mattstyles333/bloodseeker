@@ -61,12 +61,14 @@ pub struct WriteArgs {
     pub version: Option<u64>,
     pub version_type: str,
     pub pipeline: str,
+    /// Index, create and update only: the target must be an alias, never a concrete name.
+    pub require_alias: bool,
     /// Set when the request's versioning parameters are unusable; no write may then happen.
     pub error: Option<seeker_core.SeekerError>,
 }
 
 pub fn WriteArgs.new(index: str, id: str) -> WriteArgs {
-    WriteArgs { index: index.clone(), id: id.clone(), routing: "", op_type: "index", op_given: false, if_seq_no: .None, if_primary_term: .None, version: .None, version_type: "internal", pipeline: "", error: .None }
+    WriteArgs { index: index.clone(), id: id.clone(), routing: "", op_type: "index", op_given: false, if_seq_no: .None, if_primary_term: .None, version: .None, version_type: "internal", pipeline: "", require_alias: false, error: .None }
 }
 
 pub fn WriteArgs.from_query(index: str, id: str, q: Vec<(str, str)>) -> WriteArgs {
@@ -83,7 +85,33 @@ pub fn WriteArgs.from_query(index: str, id: str, q: Vec<(str, str)>) -> WriteArg
     }
     // The method is unknown here; `check` applies the rules of the actual verb.
     a.set_guards("index", guards)
+    let required: Result<bool, seeker_core.SeekerError> = try require_alias_param(q)
+    match required {
+        .Ok(v) => a.require_alias = v,
+        .Err(err) => a.error = .Some(err.clone()),
+    }
     a
+}
+
+/// Whether `require_alias` lets the write go to the name it was sent to. This must run before
+/// the target is resolved, which can create an index.
+fn BloodseekerEngine.alias_allows(e: BloodseekerEngine, a: WriteArgs) -> bool {
+    if !a.require_alias {
+        return true
+    }
+    for d in e.cm.cluster.aliases {
+        if d.alias == a.index {
+            return true
+        }
+    }
+    false
+}
+
+priv fn BloodseekerEngine.check_alias(e: BloodseekerEngine, a: WriteArgs) -> () fails { seeker_core.SeekerError } {
+    if !e.alias_allows(a) {
+        let name = a.index.clone()
+        fail seeker_core.SeekerError.new(404, "index_not_found_exception", "no such index [$name] and [require_alias] request flag is [true]").with_index(name)
+    }
 }
 
 pub fn BloodseekerEngine.find(e: BloodseekerEngine, name: str) -> Option<u64> {
@@ -596,6 +624,7 @@ pub fn BloodseekerEngine.index_document(mut e: BloodseekerEngine, a: WriteArgs, 
     if a.id.len() > 512 {
         fail bad("_id is too long, must be no longer than 512 bytes")
     }
+    e.check_alias(a)?
     let i = e.write_index(a.index)?
     let id = a.id.clone()
     let op = a.op_type.clone()
@@ -703,6 +732,7 @@ pub fn BloodseekerEngine.get_record(e: BloodseekerEngine, i: u64, id: str, routi
 /// The `_update` API: partial `doc`, `script`, `upsert` and `doc_as_upsert`.
 pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs, body: seeker_core.JsonVal) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     a.check("update")?
+    e.check_alias(a)?
     let i = e.write_index(a.index)?
     let name = e.indices[i].name.clone()
     let found = e.get_record(i, a.id, a.routing)
