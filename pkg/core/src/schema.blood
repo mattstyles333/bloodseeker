@@ -58,6 +58,8 @@ pub struct FieldMapping {
     /// Whether a text field may be sorted on. `None` when unknown: mappings written before
     /// the flag was kept dropped an explicit `true`, so those are not refused.
     pub fielddata: Option<bool>,
+    /// A text field's `term_vector` mode as written; empty when not given, which means `no`.
+    pub term_vector: str,
     pub ignore_above: u64,
     pub null_value: Option<JsonVal>,
     pub copy_to: Vec<str>,
@@ -99,6 +101,9 @@ pub struct IndexMapping {
     pub dynamic_templates: Vec<DynamicTemplate>,
     /// Whether `merge` gives text fields that do not say `fielddata` the default, false.
     pub fielddata_default: bool,
+    /// Set on a resolved template: the next `merge`, the create request's, replaces each
+    /// restated field's `term_vector`, omission included. Never serialised.
+    pub from_template: bool,
 }
 
 pub struct AnalyzerDef {
@@ -239,6 +244,7 @@ pub fn FieldMapping.new(name: str, field_type: FieldType) -> FieldMapping {
         store: false,
         doc_values: !is_text,
         fielddata: if is_text { .Some(false) } else { .None },
+        term_vector: "",
         ignore_above: 0,
         null_value: .None,
         copy_to: [],
@@ -338,6 +344,13 @@ pub fn FieldMapping.from_json(name: str, v: JsonVal) -> FieldMapping fails { See
     f.store = bool_of(v, "store", false)
     f.doc_values = bool_of(v, "doc_values", f.doc_values)
     f.fielddata = if field_type == .Text && v.get("fielddata") is .Some(_) { .Some(bool_of(v, "fielddata", false)) } else { .None }
+    if field_type == .Text {
+        f.term_vector = text_of(v, "term_vector", "")
+        match f.term_vector {
+            "" | "no" | "yes" | "with_positions" | "with_offsets" | "with_positions_offsets" | "with_positions_payloads" | "with_positions_offsets_payloads" => {},
+            other => fail SeekerError.mapper_error("Unknown value [$other] for field [term_vector] on field [$name]"),
+        }
+    }
     f.ignore_above = number_of(v, "ignore_above", 0.0)?.to_u64()
     f.null_value = v.get("null_value")
     f.copy_to = strings_of(v, "copy_to")
@@ -405,6 +418,9 @@ pub fn FieldMapping.to_json(f: FieldMapping) -> JsonVal {
     if f.fielddata is .Some(on) {
         out.push(("fielddata", json_bool(on)))
     }
+    if !f.term_vector.is_empty() && f.term_vector != "no" {
+        out.push(("term_vector", json_str(f.term_vector)))
+    }
     if f.ignore_above > 0 {
         out.push(("ignore_above", json_int(f.ignore_above.to_i64())))
     }
@@ -439,7 +455,7 @@ pub fn FieldMapping.to_json(f: FieldMapping) -> JsonVal {
 
 /// An empty dynamic mapping that keeps `_source`.
 pub fn IndexMapping.new() -> IndexMapping {
-    IndexMapping { dynamic: .True, dynamic_set: false, source_enabled: true, source_set: false, source_includes: [], source_excludes: [], properties: [], dynamic_templates: [], fielddata_default: true }
+    IndexMapping { dynamic: .True, dynamic_set: false, source_enabled: true, source_set: false, source_includes: [], source_excludes: [], properties: [], dynamic_templates: [], fielddata_default: true, from_template: false }
 }
 
 /// Parses the body of `mappings`.
@@ -564,8 +580,9 @@ priv fn find_field(fields: Vec<FieldMapping>, dotted: str) -> Option<FieldMappin
 
 /// Adds the fields and templates of `other`; changing a field's type is an error and leaves `m` unchanged.
 pub fn IndexMapping.merge(mut m: IndexMapping, other: IndexMapping) fails { SeekerError } {
-    let properties = merge_fields(m.properties, other.properties, m.fielddata_default)?
+    let properties = merge_fields(m.properties, other.properties, m.fielddata_default, m.from_template)?
     m.properties = properties
+    m.from_template = false
     if other.dynamic_set || other.dynamic != .True {
         m.dynamic = other.dynamic
         m.dynamic_set = true
@@ -586,7 +603,7 @@ pub fn IndexMapping.merge(mut m: IndexMapping, other: IndexMapping) fails { Seek
     }
 }
 
-priv fn merge_fields(base: Vec<FieldMapping>, patch: Vec<FieldMapping>, fill: bool) -> Vec<FieldMapping> fails { SeekerError } {
+priv fn merge_fields(base: Vec<FieldMapping>, patch: Vec<FieldMapping>, fill: bool, overlay: bool) -> Vec<FieldMapping> fails { SeekerError } {
     let out = base.clone()
     for f in patch {
         let at = out.len()
@@ -610,11 +627,53 @@ priv fn merge_fields(base: Vec<FieldMapping>, patch: Vec<FieldMapping>, fill: bo
         if merged.fielddata is .None {
             merged.fielddata = out[at].fielddata
         }
-        merged.properties = merge_fields(out[at].properties, f.properties, fill)?
-        merged.sub_fields = merge_fields(out[at].sub_fields, f.sub_fields, fill)?
+        // Over a template the request's definition stands. Otherwise an omitted mode keeps the old
+        // one and a mapping without one may gain it (recovery); updates are held to more by
+        // `check_term_vectors`.
+        if overlay {
+        } else if merged.term_vector.is_empty() {
+            merged.term_vector = out[at].term_vector.clone()
+        } else if !out[at].term_vector.is_empty() && out[at].term_vector != merged.term_vector {
+            fail SeekerError.bad_request("Mapper for [${f.name}] conflicts with existing mapper: cannot update parameter [term_vector] from [${out[at].term_vector}] to [${merged.term_vector}]")
+        }
+        merged.properties = merge_fields(out[at].properties, f.properties, fill, overlay)?
+        merged.sub_fields = merge_fields(out[at].sub_fields, f.sub_fields, fill, overlay)?
         out[at] = merged
     }
     out
+}
+
+/// Fails when a mapping update would change an existing text field's effective `term_vector`,
+/// where an omitted mode means `no`. Not part of `merge`, which recovery also runs.
+pub fn IndexMapping.check_term_vectors(m: IndexMapping, patch: IndexMapping) fails { SeekerError } {
+    check_vector_modes(m.properties, patch.properties)?
+}
+
+priv fn check_vector_modes(base: Vec<FieldMapping>, patch: Vec<FieldMapping>) fails { SeekerError } {
+    for f in patch {
+        for old in base {
+            // A type change is refused by `merge`.
+            if old.name != f.name || old.field_type != f.field_type {
+                continue
+            }
+            let same = old.term_vector == f.term_vector || (mode_is_no(old.term_vector) && mode_is_no(f.term_vector))
+            if !same {
+                let from = effective_mode(old.term_vector)
+                let to = effective_mode(f.term_vector)
+                fail SeekerError.bad_request("Mapper for [${f.name}] conflicts with existing mapper: cannot update parameter [term_vector] from [$from] to [$to]")
+            }
+            check_vector_modes(old.properties, f.properties)?
+            check_vector_modes(old.sub_fields, f.sub_fields)?
+        }
+    }
+}
+
+priv fn mode_is_no(mode: str) -> bool {
+    mode.is_empty() || mode == "no"
+}
+
+priv fn effective_mode(mode: str) -> str {
+    if mode.is_empty() { "no" } else { mode.clone() }
 }
 
 pub fn AnalysisSettings.new() -> AnalysisSettings {

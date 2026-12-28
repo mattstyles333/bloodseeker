@@ -25,7 +25,20 @@ priv fn sort_keys(sort: [seeker_core.JsonVal]) -> Vec<SortKey> {
             out.push(SortKey { field: f.0.clone(), desc, missing_first: text_at(f.1, "missing") == "_first" })
         }
     }
+    // A sole descending `_score` merges by score: its hits carry no `sort` values.
+    if sort.len() == 1 && out.len() == 1 && out[0].field == "_score" && by_score_desc(sort[0]) {
+        return []
+    }
     out
+}
+
+/// Whether a `_score` sort element keeps the default descending order, in any letter case.
+priv fn by_score_desc(item: seeker_core.JsonVal) -> bool {
+    for f in item.as_object() ?? [] {
+        let order = if f.1.as_str() is .Some(s) { s.clone() } else { text_at(f.1, "order") }
+        return order.is_empty() || std.text.lower(order) == "desc"
+    }
+    true
 }
 
 priv fn cmp_values(a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> i64 {

@@ -369,18 +369,18 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
         if !readable(v, v.resolve(expr)?, ctx)? {
             return .None
         }
-        let us = (std.sys.Clock.now() - started) / 1000
+        let ns = std.sys.Clock.now() - started
         std.sync.Shared.with_mutex(ctx.aux, { mut a =>
             a.search_total += 1
-            a.latency.record(us)
+            a.latency.record(ns / 1000)
         })
-        return .Some(json_reply(move found))
+        return .Some(json_reply(with_took(move found, ns / 1_000_000)))
     }
     let parsed = parse_body(body)?
     let req = search_request(parsed, q)?
     let .Some(resp) = view_run(v, ctx, expr, parsed, req)? else { return .None }
     let out = json_reply(seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0))
-    remember_read(ctx.aux, key, out.body, req.size <= 1000)
+    remember_read(ctx.aux, key, out.body, !req.profile && req.size <= 1000)
     let us = (std.sys.Clock.now() - started) / 1000
     std.sync.Shared.with_mutex(ctx.aux, { mut a => a.latency.record(us) })
     .Some(move out)
