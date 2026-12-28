@@ -97,36 +97,138 @@ priv fn write_selected(mut out: std.bytes.Bytes, value: seeker_core.JsonVal, spe
     true
 }
 
+/// The parsed document GET options: the source selector and requested stored fields.
+struct DocReadOptions {
+    pub source: seeker_core.JsonVal,
+    pub stored: Option<Vec<str>>,
+    pub needs_mapping: bool,
+}
+
+/// A document GET's stored-field projection: the index mapping and the deduped names.
+struct StoredProjection {
+    pub mapping: seeker_core.IndexMapping,
+    pub names: Vec<str>,
+}
+
+/// The last `stored_fields` URL value split on commas and deduped, with presence and its
+/// literal `_source` selector kept apart so empty and wildcard values still hide the source.
+priv fn doc_read_options(q: Vec<(str, str)>) -> DocReadOptions fails { seeker_core.SeekerError } {
+    let explicit = url_source(q)?
+    let raw = last_param(q, "stored_fields")
+    let present = raw is .Some(_)
+    let names: Vec<str> = []
+    if raw is .Some(text) {
+        for name in text.split(",") {
+            if !name.is_empty() && !names.contains(name.clone()) {
+                names.push(name.clone())
+            }
+        }
+    }
+    let magic = names.contains("_source")
+    let needs_mapping = names_need_mapping(names.view_of())
+    let source: seeker_core.JsonVal = match move explicit {
+        .Some(spec) => spec,
+        .None => if present && !magic { jb(false) } else { jb(true) },
+    }
+    let stored: Option<Vec<str>> = if present { .Some(move names) } else { .None }
+    DocReadOptions { source, stored: move stored, needs_mapping }
+}
+
+priv fn names_need_mapping(names: [str]) -> bool {
+    for name in names {
+        if !name.starts_with("_") && !name.contains("*") && !name.contains("?") {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether an exact selector path maps to an object or nested container.
+priv fn container_selector(fields: Vec<seeker_core.FieldMapping>, prefix: str, target: str) -> bool {
+    for f in fields {
+        let path = if prefix.is_empty() { f.name.clone() } else { "$prefix.${f.name}" }
+        if path == target {
+            return f.field_type == .Object || f.field_type == .Nested
+        }
+        if f.field_type != .Nested && target.len() > path.len() && target.starts_with(path) && target.byte(path.len()) == '.' {
+            if container_selector(f.properties, path, target) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn check_stored_containers(mapping: seeker_core.IndexMapping, names: Vec<str>) fails { seeker_core.SeekerError } {
+    for name in names {
+        if name.starts_with("_") || name.contains("*") || name.contains("?") {
+            continue
+        }
+        if container_selector(mapping.properties, "", name) {
+            fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "field [$name] isn't a leaf field")
+        }
+    }
+}
+
+priv fn visible_source(source: seeker_index.RealtimeSource) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    match source {
+        .Disabled => .None,
+        .Filtered(value) => .Some(value.clone()),
+        .Stored(raw) => .Some(parse_stored(raw.view_of())?),
+    }
+}
+
+/// Projects requested stored fields from the document's visible source before URL filtering.
+priv fn doc_stored_projection(d: seeker_index.RealtimeDoc, projection: Option<StoredProjection>) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let .Some(req) = projection else { return .None }
+    check_stored_containers(req.mapping, req.names)?
+    let .Some(source) = visible_source(d.source)? else { return .None }
+    seeker_query.document_stored_fields(req.mapping, source, req.names)
+}
+
 /// Appends one `_doc` or `_mget` result object and returns its status. A failure leaves a
 /// partial object in `out`, so a caller that carries on must write each result apart.
-fn write_doc(mut out: std.bytes.Bytes, index: str, id: str, found: Option<seeker_index.RealtimeDoc>, spec: seeker_core.JsonVal) -> u16 fails { seeker_core.SeekerError } {
+fn write_doc(mut out: std.bytes.Bytes, index: str, id: str, found: Option<seeker_index.RealtimeDoc>, spec: seeker_core.JsonVal, projection: Option<StoredProjection>) -> u16 fails { seeker_core.SeekerError } {
     let .Some(d) = found else {
         seeker_core.JsonVal.write_json(jo([("_index", js(index)), ("_id", js(id)), ("found", jb(false))]), mut out)
         return 404
     }
+    let fields = doc_stored_projection(d, projection)?
     let head = jo([("_index", js(index)), ("_id", js(d.meta.id)), ("_version", ju(d.meta.version)), ("_seq_no", ju(d.meta.seq_no)), ("_primary_term", ju(d.meta.primary_term)), ("found", jb(true))])
     if !d.meta.routing.is_empty() {
         head.set_field("_routing", js(d.meta.routing))
     }
     let text = head.to_json()
-    // Reopen the metadata object to add `_source`.
+    // Reopen the metadata object to add `_source` and `fields`.
     out.push_str(text[0..text.len() - 1])
     let source = std.bytes.Bytes.new()
     if write_source(mut source, d.source, spec)? {
         out.push_str(",\"_source\":")
         out.push_bytes(source.view_of())
     }
+    if fields is .Some(value) {
+        out.push_str(",\"fields\":")
+        seeker_core.JsonVal.write_json(value, mut out)
+    }
     out.push_byte('}')
     200
 }
 
 /// The `_doc` GET or HEAD reply.
-fn doc_get_reply(index: str, id: str, found: Option<seeker_index.RealtimeDoc>, spec: seeker_core.JsonVal, head: bool) -> HttpResponseData fails { seeker_core.SeekerError } {
+fn doc_get_reply(index: str, id: str, found: Option<seeker_index.RealtimeDoc>, move options: DocReadOptions, move mapping: Option<seeker_core.IndexMapping>, head: bool) -> HttpResponseData fails { seeker_core.SeekerError } {
     if head {
         return exists(found is .Some(_))
     }
+    let DocReadOptions { source, stored, needs_mapping: _ } = options
+    let projection: Option<StoredProjection> = match move stored {
+        .Some(names) => match mapping {
+            .Some(index_mapping) => .Some(StoredProjection { mapping: index_mapping, names }),
+            .None => .None,
+        },
+        .None => .None,
+    }
     let out = std.bytes.Bytes.new()
-    let status = write_doc(mut out, index, id, found, spec)?
+    let status = write_doc(mut out, index, id, found, source, projection)?
     HttpResponseData { status, content_type: "application/json", headers: [], body: std.bytes.Bytes.into_vec(move out) }
 }
 
@@ -153,7 +255,7 @@ fn source_get_reply(index: str, id: str, found: Option<seeker_index.RealtimeDoc>
 /// One `_mget` result object, written apart so that a failure leaves nothing in the reply.
 fn mget_entry(name: str, id: str, found: Option<seeker_index.RealtimeDoc>, spec: seeker_core.JsonVal) -> std.bytes.Bytes fails { seeker_core.SeekerError } {
     let item = std.bytes.Bytes.new()
-    let _ = write_doc(mut item, name, id, found, spec)?
+    let _ = write_doc(mut item, name, id, found, spec, .None)?
     move item
 }
 
