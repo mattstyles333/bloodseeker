@@ -1,0 +1,335 @@
+namespace seeker_http
+
+const MAX_PITS: u64 = 300
+const MAX_PIT_KEEP_ALIVE_MS: i64 = 86400000
+
+/// One index as it was when the point in time was opened.
+struct PitIndex {
+    pub name: str,
+    pub uuid: str,
+    pub gen: u64,
+    pub schema: u64,
+    /// Immutable segments and live sets, shared by every context opened at this generation.
+    pub frozen: std.sync.Shared<PublishedIndex>,
+}
+
+struct PitContext {
+    pub id: str,
+    /// The expression it was opened with, which decides the alias filters.
+    pub expr: str,
+    pub aliases: Vec<seeker_core.AliasDef>,
+    pub created_ms: i64,
+    /// Atomics, so that searches running beside each other can extend the context.
+    pub keep_alive_ms: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub expires_ms: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub indices: Vec<PitIndex>,
+}
+
+/// The open points in time. Each holds frozen shard snapshots until closed or expired.
+struct PitStore {
+    pub contexts: Vec<PitContext>,
+    pub counter: u64,
+}
+
+fn PitStore.new() -> PitStore { PitStore { contexts: Vec.new_linear(), counter: 0 } }
+
+priv fn PitIndex.close(move i: PitIndex) {
+    let PitIndex { name: _, uuid: _, gen: _, schema: _, frozen } = move i
+    published_release(move frozen)
+}
+
+priv fn PitContext.close(move c: PitContext) {
+    let PitContext { id: _, expr: _, aliases: _, created_ms: _, keep_alive_ms, expires_ms, indices } = move c
+    std.sync.Shared.release_atomic(move keep_alive_ms)
+    std.sync.Shared.release_atomic(move expires_ms)
+    std.Vec.drain_with(move indices, { move i => PitIndex.close(move i) })
+}
+
+fn PitStore.close(move s: PitStore) {
+    let PitStore { contexts, counter: _ } = move s
+    std.Vec.drain_with(move contexts, { move c => PitContext.close(move c) })
+}
+
+priv fn PitStore.position(s: PitStore, id: str) -> Option<u64> {
+    for k in 0..s.contexts.len() {
+        if s.contexts[k].id == id {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+priv fn PitStore.remove_at(mut s: PitStore, k: u64) {
+    match s.contexts.try_remove(k) {
+        .Some(gone) => PitContext.close(move gone),
+        .None => {},
+    }
+}
+
+priv fn peek(cell: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    let out: u64 = 0
+    std.sync.Shared.with(cell, { a => out = a.load(std.sync.Ordering.Acquire) })
+    out
+}
+
+priv fn put(cell: std.sync.Shared<std.sync.Atomic<u64>>, value: u64) {
+    std.sync.Shared.with(cell, { a => a.store(value, std.sync.Ordering.Release) })
+}
+
+priv fn pit_missing(id: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(404, "search_context_missing_exception", "No search context found for id [$id]")
+}
+
+priv fn pit_keep_alive(text: str) -> i64 fails { seeker_core.SeekerError } {
+    let ms = seeker_core.parse_interval_ms(text)?
+    if ms <= 0 || ms > MAX_PIT_KEEP_ALIVE_MS {
+        fail bad("keep alive must be between 1ms and 24h")
+    }
+    ms
+}
+
+/// Expired, or one of its indices has since been deleted or closed.
+priv fn BloodseekerEngine.pit_dead(e: BloodseekerEngine, k: u64, now: i64) -> bool {
+    if peek(e.pits.contexts[k].expires_ms) <= now.to_u64() {
+        return true
+    }
+    for n in 0..e.pits.contexts[k].indices.len() {
+        let .Some(i) = e.find(e.pits.contexts[k].indices[n].name) else { return true }
+        if e.indices[i].uuid != e.pits.contexts[k].indices[n].uuid || e.indices[i].closed {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `reap_pits` has anything to release.
+fn BloodseekerEngine.has_dead_pits(e: BloodseekerEngine, now: i64) -> bool {
+    for k in 0..e.pits.contexts.len() {
+        if e.pit_dead(k, now) {
+            return true
+        }
+    }
+    false
+}
+
+fn BloodseekerEngine.reap_pits(mut e: BloodseekerEngine, now: i64) {
+    let k = e.pits.contexts.len()
+    while k > 0 {
+        k -= 1
+        if e.pit_dead(k, now) {
+            e.pits.remove_at(k)
+        }
+    }
+}
+
+/// Freezes every open index behind `expr` as a search would see it now.
+priv fn BloodseekerEngine.open_pit(mut e: BloodseekerEngine, expr: str, q: Vec<(str, str)>) -> (str, u64, i64) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let .Some(text) = param(q, "keep_alive") else { fail bad("point in time requires [keep_alive]") }
+    let keep = pit_keep_alive(text)?
+    let now = now_ms()
+    e.reap_pits(now)
+    if e.pits.contexts.len() >= MAX_PITS {
+        fail seeker_core.SeekerError.new(429, "too_many_pit_contexts_exception", "too many open point in time contexts")
+    }
+    let names = e.resolve(expr)?
+    // Every index is refreshed before any is captured, so a failure leaves nothing to release.
+    for name in names {
+        let i = e.need(name)?
+        if !e.indices[i].closed {
+            e.prepare(i)?
+        }
+    }
+    let frozen: Vec<PitIndex> = Vec.new_linear()
+    let shards: u64 = 0
+    for name in names {
+        let .Some(i) = e.find(name) else { continue }
+        if e.indices[i].closed {
+            continue
+        }
+        shards += e.indices[i].shards.len()
+        frozen.push_linear(PitIndex {
+            name: name.clone(),
+            uuid: e.indices[i].uuid.clone(),
+            gen: e.indices[i].gen,
+            schema: e.indices[i].schema,
+            frozen: e.freeze_index(i),
+        })
+    }
+    e.pits.counter += 1
+    let id = seeker_core.sha256_hex(std.bytes.of_str("pit:${e.config.node_id}:${e.pits.counter}:$now"))
+    e.pits.contexts.push_linear(PitContext {
+        id: id.clone(),
+        expr: expr.clone(),
+        aliases: e.cm.cluster.aliases.clone(),
+        created_ms: now,
+        keep_alive_ms: std.sync.Shared.new(std.sync.Atomic.new(keep.to_u64())),
+        expires_ms: std.sync.Shared.new(std.sync.Atomic.new((now + keep).to_u64())),
+        indices: move frozen,
+    })
+    (move id, shards, now)
+}
+
+/// The index's snapshot, shared with an open context that saw the same contents.
+priv fn BloodseekerEngine.freeze_index(e: BloodseekerEngine, i: u64) -> std.sync.Shared<PublishedIndex> {
+    for k in 0..e.pits.contexts.len() {
+        for n in 0..e.pits.contexts[k].indices.len() {
+            if e.pits.contexts[k].indices[n].uuid == e.indices[i].uuid && e.pits.contexts[k].indices[n].gen == e.indices[i].gen && e.pits.contexts[k].indices[n].schema == e.indices[i].schema {
+                return std.sync.Shared.share(e.pits.contexts[k].indices[n].frozen)
+            }
+        }
+    }
+    let analyzer = std.sync.Shared.new(e.indices[i].analyzer.clone())
+    let settings = std.sync.Shared.new(e.indices[i].settings.clone())
+    std.sync.Shared.new(published_of(e, i, move analyzer, move settings, true))
+}
+
+/// OpenSearch `POST /{index}/_search/point_in_time`.
+fn BloodseekerEngine.create_pit(mut e: BloodseekerEngine, expr: str, q: Vec<(str, str)>) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let (id, shards, created) = e.open_pit(expr, q)?
+    let counts = jo([("total", ju(shards)), ("successful", ju(shards)), ("skipped", ji(0)), ("failed", ji(0))])
+    ok(jo([("pit_id", js(id)), ("_shards", counts), ("creation_time", ji(created))]))
+}
+
+/// Elasticsearch `POST /{index}/_pit`.
+fn BloodseekerEngine.create_es_pit(mut e: BloodseekerEngine, expr: str, q: Vec<(str, str)>) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let (id, _, _) = e.open_pit(expr, q)?
+    ok(jo([("id", js(id))]))
+}
+
+fn BloodseekerEngine.list_pits(mut e: BloodseekerEngine) -> HttpResponseData needs { std.sys.Clock } {
+    e.reap_pits(now_ms())
+    let out: Vec<seeker_core.JsonVal> = []
+    for k in 0..e.pits.contexts.len() {
+        let keep = peek(e.pits.contexts[k].keep_alive_ms)
+        out.push(jo([("pit_id", js(e.pits.contexts[k].id)), ("creation_time", ji(e.pits.contexts[k].created_ms)), ("keep_alive", ju(keep))]))
+    }
+    ok(jo([("pits", ja(move out))]))
+}
+
+priv fn given_ids(body: [u8], key: str) -> Vec<str> fails { seeker_core.SeekerError } {
+    let request = parse_body(body)?
+    let .Some(given) = request.get(key) else { fail bad("[$key] is required") }
+    let values: Vec<seeker_core.JsonVal> = given.as_array() ?? [given.clone()]
+    let ids: Vec<str> = []
+    for v in values {
+        let .Some(id) = v.as_str() else { fail bad("[$key] must hold strings") }
+        ids.push(id.clone())
+    }
+    if ids.is_empty() {
+        fail bad("[$key] is required")
+    }
+    move ids
+}
+
+/// OpenSearch `DELETE /_search/point_in_time`, by id or `_all`.
+fn BloodseekerEngine.delete_pits(mut e: BloodseekerEngine, all: bool, body: [u8]) -> HttpResponseData needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    e.reap_pits(now_ms())
+    let ids: Vec<str> = []
+    if all {
+        for k in 0..e.pits.contexts.len() {
+            ids.push(e.pits.contexts[k].id.clone())
+        }
+    } else {
+        ids = given_ids(body, "pit_id")?
+    }
+    let out: Vec<seeker_core.JsonVal> = []
+    for id in ids {
+        let found = false
+        if e.pits.position(id) is .Some(k) {
+            e.pits.remove_at(k)
+            found = true
+        }
+        out.push(jo([("pit_id", js(id)), ("successful", jb(found))]))
+    }
+    ok(jo([("pits", ja(move out))]))
+}
+
+/// Elasticsearch `DELETE /_pit`.
+fn BloodseekerEngine.close_pit(mut e: BloodseekerEngine, body: [u8]) -> HttpResponseData needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    e.reap_pits(now_ms())
+    let freed: u64 = 0
+    for id in given_ids(body, "id")? {
+        if e.pits.position(id) is .Some(k) {
+            e.pits.remove_at(k)
+            freed += 1
+        }
+    }
+    coded(if freed == 0 { 404 } else { 200 }, jo([("succeeded", jb(true)), ("num_freed", ju(freed))]))
+}
+
+/// A `_search` carrying `pit`. It reads only the frozen snapshots, never the live shards.
+fn BloodseekerEngine.pit_search(e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest) -> seeker_core.SearchResponse needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    let started = std.sys.Clock.now()
+    let now = now_ms()
+    let .Some(id) = req.pit_id else { fail seeker_core.SeekerError.internal("search has no point in time") }
+    if !expr.is_empty() {
+        fail bad("[indices] cannot be used with point in time")
+    }
+    if req.routing is .Some(_) {
+        fail bad("[routing] cannot be used with point in time")
+    }
+    if req.scroll_ttl_ms is .Some(_) {
+        fail bad("using [point in time] is not allowed in a scroll context")
+    }
+    let .Some(k) = e.pits.position(id) else { fail pit_missing(id) }
+    if e.pit_dead(k, now) {
+        fail pit_missing(id)
+    }
+    let keep = peek(e.pits.contexts[k].keep_alive_ms)
+    if body.get_path("pit.keep_alive") is .Some(given) {
+        let .Some(text) = given.as_str() else { fail bad("[pit.keep_alive] must be a time value") }
+        keep = pit_keep_alive(text)?.to_u64()
+        put(e.pits.contexts[k].keep_alive_ms, keep)
+    }
+    put(e.pits.contexts[k].expires_ms, now.to_u64() + keep)
+    let resp = seeker_core.SearchResponse.new(0)
+    if req.rank is .Some(rank) {
+        let plan = rrf_plan(body, req, rank)
+        let lists: Vec<Vec<seeker_core.SearchHit>> = []
+        for one in plan.requests {
+            let found = e.frozen_search(k, one, now)?
+            lists.push(found.hits.clone())
+        }
+        resp = rrf_reply(req, plan, lists)
+    } else {
+        resp = e.frozen_search(k, req, now)?
+    }
+    resp.pit_id = .Some(id.clone())
+    resp.took_ms = (std.sys.Clock.now() - started) / 1_000_000
+    resp
+}
+
+priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, req: seeker_core.SearchRequest, now: i64) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
+    let has_aggs = !fields_of(req.aggs).is_empty()
+    let specs = seeker_agg.parse_aggs(req.aggs)?
+    let count = e.pits.contexts[k].indices.len()
+    let outs: Vec<ShardOut> = []
+    for n in 0..count {
+        let name = e.pits.contexts[k].indices[n].name.clone()
+        let local = local_request(e.pits.contexts[k].aliases, e.pits.contexts[k].expr, name, req)
+        let done: Option<Result<Vec<ShardOut>, seeker_core.SeekerError>> = .None
+        std.sync.Shared.with(e.pits.contexts[k].indices[n].frozen, { p =>
+            let ran: Result<Vec<ShardOut>, seeker_core.SeekerError> = try frozen_shards(p, req, local, specs, has_aggs, now)
+            done = .Some(move ran)
+        })
+        let .Some(ran) = std.mem.replace(mut done, .None) else { fail seeker_core.SeekerError.internal("shard search did not run") }
+        match move ran {
+            .Ok(found) => outs.append_move(std.mem.replace(mut found, [])),
+            .Err(err) => fail err.clone(),
+        }
+    }
+    finish_search(req, count, specs, has_aggs, move outs)?
+}
+
+priv fn frozen_shards(p: PublishedIndex, req: seeker_core.SearchRequest, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> Vec<ShardOut> fails { seeker_core.SeekerError } {
+    let window: u64 = 0
+    std.sync.Shared.with(p.settings, { s => window = s.max_result_window })
+    if req.from > window || req.size > window - req.from {
+        fail bad("Result window is too large, from + size must be less than or equal to: [$window]")
+    }
+    let outs: Vec<ShardOut> = []
+    for s in 0..p.shards.len() {
+        outs.push(search_reader(p.shards[s], local, specs, has_aggs, now)?)
+    }
+    move outs
+}

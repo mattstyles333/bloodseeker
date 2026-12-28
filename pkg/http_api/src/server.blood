@@ -302,6 +302,29 @@ priv fn needs_no_index(c: Call) -> bool {
     (second.is_empty() && c.method == "HEAD") || second == "_alias" || second == "_aliases"
 }
 
+/// A `_search` over a point in time reads only the snapshots its context holds, so it needs
+/// no index back from its cell.
+priv fn is_pit_search(r: Inbound, body: [u8]) -> bool {
+    if r.call.segs.len() != 1 || r.call.segs[0] != "_search" {
+        return false
+    }
+    let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = if r.unpacked is .Some(bytes) { try parse_body(bytes.view_of()) } else { try parse_body(body) }
+    let .Ok(value) = parsed else { return false }
+    value.get("pit") is .Some(_)
+}
+
+/// Releases the snapshots of expired points in time, which nothing else may ask about again.
+priv fn reap(gate: std.sync.Shared<std.sync.Mutex<GateState>>) needs { std.sys.Clock } {
+    let now = now_ms()
+    let due = false
+    let snap = gate_acquire_read(gate)
+    std.sync.Shared.with(snap, { e => due = e.has_dead_pits(now) })
+    gate_release_read(gate, move snap)
+    if due {
+        with_engine(gate, { mut e => e.reap_pits(now) })
+    }
+}
+
 /// Searches, document reads and statistics come from the published view and take no lock on
 /// the engine. A write to one index takes only that index's cell. Catalog changes, and what
 /// neither covers, take the engine alone, which first takes every cell.
@@ -346,7 +369,7 @@ priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.S
         }
         break
     }
-    if is_concurrent_read(request.call) && (!split || needs_no_index(request.call)) {
+    if is_concurrent_read(request.call) && (!split || needs_no_index(request.call) || is_pit_search(request, body)) {
         let found: Option<HttpResponseData> = .None
         let snap = gate_acquire_read(gate)
         std.sync.Shared.with(snap, { e => found = e.execute_read(aux, request, body) })
@@ -470,8 +493,9 @@ priv fn cluster_loop(gate: std.sync.Shared<std.sync.Mutex<GateState>>) needs { s
         }
     })
     gate_release_read(gate, move snap)
-    if peers.is_empty() {
-        return
+    while peers.is_empty() {
+        pause(1000)
+        reap(gate)
     }
     let last_heard = std.sys.Clock.now()
     let seen_term: u64 = 0
@@ -482,6 +506,9 @@ priv fn cluster_loop(gate: std.sync.Shared<std.sync.Mutex<GateState>>) needs { s
     }
     let round: u64 = 0
     while true {
+        if round % 10 == 0 {
+            reap(gate)
+        }
         if round % 100 == 0 {
             for peer in peers {
                 for n in me {

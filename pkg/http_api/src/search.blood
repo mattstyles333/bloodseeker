@@ -43,6 +43,10 @@ pub fn search_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_c
         }
     }
     let req = seeker_core.SearchRequest.from_json([], merged)?
+    // A `pit` without a usable id must not turn into a search of the live indices.
+    if merged.get("pit") is .Some(_) && req.pit_id is .None {
+        fail bad("[pit] requires an [id]")
+    }
     req.routing = param(q, "routing")
     req
 }
@@ -166,6 +170,9 @@ fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<se
 
 /// Runs one search over every shard behind `expr` and reduces hits and aggregations.
 pub fn BloodseekerEngine.search(mut e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    if req.pit_id is .Some(_) {
+        fail bad("point in time is only supported by _search")
+    }
     let started = std.sys.Clock.now()
     let now = now_ms()
     let names = e.search_names(expr, req)?
@@ -228,11 +235,15 @@ pub fn BloodseekerEngine.search_api_bytes(mut e: BloodseekerEngine, expr: str, b
 
 /// One `_search`, including hybrid RRF, scroll and PIT.
 priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, q: Vec<(str, str)>) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let target = expr.clone()
-    if req.pit_id is .Some(pit) {
-        let indices = e.cm.pits.indices(pit, now_ms())?
-        target = std.text.join(indices, ",")
+    if req.pit_id is .Some(_) {
+        if num_or_scroll(q) is .Some(_) {
+            fail bad("using [point in time] is not allowed in a scroll context")
+        }
+        let frozen = e.pit_search(expr, body, req)?
+        e.search_total += 1
+        return move frozen
     }
+    let target = expr.clone()
     let resp = seeker_core.SearchResponse.new(0)
     if req.rank is .Some(rank) {
         let plan = rrf_plan(body, req, rank)
@@ -252,9 +263,6 @@ priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: 
         resp = e.cm.scroll_open(move all, req.size, keep, now_ms())?
     } else {
         resp = e.search(target, req)?
-    }
-    if req.pit_id is .Some(pit) {
-        resp.pit_id = .Some(pit.clone())
     }
     resp
 }
@@ -318,6 +326,9 @@ pub fn BloodseekerEngine.count(mut e: BloodseekerEngine, expr: str, body: seeker
 /// A `_count` body as a search that only counts.
 fn count_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
     let req = search_request(body, q)?
+    if req.pit_id is .Some(_) {
+        fail bad("point in time is only supported by _search")
+    }
     req.size = 0
     req.track_total_hits = std.i64.MAX
     req.aggs = jobj0()
@@ -337,6 +348,9 @@ pub fn BloodseekerEngine.matching(mut e: BloodseekerEngine, expr: str, query: se
 
 pub fn BloodseekerEngine.by_query(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, delete: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let req = search_request(body, q)?
+    if req.pit_id is .Some(_) {
+        fail bad("point in time is only supported by _search")
+    }
     let limit = (body.get("max_docs") ?? ju(1000000)).as_i64() ?? 1000000
     let hits = e.matching(expr, req.query, limit.to_u64())?
     e.batching = true
