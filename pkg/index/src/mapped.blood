@@ -436,15 +436,11 @@ fn open_segment(dir: str, seg_id: u64, mapping: seeker_core.IndexMapping) -> std
     write_segment(dir, move old, true)?
 }
 
-/// The document in `slot`, read from the mapping. `.None` when its checksum does not match.
-fn record_at(src: [u8], at: u64) -> Option<StoredDoc> {
-    let doc_id = le32(src, at)
+/// Where a record's id, routing and source lie. `.None` when its checksum does not match.
+fn record_bytes(src: [u8], at: u64) -> Option<(u64, u64, u64, u64)> {
     let id_len = le32(src, at + 4).to_u64()
     let routing_len = le32(src, at + 8).to_u64()
     let src_len = le32(src, at + 12).to_u64()
-    let version = le64(src, at + 16)
-    let seq_no = le64(src, at + 24)
-    let primary_term = le64(src, at + 32)
     let data = le64(src, at + 40)
     let total = id_len + routing_len + src_len
     if data > src.len() || total > src.len() - data {
@@ -453,6 +449,17 @@ fn record_at(src: [u8], at: u64) -> Option<StoredDoc> {
     if std.hash.crc32c_from(std.hash.crc32c(src[at..at + 48]), src[data..data + total]) != le32(src, at + 48) {
         return .None
     }
+    .Some((data, id_len, routing_len, src_len))
+}
+
+/// The document in `slot`, read from the mapping. `.None` when its checksum does not match.
+fn record_at(src: [u8], at: u64) -> Option<StoredDoc> {
+    let .Some((data, id_len, routing_len, src_len)) = record_bytes(src, at) else { return .None }
+    let doc_id = le32(src, at)
+    let version = le64(src, at + 16)
+    let seq_no = le64(src, at + 24)
+    let primary_term = le64(src, at + 32)
+    let total = id_len + routing_len + src_len
     let id = std.text.from_utf8_lossy(src[data..data + id_len])
     let routing = std.text.from_utf8_lossy(src[data + id_len..data + id_len + routing_len])
     let source: Vec<u8> = Vec.with_capacity(src_len)
@@ -469,6 +476,17 @@ fn Segment.doc(g: Segment, slot: u64) -> StoredDoc {
         .Some(d) => move d,
         .None => StoredDoc { doc_id: 0, id: "", routing: "", version: 0, seq_no: 0, primary_term: 0, source: [] },
     }
+}
+
+/// The id of the document in `slot`, without copying its source; a corrupt one traps.
+fn Segment.id_at(g: Segment, slot: u64) -> str {
+    let at = g.records_off + slot * RECORD
+    let read: Option<str> = g.reading({ m =>
+        let src = m.view_of()
+        if record_bytes(src, at) is .Some((data, id_len, _, _)) { Option.Some(std.text.from_utf8_lossy(src[data..data + id_len])) } else { Option.None }
+    })
+    assert read is .Some(_)
+    read ?? ""
 }
 
 /// Version, sequence number and term of the document in `slot`, without its bytes.
