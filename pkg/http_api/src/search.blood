@@ -1,5 +1,94 @@
 namespace seeker_http
 
+/// A stored field name from one selector item: a string, or an object's `field`.
+priv fn field_name_of(item: seeker_core.JsonVal) -> Option<str> {
+    if item.as_str() is .Some(s) {
+        return .Some(s.clone())
+    }
+    if item.get("field") is .Some(field) {
+        if field.as_str() is .Some(name) && !name.is_empty() {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+/// The selector items of a valid body `stored_fields`: a string, an array of strings
+/// or `{"field": name}` objects (possibly empty), or one such object.
+priv fn stored_field_items(v: seeker_core.JsonVal) -> Option<Vec<seeker_core.JsonVal>> {
+    if v.as_str() is .Some(_) {
+        return .Some([v.clone()])
+    }
+    if v.as_array() is .Some(items) {
+        for item in items {
+            if field_name_of(item) is .None {
+                return .None
+            }
+        }
+        return .Some(items.clone())
+    }
+    if v.as_object() is .Some(_) {
+        if field_name_of(v) is .Some(_) {
+            return .Some([v.clone()])
+        }
+    }
+    .None
+}
+
+priv fn source_is_off(v: seeker_core.JsonVal) -> bool {
+    if v is .Bool { val } {
+        return !val
+    }
+    if v is .Str { val } {
+        return val == "false"
+    }
+    false
+}
+
+priv fn source_is_filter(v: seeker_core.JsonVal) -> bool {
+    v is .Bool { .. } || v is .Str { .. } || v is .Array { .. } || v is .Object { .. }
+}
+
+/// Applies the HTTP search display rules for body `stored_fields` after the URL
+/// `_source` override: an empty array hides an implicit source, an explicit source
+/// stays beside stored selectors, and a stored `_source` selector forces the source
+/// even when `_source` is false. Invalid and `_none_` selectors are left untouched.
+priv fn source_fetch_body(body: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    let out = body.clone()
+    if !(out is .Object { .. }) {
+        return out
+    }
+    let .Some(stored) = out.get("stored_fields") else { return out }
+    let .Some(items) = stored_field_items(stored) else { return out }
+    if items.is_empty() {
+        if out.get("_source") is .None {
+            out.set_field("_source", jb(false))
+        }
+        return out
+    }
+    let names: Vec<str> = []
+    for item in items {
+        if field_name_of(item) is .Some(name) {
+            names.push(name.clone())
+        }
+    }
+    if names.contains("_none_") {
+        return out
+    }
+    let source = out.get("_source")
+    if names.contains("_source") {
+        if source is .Some(v) && source_is_off(v) {
+            out.set_field("_source", jb(true))
+        }
+        return out
+    }
+    if source is .Some(v) && !source_is_off(v) && source_is_filter(v) {
+        items.push(js("_source"))
+        out.set_field("stored_fields", ja(move items))
+    }
+    out
+}
+
 /// Builds a request from the body and the URI search parameters; a URL source
 /// selector replaces the body's `_source`. The request is a display read
 /// (`read_view`): its hits are never written back.
@@ -9,7 +98,7 @@ pub fn search_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_c
         selected = if body is .Object { .. } { body.clone() } else { jobj0() }
         selected.set_field("_source", spec.clone())
     }
-    let req = uri_request(selected, q)?
+    let req = uri_request(source_fetch_body(selected), q)?
     req.read_view = true
     if last_param(q, "allow_partial_search_results") is .Some(v) {
         if !v.is_empty() && v != "true" && v != "false" {
@@ -107,7 +196,7 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
         }
         let refused: Option<seeker_core.SeekerError> = .None
         if source_checked(req) {
-            refused = index_window_refusal(req, local, specs, e.indices[i].settings.max_result_window, e.indices[i].settings.inner_window())
+            refused = index_inner_refusal(req, local, specs, e.indices[i].settings.inner_window())
             let bounds = seeker_query.malformed_range_bounds(local.query, local.post_filter)
             if refused is .None && !bounds.is_empty() {
                 let mappings: Vec<seeker_core.IndexMapping> = [e.indices[i].mapping.clone()]
@@ -115,6 +204,9 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
                     mappings.push(e.indices[i].shards[s].shard.current_mapping())
                 }
                 refused = bound_refusal(bounds.view_of(), mappings.view_of())
+            }
+            if refused is .None {
+                refused = index_root_refusal(req, e.indices[i].settings.max_result_window)
             }
         }
         refusals.push(move refused)

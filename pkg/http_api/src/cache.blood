@@ -183,6 +183,8 @@ fn with_took(move reply: Vec<u8>, ms: u64) -> Vec<u8> {
 /// `_search` through the request cache, timed.
 pub fn BloodseekerEngine.search_reply(mut e: BloodseekerEngine, expr: str, body: [u8], q: Vec<(str, str)>) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
+    let raw = parse_body(body)?
+    check_stored_fields(raw)?
     let key = e.cache_key("search", expr, body, q)
     if e.cached(key) is .Some(found) {
         e.search_total += 1
@@ -190,7 +192,7 @@ pub fn BloodseekerEngine.search_reply(mut e: BloodseekerEngine, expr: str, body:
         e.latency.record(ns / 1000)
         return json_reply(with_took(move found, ns / 1_000_000))
     }
-    let parsed = drop_empty_inner_hits(parse_body(body)?)
+    let parsed = drop_empty_inner_hits(raw)
     check_window(parsed, q)?
     check_search_flags(parsed, q)?
     let (bytes, keep) = e.search_api_bytes(expr, parsed, q)?
