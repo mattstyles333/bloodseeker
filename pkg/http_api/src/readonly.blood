@@ -102,7 +102,7 @@ priv fn BloodseekerEngine.route_read(e: BloodseekerEngine, aux: std.sync.Shared<
         "_knn_search" => {
             let request = knn_request(parse_body(body)?)
             let req = search_request(request, c.q)?
-            let .Some(resp) = e.run_search_read(aux, target, request, req)? else { return .None }
+            let .Some(resp) = e.run_search_read(aux, target, request, req, c.q)? else { return .None }
             json_reply(seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0))
         },
         "_mget" => e.mget_reply(target, parse_body(body)?, c.q)?,
@@ -187,9 +187,9 @@ fn BloodseekerEngine.search_readonly(e: BloodseekerEngine, aux: std.sync.Shared<
 }
 
 /// `run_search` without scroll, which needs the engine exclusively.
-priv fn BloodseekerEngine.run_search_read(e: BloodseekerEngine, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest) -> Option<seeker_core.SearchResponse> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.run_search_read(e: BloodseekerEngine, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, q: Vec<(str, str)>) -> Option<seeker_core.SearchResponse> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     if req.pit_id is .Some(_) {
-        let frozen = e.pit_search(expr, body, req)?
+        let frozen = e.pit_search(expr, body, req, q)?
         std.sync.Shared.with_mutex(aux, { mut a => a.search_total += 1 })
         return .Some(move frozen)
     }
@@ -243,7 +243,7 @@ priv fn BloodseekerEngine.search_read(e: BloodseekerEngine, aux: std.sync.Shared
     check_window(parsed, q)?
     check_search_flags(parsed, q)?
     let req = search_request(parsed, q)?
-    let .Some(resp) = e.run_search_read(aux, expr, parsed, req)? else { return .None }
+    let .Some(resp) = e.run_search_read(aux, expr, parsed, req, q)? else { return .None }
     let complete = resp.failures.is_empty()
     let out = json_reply(seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0))
     // Each point-in-time search must reach its context, to check and extend it.
@@ -293,6 +293,6 @@ priv fn BloodseekerEngine.msearch_read(e: BloodseekerEngine, aux: std.sync.Share
 priv fn BloodseekerEngine.one_search_read(e: BloodseekerEngine, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, index: str, text: str, q: Vec<(str, str)>) -> Option<seeker_core.JsonVal> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let body = drop_empty_inner_hits(seeker_core.JsonVal.parse(text)?)
     let req = search_request(body, q)?
-    let .Some(resp) = e.run_search_read(aux, index, body, req)? else { return .None }
+    let .Some(resp) = e.run_search_read(aux, index, body, req, q)? else { return .None }
     .Some(search_json(resp, req.track_total_hits))
 }
