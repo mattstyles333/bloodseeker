@@ -1046,6 +1046,21 @@ priv fn hit_routing(req: seeker_core.SearchRequest, routing: str) -> Option<str>
     .Some(routing.clone())
 }
 
+/// Whether HTTP root hits omit `_id`: only `stored_fields` `_none_` (scalar or
+/// singleton array) with `_source` absent or false, never an explicit true/filter.
+priv fn hit_hides_id(req: seeker_core.SearchRequest) -> bool {
+    if !req.read_view || req.stored_fields.len() != 1 || req.stored_fields[0] != "_none_" {
+        return false
+    }
+    if !req.source_explicit {
+        return true
+    }
+    if req.source_filter is .Bool { val } {
+        return !val
+    }
+    false
+}
+
 /// The parts of a hit that need no `_source`.
 priv fn fill_hit<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, query: Query, row: Row, scoring: bool, version: u64, seq_no: u64, primary_term: u64, now_ms: i64, mut hit: seeker_core.SearchHit) -> () fails { seeker_core.SeekerError } {
     if scoring {
@@ -1208,6 +1223,7 @@ pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_c
             // `.None` bytes under `want_raw` mean the mapping filters `_source`.
             if !want_raw || found.1 is .Some(_) {
                 let hit = seeker_core.SearchHit.new(r.index_name(), found.0.id)
+                hit.hide_id = hit_hides_id(req)
                 hit.routing = hit_routing(req, found.0.routing)
                 if want_raw {
                     hit.raw_source = std.mem.replace(mut found.1, .None)
@@ -1221,6 +1237,7 @@ pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_c
         }
         let .Some((record, view)) = output_record(r, doc_id, req.read_view && show_source, mut ctx) else { continue }
         let hit = seeker_core.SearchHit.new(r.index_name(), record.id)
+        hit.hide_id = hit_hides_id(req)
         hit.routing = hit_routing(req, record.routing)
         if show_source {
             hit.source = shown_source(record.source, view, req.source_filter)

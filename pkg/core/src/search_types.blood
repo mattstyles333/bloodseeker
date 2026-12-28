@@ -19,6 +19,8 @@ pub struct SearchRequest {
     pub from: u64,
     pub size: u64,
     pub source_filter: JsonVal,
+    /// Whether `_source` was given (body or URL), rather than left absent.
+    pub source_explicit: bool,
     pub fields: Vec<str>,
     pub stored_fields: Vec<str>,
     pub docvalue_fields: Vec<DocValueField>,
@@ -59,6 +61,8 @@ pub struct Explanation {
 pub struct SearchHit {
     pub index: str,
     pub id: str,
+    /// Serialize the hit without `_id`; the real `id` stays for internal use.
+    pub hide_id: bool,
     /// Stored routing shown as `_routing` on HTTP root hits when nonempty.
     pub routing: Option<str>,
     pub score: Option<f64>,
@@ -113,6 +117,7 @@ pub fn SearchRequest.new(move indices: Vec<str>) -> SearchRequest {
         from: 0,
         size: 10,
         source_filter: json_bool(true),
+        source_explicit: false,
         fields: [],
         stored_fields: [],
         docvalue_fields: [],
@@ -221,6 +226,7 @@ pub fn SearchRequest.from_json(move indices: Vec<str>, body: JsonVal) -> SearchR
     r.size = count_of(body, "size", 10)?
     if body.get("_source") is .Some(source) {
         r.source_filter = source.clone()
+        r.source_explicit = true
     }
     r.fields = field_names(body, "fields")
     r.stored_fields = field_names(body, "stored_fields")
@@ -280,6 +286,7 @@ pub fn SearchHit.new(index: str, id: str) -> SearchHit {
     SearchHit {
         index: index.clone(),
         id: id.clone(),
+        hide_id: false,
         routing: .None,
         score: .None,
         source: .None,
@@ -304,7 +311,10 @@ priv fn score_json(score: Option<f64>) -> JsonVal {
 }
 
 pub fn SearchHit.to_es_json(h: SearchHit) -> JsonVal {
-    let out: Vec<(str, JsonVal)> = [("_index", json_str(h.index)), ("_id", json_str(h.id))]
+    let out: Vec<(str, JsonVal)> = [("_index", json_str(h.index))]
+    if !h.hide_id {
+        out.push(("_id", json_str(h.id)))
+    }
     if h.version is .Some(v) {
         out.push(("_version", json_int(v.to_i64())))
     }
@@ -431,8 +441,10 @@ priv fn put_key(mut out: std.bytes.Bytes, key: str) {
 priv fn SearchHit.write_es_json(h: SearchHit, mut out: std.bytes.Bytes) {
     out.push_str("{\"_index\":")
     std.json.push_str(mut out, h.index)
-    put_key(mut out, "_id")
-    std.json.push_str(mut out, h.id)
+    if !h.hide_id {
+        put_key(mut out, "_id")
+        std.json.push_str(mut out, h.id)
+    }
     if h.version is .Some(v) {
         put_member(mut out, "_version", json_int(v.to_i64()))
     }
