@@ -64,9 +64,13 @@ pub fn BloodseekerEngine.settings_json(e: BloodseekerEngine, expr: str, pattern:
 }
 
 pub fn BloodseekerEngine.put_mapping(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    if body.as_object() is .None {
+        fail bad("mapping request body must be an object")
+    }
     seeker_core.IndexMapping.check_source_input(body)?
     let incoming = seeker_core.IndexMapping.from_json(body)?
     let names = e.resolve(expr)?
+    e.check_named_targets(expr)?
     // A refused `term_vector` or `_source` change must leave every target untouched, so all are checked first.
     for name in names {
         let i = e.need(name)?
@@ -79,6 +83,18 @@ pub fn BloodseekerEngine.put_mapping(mut e: BloodseekerEngine, expr: str, body: 
             seeker_core.IndexMapping.check_source(current, incoming)?
         }
     }
+    // Type conflicts are found by merging, so every merge below is first tried on a copy.
+    for name in names {
+        let i = e.need(name)?
+        let merged = e.merged_mapping(i)
+        seeker_core.IndexMapping.merge(mut merged, incoming)?
+        for s in 0..e.indices[i].shards.len() {
+            let current = e.indices[i].shards[s].shard.current_mapping()
+            seeker_core.IndexMapping.merge(mut current, incoming)?
+        }
+    }
+    // Only validation is all-or-nothing: an IO failure in `save_meta` or `rebuild_graphs`
+    // leaves that target and the ones before it changed.
     for name in names {
         let i = e.need(name)?
         let next = e.merged_mapping(i)
@@ -94,6 +110,17 @@ pub fn BloodseekerEngine.put_mapping(mut e: BloodseekerEngine, expr: str, body: 
         e.indices[i].mapping = move next
         e.save_meta(i)?
         e.rebuild_graphs(i, false)?
+    }
+}
+
+/// `resolve` skips a missing name inside a list; here every name spelled out must exist.
+priv fn BloodseekerEngine.check_named_targets(e: BloodseekerEngine, expr: str) fails { seeker_core.SeekerError } {
+    for raw in expr.split(",") {
+        let part = raw.trim().clone()
+        if part.is_empty() || part == "_all" || part.starts_with("-") || part.contains("*") {
+            continue
+        }
+        let _ = e.resolve(part)?
     }
 }
 
