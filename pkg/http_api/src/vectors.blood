@@ -228,18 +228,50 @@ pub fn stored_vectors(slot: ShardSlot, shard_no: u64, id: str, body: seeker_core
     .Some(jo([("_index", js(record.index)), ("_id", js(id)), ("_version", ju(record.version)), ("found", jb(true)), ("took", ju(0)), ("term_vectors", jo(java_field_order(out)))]))
 }
 
-/// The `_mtermvectors` request as one body per document.
-fn mtermvector_specs(body: seeker_core.JsonVal) -> Vec<seeker_core.JsonVal> {
+/// Java's `String.trim`: drops every character up to and including the space.
+priv fn java_trim(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && text.byte(start) <= ' ' {
+        start += 1
+    }
+    while end > start && text.byte(end - 1) <= ' ' {
+        end -= 1
+    }
+    text[start..end].clone()
+}
+
+/// The `_mtermvectors` request as one body per document: `docs` in order, then each distinct
+/// id of the `ids` parameter and body list, in the order first seen.
+fn mtermvector_specs(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
     let wanted: Vec<seeker_core.JsonVal> = []
     if body.get("docs") is .Some(docs) {
         wanted = docs.as_array() ?? []
-    } else if body.get("ids") is .Some(ids) {
-        let shared = body.get("parameters") ?? jobj0()
-        for id in ids.as_array() ?? [] {
-            let spec = shared.clone()
-            spec.set_field("_id", id.clone())
+    }
+    let ids: Vec<seeker_core.JsonVal> = []
+    if param(q, "ids") is .Some(list) {
+        if !list.is_empty() {
+            for id in list.split(",") {
+                ids.push(js(java_trim(id)))
+            }
+        }
+    }
+    if body.get("ids") is .Some(listed) {
+        for id in listed.as_array() ?? [] {
+            ids.push(id.clone())
+        }
+    }
+    let shared = body.get("parameters") ?? jobj0()
+    let seen: Set<str> = Set.new()
+    for id in ids {
+        let spec = shared.clone()
+        spec.set_field("_id", id.clone())
+        if seen.insert(sget(spec, "_id")) {
             wanted.push(move spec)
         }
+    }
+    if wanted.is_empty() {
+        fail seeker_core.SeekerError.new(400, "action_request_validation_exception", "Validation Failed: 1: multi term vectors: no documents requested;")
     }
     wanted
 }
