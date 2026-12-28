@@ -1,0 +1,111 @@
+namespace seeker_http
+
+/// A `_search` or `_msearch` body with each nested clause's `inner_hits: null` or `[]` left out,
+/// as the reference engines read them. Only those two read paths call this, so destructive
+/// by-query callers keep the clause as sent. Walks `query` and `post_filter` through the places
+/// where a clause holds another query, as `check_query_inner_hits` does.
+fn drop_empty_inner_hits(body: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    let .Some(fields) = body.as_object() else { return body.clone() }
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for f in fields {
+        let value = if f.0 == "query" || f.0 == "post_filter" { trim_query(f.1) } else { f.1.clone() }
+        out.push((f.0.clone(), move value))
+    }
+    jo(move out)
+}
+
+priv fn trim_query(query: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    let .Some(clause) = query.as_object() else { return query.clone() }
+    if clause.len() != 1 {
+        return query.clone()
+    }
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for c in clause {
+        let .Some(body) = c.1.as_object() else { return query.clone() }
+        let kept: Vec<(str, seeker_core.JsonVal)> = []
+        for f in body {
+            if c.0 == "nested" && f.0 == "inner_hits" && empty_option(f.1) {
+                continue
+            }
+            kept.push((f.0.clone(), trim_child(c.0, f.0, f.1)))
+        }
+        out.push((c.0.clone(), jo(move kept)))
+    }
+    jo(move out)
+}
+
+priv fn empty_option(v: seeker_core.JsonVal) -> bool {
+    match v {
+        .Null => true,
+        .Array { items } => items.is_empty(),
+        _ => false,
+    }
+}
+
+/// The value under `key` of a `kind` clause, trimmed where it holds queries.
+priv fn trim_child(kind: str, key: str, v: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    match kind {
+        "nested" | "script_score" | "has_child" | "has_parent" => if key == "query" {
+            return trim_query(v)
+        },
+        "bool" => if key == "must" || key == "filter" || key == "should" || key == "must_not" {
+            return trim_queries(v)
+        },
+        "hybrid" | "dis_max" => if key == "queries" {
+            return trim_queries(v)
+        },
+        "boosting" => if key == "positive" || key == "negative" {
+            return trim_query(v)
+        },
+        "constant_score" => if key == "filter" {
+            return trim_query(v)
+        },
+        "pinned" => if key == "organic" {
+            return trim_query(v)
+        },
+        "function_score" => if key == "query" || key == "filter" {
+            return trim_query(v)
+        } else if key == "functions" {
+            return trim_functions(v)
+        },
+        // `{field, query_vector, filter}`, or `{field: {vector, filter}}`.
+        "knn" => if key == "filter" {
+            return trim_queries(v)
+        } else if v.get("filter") is .Some(_) {
+            return trim_filter(v, true)
+        },
+        _ => {},
+    }
+    v.clone()
+}
+
+/// One query, or an array of them.
+priv fn trim_queries(queries: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    let .Array { items } = queries else { return trim_query(queries) }
+    let out: Vec<seeker_core.JsonVal> = []
+    for q in items {
+        out.push(trim_query(q))
+    }
+    ja(move out)
+}
+
+/// The `filter` of each `function_score` function.
+priv fn trim_functions(functions: seeker_core.JsonVal) -> seeker_core.JsonVal {
+    let .Array { items } = functions else { return functions.clone() }
+    let out: Vec<seeker_core.JsonVal> = []
+    for function in items {
+        out.push(trim_filter(function, false))
+    }
+    ja(move out)
+}
+
+/// An object whose `filter` holds one query, or with `many` also an array of them.
+priv fn trim_filter(holder: seeker_core.JsonVal, many: bool) -> seeker_core.JsonVal {
+    let .Some(fields) = holder.as_object() else { return holder.clone() }
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for f in fields {
+        let value = if f.0 != "filter" { f.1.clone() } else if many { trim_queries(f.1) } else { trim_query(f.1) }
+        out.push((f.0.clone(), move value))
+    }
+    jo(move out)
+}

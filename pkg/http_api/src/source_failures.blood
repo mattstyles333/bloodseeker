@@ -91,18 +91,22 @@ fn query_refusal(blocked: [Option<BlockedShard>], node: str) -> seeker_core.Seek
 
 /// Fails the shards that supplied a hit of this page they cannot show, beside those that
 /// already failed their query. Their hits are dropped without a refill; totals, maximum score
-/// and aggregations stay. `origins` holds each hit's shard position in `blocked`.
-fn drop_blocked(mut resp: seeker_core.SearchResponse, origins: Vec<u64>, blocked: Vec<Option<BlockedShard>>, allow_partial: bool, node: str) -> () fails { seeker_core.SeekerError } {
+/// and aggregations stay. `keys`, the hits' collapse keys if any, drop with them. `origins` holds each hit's shard position in `blocked`.
+fn drop_blocked(mut resp: seeker_core.SearchResponse, mut keys: Vec<str>, origins: Vec<u64>, blocked: Vec<Option<BlockedShard>>, allow_partial: bool, node: str) -> () fails { seeker_core.SeekerError } {
     let failed = query_failed(blocked.view_of())
     // Without a fetch failure candidate there are no origins, and every hit stays.
     if !origins.is_empty() {
         let hits = std.mem.replace(mut resp.hits, [])
+        let groups = std.mem.replace(mut keys, [])
         for k in 0..hits.len() {
             let at = origins[k]
             if blocked[at] is .Some(_) {
                 failed[at] = true
             } else {
                 resp.hits.push(hits[k].clone())
+                if groups.get_cloned(k) is .Some(key) {
+                    keys.push(key.clone())
+                }
             }
         }
     }

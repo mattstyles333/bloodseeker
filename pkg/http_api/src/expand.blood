@@ -1,0 +1,91 @@
+namespace seeker_http
+
+/// Whether this search shows the members of its collapsed groups. Group heads are chosen across
+/// shards, so with several shards they are expanded in a second pass over the same readers.
+priv fn expands_groups(req: seeker_core.SearchRequest) -> bool {
+    let .Some(spec) = req.collapse else { return false }
+    // Without a field the shards do not collapse, so there are no groups and no group keys.
+    let .Some(field) = spec.get("field") else { return false }
+    let named = !(field.as_str() ?? field.to_json()).is_empty()
+    named && req.size > 0 && source_checked(req) && spec.get("inner_hits") is .Some(_)
+}
+
+/// Keeps a shard's own search from expanding the groups it cannot yet know.
+priv fn defer_expansion(mut local: seeker_core.SearchRequest) {
+    let .Some(spec) = local.collapse else { return }
+    local.collapse = .Some(jo([("field", (spec.get("field") ?? js("")).clone())]))
+}
+
+/// Whether some expansion reaches past one of the indices' `max_result_window`.
+priv fn expansion_over(req: seeker_core.SearchRequest, windows: [u64]) -> bool {
+    let .Some(spec) = req.collapse else { return false }
+    for expansion in seeker_query.expansion_specs(spec) {
+        let n = expansion.from.saturating_add(expansion.size)
+        for window in windows {
+            if n > window {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Which expansions each target answers, `windows` holding each target's `max_result_window`.
+/// An expansion past every window fails the search, as does one past some window when a partial
+/// answer is refused; otherwise those targets are left out of it.
+priv fn expansion_targets(req: seeker_core.SearchRequest, windows: [u64]) -> Vec<Vec<bool>> fails { seeker_core.SeekerError } {
+    let active: Vec<Vec<bool>> = []
+    let .Some(spec) = req.collapse else { return move active }
+    for _ in windows {
+        active.push([])
+    }
+    for expansion in seeker_query.expansion_specs(spec) {
+        let n = expansion.from.saturating_add(expansion.size)
+        let over: u64 = 0
+        for k in 0..windows.len() {
+            if n > windows[k] {
+                over += 1
+            }
+            active[k].push(n <= windows[k])
+        }
+        if over > 0 && (over == windows.len() || !req.allow_partial) {
+            let partial = over < windows.len()
+            let reason: str = if partial { "Partial shards failure" } else { "all shards failed" }
+            let plain = seeker_core.SeekerError.new(400, "search_phase_execution_exception", reason)
+            let err = seeker_core.SeekerError.with_search_failures(move plain, "expand", [])
+            fail if partial { seeker_core.SeekerError.as_partial_search_failure(move err) } else { move err }
+        }
+    }
+    move active
+}
+
+/// Merges each head's group across the targets and attaches it to the head. `found` is per
+/// target, expansion and hit of `resp`; ties follow target, shard, then document order.
+priv fn add_expansions(mut resp: seeker_core.SearchResponse, collapse: seeker_core.JsonVal, found: Vec<Vec<Vec<seeker_query.GroupHits>>>, active: Vec<Vec<bool>>) {
+    let expansions = seeker_query.expansion_specs(collapse)
+    for h in 0..resp.hits.len() {
+        let extra = (resp.hits[h].inner_hits ?? jobj0()).clone()
+        for x in 0..expansions.len() {
+            let total: u64 = 0
+            let max: Option<f64> = .None
+            let shards: Vec<seeker_core.SearchResponse> = []
+            for k in 0..found.len() {
+                if !active[k][x] {
+                    continue
+                }
+                total += found[k][x][h].total
+                if found[k][x][h].max_score is .Some(score) {
+                    max = .Some(std.f64.max(max ?? score, score))
+                }
+                let one = seeker_core.SearchResponse.new(1)
+                one.hits = found[k][x][h].hits.clone()
+                shards.push(move one)
+            }
+            let merged = seeker_cluster.merge_shard_responses_sorted(shards, expansions[x].sort.view_of(), expansions[x].from, expansions[x].size, -1)
+            extra.set_field(expansions[x].name, seeker_query.expansion_block(total, max, merged.hits))
+        }
+        if !(extra.as_object() ?? []).is_empty() {
+            resp.hits[h].inner_hits = .Some(move extra)
+        }
+    }
+}

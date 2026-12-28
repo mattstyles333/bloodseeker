@@ -419,6 +419,21 @@ priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, req: seeke
     let has_aggs = !fields_of(req.aggs).is_empty()
     let specs = seeker_agg.parse_aggs(req.aggs)?
     let count = e.pits.contexts[k].indices.len()
+    let expands = expands_groups(req)
+    let shards: u64 = 0
+    let windows: Vec<u64> = []
+    if expands {
+        for n in 0..count {
+            let i = e.need(e.pits.contexts[k].indices[n].name)?
+            let held: u64 = 0
+            std.sync.Shared.with(e.pits.contexts[k].indices[n].frozen, { p => held = p.shards.len() })
+            for _ in 0..held {
+                windows.push(e.indices[i].settings.max_result_window)
+            }
+            shards += held
+        }
+    }
+    let locals: Vec<seeker_core.SearchRequest> = []
     let outs: Vec<ShardOut> = []
     for n in 0..count {
         let name = e.pits.contexts[k].indices[n].name.clone()
@@ -430,6 +445,9 @@ priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, req: seeke
             let i = e.need(name)?
             refused = index_window_refusal(req, local, specs.view_of(), e.indices[i].settings.max_result_window, e.indices[i].settings.inner_window())
         }
+        if expands && shards > 1 {
+            defer_expansion(mut local)
+        }
         let done: Option<Result<Vec<ShardOut>, seeker_core.SeekerError>> = .None
         std.sync.Shared.with(e.pits.contexts[k].indices[n].frozen, { p =>
             let ran: Result<Vec<ShardOut>, seeker_core.SeekerError> = try frozen_shards(p, req, local, specs, has_aggs, now, refused)
@@ -440,8 +458,43 @@ priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, req: seeke
             .Ok(found) => outs.append_move(std.mem.replace(mut found, [])),
             .Err(err) => fail err.clone(),
         }
+        locals.push(move local)
     }
-    finish_search(req, count, specs, has_aggs, e.config.node_id, move outs)?
+    let (merged, keys) = finish_search(req, count, specs, has_aggs, e.config.node_id, move outs)?
+    if expands && !merged.hits.is_empty() {
+        let active = expansion_targets(req, windows.view_of())?
+        if shards > 1 && req.collapse is .Some(collapse) {
+            let found: Vec<Vec<Vec<seeker_query.GroupHits>>> = []
+            for n in 0..count {
+                let done: Option<Result<(), seeker_core.SeekerError>> = .None
+                std.sync.Shared.with(e.pits.contexts[k].indices[n].frozen, { p =>
+                    let ran: Result<(), seeker_core.SeekerError> = try frozen_expand(p, locals[n], collapse, keys.view_of(), active.view_of(), now, mut found)
+                    done = .Some(move ran)
+                })
+                let .Some(ran) = std.mem.replace(mut done, .None) else { fail seeker_core.SeekerError.internal("shard expansion did not run") }
+                if ran is .Err(err) {
+                    fail err.clone()
+                }
+            }
+            add_expansions(mut merged, collapse, found, active)
+        }
+    }
+    move merged
+}
+
+/// Appends each of `p`'s shards' groups to `found`, whose length is the next target's position.
+priv fn frozen_expand(p: PublishedIndex, local: seeker_core.SearchRequest, collapse: seeker_core.JsonVal, keys: [str], active: [Vec<bool>], now: i64, mut found: Vec<Vec<Vec<seeker_query.GroupHits>>>) -> () fails { seeker_core.SeekerError } {
+    for s in 0..p.shards.len() {
+        let target = found.len()
+        let done: Result<Vec<Vec<seeker_query.GroupHits>>, seeker_core.SeekerError> = std.sync.Shared.with(p.shards[s], { h =>
+            let ran: Result<Vec<Vec<seeker_query.GroupHits>>, seeker_core.SeekerError> = try seeker_query.expand_groups(h, local, collapse, keys, active[target].view_of(), now)
+            move ran
+        })
+        match move done {
+            .Ok(groups) => found.push(move groups),
+            .Err(err) => fail err.clone(),
+        }
+    }
 }
 
 priv fn frozen_shards(p: PublishedIndex, req: seeker_core.SearchRequest, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>) -> Vec<ShardOut> fails { seeker_core.SeekerError } {

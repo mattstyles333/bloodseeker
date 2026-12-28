@@ -1,0 +1,163 @@
+namespace seeker_http
+
+/// The keys an `inner_hits` object may hold, as OpenSearch 2.19's `InnerHitBuilder` reads them.
+priv fn inner_hit_key(key: str) -> bool {
+    match key {
+        "name" | "ignore_unmapped" | "from" | "size" | "explain" | "version" | "seq_no_primary_term" | "track_scores" => true,
+        "stored_fields" | "docvalue_fields" | "fields" | "script_fields" | "sort" | "_source" | "highlight" | "collapse" => true,
+        _ => false,
+    }
+}
+
+/// Refuses the first malformed key, in body order, of a nested clause's `inner_hits`, walking
+/// only the places of `query` where a clause holds another query, so a field that happens to be
+/// called `nested` or `inner_hits` is left alone. Anything else is left to the query parser.
+fn check_query_inner_hits(query: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let .Some(clause) = query.as_object() else { return }
+    if clause.len() != 1 {
+        return
+    }
+    for c in clause {
+        let .Some(body) = c.1.as_object() else { continue }
+        for f in body {
+            match c.0 {
+                "nested" => if f.0 == "inner_hits" {
+                    check_inner_hits(f.1)?
+                } else if f.0 == "query" {
+                    check_query_inner_hits(f.1)?
+                },
+                "bool" => if f.0 == "must" || f.0 == "filter" || f.0 == "should" || f.0 == "must_not" {
+                    check_queries_inner_hits(f.1)?
+                },
+                "hybrid" | "dis_max" => if f.0 == "queries" {
+                    check_queries_inner_hits(f.1)?
+                },
+                "boosting" => if f.0 == "positive" || f.0 == "negative" {
+                    check_query_inner_hits(f.1)?
+                },
+                "constant_score" => if f.0 == "filter" {
+                    check_query_inner_hits(f.1)?
+                },
+                "script_score" | "has_child" | "has_parent" => if f.0 == "query" {
+                    check_query_inner_hits(f.1)?
+                },
+                "pinned" => if f.0 == "organic" {
+                    check_query_inner_hits(f.1)?
+                },
+                "function_score" => if f.0 == "query" || f.0 == "filter" {
+                    check_query_inner_hits(f.1)?
+                } else if f.0 == "functions" {
+                    check_function_inner_hits(f.1)?
+                },
+                // `{field, query_vector, filter}`, or `{field: {vector, filter}}`.
+                "knn" => if f.0 == "filter" {
+                    check_queries_inner_hits(f.1)?
+                } else if f.1.get("filter") is .Some(filter) {
+                    check_queries_inner_hits(filter)?
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+/// One query, or an array of them.
+priv fn check_queries_inner_hits(queries: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    match queries {
+        .Array { items } => for q in items {
+            check_query_inner_hits(q)?
+        },
+        _ => check_query_inner_hits(queries)?,
+    }
+}
+
+/// The `filter` of each `function_score` function.
+priv fn check_function_inner_hits(functions: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let .Array { items } = functions else { return }
+    for function in items {
+        if function.get("filter") is .Some(filter) {
+            check_query_inner_hits(filter)?
+        }
+    }
+}
+
+priv fn check_inner_hits(options: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    match options {
+        .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } => fail seeker_core.SeekerError.new(400, "parsing_exception", "[nested] query does not support [inner_hits]"),
+        _ => {},
+    }
+    let .Some(fields) = options.as_object() else { return }
+    for f in fields {
+        if !inner_hit_key(f.0) {
+            fail malformed_inner_hits("unknown field [${f.0}]")
+        }
+        if f.0 == "from" || f.0 == "size" {
+            check_inner_page(f.0, f.1)?
+        } else if f.0 == "name" {
+            match f.1 {
+                .Null => fail wrong_type(f.0, "VALUE_NULL"),
+                .Int { .. } | .Float { .. } => fail wrong_type(f.0, "VALUE_NUMBER"),
+                .Object { .. } => fail wrong_type(f.0, "START_OBJECT"),
+                _ => {},
+            }
+        } else if f.0 == "sort" {
+            match f.1 {
+                .Null => fail malformed_inner_hits("sort doesn't support values of type: VALUE_NULL"),
+                .Str { .. } => fail malformed_inner_hits("sort doesn't support values of type: VALUE_STRING"),
+                .Array { items } => for item in items {
+                    if item is .Null {
+                        fail malformed_inner_hits("failed to parse field [sort]")
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+/// `from` or `size`: a 32-bit non-negative number. Floats and numeric strings pass.
+priv fn check_inner_page(key: str, value: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    match value {
+        .Null => fail wrong_type(key, "VALUE_NULL"),
+        .Bool { .. } => fail wrong_type(key, "VALUE_BOOLEAN"),
+        .Array { .. } => fail wrong_type(key, "START_ARRAY"),
+        .Object { .. } => fail wrong_type(key, "START_OBJECT"),
+        .Int { val } => if val < 0 || val > 2147483647 {
+            fail unparsed_field(key)
+        },
+        .Str { val } => {
+            let parsed: Option<i64> = try std.num.parse_i64(val)
+            if parsed is .Some(n) {
+                if n < 0 {
+                    fail unparsed_field(key)
+                }
+            } else if is_word(val) {
+                fail unparsed_field(key)
+            }
+        },
+        .Float { .. } => {},
+    }
+}
+
+/// Text no engine reads as a number: not empty, no digit, and neither `NaN` nor `Infinity`.
+priv fn is_word(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 48 && b <= 57 {
+            return false
+        }
+    }
+    !text.is_empty() && !text.contains("NaN") && !text.contains("Infinity")
+}
+
+priv fn wrong_type(key: str, token: str) -> seeker_core.SeekerError {
+    malformed_inner_hits("$key doesn't support values of type: $token")
+}
+
+priv fn unparsed_field(key: str) -> seeker_core.SeekerError {
+    malformed_inner_hits("failed to parse field [$key]")
+}
+
+priv fn malformed_inner_hits(detail: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "x_content_parse_exception", "[inner_hits] $detail")
+}
