@@ -1,6 +1,6 @@
 # REST API compatibility
 
-Checked by reading the source at `f40279259c107e639817c76caa4b3c111b257b46`, not by running it against a reference engine. Nothing here is certified against the OpenSearch or Elasticsearch test suites. "Supported" means the route exists with the usual request and response shapes, not that every parameter or edge case matches. Unrecognised options are often ignored without an error, so an HTTP 200 is not proof that an option took effect.
+Checked by reading the source, not by running it against a reference engine. Term vectors, sorting and cursors, the request cache, `profile`, bulk ids and the write gaps were checked at `56e8a9321112`; the rest at `f40279259c10`. Nothing here is certified against the OpenSearch or Elasticsearch test suites. "Supported" means the route exists with the usual request and response shapes, not that every parameter or edge case matches. Unrecognised options are often ignored without an error, so an HTTP 200 is not proof that an option took effect.
 
 ## Supported routes
 
@@ -28,9 +28,7 @@ These requests can remove or overwrite data that OpenSearch would have kept. Unt
 - **`?max_docs=` on the URL is ignored.** `_delete_by_query?max_docs=10` deletes every match up to 1,000,000. Only `max_docs` **in the request body** sets a limit.
 - **Filtered aliases are not applied through wildcards.** A by-query request whose wildcard matches a filtered alias can change documents outside the filter.
 - **A missing index in a list is not an error.** `_delete_by_query` on `present,missing` changes `present`; OpenSearch rejects the request.
-- **External versions do not guard deletes.** `DELETE /{index}/_doc/{id}?version=5&version_type=external` removes a document at version 10.
-- **A malformed bulk action does not stop the actions before it.** They are applied.
-- **`require_alias` is ignored,** so a write meant for an alias can go to, or create, a concrete index.
+- **`_reindex` does not read `dest.require_alias`,** so it can write to, or create, a concrete index. Single-document writes and `_bulk` do honour `require_alias`.
 
 ## Known limits
 
@@ -76,11 +74,57 @@ curl -X DELETE localhost:9200/_search/point_in_time -H 'Content-Type: applicatio
 
 - Sorting on an unmapped field is a 400 unless `unmapped_type` names a real type (or, for a geo distance sort, `ignore_unmapped` is set). Across several indices, one index without the field fails the whole request.
 - `search_after` needs a sort with the same number of values and is rejected in a scroll. `from` is still accepted with it.
-- Sorting on a `text` field is accepted even without `fielddata`; OpenSearch rejects it.
+- Sorting on a `text` field needs `fielddata: true`. A mapping written by an older binary may not record the flag, and then the sort is accepted.
+- A sort on `_score` alone, descending, is ordinary relevance order: hits have no `sort` array unless the request has `search_after`. With other sorts, `max_score` is `null` unless `track_scores` is set.
+- `search_after` returns only hits strictly after the cursor, so hits tied with it on every sort key are skipped. End the sort with a field that is unique across everything searched. Date sort values are epoch milliseconds; score cursors must be numbers.
+- To page by score, sort on a tiebreaker from the first request, so that each hit carries both cursor values:
+
+```sh
+curl localhost:9200/editions/_search -H 'Content-Type: application/json' -d '{
+  "size": 10, "sort": [{"_score": "desc"}, {"isbn": "asc"}],
+  "query": {"match_all": {}}}'
+# Next page: add "search_after": the last hit's "sort" array, unchanged.
+```
+
+A score cursor is only as stable as the scores: writes and refreshes between pages can move hits. Use a point in time when that matters.
+
+### Term vectors
+
+Text fields keep the `term_vector` mapping parameter; other field types ignore it.
+
+```sh
+curl -X PUT localhost:9200/notes -H 'Content-Type: application/json' -d '{
+  "mappings": {"properties": {"body": {"type": "text", "term_vector": "with_positions_offsets"}}}}'
+curl -X PUT 'localhost:9200/notes/_doc/1?refresh=true' -H 'Content-Type: application/json' -d '{"body": "red kite"}'
+curl localhost:9200/notes/_termvectors/1
+curl 'localhost:9200/notes/_mtermvectors?ids=1,2&fields=body'
+```
+
+- Without `fields`, a stored document lists only fields with a mode other than `no`. A named or `*` pattern field without one is returned if `_source` holds its value; a text field is then analyzed again, without `copy_to` values.
+- For a field with a mode, positions and offsets are returned only if the mode includes them (`yes` returns term frequencies and no tokens). `positions=false` and `offsets=false` narrow further. Payloads are accepted in the mode name but never returned.
+- Offsets count UTF-8 bytes, not UTF-16 characters as OpenSearch does.
+- Statistics for a stored document come from its shard only. `term_statistics` is off by default, `field_statistics` on.
+- `_termvectors` takes the stored id from the URL; an `_id` in its body is ignored. Send an unindexed `doc` to `/{index}/_termvectors` to analyze it instead.
+- `_mtermvectors` handles `docs` first, then each distinct id from the `ids` URL parameter (comma-separated) and the body `ids`. An error such as a missing index fails the whole request.
+- **Existing indices:** one created by a binary that did not keep `term_vector` behaves as `no`, and a mapping update cannot change the mode. Create a new index with the mode and reindex into it.
+- A mapping update that restates such a field must repeat its mode; leaving it out means `no` and is refused.
+
+### Request cache and `profile`
+
+- `_search` replies are cached, apart from scroll, point in time, `profile: true`, `size` over 1,000, and requests containing text such as `now`, `random_score`, `script_score` or `function_score`. A cached reply reports the current request's `took`.
+- Skip the cache with `?request_cache=false`, or set `index.requests.cache.enable` to `false`.
+- `profile: true` is accepted but no `profile` section is returned. Its only effect is to bypass the cache.
+
+### Bulk ids
+
+- An `_id` longer than 512 bytes (not characters) on any `index` or `create` action rejects the whole `_bulk` request with a 400 before anything is written.
+- `create` on an existing id fails that item with a 409; other items still run. `index` replaces the document.
+- `index` or `create` without an `_id` generates one; `update` and `delete` require it.
+- An action line that is not a valid action, or has unusable versioning parameters, also rejects the whole request. A bad source line fails only its item.
 
 ### Other behaviour to know
 
-- Unknown paths under `_search`, `_count` and `_doc` (including `_search/template`) are rejected rather than running the parent route. Do not rely on this for malformed `_bulk` paths.
+- Unlisted paths (including `_search/template`) are rejected with a 400 and wrong methods with a 405, rather than running a parent route.
 - `GET` and `HEAD` on a missing alias name return 404.
 - `_cat/indices` and `_cat/shards` count nested rows, as `_stats` does; `_cat/count` counts root documents.
 - `geotile_grid` takes `precision` 0–29 (default 7), `bounds` and `size` (default 10,000). A shard with more than 65,536 cells fails the request.
