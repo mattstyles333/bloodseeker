@@ -24,7 +24,7 @@ Responses carry `X-Elastic-Product: Elasticsearch` for official client libraries
 
 These requests can remove or overwrite data that OpenSearch would have kept. Until they are fixed, validate write requests in your application and do not point an untrusted or unchecked client at data you cannot rebuild.
 
-- **A missing or misspelt delete query deletes everything.** `_delete_by_query` with no body, `{}`, or a misspelt key (`qeury`) matches every document in the target, up to 1,000,000. Other unsupported keys such as `from` do not narrow it. OpenSearch rejects these.
+- **A missing or misspelt query matches everything.** Without a URL `q`, `_delete_by_query` with no body, `{}`, or a misspelt key (`qeury`) matches every document in the target, up to 1,000,000. Other unsupported keys such as `from` do not narrow it. OpenSearch rejects these. `_update_by_query` widens the same way on a misspelt key, so its script or pipeline can rewrite every document.
 - **`?max_docs=` on the URL is ignored.** `_delete_by_query?max_docs=10` deletes every match up to 1,000,000. Only `max_docs` **in the request body** sets a limit.
 - **Filtered aliases are not applied through wildcards.** A by-query request whose wildcard matches a filtered alias can change documents outside the filter.
 - **A missing index in a list is not an error.** `_delete_by_query` on `present,missing` changes `present`; OpenSearch rejects the request.
@@ -109,7 +109,7 @@ curl -X DELETE localhost:9200/_search/point_in_time -H 'Content-Type: applicatio
 2. Upgrade all nodes before starting any writes.
 3. Rebuild text indices: create new indices and load them from your original source (or `_reindex`, subject to the limits above), check them, then switch aliases.
 
-Rebuilding is required for indices using the `english` analyzer, Porter stemmers, `word_delimiter`, `word_delimiter_graph` or `shingle`: old segments keep old terms and positions while new writes and queries use new ones, and nothing detects the mix. It is also needed for matching relevance scores wherever tokens share a position (for example synonyms).
+Rebuilding is required for indices using the `english` analyzer, Porter stemmers (including `stemmer` with `language: english`), `word_delimiter`, `word_delimiter_graph` or `shingle`: old segments keep old terms and positions while new writes and queries use new ones, and nothing detects the mix. It is also needed for matching relevance scores wherever tokens share a position (for example synonyms).
 
 To roll back, stop every node and start the old binary on the **untouched copies**, then replay the writes made since.
 
