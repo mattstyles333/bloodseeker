@@ -638,6 +638,7 @@ priv fn check_docvalue_formats<R: ?Discard + seeker_core.ShardReader>(r: R, req:
 priv fn hit_fields<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, doc: ScoredDoc, source: seeker_core.JsonVal, stored_source: seeker_core.JsonVal, mut ctx: Ctx) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
     let out = seeker_core.json_obj([])
     let any = false
+    let projected_fields: Vec<str> = []
     for pattern in req.fields {
         if pattern.contains("*") {
             for n in expand_fields(r, pattern, mut ctx) {
@@ -650,7 +651,14 @@ priv fn hit_fields<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core
         } else {
             let include_unmapped = req.fields_include_unmapped.contains(pattern)
             let values = explicit_field_values(r, source, pattern, include_unmapped, mut ctx)
-            if !values.is_empty() {
+            let present = !values.is_empty()
+            let target = real_field(r, pattern, mut ctx)
+            // An explicit alias counts only when its target has visible source values.
+            let visible = present || (target != pattern && !source_values(stored_source, target).is_empty())
+            if visible {
+                projected_fields.push(pattern.clone())
+            }
+            if present {
                 out.set_field(pattern, seeker_core.json_arr(move values))
                 any = true
             }
@@ -688,7 +696,26 @@ priv fn hit_fields<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core
         if f.format is .Some(_) && kind is .None {
             continue
         }
-        let values = field_values(r, target, doc.doc_id)
+        let values: Vec<seeker_core.JsonVal> = []
+        // Numeric doc values are reported ascending, unless an explicit `fields` request
+        // for the same field already has a value. Then `fields` keeps precedence and order.
+        let fields_precedence = projected_fields.contains(f.name.clone())
+        if kind is .Some(found) && is_number_type(found) {
+            for v in r.doc_values(target, doc.doc_id) {
+                if dv_json(v) is .Some(j) {
+                    values.push(j.clone())
+                }
+            }
+            if !fields_precedence {
+                values.sort_by { a, b =>
+                    let order = seeker_core.compare_sort_numbers(a, b) ?? 0
+                    if order < 0 { .Less } else if order > 0 { .Greater } else { .Equal }
+                }
+            }
+        }
+        if values.is_empty() {
+            values = field_values(r, target, doc.doc_id)
+        }
         if !values.is_empty() {
             if kind is .Some(found) && found == .Date {
                 let millis = f.format is .Some(format) && format == "epoch_millis"
