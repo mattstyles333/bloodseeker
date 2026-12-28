@@ -562,6 +562,13 @@ priv fn arithmetic(op: str, a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> s
     }
 }
 
+/// Painless orders and computes only numbers; `+` also joins strings.
+priv fn strict_operands(op: str, a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
+    if op != "==" && op != "!=" && op != "+" && (a is .Str { .. } || b is .Str { .. }) {
+        fail script_error("cannot apply [$op] to a string")
+    }
+}
+
 /// -1, 0 or 1: numbers by value, strings bytewise, other kinds equal.
 priv fn compare_values(a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> i64 {
     if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) {
@@ -826,6 +833,9 @@ priv fn eval_node(n: Node, mut env: Env) -> seeker_core.JsonVal fails { seeker_c
                 return seeker_core.json_bool(condition(eval_node(n.kids[1], mut env)?, env.strict)?)
             }
             let right = eval_node(n.kids[1], mut env)?
+            if env.strict {
+                strict_operands(n.text, left, right)?
+            }
             arithmetic(n.text, left, right)?
         },
         "ternary" => {
@@ -843,6 +853,9 @@ priv fn eval_node(n: Node, mut env: Env) -> seeker_core.JsonVal fails { seeker_c
             let value = eval_node(n.kids[1], mut env)?
             if n.text != "=" {
                 let old = eval_node(n.kids[0], mut env)?
+                if env.strict {
+                    strict_operands(n.text[0..1], old, value)?
+                }
                 value = arithmetic(n.text[0..1], old, value)?
             }
             write_place(n.kids[0], mut env, value.clone())?
@@ -891,6 +904,9 @@ priv fn eval_node(n: Node, mut env: Env) -> seeker_core.JsonVal fails { seeker_c
         },
         "each" => {
             let source = eval_node(n.kids[0], mut env)?
+            if env.strict && !(source is .Array { .. }) {
+                fail script_error("cannot iterate over ${source.to_json()}")
+            }
             let items = source.as_array() ?? []
             let out = seeker_core.json_null()
             for item in items {
@@ -937,6 +953,18 @@ priv fn eval_call(n: Node, mut env: Env) -> seeker_core.JsonVal fails { seeker_c
         return math_call(n.text, args)?
     }
     let target = eval_node(n.kids[0], mut env)?
+    if env.strict {
+        if target is .Str { .. } && !args.is_empty() && !(args[0] is .Str { .. }) {
+            if n.text == "equals" {
+                return seeker_core.json_bool(false)
+            }
+            fail script_error("string method [${n.text}] needs a string")
+        }
+        // Without `doc` views, a `length` key is ordinary data.
+        if n.text == "size" && target is .Object { fields } {
+            return seeker_core.json_int(fields.len().to_i64())
+        }
+    }
     let (out, changed) = method(n.text, target, args)?
     if changed is .Some(updated) {
         let keys: Vec<seeker_core.JsonVal> = []
