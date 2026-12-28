@@ -1,0 +1,82 @@
+namespace seeker_http
+
+/// Why two nested `inner_hits` of `req` cannot share a name, as the reference engines word it.
+/// `query` and `post_filter` share one namespace, and the clauses under a `nested` with
+/// `inner_hits` get their own. Reads the request as sent, so alias filters never take part; a
+/// clause that does not parse is left for execution to report.
+priv fn duplicate_inner_hit(req: seeker_core.SearchRequest) -> Option<str> {
+    let main = if req.hybrid is .Some(hybrid) { jo([("hybrid", hybrid.clone())]) } else { req.query.clone() }
+    let parsed: Option<seeker_query.Query> = try seeker_query.parse_query(main)
+    let .Some(query) = parsed else { return .None }
+    let post: Vec<seeker_query.Query> = []
+    if req.post_filter is .Some(filter) {
+        let found: Option<seeker_query.Query> = try seeker_query.parse_query(filter)
+        let .Some(clause) = found else { return .None }
+        post.push(clause.clone())
+    }
+    let names = Set.new<str>()
+    if duplicate_under(query, mut names) is .Some(name) {
+        return .Some(name)
+    }
+    for clause in post {
+        if duplicate_under(clause, mut names) is .Some(name) {
+            return .Some(name)
+        }
+    }
+    .None
+}
+
+/// Adds the names `q` shows at this level to `names`, returning the first one already there.
+/// The clauses under a `nested` are checked before its own name. A `nested` without
+/// `inner_hits`, and `must_not`, collect nothing.
+priv fn duplicate_under(q: seeker_query.Query, mut names: Set<str>) -> Option<str> {
+    match q {
+        .Nested { path, query, inner_hits, .. } => {
+            let .Some(options) = inner_hits else { return .None }
+            let below = Set.new<str>()
+            if duplicate_under(query[0], mut below) is .Some(name) {
+                return .Some(name)
+            }
+            let name: str = path.clone()
+            if options.get("name") is .Some(given) {
+                name = given.as_str() ?? given.to_json()
+            }
+            if !names.insert(name.clone()) {
+                return .Some(name)
+            }
+        },
+        .Bool { must, filter, should, .. } => {
+            if duplicate_among(must, mut names) is .Some(name) {
+                return .Some(name)
+            }
+            if duplicate_among(filter, mut names) is .Some(name) {
+                return .Some(name)
+            }
+            return duplicate_among(should, mut names)
+        },
+        .DisMax { queries, .. } => return duplicate_among(queries, mut names),
+        .Boosting { positive, negative, .. } => {
+            if duplicate_under(positive[0], mut names) is .Some(name) {
+                return .Some(name)
+            }
+            return duplicate_under(negative[0], mut names)
+        },
+        .ConstantScore { filter, .. } => return duplicate_under(filter[0], mut names),
+        .FunctionScore { query, .. } => return duplicate_under(query[0], mut names),
+        .ScriptScore { query, .. } => return duplicate_under(query[0], mut names),
+        .Pinned { organic, .. } => return duplicate_under(organic[0], mut names),
+        .Named { inner, .. } => return duplicate_under(inner[0], mut names),
+        .Wrapper { inner } => return duplicate_under(inner[0], mut names),
+        _ => {},
+    }
+    .None
+}
+
+priv fn duplicate_among(clauses: [seeker_query.Query], mut names: Set<str>) -> Option<str> {
+    for c in clauses {
+        if duplicate_under(c, mut names) is .Some(name) {
+            return .Some(name)
+        }
+    }
+    .None
+}

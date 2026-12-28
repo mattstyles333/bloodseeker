@@ -294,6 +294,7 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
     let locals: Vec<seeker_core.SearchRequest> = []
     let targets: Vec<(u64, u64, u64)> = []
     let refusals: Vec<Option<seeker_core.SeekerError>> = []
+    let windows: Vec<u64> = []
     for name in names {
         let i = v.need(name)?
         let shards: u64 = 0
@@ -314,9 +315,15 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
         let local = local_request(v.cluster.aliases, expr, name, req)
         for s in 0..shards {
             targets.push((locals.len(), i, s))
+            windows.push(max_window)
         }
         refusals.push(if source_checked(req) { index_window_refusal(req, local, specs.view_of(), max_window, inner_window) } else { .None })
         locals.push(move local)
+    }
+    // Snapshots can change between the two passes of an expansion, so the engine serves those
+    // over several shards, and words the refusals.
+    if expands_groups(req) && (targets.len() > 1 || expansion_over(req, windows.view_of())) {
+        return .None
     }
     let outs: Vec<ShardOut> = []
     if targets.len() > 1 {
@@ -337,7 +344,7 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
             outs.push(view_shard(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0])?)
         }
     }
-    let merged = finish_search(req, names.len(), specs, has_aggs, v.cluster.master_node_id, move outs)?
+    let (merged, _) = finish_search(req, names.len(), specs, has_aggs, v.cluster.master_node_id, move outs)?
     merged.took_ms = (std.sys.Clock.now() - started) / 1_000_000
     std.sync.Shared.with_mutex(ctx.aux, { mut a => a.search_total += 1 })
     .Some(move merged)
