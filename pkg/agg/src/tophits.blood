@@ -12,7 +12,7 @@ priv fn sort_keys(params: seeker_core.JsonVal) -> Vec<(str, bool)> {
             }
             for f in p_obj(item) {
                 let order = f.1.as_str() ?? p_str(f.1, "order", if f.0 == "_score" { "desc" } else { "asc" })
-                out.push((f.0.clone(), order != "desc"))
+                out.push((f.0.clone(), std.text.lower(order) != "desc"))
             }
         }
     }
@@ -20,6 +20,17 @@ priv fn sort_keys(params: seeker_core.JsonVal) -> Vec<(str, bool)> {
         out.push(("_score", false))
     }
     out
+}
+
+/// Relevance order, the default or a sole descending `_score`. As on OpenSearch, only it shows
+/// scores without `track_scores`, and it returns no `sort` values.
+priv fn by_relevance(params: seeker_core.JsonVal) -> bool {
+    let keys = sort_keys(params)
+    keys.len() == 1 && keys[0].0 == "_score" && !keys[0].1
+}
+
+priv fn shows_scores(params: seeker_core.JsonVal) -> bool {
+    p_bool(params, "track_scores", false) || by_relevance(params)
 }
 
 /// Orders hit entries by their sort values (missing last), then external id.
@@ -55,11 +66,11 @@ priv fn hit_json<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, 
     } else {
         d.obj.clone()
     }
-    let hit: Vec<(str, seeker_core.JsonVal)> = [("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(cache.ids.lookup(d.id) ?? "")), ("_score", jf(d.score))]
+    let hit: Vec<(str, seeker_core.JsonVal)> = [("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(cache.ids.lookup(d.id) ?? "")), ("_score", if shows_scores(spec.params) { jf(d.score) } else { seeker_core.json_null() })]
     if filter_source(source, spec.params) is .Some(kept) {
         hit.push(("_source", kept.clone()))
     }
-    if spec.params.get("sort") is .Some(_) {
+    if !by_relevance(spec.params) {
         hit.push(("sort", get_or_null(entry, "o")))
     }
     .Some(seeker_core.json_obj(move hit))
@@ -68,6 +79,7 @@ priv fn hit_json<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, 
 priv fn accumulate_top_hits<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let order = sort_keys(spec.params)
     let entries: Vec<seeker_core.JsonVal> = []
+    let max: Option<f64> = .None
     for i in 0..docs.len() {
         let d = docs[i].clone()
         let sorts: Vec<seeker_core.JsonVal> = []
@@ -85,6 +97,7 @@ priv fn accumulate_top_hits<R: ?Discard + seeker_core.ShardReader>(r: R, mut cac
             }
         }
         let id = if fetch(r, mut cache, d.id) { cache.ids.lookup(d.id) ?? "" } else { "" }
+        max = .Some(std.f64.max(max ?? d.score, d.score))
         entries.push(seeker_core.json_obj([("o", seeker_core.json_arr(move sorts)), ("id", seeker_core.json_str(id)), ("i", jint(i)), ("score", jf(d.score))]))
     }
     let total = entries.len()
@@ -99,13 +112,17 @@ priv fn accumulate_top_hits<R: ?Discard + seeker_core.ShardReader>(r: R, mut cac
         }
         hits.push(entry)
     }
-    seeker_core.json_obj([("n", jint(total)), ("h", seeker_core.json_arr(move hits))])
+    seeker_core.json_obj([("n", jint(total)), ("m", num_or_null(max)), ("h", seeker_core.json_arr(move hits))])
 }
 
 priv fn merge_top_hits(spec: AggSpec, states: [seeker_core.JsonVal]) -> seeker_core.JsonVal {
     let order = sort_keys(spec.params)
     let hits: Vec<seeker_core.JsonVal> = []
+    let max: Option<f64> = .None
     for s in states {
+        if get_or_null(s, "m").as_f64() is .Some(score) {
+            max = .Some(std.f64.max(max ?? score, score))
+        }
         for h in p_arr(s, "h") {
             hits.push(h.clone())
         }
@@ -113,24 +130,23 @@ priv fn merge_top_hits(spec: AggSpec, states: [seeker_core.JsonVal]) -> seeker_c
     hits.sort_by({ (a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> Ordering => cmp_hits(order, a, b) })
     let keep = p_u64(spec.params, "from", 0) + p_u64(spec.params, "size", 3)
     let top = hits.slice(0, std.num.min(keep, hits.len()))
-    seeker_core.json_obj([("n", jint(sum_u(states, "n"))), ("h", seeker_core.json_arr(move top))])
+    seeker_core.json_obj([("n", jint(sum_u(states, "n"))), ("m", num_or_null(max)), ("h", seeker_core.json_arr(move top))])
 }
 
 priv fn finalize_top_hits(spec: AggSpec, state: seeker_core.JsonVal) -> seeker_core.JsonVal {
     let entries = p_arr(state, "h")
     let from = p_u64(spec.params, "from", 0)
     let hits: Vec<seeker_core.JsonVal> = []
-    let max: Option<f64> = .None
+    // The shard maximum covers hits outside the page; a `size` of 0 keeps none and reports none.
+    let max = if shows_scores(spec.params) && !entries.is_empty() { get_or_null(state, "m") } else { seeker_core.json_null() }
     for i in 0..entries.len() {
-        let score = p_f64(entries[i], "score", 0.0)
-        max = .Some(std.f64.max(max ?? score, score))
         if i >= from {
             hits.push(get_or_null(entries[i], "hit"))
         }
     }
     seeker_core.json_obj([("hits", seeker_core.json_obj([
         ("total", seeker_core.json_obj([("value", jint(u_of(state, "n"))), ("relation", seeker_core.json_str("eq"))])),
-        ("max_score", num_or_null(max)),
+        ("max_score", max),
         ("hits", seeker_core.json_arr(move hits)),
     ]))])
 }
