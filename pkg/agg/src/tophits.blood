@@ -54,7 +54,7 @@ priv fn cmp_hits(order: [(str, bool)], a: seeker_core.JsonVal, b: seeker_core.Js
     std.text.cmp(p_str(a, "id", ""), p_str(b, "id", ""))
 }
 
-priv fn hit_json<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, d: Doc, entry: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> {
+priv fn hit_json<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, d: Doc, entry: seeker_core.JsonVal, fields: [TopHitField]) -> Option<seeker_core.JsonVal> {
     let id: str = ""
     let shown: Option<seeker_core.JsonVal> = .None
     // Root hits of a filtering or disabled mapping: id and view from one read. A nested
@@ -89,6 +89,11 @@ priv fn hit_json<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, 
     if shown is .Some(value) {
         if filter_source(value, spec.params) is .Some(kept) {
             hit.push(("_source", kept.clone()))
+        }
+    }
+    if d.path.is_empty() && d.elem.is_empty() && d.up.is_empty() && !d.columnar {
+        if top_hit_fields_json(r, fields, d.id) is .Some(values) {
+            hit.push(("fields", values))
         }
     }
     if !by_relevance(spec.params) {
@@ -129,6 +134,10 @@ priv fn accumulate_top_hits<R: ?Discard + seeker_core.ShardReader>(r: R, mut cac
     }
     let hits: Vec<seeker_core.JsonVal> = []
     let selective = cache.check_source && spec.params.get("_source") is .Some(filter) && seeker_core.source_selector_active(filter)
+    let fields: Vec<TopHitField> = []
+    if keep > 0 && total > 0 {
+        fields = top_hit_fields(r, spec.params)
+    }
     for i in 0..std.num.min(keep, total) {
         let entry = entries[i].clone()
         let d = docs[u_of(entry, "i")].clone()
@@ -137,7 +146,7 @@ priv fn accumulate_top_hits<R: ?Discard + seeker_core.ShardReader>(r: R, mut cac
             cache.source_refused = true
             break
         }
-        if hit_json(r, mut cache, spec, d, entry) is .Some(hit) {
+        if hit_json(r, mut cache, spec, d, entry, fields) is .Some(hit) {
             entry.set_field("hit", hit.clone())
         }
         hits.push(entry)
