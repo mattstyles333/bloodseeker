@@ -128,6 +128,51 @@ priv fn stored_value(f: seeker_core.FieldMapping, v: seeker_core.JsonVal) -> Opt
     }
 }
 
+/// Resolves an exact dotted field path through object properties.
+/// Multi-field sub-paths, nested descendants, aliases and non-stored fields never match.
+priv fn exact_stored_field(fields: Vec<seeker_core.FieldMapping>, prefix: str, target: str) -> Option<seeker_core.FieldMapping> {
+    for f in fields {
+        let path = if prefix.is_empty() { f.name.clone() } else { "$prefix.${f.name}" }
+        if path == target {
+            if stored_leaf(f) {
+                return .Some(f.clone())
+            }
+            return .None
+        }
+        if f.field_type != .Nested && target.len() > path.len() && target.starts_with(path) && target.byte(path.len()) == '.' {
+            if exact_stored_field(f.properties, path, target) is .Some(found) {
+                return .Some(move found)
+            }
+        }
+    }
+    .None
+}
+
+/// Exact visible stored fields for a document response, projected from the mapping and
+/// the request's visible source. Wildcard patterns and metadata are never expanded, and
+/// nested or subfield paths and aliases are excluded. Returns `None` when nothing is eligible.
+pub fn document_stored_fields(mapping: seeker_core.IndexMapping, source: seeker_core.JsonVal, names: Vec<str>) -> Option<seeker_core.JsonVal> {
+    let out = seeker_core.json_obj([])
+    let any = false
+    for name in names {
+        if name.starts_with("_") || name.contains("*") || name.contains("?") {
+            continue
+        }
+        let .Some(f) = exact_stored_field(mapping.properties, "", name) else { continue }
+        let values: Vec<seeker_core.JsonVal> = []
+        for value in values_at(source, name) {
+            if stored_value(f, value) is .Some(x) {
+                values.push(move x)
+            }
+        }
+        if !values.is_empty() {
+            out.set_field(name, seeker_core.json_arr(move values))
+            any = true
+        }
+    }
+    if any { .Some(move out) } else { .None }
+}
+
 /// Projects HTTP root `stored_fields` from stored leaf mappings and the request's visible source.
 /// This is the mapping-driven projection only; it invents no values and has no parent fallback.
 priv fn stored_fields_projection<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, source: seeker_core.JsonVal, mut out: seeker_core.JsonVal, mut any: bool, mut ctx: Ctx) {
