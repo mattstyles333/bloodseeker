@@ -91,7 +91,7 @@ fn action_of(c: Call) -> (str, str) {
     if first == "_security" {
         return ("manage_security", "")
     }
-    let reads: Vec<str> = ["_search", "_msearch", "_count", "_mget", "_analyze", "_sql", "_ppl", "_plugins", "_eql", "_knn_search", "_explain", "_termvectors", "_mtermvectors", "_field_caps", "_validate"]
+    let reads: Vec<str> = ["_search", "_msearch", "_count", "_mget", "_analyze", "_sql", "_ppl", "_plugins", "_eql", "_knn_search", "_explain", "_termvectors", "_mtermvectors", "_field_caps", "_validate", "_pit"]
     let second = seg(c, 1)
     if first.starts_with("_") {
         if one_of(first, reads.view_of()) {
@@ -139,8 +139,15 @@ pub fn BloodseekerEngine.route(mut e: BloodseekerEngine, c: Call, body: [u8]) ->
             if seg(c, 1) == "scroll" {
                 return e.scroll(c, body)?
             }
-            if seg(c, 1) == "point_in_time" && c.method == "DELETE" {
-                return e.close_pit(body)?
+            if seg(c, 1) == "point_in_time" {
+                let all = seg(c, 2) == "_all"
+                if c.method == "DELETE" {
+                    return e.delete_pits(all, body)?
+                }
+                if c.method == "GET" && all {
+                    return e.list_pits()
+                }
+                fail not_allowed()
             }
             e.search_reply("", body, c.q)?
         },
@@ -298,6 +305,7 @@ pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u
                 }
                 e.delete_index(n)?
             }
+            e.reap_pits(now_ms())
             e.replicate_op(("DELETE", "/$target", ""), "")
             return ok(ack())
         }
@@ -354,7 +362,15 @@ pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u
         },
         "_bulk" => ok(e.bulk(target, body, c.q)?),
         "_mget" => ok(e.mget(target, parse_body(body)?, c.q)?),
-        "_search" => e.search_reply(target, body, c.q)?,
+        "_search" => {
+            if id == "point_in_time" {
+                if c.method != "POST" {
+                    fail not_allowed()
+                }
+                return e.create_pit(target, c.q)?
+            }
+            e.search_reply(target, body, c.q)?
+        },
         "_msearch" => ok(e.msearch(target, body, c.q)?),
         "_knn_search" => {
             let request = knn_request(parse_body(body)?)
@@ -366,10 +382,10 @@ pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u
         "_termvectors" => ok(e.termvectors(target, id, parse_body(body)?, c.q)?),
         "_mtermvectors" => ok(e.mtermvectors(target, parse_body(body)?, c.q)?),
         "_pit" => {
-            let keep = seeker_core.parse_interval_ms(param(c.q, "keep_alive") ?? "1m")?
-            let names = e.resolve(target)?
-            let pit = e.cm.pit_open(names, keep, now_ms())?
-            ok(jo([("id", js(pit)), ("pit_id", js(pit))]))
+            if c.method != "POST" {
+                fail not_allowed()
+            }
+            e.create_es_pit(target, c.q)?
         },
         "_search_shards" => ok(e.stats_json(target)?),
         "_analyze" => ok(e.analyze(target, parse_body(body)?)?),
