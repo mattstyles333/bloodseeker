@@ -745,6 +745,15 @@ priv fn nested_inner_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query,
     out.set_field(opt_str(options, "name", path), hits_block(matches.len(), max, move hits))
 }
 
+/// A hit's `_source` under the request selector `filter`; `.None` when it shows none.
+priv fn shown_source(source: seeker_core.JsonVal, view: seeker_core.ReadSource, filter: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> {
+    match view {
+        .Same => filter_source(source, filter),
+        .Filtered(shown) => filter_source(shown, filter),
+        .Disabled => .None,
+    }
+}
+
 /// Keeps the best row per value of the collapse field.
 priv fn collapse_rows<R: ?Discard + seeker_core.ShardReader>(r: R, rows: Vec<Row>, field: str, mut keys: Vec<str>, mut members: Map<str, Vec<u64>>) -> Vec<u64> {
     let heads: Vec<u64> = []
@@ -763,7 +772,7 @@ priv fn collapse_rows<R: ?Discard + seeker_core.ShardReader>(r: R, rows: Vec<Row
 }
 
 /// The expanded hits of one collapsed group.
-priv fn collapse_inner<R: ?Discard + seeker_core.ShardReader>(r: R, spec: seeker_core.JsonVal, rows: Vec<Row>, group: Vec<u64>, mut ctx: Ctx, mut out: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
+priv fn collapse_inner<R: ?Discard + seeker_core.ShardReader>(r: R, spec: seeker_core.JsonVal, rows: Vec<Row>, group: Vec<u64>, read_view: bool, mut ctx: Ctx, mut out: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
     let expansions = list_of(spec.get("inner_hits"))
     for options in expansions {
         let keys: Vec<SortKey> = []
@@ -785,9 +794,9 @@ priv fn collapse_inner<R: ?Discard + seeker_core.ShardReader>(r: R, spec: seeker
             if hits.len() >= size {
                 continue
             }
-            let .Some(record) = r.doc_by_id(row.doc.doc_id) else { continue }
+            let .Some((record, view)) = output_record(r, row.doc.doc_id, read_view, mut ctx) else { continue }
             let hit = seeker_core.json_obj([("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(record.id)), ("_score", seeker_core.json_float(row.doc.score))])
-            if filter_source(record.source, filter) is .Some(s) {
+            if shown_source(record.source, view, filter) is .Some(s) {
                 hit.set_field("_source", s.clone())
             }
             hits.push(move hit)
@@ -978,10 +987,10 @@ pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_c
                 continue
             }
         }
-        let .Some(record) = take_record(r, doc_id, mut ctx) else { continue }
+        let .Some((record, view)) = output_record(r, doc_id, req.read_view && show_source, mut ctx) else { continue }
         let hit = seeker_core.SearchHit.new(r.index_name(), record.id)
         if show_source {
-            hit.source = filter_source(record.source, req.source_filter)
+            hit.source = shown_source(record.source, view, req.source_filter)
         }
         hit.fields = hit_fields(r, req, rows[at].doc, record.source, mut ctx)?
         fill_hit(r, req, query, rows[at], scoring, record.version, record.seq_no, record.primary_term, now_ms, mut hit)?
@@ -998,7 +1007,7 @@ pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_c
         if !collapse_field.is_empty() {
             let group = members.lookup(group_keys[position]) ?? []
             if req.collapse is .Some(spec) {
-                collapse_inner(r, spec, rows, group, mut ctx, mut extra)?
+                collapse_inner(r, spec, rows, group, req.read_view, mut ctx, mut extra)?
             }
             let values = field_values(r, collapse_field, doc_id)
             if !values.is_empty() {

@@ -67,8 +67,21 @@ priv fn hit_json<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, 
         d.obj.clone()
     }
     let hit: Vec<(str, seeker_core.JsonVal)> = [("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(cache.ids.lookup(d.id) ?? "")), ("_score", if shows_scores(spec.params) { jf(d.score) } else { seeker_core.json_null() })]
-    if filter_source(source, spec.params) is .Some(kept) {
-        hit.push(("_source", kept.clone()))
+    let shown: Option<seeker_core.JsonVal> = .Some(move source)
+    // Root hits only: a nested element keeps the record's source.
+    if cache.read_view && d.path.is_empty() && !r.source_unfiltered() {
+        if r.doc_for_output(d.id) is .Some(found) {
+            match found.1 {
+                .Same => {},
+                .Filtered(view) => shown = .Some(view.clone()),
+                .Disabled => shown = .None,
+            }
+        }
+    }
+    if shown is .Some(value) {
+        if filter_source(value, spec.params) is .Some(kept) {
+            hit.push(("_source", kept.clone()))
+        }
     }
     if !by_relevance(spec.params) {
         hit.push(("sort", get_or_null(entry, "o")))
@@ -201,29 +214,85 @@ priv fn any_wildcard(patterns: [str], path: str) -> bool {
     false
 }
 
-priv fn prune_source(v: seeker_core.JsonVal, prefix: str, includes: [str], excludes: [str], inside: bool) -> seeker_core.JsonVal {
-    if v.as_array() is .Some(items) {
-        let out: Vec<seeker_core.JsonVal> = []
-        for item in items {
-            out.push(prune_source(item, prefix, includes, excludes, inside))
-        }
-        return seeker_core.json_arr(move out)
+/// Include and exclude patterns, each also naming everything below what it matches, literal
+/// dotted keys too.
+priv fn with_descendants(patterns: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for pattern in patterns {
+        out.push(pattern.clone())
+        out.push("$pattern.*")
     }
-    let .Some(fields) = v.as_object() else { return v.clone() }
+    move out
+}
+
+/// Whether some path starting with `prefix` could match one of `patterns`.
+priv fn may_match_below(patterns: [str], prefix: str) -> bool {
+    for pattern in patterns {
+        let i: u64 = 0
+        while i < prefix.len() && i < pattern.len() && pattern.byte(i) != '*' && pattern.byte(i) == prefix.byte(i) {
+            i += 1
+        }
+        if i == prefix.len() || (i < pattern.len() && pattern.byte(i) == '*') {
+            return true
+        }
+    }
+    false
+}
+
+/// `included` is true once the includes have matched an ancestor, or there are none. The
+/// container rules are those of `seeker_index.filter_source`, which this package cannot reach.
+priv fn prune_fields(fields: Vec<(str, seeker_core.JsonVal)>, prefix: str, included: bool, includes: [str], excludes: [str]) -> Vec<(str, seeker_core.JsonVal)> {
     let out: Vec<(str, seeker_core.JsonVal)> = []
-    for f in fields {
-        let path = if prefix.is_empty() { f.0.clone() } else { "$prefix.${f.0}" }
+    for field in fields {
+        let path = if prefix.is_empty() { field.0.clone() } else { "$prefix.${field.0}" }
         if any_wildcard(excludes, path) {
             continue
         }
-        let included = inside || includes.is_empty() || any_wildcard(includes, path)
-        let child = prune_source(f.1, path, includes, excludes, included)
-        let parent_of_match = child.as_object() is .Some(kids) && !kids.is_empty()
-        if included || parent_of_match {
-            out.push((f.0.clone(), child))
+        let full = included || any_wildcard(includes, path)
+        let below = "$path."
+        if full && !may_match_below(excludes, below) {
+            out.push((field.0.clone(), field.1.clone()))
+            continue
+        }
+        if !full && !may_match_below(includes, below) {
+            continue
+        }
+        if field.1.as_object() is .Some(inner) {
+            let child = prune_fields(inner, path, full, includes, excludes)
+            if full || !child.is_empty() {
+                out.push((field.0.clone(), seeker_core.json_obj(move child)))
+            }
+        } else if field.1.as_array() is .Some(items) {
+            let child = prune_items(items, path, full, includes, excludes)
+            if full || !child.is_empty() {
+                out.push((field.0.clone(), seeker_core.json_arr(move child)))
+            }
+        } else if full {
+            out.push((field.0.clone(), field.1.clone()))
         }
     }
-    seeker_core.json_obj(move out)
+    move out
+}
+
+/// Array elements share the array's path; containers left empty are dropped.
+priv fn prune_items(items: Vec<seeker_core.JsonVal>, path: str, included: bool, includes: [str], excludes: [str]) -> Vec<seeker_core.JsonVal> {
+    let out: Vec<seeker_core.JsonVal> = []
+    for item in items {
+        if item.as_object() is .Some(fields) {
+            let child = prune_fields(fields, path, included, includes, excludes)
+            if !child.is_empty() {
+                out.push(seeker_core.json_obj(move child))
+            }
+        } else if item.as_array() is .Some(inner) {
+            let child = prune_items(inner, path, included, includes, excludes)
+            if !child.is_empty() {
+                out.push(seeker_core.json_arr(move child))
+            }
+        } else if included {
+            out.push(item.clone())
+        }
+    }
+    move out
 }
 
 priv fn filter_source(source: seeker_core.JsonVal, params: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> {
@@ -239,5 +308,10 @@ priv fn filter_source(source: seeker_core.JsonVal, params: seeker_core.JsonVal) 
     if filter.get("excludes") is .Some(x) {
         excludes = pattern_list(x)
     }
-    .Some(prune_source(source, "", includes, excludes, false))
+    if includes.is_empty() && excludes.is_empty() {
+        return .Some(source.clone())
+    }
+    let .Some(fields) = source.as_object() else { return .Some(source.clone()) }
+    let all = includes.is_empty()
+    .Some(seeker_core.json_obj(prune_fields(fields, "", all, with_descendants(includes), with_descendants(excludes))))
 }

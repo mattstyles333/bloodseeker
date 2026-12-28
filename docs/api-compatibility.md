@@ -1,6 +1,6 @@
 # REST API compatibility
 
-Checked by reading the source, not by running it against a reference engine. Term vectors, sorting and cursors, the request cache, `profile`, bulk ids and the write gaps (including disabled `_source` and refresh behaviour) were checked at `c23bc14959e0`; the rest at `f40279259c10`. Nothing here is certified against the OpenSearch or Elasticsearch test suites. "Supported" means the route exists with the usual request and response shapes, not that every parameter or edge case matches. Unrecognised options are often ignored without an error, so an HTTP 200 is not proof that an option took effect.
+Checked by reading the source, not by running it against a reference engine. Term vectors, sorting and cursors, the request cache, `profile`, bulk ids and the write gaps (including disabled `_source` and refresh behaviour) were checked at `c23bc14959e0`; `_mtermvectors` request handling at `eada3c699d7c`; `_source` reads, search output and selectors at `acd3299faab3`; the rest at `f40279259c10`. Nothing here is certified against the OpenSearch or Elasticsearch test suites. "Supported" means the route exists with the usual request and response shapes, not that every parameter or edge case matches. Unrecognised options are often ignored without an error, so an HTTP 200 is not proof that an option took effect.
 
 ## Supported routes
 
@@ -34,16 +34,16 @@ These requests can remove or overwrite data that OpenSearch would have kept. Val
 
 ### Replacing documents safely
 
-On an index with `_source` disabled, do not use `_update`, bulk `update`, `_update_by_query` or `_reindex`. Change a document by sending the **complete** document, built from your own source of truth, with `PUT /{index}/_doc/{id}` or a bulk `index` action. Keep the same routing. A response body from Bloodseeker cannot supply the missing fields.
+On an index with `_source` disabled, do not use `_update`, bulk `update`, `_update_by_query` or `_reindex`. Change a document by sending the **complete** document, built from your own source of truth, with `PUT /{index}/_doc/{id}` or a bulk `index` action. Keep the same routing. A response body from Bloodseeker cannot supply the missing fields, although `GET /{index}/_doc/{id}` still returns the document's `_seq_no` and `_primary_term`.
 
 ```sh
 curl -X PUT 'localhost:9200/archive/_doc/1?refresh=true' -H 'Content-Type: application/json' -d '{
   "title": "Dune", "year": 1965, "status": "reviewed"}'
 ```
 
-To guard against overwriting a newer write, add `if_seq_no` and `if_primary_term` with the values you last recorded for the document. If a partial update has already run, replace the affected documents the same way from your original data.
+To guard against overwriting a newer write, read the document immediately before replacing it and send that response's `_seq_no` and `_primary_term` as `if_seq_no` and `if_primary_term`, both from the same read. Add `routing` to the read if the document uses it. Do not reuse a pair recorded earlier. A 409 means the document changed: read it again, check that your replacement is still current, then retry. The pair only detects writes made after the read; it does not show that your own data is up to date. If a partial update has already run, replace the affected documents the same way from your original data.
 
-`_source` includes and excludes have a related limit: updates and `_reindex` work from the filtered source, so omitted fields are lost. Replace those documents in full as well.
+`_source` includes and excludes in the mapping have a related limit: updates and `_reindex` work from a filtered source, so omitted fields can be lost. Replace those documents in full as well, from your own data: do not rely on reading them back from Bloodseeker.
 
 ## Known limits
 
@@ -56,7 +56,37 @@ To guard against overwriting a newer write, add `if_seq_no` and `if_primary_term
 - **Scripts cannot change the operation.** `ctx.op` is ignored by `_update_by_query` and `_reindex`: `ctx.op = 'delete'` keeps the document and counts it as updated, and `ctx.op = 'noop'` does not stop a write or copy. Use a narrower query or `_delete_by_query` instead.
 - **Sliced scroll is not implemented.** `slice` is ignored, so each slice is likely to return every match.
 - **`GET /{index}/_search_shards` returns index statistics,** not shard routing.
-- **`_source_includes` and `_source_excludes` are not always applied.** `_doc`, `_source` and `_mget` honour them when served from refreshed data, but not while the index has writes that are not yet refreshed. On `_search` URLs they are ignored; put `_source` in the body.
+- **Mapping `_source` filters do not cover everything a search returns.** The `_source` of search hits and `top_hits` is filtered as on document reads, but completion suggestions, highlights, `fields`, nested hits and some other outputs can still show excluded values. See [Reading `_source`](#reading-_source).
+
+### Reading `_source`
+
+`GET /{index}/_doc/{id}`, `_source` and `_mget` return the latest write, refreshed or not. Search returns hits through its own path, so the two can differ.
+
+**Mapping settings** (`_source.includes`, `_source.excludes` and `enabled`) apply to `_source` in `_doc`, `_source`, `_mget`, ordinary search hits (including `_msearch`, point in time and collapse `inner_hits`) and root-document `top_hits`:
+
+- Includes and excludes reach into objects inside arrays, and a literal dotted key such as `"a.b"` counts as below `a`.
+- With `_source` disabled, `_doc`, `_mget`, search hits and root-document `top_hits` have no `_source` key. `GET` and `HEAD /{index}/_source/{id}` return 404.
+- A missing `_source` is not the same as `"_source": {}`, which is what an empty document, or a filter that leaves no fields, returns. Client code should allow for both.
+
+**Other search output is not filtered this way.** Do not rely on a mapping exclude to keep a value out of search responses:
+
+- Highlights, `fields`, fields named in `stored_fields`, `script_fields`, nested `inner_hits` and `top_hits` of nested objects read the source under weaker rules. They can show excluded fields inside arrays or under literal dotted keys, and can miss included fields inside arrays.
+- The `_source` of completion suggestions follows the same weaker rules, and is `{}` rather than missing when `_source` is disabled. The suggester takes its own `_source` option; the search's selector does not apply to it.
+- With `_source` disabled, do not expect highlights, `fields` values or nested `inner_hits` that depend on the source.
+- SQL, PPL and EQL also use the weaker rules, and a disabled source is empty to them (EQL events show `"_source": {}`).
+- `docvalue_fields`, sort values and aggregations can return indexed values of excluded fields.
+
+**Request filters** (`_source`, `_source_includes`, `_source_excludes`) apply on top of the mapping filter, on `_doc`, `_source`, `_mget`, `_search` and `_msearch`, including point in time. A literal dotted key counts as below its prefix.
+
+- On the URL, any of the three replaces the body's `_source` as a whole; they are not merged. On `_msearch`, URL parameters apply to every search.
+- `_mget` is the other way round: a `_source` on an individual `docs` entry wins over the URL.
+- `_source=false` turns the source off whatever the other two say, and is a 400 on the `_source` endpoint. `_source_includes` replaces a path list given in `_source`.
+- The singular `_source_include` and `_source_exclude` are a 400.
+- Request filters select what appears in `_source`. They do not filter highlights, `fields` or the other outputs listed above.
+- `top_hits` takes its own `_source` option; the search's selector and URL parameters do not apply to it. In that option use `false`, a pattern, a list, or `includes` / `excludes`. The singular keys `include` and `exclude` are ignored there, so they narrow nothing.
+- A search with a non-empty `stored_fields` that does not list `_source` returns its main hits without it.
+
+**Stored bytes are not necessarily the bytes you sent.** Single-document writes and updates rewrite the JSON, while a bulk source line can be stored as written. Filtered reads rewrite it too, as do `top_hits`. An ordinary search with no mapping or request filtering may pass the stored bytes through, but do not depend on it. Compare `_source` as parsed JSON, not byte for byte.
 
 ### Point in time
 
@@ -120,7 +150,8 @@ curl 'localhost:9200/notes/_mtermvectors?ids=1,2&fields=body'
 - Offsets count UTF-8 bytes, not UTF-16 characters as OpenSearch does.
 - Statistics for a stored document come from its shard only. `term_statistics` is off by default, `field_statistics` on.
 - `_termvectors` takes the stored id from the URL; an `_id` in its body is ignored. Send an unindexed `doc` to `/{index}/_termvectors` to analyze it instead.
-- `_mtermvectors` handles `docs` first, then each distinct id from the `ids` URL parameter (comma-separated) and the body `ids`. An error such as a missing index fails the whole request.
+- `_mtermvectors` handles `docs` first, then each distinct id from the `ids` URL parameter (comma-separated) and the body `ids`. The last `ids` URL parameter wins, and spaces are removed from its ids.
+- In `_mtermvectors`, each item needs one index name or an alias of one index. A missing index, pattern or list gives an error on that item, as does an empty id. The whole request is a 400 if an item has no index at all, an alias covers several indices, or the body is malformed (for example an unknown field in `docs` or `parameters`, or an entry with neither `_id` nor `doc` and no shared one in `parameters`). Unknown top-level body keys are not rejected, so check the response items as well as the status. Some errors raised while reading an item, such as a closed index, still fail the whole request.
 - **Existing indices:** one created by a binary that did not keep `term_vector` behaves as `no`, and a mapping update cannot change the mode. Create a new index with the mode and reindex into it.
 - A mapping update that restates such a field must repeat its mode; leaving it out means `no` and is refused.
 
