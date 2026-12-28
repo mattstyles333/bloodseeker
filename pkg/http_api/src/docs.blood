@@ -71,18 +71,25 @@ struct BulkReply {
 priv fn check_metadata(verb: str, meta: seeker_core.JsonVal, at: u64) fails { seeker_core.SeekerError } {
     for field in fields_of(meta) {
         let key = field.0.clone()
-        if key == "_source" || is_guard(key) && !key.starts_with("_") {
+        if is_guard(key) && !key.starts_with("_") {
             continue
         }
         let text = field.1.as_str()
-        let ok = if key == "_index" {
+        let ok = if key == "_source" {
+            !((field.1 is .Int { .. }) || (field.1 is .Float { .. }) || (field.1 is .Null))
+        } else if key == "_index" {
             !(text ?? "").is_empty()
         } else if key == "_id" {
             (field.1 is .Int { .. }) || !(text ?? "").is_empty()
         } else if key == "op_type" {
             let op = text ?? ""
             (verb == "index" && (op == "index" || op == "create")) || (verb == "create" && op == "create")
-        } else if key == "routing" || key == "_routing" || key == "pipeline" || key == "retry_on_conflict" || key == "require_alias" {
+        } else if key == "require_alias" {
+            require_alias_value(field.1).is_some()
+        } else if key == "retry_on_conflict" {
+            let count: Option<u64> = try guard_number(key, field.1, MAX_SEQ)
+            count.is_some()
+        } else if key == "routing" || key == "_routing" || key == "pipeline" {
             (field.1 is .Str { .. }) || (field.1 is .Int { .. }) || (field.1 is .Bool { .. })
         } else {
             fail bad("Action/metadata line [$at] contains an unknown parameter [$key]")
@@ -101,6 +108,7 @@ priv fn check_metadata(verb: str, meta: seeker_core.JsonVal, at: u64) fails { se
 
 /// Appends the action lines to `ops`; a malformed one fails, unusable versioning is recorded.
 priv fn parse_actions(default_index: str, lines: Vec<view str>, q: Vec<(str, str)>, mut ops: Vec<BulkOp>) fails { seeker_core.SeekerError } {
+    let require_alias = require_alias_param(q)?
     let at: u64 = 0
     while at < lines.len() {
         let action: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse_bytes(lines[at])
@@ -142,6 +150,9 @@ priv fn parse_actions(default_index: str, lines: Vec<view str>, q: Vec<(str, str
             a.routing = param(q, "routing") ?? ""
         }
         a.pipeline = meta_text(meta, "pipeline", param(q, "pipeline") ?? "")
+        // The item's flag overrides the URL's, including with `false`; deletes have none.
+        let flagged = if meta.get("require_alias") is .Some(v) { require_alias_value(v) ?? false } else { require_alias }
+        a.require_alias = verb != "delete" && flagged
         a.op_type = if verb == "create" { "create" } else { meta_text(meta, "op_type", "index") }
         let guards: Vec<(str, seeker_core.JsonVal)> = []
         for field in fields_of(meta) {
@@ -183,7 +194,8 @@ priv fn BloodseekerEngine.bulk_target(e: BloodseekerEngine, op: BulkOp) -> Optio
     if op.broken is .Some(_) || (op.verb != "index" && op.verb != "create") || a.index.is_empty() {
         return .None
     }
-    if !a.pipeline.is_empty() && a.pipeline != "_none" {
+    // A refused alias takes the one-by-one path, which reports it, and is never written prepared.
+    if (!a.pipeline.is_empty() && a.pipeline != "_none") || !e.alias_allows(a) {
         return .None
     }
     let resolved: Option<str> = try seeker_ingest.resolve_write_target(e.cm.cluster, a.index)
