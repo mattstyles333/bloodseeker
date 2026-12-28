@@ -29,9 +29,11 @@ struct PitContext {
 struct PitStore {
     pub contexts: Vec<PitContext>,
     pub counter: u64,
+    /// Ids of contexts released because an index was deleted, with its name. Holds no data.
+    pub lost: Vec<(str, str)>,
 }
 
-fn PitStore.new() -> PitStore { PitStore { contexts: Vec.new_linear(), counter: 0 } }
+fn PitStore.new() -> PitStore { PitStore { contexts: Vec.new_linear(), counter: 0, lost: [] } }
 
 priv fn PitIndex.close(move i: PitIndex) {
     let PitIndex { name: _, uuid: _, gen: _, schema: _, frozen } = move i
@@ -46,7 +48,7 @@ priv fn PitContext.close(move c: PitContext) {
 }
 
 fn PitStore.close(move s: PitStore) {
-    let PitStore { contexts, counter: _ } = move s
+    let PitStore { contexts, counter: _, lost: _ } = move s
     std.Vec.drain_with(move contexts, { move c => PitContext.close(move c) })
 }
 
@@ -115,7 +117,7 @@ priv fn invalid_request(reason: str) -> seeker_core.SeekerError {
 }
 
 priv fn pit_missing(id: str) -> seeker_core.SeekerError {
-    seeker_core.SeekerError.new(404, "search_context_missing_exception", "No search context found for id [$id]")
+    seeker_core.SeekerError.in_search_phase(seeker_core.SeekerError.new(404, "search_context_missing_exception", "No search context found for id [$id]"))
 }
 
 priv fn pit_keep_alive(text: str) -> i64 fails { seeker_core.SeekerError } {
@@ -124,6 +126,36 @@ priv fn pit_keep_alive(text: str) -> i64 fails { seeker_core.SeekerError } {
         fail bad("keep alive must be between 1ms and 24h")
     }
     ms
+}
+
+/// The first of the context's indices that has since been deleted, even if the name was reused.
+priv fn BloodseekerEngine.pit_lost_index(e: BloodseekerEngine, k: u64) -> Option<str> {
+    for n in 0..e.pits.contexts[k].indices.len() {
+        let name = e.pits.contexts[k].indices[n].name.clone()
+        let kept = if e.find(name) is .Some(i) { e.indices[i].uuid == e.pits.contexts[k].indices[n].uuid } else { false }
+        if !kept {
+            return .Some(move name)
+        }
+    }
+    .None
+}
+
+/// Remembers why a context was released, forgetting the oldest beyond the context limit.
+priv fn PitStore.note_lost(mut s: PitStore, id: str, index: str) {
+    if s.lost.len() >= MAX_PITS {
+        s.lost = s.lost.slice(1, s.lost.len())
+    }
+    s.lost.push((id.clone(), index.clone()))
+}
+
+priv fn PitStore.lost_index(s: PitStore, id: str) -> Option<str> {
+    for k in 0..s.lost.len() {
+        let (gone, index) = s.lost[k]
+        if gone == id {
+            return .Some(index.clone())
+        }
+    }
+    .None
 }
 
 /// Expired, or one of its indices has since been deleted or closed.
@@ -155,6 +187,10 @@ fn BloodseekerEngine.reap_pits(mut e: BloodseekerEngine, now: i64) {
     while k > 0 {
         k -= 1
         if e.pit_dead(k, now) {
+            if e.pit_lost_index(k) is .Some(index) {
+                let id = e.pits.contexts[k].id.clone()
+                e.pits.note_lost(id, index)
+            }
             e.pits.remove_at(k)
         }
     }
@@ -312,7 +348,15 @@ fn BloodseekerEngine.pit_search(e: BloodseekerEngine, expr: str, body: seeker_co
         fail bad("using [point in time] is not allowed in a scroll context")
     }
     check_pit_id(id)?
-    let .Some(k) = e.pits.position(id) else { fail pit_missing(id) }
+    let .Some(k) = e.pits.position(id) else {
+        if e.pits.lost_index(id) is .Some(index) {
+            fail seeker_core.SeekerError.index_not_found(index)
+        }
+        fail pit_missing(id)
+    }
+    if e.pit_lost_index(k) is .Some(index) {
+        fail seeker_core.SeekerError.index_not_found(index)
+    }
     if e.pit_dead(k, now) {
         fail pit_missing(id)
     }
