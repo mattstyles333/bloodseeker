@@ -1,0 +1,221 @@
+namespace seeker_http
+
+fn name_in(name: str, allowed: [str]) -> bool {
+    for a in allowed {
+        if a == name {
+            return true
+        }
+    }
+    false
+}
+
+/// The nested path of a literal `nested` `match_all` query with simple object `inner_hits`,
+/// or `.None` for any other shape. Only `path`, `query` and `inner_hits` are read.
+pub fn nested_count_query_path(query: seeker_core.JsonVal) -> Option<str> {
+    let .Some(clause) = query.as_object() else { return .None }
+    if clause.len() != 1 || clause[0].0 != "nested" {
+        return .None
+    }
+    let .Some(nested) = clause[0].1.as_object() else { return .None }
+    let allowed = ["path", "query", "inner_hits"]
+    for f in nested {
+        if !name_in(f.0, allowed) {
+            return .None
+        }
+    }
+    let .Some(path_v) = clause[0].1.get("path") else { return .None }
+    let .Some(path) = path_v.as_str() else { return .None }
+    if path.is_empty() {
+        return .None
+    }
+    let .Some(inner_q) = clause[0].1.get("query") else { return .None }
+    let .Some(qfields) = inner_q.as_object() else { return .None }
+    if qfields.len() != 1 || qfields[0].0 != "match_all" {
+        return .None
+    }
+    let .Some(blank) = qfields[0].1.as_object() else { return .None }
+    if !blank.is_empty() {
+        return .None
+    }
+    let .Some(options) = clause[0].1.get("inner_hits") else { return .None }
+    let .Some(opts) = options.as_object() else { return .None }
+    let inner_allowed = ["name", "from", "size", "_source"]
+    let from: i64 = 0
+    let size: i64 = 3
+    for f in opts {
+        if !name_in(f.0, inner_allowed) {
+            return .None
+        }
+        if f.0 == "name" {
+            if !(f.1 is .Str { .. }) {
+                return .None
+            }
+        } else if f.0 == "from" {
+            if f.1 is .Int { val } {
+                if val < 0 {
+                    return .None
+                }
+                from = val
+            } else {
+                return .None
+            }
+        } else if f.0 == "size" {
+            if f.1 is .Int { val } {
+                if val < 0 {
+                    return .None
+                }
+                size = val
+            } else {
+                return .None
+            }
+        } else if f.0 == "_source" {
+            if !(f.1 is .Bool { .. }) {
+                return .None
+            }
+        }
+    }
+    if !(size > 0 || from == 0) {
+        return .None
+    }
+    .Some(path.clone())
+}
+
+/// The mapped field of one simple sort specification, or `.None` when it is not a plain
+/// scalar field sort outside the nested path.
+fn nested_count_sort_field(spec: seeker_core.JsonVal, path: str) -> Option<str> {
+    let field: str = ""
+    if spec is .Str { val } {
+        field = val.clone()
+    } else if spec.as_object() is .Some(entries) {
+        if entries.len() != 1 {
+            return .None
+        }
+        field = entries[0].0.clone()
+        let order = entries[0].1.clone()
+        if order is .Str { val } {
+            let o = std.text.lower(val)
+            if o != "asc" && o != "desc" {
+                return .None
+            }
+        } else if order.as_object() is .Some(opts) {
+            if opts.len() != 1 || opts[0].0 != "order" {
+                return .None
+            }
+            if opts[0].1 is .Str { val } {
+                let o = std.text.lower(val)
+                if o != "asc" && o != "desc" {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    if field.is_empty() || field.starts_with("_") || field.contains("*") || field == path || field.starts_with("$path.") {
+        return .None
+    }
+    .Some(move field)
+}
+
+fn nested_count_sort_fields(specs: Vec<seeker_core.JsonVal>, path: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for spec in specs {
+        let .Some(field) = nested_count_sort_field(spec, path) else { return .None }
+        out.push(move field)
+    }
+    .Some(move out)
+}
+
+/// The body fields of an eligible HTTP nested count read. No URL parameters are accepted.
+fn nested_count_body_shape(body: seeker_core.JsonVal) -> Option<(str, Vec<str>)> {
+    let .Some(fields) = body.as_object() else { return .None }
+    let allowed = ["query", "sort", "from", "size", "_source"]
+    for f in fields {
+        if !name_in(f.0, allowed) {
+            return .None
+        }
+    }
+    let .Some(query) = body.get("query") else { return .None }
+    let .Some(path) = nested_count_query_path(query) else { return .None }
+    if body.get("_source") is .Some(v) {
+        if !(v is .Bool { .. }) {
+            return .None
+        }
+    }
+    for key in ["from", "size"] {
+        if body.get(key) is .Some(v) {
+            if v is .Int { val } {
+                if val < 0 {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+        }
+    }
+    let specs: Vec<seeker_core.JsonVal> = []
+    if body.get("sort") is .Some(sort) {
+        match sort {
+            .Array { items } => specs.append_move(items.clone()),
+            .Object { .. } | .Str { .. } => specs.push(sort.clone()),
+            _ => return .None,
+        }
+    }
+    let .Some(sort_fields) = nested_count_sort_fields(specs, path) else { return .None }
+    .Some((move path, move sort_fields))
+}
+
+/// Whether `body` and `q` form a fully eligible HTTP nested count read.
+pub fn nested_count_eligible(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> bool {
+    if !q.is_empty() {
+        return false
+    }
+    nested_count_body_shape(body) is .Some(_)
+}
+
+/// Arms `req` only for an eligible isolated HTTP read; every other caller keeps it false.
+pub fn arm_nested_count_read(move req: seeker_core.SearchRequest, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest {
+    let out = req
+    out.nested_count_read = false
+    if out.pit_id is .None && out.rank is .None && out.knn is .None && out.hybrid is .None && out.post_filter is .None && out.scroll_ttl_ms is .None && nested_count_eligible(body, q) {
+        out.nested_count_read = true
+    }
+    out
+}
+
+/// The nested path and sort fields of an armed request, rechecked from its parsed shape.
+pub fn nested_count_path_sort(req: seeker_core.SearchRequest) -> Option<(str, Vec<str>)> {
+    if req.pit_id is .Some(_) || req.rank is .Some(_) || req.knn is .Some(_) || req.hybrid is .Some(_) || req.post_filter is .Some(_) || req.scroll_ttl_ms is .Some(_) {
+        return .None
+    }
+    if !(req.source_filter is .Bool { .. }) || !req.stored_fields.is_empty() || !req.fields.is_empty() || !req.docvalue_fields.is_empty() {
+        return .None
+    }
+    if !(req.script_fields.as_object() ?? []).is_empty() {
+        return .None
+    }
+    let .Some(path) = nested_count_query_path(req.query) else { return .None }
+    let .Some(sort_fields) = nested_count_sort_fields(req.sort, path) else { return .None }
+    .Some((move path, move sort_fields))
+}
+
+/// Whether any selected target can resolve through an alias with a filter, including wildcard,
+/// `_all`, or mixed expressions that name a filtered alias beside a concrete index.
+pub fn nested_count_alias_blocked(defs: Vec<seeker_core.AliasDef>, expr: str, names: Vec<str>) -> bool {
+    let parts = expr.split(",")
+    for d in defs {
+        if d.filter is .None || !names.contains(d.index.clone()) {
+            continue
+        }
+        for part in parts {
+            if part == "*" || part == "_all" || seeker_query.glob_match(part, d.alias) {
+                return true
+            }
+        }
+    }
+    false
+}
