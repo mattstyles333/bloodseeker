@@ -68,7 +68,7 @@ To guard against overwriting a newer write, read the document immediately before
 - With `_source` disabled, `_doc`, `_mget`, search hits and root-document `top_hits` have no `_source` key. `GET` and `HEAD /{index}/_source/{id}` return 404.
 - A missing `_source` is not the same as `"_source": {}`, which is what an empty document, or a filter that leaves no fields, returns. Client code should allow for both.
 
-**A mapping update cannot change them.** `PUT _mapping` may leave `_source` out, which keeps the current settings. If it supplies `_source`, the values after defaults (`enabled: true`, empty lists) must equal the current ones, lists in the same order, or the whole request is a 400 and no target changes. This also applies to an index created without mappings, so set `_source` when creating the index or in its template.
+**A mapping update cannot change them.** `PUT _mapping` may leave `_source` out, which keeps the current settings. If it supplies `_source`, the values after defaults (`enabled: true`, empty lists) must equal the current ones, lists in the same order, or the whole request is a 400 and no target changes. This also applies to an index created without mappings, so set `_source` when creating the index or in its template. In a mapping update, `_source` must be an object holding only `enabled` (`true` or `false`, as a boolean or string) and `includes` and `excludes` (arrays of strings); anything else is a 400 `mapper_parsing_exception`.
 
 **Other search output is not filtered this way.** Do not rely on a mapping exclude to keep a value out of search responses:
 
