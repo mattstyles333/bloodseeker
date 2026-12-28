@@ -221,6 +221,65 @@ pub fn JsonVal.as_f64(v: JsonVal) -> Option<f64> {
     }
 }
 
+/// The exact order of two JSON numbers, `.Int` or `.Float`; `.None` when either is neither.
+/// NaN ties with everything, as it does between two floats.
+pub fn compare_numbers(a: JsonVal, b: JsonVal) -> Option<i64> {
+    match a {
+        .Int { val: x } => match b {
+            .Int { val: y } => .Some(if x < y { -1 } else if x > y { 1 } else { 0 }),
+            .Float { val: y } => .Some(int_float_order(x, y)),
+            _ => .None,
+        },
+        .Float { val: x } => match b {
+            .Int { val: y } => .Some(0 - int_float_order(y, x)),
+            .Float { val: y } => .Some(if x < y { -1 } else if x > y { 1 } else { 0 }),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// The order of two floats in a sort: negative zero before positive zero, else numeric.
+pub fn compare_sort_floats(a: f64, b: f64) -> i64 {
+    if a < b {
+        return -1
+    }
+    if a > b {
+        return 1
+    }
+    // The sign bit alone: negative zero.
+    let negative_zero: u64 = 9223372036854775808
+    let x = std.f64.to_bits(a)
+    let y = std.f64.to_bits(b)
+    if x == negative_zero && y == 0 { -1 } else if x == 0 && y == negative_zero { 1 } else { 0 }
+}
+
+/// `compare_numbers` for sorting: a negative floating zero sorts before any other zero.
+pub fn compare_sort_numbers(a: JsonVal, b: JsonVal) -> Option<i64> {
+    let .Some(order) = compare_numbers(a, b) else { return .None }
+    if order != 0 {
+        return .Some(order)
+    }
+    .Some(compare_sort_floats(a.as_f64() ?? 0.0, b.as_f64() ?? 0.0))
+}
+
+/// `a` against `b` without rounding `a` to f64. Only a float inside the i64 range is converted.
+priv fn int_float_order(a: i64, b: f64) -> i64 {
+    if b >= 9223372036854775808.0 {
+        return -1
+    }
+    if b < -9223372036854775808.0 {
+        return 1
+    }
+    let whole = std.f64.trunc(b)
+    // Only NaN is left unequal to its own truncation and unordered against it.
+    if !(whole >= -9223372036854775808.0) {
+        return 0
+    }
+    let n = whole.to_i64()
+    if a < n { -1 } else if a > n { 1 } else if b > whole { -1 } else if b < whole { 1 } else { 0 }
+}
+
 pub fn JsonVal.as_str(v: JsonVal) -> Option<str> {
     match v {
         .Str { val } => .Some(val.clone()),
