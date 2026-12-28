@@ -521,6 +521,14 @@ pub fn BloodseekerEngine.one_search(mut e: BloodseekerEngine, index: str, text: 
     e.search_api(index, drop_empty_inner_hits(seeker_core.JsonVal.parse(text)?), q)?
 }
 
+/// A missing or expired scroll context is reported inside a search phase, as PIT does.
+fn scroll_phase_error(move err: seeker_core.SeekerError) -> seeker_core.SeekerError {
+    if err.status == 404 && err.err_type == "search_context_missing_exception" {
+        return seeker_core.SeekerError.in_search_phase(move err)
+    }
+    err
+}
+
 pub fn BloodseekerEngine.scroll(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Clock } fails { seeker_core.SeekerError } {
     let request = parse_body(body)?
     let ids: Vec<str> = []
@@ -541,13 +549,20 @@ pub fn BloodseekerEngine.scroll(mut e: BloodseekerEngine, c: Call, body: [u8]) -
         }
         return ok(jo([("succeeded", jb(true)), ("num_freed", ju(freed))]))
     }
+    if ids.is_empty() {
+        fail bad("missing scroll id")
+    }
     let keep: Option<i64> = .None
     let ttl = sget(request, "scroll")
     let text: str = if ttl.is_empty() { param(c.q, "scroll") ?? "" } else { ttl }
     if !text.is_empty() {
         keep = .Some(seeker_core.parse_interval_ms(text)?)
     }
-    let resp = e.cm.scroll_next(ids[0], keep, now_ms())?
+    let result: Result<seeker_core.SearchResponse, seeker_core.SeekerError> = try e.cm.scroll_next(ids[0], keep, now_ms())
+    let resp = match result {
+        .Ok(found) => found,
+        .Err(err) => fail scroll_phase_error(move err),
+    }
     ok(seeker_core.SearchResponse.to_es_json(resp))
 }
 
