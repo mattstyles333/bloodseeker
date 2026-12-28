@@ -433,9 +433,7 @@ fn mget_error(index: str, id: str, err: seeker_core.SeekerError) -> seeker_core.
 pub fn BloodseekerEngine.msearch(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let body_text = std.text.from_utf8_lossy(body)
     let lines = lines_of(body_text)
-    check_msearch_headers(lines)?
-    let params = msearch_params(default_index, q)?
-    check_msearch_window(lines, params)?
+    let params = msearch_request_params(default_index, lines, q)?
     let responses: Vec<seeker_core.JsonVal> = []
     let at: u64 = 0
     while at + 1 < lines.len() {
@@ -465,12 +463,21 @@ fn msearch_index(header: seeker_core.JsonVal, default_index: str) -> str {
     v.as_str() ?? ""
 }
 
+/// The whole-request `_msearch` preflight, in one order on every path: header keys, then every
+/// pair's body selector and window checks and the URL window (which ignores `filter_path` and
+/// `scroll`), then the URL parameters.
+fn msearch_request_params(default_index: str, lines: Vec<view str>, q: Vec<(str, str)>) -> Vec<(str, str)> fails { seeker_core.SeekerError } {
+    check_msearch_headers(lines)?
+    check_msearch_window(lines, q)?
+    msearch_params(default_index, q)?
+}
+
 /// The URL parameters each `_msearch` line inherits. Every `_msearch` path calls this before its
 /// first line, so a URL source selector, `allow_partial_search_results` or `preference` refuses
 /// the whole request; line bodies keep their own.
 fn msearch_params(default_index: str, q: Vec<(str, str)>) -> Vec<(str, str)> fails { seeker_core.SeekerError } {
     let unknown: Vec<str> = []
-    for name in ["_source", "_source_excludes", "_source_includes", "allow_partial_search_results", "preference"] {
+    for name in ["_source", "_source_excludes", "_source_includes", "allow_partial_search_results", "fields", "include_unmapped", "preference", "stored_fields"] {
         if param(q, name) is .Some(_) {
             unknown.push("[$name]")
         }
