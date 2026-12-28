@@ -3,42 +3,94 @@ namespace seeker_http
 // Parses a search `preference` value for `_shards:` narrowing and selects a request's shards.
 // Placement is unchanged: explicit routing intersects the existing `shard_at` placement.
 
+/// Parsed shard narrowing for one request: its opt-in flag, `_shards:` ordinals and routing
+/// tokens. `None` leaves that part unrestricted; an empty routing token list selects no shard.
+struct ShardSelection {
+    pub opt_in: bool,
+    pub preference: Option<Vec<u32>>,
+    pub routing: Option<Vec<str>>,
+}
+
 /// Marks an HTTP search, count or `_msearch` pair for shard narrowing, recording the last
-/// `preference` query value for parsing once its targets resolve.
+/// `preference` and `routing` query values for parsing once its targets resolve.
 fn select_shards_from_query(move req: seeker_core.SearchRequest, q: Vec<(str, str)>) -> seeker_core.SearchRequest {
     req.shard_select = true
     if last_param(q, "preference") is .Some(text) {
         req.shard_preference_text = .Some(text)
     }
+    req.routing = last_param(q, "routing")
     req
 }
 
-/// Parsed ordinals for a request that opted into shard narrowing, or `None` unrestricted.
-fn request_shard_selection(req: seeker_core.SearchRequest) -> Option<Vec<u32>> fails { seeker_core.SeekerError } {
+/// Parsed ordinals and routing tokens for a request that opted into shard narrowing.
+fn request_shard_selection(req: seeker_core.SearchRequest) -> ShardSelection fails { seeker_core.SeekerError } {
     if !req.shard_select {
-        return .None
+        return ShardSelection { opt_in: false, preference: .None, routing: .None }
     }
-    let .Some(text) = req.shard_preference_text else { return .None }
-    shard_preference(text)?
+    let preference: Option<Vec<u32>> = .None
+    if req.shard_preference_text is .Some(text) {
+        preference = shard_preference(text)?
+    }
+    ShardSelection { opt_in: true, preference: move preference, routing: routing_tokens(req.routing) }
 }
 
-/// Whether `shard` of a concrete `shards`-shard index is selected by a narrowed request.
-/// Explicit routing intersects the selected ordinals at the existing placement shard.
-fn shard_selected(req: seeker_core.SearchRequest, selection: Option<Vec<u32>>, shards: u64, shard: u64) -> bool {
-    if !req.shard_select {
-        return true
-    }
-    if selection is .Some(ordinals) {
-        if !ordinals.contains(shard.to_u32()) {
-            return false
+/// Comma-separated nonempty routing tokens. A present empty or comma-only value is `Some` with
+/// no tokens, which selects no shard; an absent value is `None`, which leaves shards unrestricted.
+fn routing_tokens(routing: Option<str>) -> Option<Vec<str>> {
+    let .Some(text) = routing else { return .None }
+    let tokens: Vec<str> = []
+    for part in text.split(",") {
+        if !part.is_empty() {
+            tokens.push(part.clone())
         }
     }
-    if req.routing is .Some(route) {
-        if !route.is_empty() && shard_at(shards, "", route) != shard {
-            return false
+    .Some(move tokens)
+}
+
+/// The selected ordinals of one concrete `shards`-shard index. Routing places each token once
+/// per index and unions those shards, intersected with the preference ordinals.
+fn selected_shards(selection: ShardSelection, shards: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !selection.opt_in {
+        for s in 0..shards {
+            out.push(s)
+        }
+        return move out
+    }
+    let routed: Vec<u64> = []
+    let by_routing = false
+    if selection.routing is .Some(tokens) {
+        by_routing = true
+        for token in tokens {
+            let placed = shard_at(shards, "", token)
+            if !routed.contains(placed) {
+                routed.push(placed)
+            }
         }
     }
-    true
+    let allowed: Vec<u32> = []
+    let by_preference = false
+    if selection.preference is .Some(ordinals) {
+        by_preference = true
+        for ordinal in ordinals {
+            if !allowed.contains(ordinal) {
+                allowed.push(ordinal)
+            }
+        }
+    }
+    for s in 0..shards {
+        let ok = true
+        if by_preference && !allowed.contains(s.to_u32()) {
+            ok = false
+        }
+        if ok && by_routing && !routed.contains(s) {
+            ok = false
+        }
+        if ok {
+            out.push(s)
+        }
+    }
+    move out
 }
 
 /// Shard ordinals that a `preference` value narrows a search to. `None` leaves shard selection
