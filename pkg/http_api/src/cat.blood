@@ -1,107 +1,23 @@
 namespace seeker_http
 
-struct Table {
-    pub columns: Vec<str>,
-    pub rows: Vec<Vec<str>>,
-}
-
-fn table(columns: str) -> Table {
-    let names: Vec<str> = []
-    for c in columns.split(" ") {
-        names.push(c.clone())
-    }
-    Table { columns: move names, rows: [] }
-}
-
-priv fn pad(s: str, width: u64) -> str {
-    let out = s.clone()
-    while out.len() < width {
-        out.push(" ")
-    }
-    out
-}
-
-fn render(t: Table, q: Vec<(str, str)>) -> HttpResponseData {
-    let picked: Vec<u64> = []
-    if param(q, "h") is .Some(spec) {
-        for want in spec.split(",") {
-            for k in 0..t.columns.len() {
-                if t.columns[k] == want {
-                    picked.push(k)
-                }
-            }
-        }
-    } else {
-        for k in 0..t.columns.len() {
-            picked.push(k)
-        }
-    }
-    let rows = t.rows.clone()
-    if param(q, "s") is .Some(spec) {
-        let parts: Vec<str> = []
-        for x in spec.split(":") {
-            parts.push(x.clone())
-        }
-        for k in 0..t.columns.len() {
-            if parts.len() > 0 && t.columns[k] == parts[0] {
-                rows.sort_by({ a, b => a[k].cmp(b[k]) })
-                if parts.len() > 1 && parts[1] == "desc" {
-                    let flipped: Vec<Vec<str>> = []
-                    for n in 0..rows.len() {
-                        flipped.push(rows[rows.len() - 1 - n].clone())
-                    }
-                    rows = move flipped
-                }
-            }
-        }
-    }
-    if (param(q, "format") ?? "") == "json" {
-        let out: Vec<seeker_core.JsonVal> = []
-        for row in rows {
-            let fields: Vec<(str, seeker_core.JsonVal)> = []
-            for k in picked {
-                fields.push((t.columns[k].clone(), js(row[k])))
-            }
-            out.push(jo(move fields))
-        }
-        return ok(ja(move out))
-    }
-    let lines: Vec<Vec<str>> = []
-    if flag(q, "v") {
-        lines.push(t.columns.clone())
-    }
-    for row in rows {
-        lines.push(row.clone())
-    }
-    let widths: Vec<u64> = []
-    for k in picked {
-        let w: u64 = 0
-        for line in lines {
-            if line[k].len() > w {
-                w = line[k].len()
-            }
-        }
-        widths.push(w)
-    }
-    let text = ""
-    for line in lines {
-        for n in 0..picked.len() {
-            if n > 0 {
-                text.push(" ")
-            }
-            text.push(if n + 1 == picked.len() { line[picked[n]].clone() } else { pad(line[picked[n]], widths[n]) })
-        }
-        text.push("\n")
-    }
-    reply(200, "text/plain; charset=UTF-8", text)
-}
-
 fn cat_indices_table() -> Table { table("health status index uuid pri rep docs.count docs.deleted store.size pri.store.size") }
 
 /// One `_cat/indices` row; `t` is `(docs, deleted, bytes, segments)`.
 fn cat_indices_row(health: str, closed: bool, name: str, uuid: str, settings: seeker_core.IndexSettings, t: (u64, u64, u64, u64)) -> Vec<str> {
     let state: str = if closed { "close" } else { "open" }
-    [health.clone(), move state, name.clone(), uuid.clone(), "${settings.number_of_shards}", "${settings.number_of_replicas}", "${t.0}", "${t.1}", "${t.2}b", "${t.2}b"]
+    [health.clone(), move state, name.clone(), uuid.clone(), "${settings.number_of_shards}", "${settings.number_of_replicas}", "${t.0}", "${t.1}", "${t.2}", "${t.2}"]
+}
+
+/// `(docs, deleted)` of one index, nested rows included, as `_stats` counts them.
+priv fn BloodseekerEngine.cat_docs(e: BloodseekerEngine, i: u64) -> (u64, u64) {
+    let docs: u64 = 0
+    let deleted: u64 = 0
+    for s in 0..e.indices[i].shards.len() {
+        let part = e.indices[i].shards[s].shard.stats_docs()
+        docs += part.0
+        deleted += part.1
+    }
+    (docs, deleted)
 }
 
 pub fn BloodseekerEngine.cat(e: BloodseekerEngine, c: Call) -> HttpResponseData needs { std.sys.Fs } fails { seeker_core.SeekerError } {
@@ -119,15 +35,22 @@ pub fn BloodseekerEngine.cat(e: BloodseekerEngine, c: Call) -> HttpResponseData 
             out = cat_indices_table()
             for name in e.resolve(filter)? {
                 let i = e.need(name)?
-                out.rows.push(cat_indices_row(e.cm.health_status(.Some(name.clone())), e.indices[i].closed, name, e.indices[i].uuid, e.indices[i].settings, e.totals(i)))
+                let docs = e.cat_docs(i)
+                let totals = e.totals(i)
+                out.rows.push(cat_indices_row(e.cm.health_status(.Some(name.clone())), e.indices[i].closed, name, e.indices[i].uuid, e.indices[i].settings, (docs.0, docs.1, totals.2, totals.3)))
             }
         },
         "shards" => {
             out = table("index shard prirep state docs store node")
+            let names = e.resolve(filter)?
             for r in e.cm.cluster.routing {
+                if !names.contains(r.index) {
+                    continue
+                }
                 if e.find(r.index) is .Some(i) {
                     let st = e.indices[i].shards[r.shard_id.to_u64()].shard.stats()
-                    out.rows.push([r.index.clone(), "${r.shard_id}", if r.primary { "p" } else { "r" }, r.state.clone(), "${st.docs_count}", "${st.store_bytes}b", r.node_id.clone()])
+                    let docs = e.indices[i].shards[r.shard_id.to_u64()].shard.stats_docs()
+                    out.rows.push([r.index.clone(), "${r.shard_id}", if r.primary { "p" } else { "r" }, r.state.clone(), "${docs.0}", "${st.store_bytes}", r.node_id.clone()])
                 }
             }
         },
@@ -148,7 +71,11 @@ pub fn BloodseekerEngine.cat(e: BloodseekerEngine, c: Call) -> HttpResponseData 
         "aliases" => {
             out = table("alias index filter routing.index routing.search is_write_index")
             for a in e.cm.cluster.aliases {
-                if filter.is_empty() || seeker_query.glob_match(filter, a.alias) {
+                let wanted = filter.is_empty()
+                for pattern in filter.split(",") {
+                    wanted = wanted || seeker_query.glob_match(pattern, a.alias)
+                }
+                if wanted {
                     let routing = a.routing ?? "-"
                     out.rows.push([a.alias.clone(), a.index.clone(), if a.filter is .Some(_) { "*" } else { "-" }, routing.clone(), routing.clone(), "${a.is_write_index}"])
                 }
@@ -169,7 +96,7 @@ pub fn BloodseekerEngine.cat(e: BloodseekerEngine, c: Call) -> HttpResponseData 
                 let i = e.need(name)?
                 for s in 0..e.indices[i].shards.len() {
                     for g in e.indices[i].shards[s].shard.segments() {
-                        out.rows.push([name.clone(), "$s", "_${g.seg_id}", "${g.live_count}", "${g.deleted_count}", "${g.size_bytes}b", "${g.committed}"])
+                        out.rows.push([name.clone(), "$s", "_${g.seg_id}", "${g.live_count}", "${g.deleted_count}", "${g.size_bytes}", "${g.committed}"])
                     }
                 }
             }
@@ -225,7 +152,7 @@ pub fn BloodseekerEngine.cat(e: BloodseekerEngine, c: Call) -> HttpResponseData 
                         bytes += e.totals(i).2
                     }
                 }
-                out.rows.push(["$shards", "${bytes}b", n.name.clone()])
+                out.rows.push(["$shards", "$bytes", n.name.clone()])
             }
         },
         _ => fail unsupported(c),
