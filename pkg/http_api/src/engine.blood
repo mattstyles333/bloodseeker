@@ -163,6 +163,31 @@ priv fn check_index_name(name: str) -> () fails { seeker_core.SeekerError } {
     }
 }
 
+/// Refuses an invalid inner result window and stores a valid one as a string. Null stays,
+/// for the caller to drop once the layers are merged.
+pub fn check_inner_window(mut settings: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
+    let .Some(v) = settings.get("max_inner_result_window") else { return }
+    if v.is_null() {
+        return
+    }
+    if seeker_core.inner_window_value(v) is .Some(n) {
+        settings.set_field("max_inner_result_window", js("$n"))
+        return
+    }
+    let text: str = v.as_str() ?? v.to_json()
+    let parsed: Option<i64> = try std.num.parse_i64(text)
+    let low = (parsed ?? 1) < 1
+    let bound = if low { " must be >= 1" } else { "" }
+    fail bad("Failed to parse value [$text] for setting [index.max_inner_result_window]$bound")
+}
+
+/// A null inner result window resets it to the default.
+pub fn reset_inner_window(mut settings: seeker_core.JsonVal) {
+    if settings.get("max_inner_result_window") is .Some(v) && v.is_null() {
+        let _ = settings.remove_field("max_inner_result_window")
+    }
+}
+
 /// Settings as a map without the `index.` wrapper, so layers can be deep-merged.
 pub fn flat_settings(v: seeker_core.JsonVal) -> seeker_core.JsonVal {
     let out = jobj0()
@@ -429,7 +454,10 @@ pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body:
         flat = seeker_core.JsonVal.deep_merge(flat, flat_settings(seeker_core.IndexSettings.to_json(resolved.0)))
         mapping = resolved.1.clone()
     }
-    flat = seeker_core.JsonVal.deep_merge(flat, flat_settings(body.get("settings") ?? jobj0()))
+    let requested = flat_settings(body.get("settings") ?? jobj0())
+    check_inner_window(mut requested)?
+    flat = seeker_core.JsonVal.deep_merge(flat, requested)
+    reset_inner_window(mut flat)
     let settings = seeker_core.IndexSettings.from_json(flat)?
     check_counts(settings)?
     if body.get("mappings") is .Some(m) {
