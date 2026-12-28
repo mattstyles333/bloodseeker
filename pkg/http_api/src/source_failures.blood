@@ -1,0 +1,108 @@
+namespace seeker_http
+
+/// A shard whose index stores no source for the selector the request named.
+struct BlockedShard {
+    pub index: str,
+    pub shard: u32,
+    /// `top_hits` failed the shard's query; otherwise its hits fail the fetch.
+    pub query: bool,
+}
+
+/// Whether a source selector can fail a shard of this request. Scroll, hybrid subrequests and
+/// top-level `knn` searches are left alone, as are callers that are not HTTP searches.
+fn source_checked(req: seeker_core.SearchRequest) -> bool {
+    req.read_view && req.scroll_ttl_ms is .None && req.rank is .None && req.knn is .None
+}
+
+/// Whether showing a hit of `reader` fails: an HTTP search names source paths and the index
+/// keeps no source.
+fn source_blocked<R: ?Discard + seeker_core.ShardReader>(reader: R, req: seeker_core.SearchRequest) -> bool {
+    source_checked(req)
+        && seeker_core.source_selector_active(req.source_filter) && !req.stored_fields.contains("_none_")
+        && !reader.source_unfiltered() && !reader.mapping().source_enabled
+}
+
+/// The failed shards of `blocked`, which has every searched shard: how many, and one entry
+/// per index.
+fn failed_entries(blocked: [Option<BlockedShard>], failed: [bool], node: str) -> (u32, Vec<seeker_core.JsonVal>) {
+    let count: u32 = 0
+    let listed = Set.new()
+    let entries: Vec<seeker_core.JsonVal> = []
+    for at in 0..blocked.len() {
+        if !failed[at] {
+            continue
+        }
+        let .Some(part) = blocked[at] else { continue }
+        count += 1
+        if !listed.insert(part.index.clone()) {
+            continue
+        }
+        let cause = jo([("type", js("illegal_argument_exception")), ("reason", js(refusal_reason(part.index)))])
+        entries.push(jo([("shard", ju(part.shard.to_u64())), ("index", js(part.index)), ("node", js(node)), ("reason", move cause)]))
+    }
+    (count, move entries)
+}
+
+priv fn refusal_reason(index: str) -> str {
+    "unable to fetch fields from _source field: _source is disabled in the mappings for index [$index]"
+}
+
+/// The search failure for the shards of `failed`.
+priv fn search_refusal(blocked: [Option<BlockedShard>], failed: [bool], phase: str, node: str) -> seeker_core.SeekerError {
+    let (count, entries) = failed_entries(blocked, failed, node)
+    let first = ""
+    for at in 0..blocked.len() {
+        if failed[at] && blocked[at] is .Some(part) {
+            first = refusal_reason(part.index)
+            break
+        }
+    }
+    // A lone shard answers the query and fetch phases as one.
+    let stage: str = if blocked.len() == 1 { "query" } else { phase.clone() }
+    let err = seeker_core.SeekerError.with_search_failures(bad(first), stage, move entries)
+    if count.to_u64() == blocked.len() { move err } else { seeker_core.SeekerError.as_partial_search_failure(move err) }
+}
+
+priv fn query_failed(blocked: [Option<BlockedShard>]) -> Vec<bool> {
+    let failed: Vec<bool> = []
+    for part in blocked {
+        failed.push(part is .Some(p) && p.query)
+    }
+    move failed
+}
+
+/// The failure of a search whose query phase may not or cannot answer in part.
+fn query_refusal(blocked: [Option<BlockedShard>], node: str) -> seeker_core.SeekerError {
+    let failed = query_failed(blocked)
+    search_refusal(blocked, failed.view_of(), "query", node)
+}
+
+/// Fails the shards that supplied a hit of this page they cannot show, beside those that
+/// already failed their query. Their hits are dropped without a refill; totals, maximum score
+/// and aggregations stay. `origins` holds each hit's shard position in `blocked`.
+fn drop_blocked(mut resp: seeker_core.SearchResponse, origins: Vec<u64>, blocked: Vec<Option<BlockedShard>>, allow_partial: bool, node: str) -> () fails { seeker_core.SeekerError } {
+    let failed = query_failed(blocked.view_of())
+    // Without a fetch failure candidate there are no origins, and every hit stays.
+    if !origins.is_empty() {
+        let hits = std.mem.replace(mut resp.hits, [])
+        for k in 0..hits.len() {
+            let at = origins[k]
+            if blocked[at] is .Some(_) {
+                failed[at] = true
+            } else {
+                resp.hits.push(hits[k].clone())
+            }
+        }
+    }
+    let (count, entries) = failed_entries(blocked.view_of(), failed.view_of(), node)
+    if count == 0 {
+        return
+    }
+    let total = resp.shards.total
+    if count == total || !allow_partial {
+        fail search_refusal(blocked.view_of(), failed.view_of(), "fetch", node)
+    }
+    resp.shards.successful = total - count
+    resp.shards.failed = count
+    resp.failures = move entries
+}

@@ -11,6 +11,12 @@ pub fn search_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_c
     }
     let req = uri_request(selected, q)?
     req.read_view = true
+    if param(q, "allow_partial_search_results") is .Some(v) {
+        if !v.is_empty() && v != "true" && v != "false" {
+            fail bad("Failed to parse value [$v] as only [true] or [false] are allowed.")
+        }
+        req.allow_partial = v != "false"
+    }
     req
 }
 
@@ -119,36 +125,64 @@ struct ShardOut {
     pub response: seeker_core.SearchResponse,
     pub aggs: Vec<seeker_agg.ShardAggState>,
     pub suggest: Option<seeker_core.JsonVal>,
+    /// Set when this shard cannot show the source of its hits.
+    pub blocked: Option<BlockedShard>,
 }
 
 fn BloodseekerEngine.search_shard(e: BloodseekerEngine, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> ShardOut fails { seeker_core.SeekerError } {
-    search_reader(e.indices[t.1].shards[t.2], local, specs, has_aggs, now)?
+    search_reader(e.indices[t.1].shards[t.2], t.2.to_u32(), local, specs, has_aggs, now)?
 }
 
-fn search_reader<R: ?Discard + seeker_core.ShardReader>(reader: R, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> ShardOut fails { seeker_core.SeekerError } {
+fn search_reader<R: ?Discard + seeker_core.ShardReader>(reader: R, shard: u32, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> ShardOut fails { seeker_core.SeekerError } {
     let out = seeker_query.execute_search(reader, local, now)?
     let aggs: Vec<seeker_agg.ShardAggState> = []
+    let refused = false
     if has_aggs {
         let matched: Vec<(u32, f64)> = []
         for d in out.matched_docs {
             matched.push((d.doc_id, d.score))
         }
-        aggs.push(seeker_agg.accumulate_shard_view(reader, specs, matched.view_of(), now, local.read_view)?)
+        if source_checked(local) {
+            if seeker_agg.accumulate_search_shard(reader, specs, matched.view_of(), now, local.read_view)? is .Some(state) {
+                aggs.push(state.clone())
+            } else {
+                refused = true
+            }
+        } else {
+            aggs.push(seeker_agg.accumulate_shard_view(reader, specs, matched.view_of(), now, local.read_view)?)
+        }
+    }
+    let blocked: Option<BlockedShard> = if refused || (!out.hits.is_empty() && source_blocked(reader, local)) {
+        .Some(BlockedShard { index: reader.index_name(), shard, query: refused })
+    } else {
+        .None
     }
     let resp = seeker_core.SearchResponse.new(1)
     resp.total_hits = out.total_hits
     resp.total_relation = out.total_relation.clone()
     resp.max_score = out.max_score
     resp.hits = std.mem.replace(mut out.hits, [])
-    ShardOut { response: move resp, aggs: move aggs, suggest: out.suggest.clone() }
+    ShardOut { response: move resp, aggs: move aggs, suggest: out.suggest.clone(), blocked: move blocked }
 }
 
 /// Reduces the shards' hits and aggregations, in shard order.
-fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, move outs: Vec<ShardOut>) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
+fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, node: str, move outs: Vec<ShardOut>) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
     let states: Vec<seeker_agg.ShardAggState> = []
     let responses: Vec<seeker_core.SearchResponse> = []
     let suggest: Option<seeker_core.JsonVal> = .None
+    let blocked: Vec<Option<BlockedShard>> = []
+    let any_blocked = false
+    let refused: u32 = 0
     for k in 0..outs.len() {
+        any_blocked = any_blocked || outs[k].blocked is .Some(_)
+        // A shard that failed its query contributes nothing, but keeps its position.
+        if outs[k].blocked is .Some(part) && part.query {
+            refused += 1
+            responses.push(seeker_core.SearchResponse.new(1))
+            blocked.push(std.mem.replace(mut outs[k].blocked, .None))
+            continue
+        }
+        blocked.push(std.mem.replace(mut outs[k].blocked, .None))
         states.append_move(std.mem.replace(mut outs[k].aggs, []))
         if suggest is .None {
             suggest = outs[k].suggest.clone()
@@ -156,15 +190,26 @@ fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<se
         responses.push(std.mem.replace(mut outs[k].response, seeker_core.SearchResponse.new(1)))
     }
     let shard_count = responses.len().to_u32()
+    if refused > 0 && (refused == shard_count || !req.allow_partial) {
+        fail query_refusal(blocked, node)
+    }
     // One shard of one index from the top is already merged, sorted and cut to size.
     let direct = index_count == 1 && responses.len() == 1 && req.from == 0
-    let merged = if direct {
+    let origins: Vec<u64> = []
+    let merged = if any_blocked {
+        let (found, from_shards) = seeker_cluster.merge_shard_responses_with_origins(responses, req.sort.view_of(), req.from, req.size, req.track_total_hits)
+        origins = move from_shards
+        move found
+    } else if direct {
         std.mem.replace(mut responses[0], seeker_core.SearchResponse.new(1))
     } else {
         seeker_cluster.merge_shard_responses_sorted(responses, req.sort.view_of(), req.from, req.size, req.track_total_hits)
     }
     merged.shards = seeker_core.ShardSummary.ok(shard_count)
     merged.suggest = move suggest
+    if any_blocked {
+        drop_blocked(mut merged, origins, blocked, req.allow_partial, node)?
+    }
     if has_aggs {
         merged.aggregations = .Some(seeker_agg.reduce_aggs(specs, states)?)
     }
@@ -192,7 +237,7 @@ pub fn BloodseekerEngine.search(mut e: BloodseekerEngine, expr: str, req: seeker
     for t in targets {
         outs.push(e.search_shard(t, locals[t.0], specs, has_aggs, now)?)
     }
-    let merged = finish_search(req, names.len(), specs, has_aggs, move outs)?
+    let merged = finish_search(req, names.len(), specs, has_aggs, e.config.node_id, move outs)?
     merged.took_ms = (std.sys.Clock.now() - started) / 1_000_000
     e.search_total += 1
     merged
@@ -233,7 +278,8 @@ pub fn BloodseekerEngine.search_api(mut e: BloodseekerEngine, expr: str, body: s
 pub fn BloodseekerEngine.search_api_bytes(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let req = search_request(body, q)?
     let resp = e.run_search(expr, body, req, q)?
-    (seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0), !req.profile && req.size <= 1000)
+    let keep = resp.failures.is_empty() && !req.profile && req.size <= 1000
+    (seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0), keep)
 }
 
 /// One `_search`, including hybrid RRF, scroll and PIT.
@@ -270,7 +316,8 @@ priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: 
     resp
 }
 
-/// The searches behind a hybrid request: the lexical query and every knn clause.
+/// The searches behind a hybrid request: the lexical query and every knn clause. Each keeps
+/// `rank`, which marks it as a subrequest whose shards never fail on a source selector.
 struct RrfPlan {
     pub requests: Vec<seeker_core.SearchRequest>,
     pub window: u64,
@@ -285,7 +332,6 @@ fn rrf_plan(body: seeker_core.JsonVal, req: seeker_core.SearchRequest, rank: see
     if body.get("query") is .Some(_) {
         let lexical = req.clone()
         lexical.knn = .None
-        lexical.rank = .None
         lexical.from = 0
         lexical.size = window.to_u64()
         requests.push(move lexical)
@@ -296,7 +342,6 @@ fn rrf_plan(body: seeker_core.JsonVal, req: seeker_core.SearchRequest, rank: see
             let vector = req.clone()
             vector.query = jo([("match_all", jobj0())])
             vector.knn = .Some(clause.clone())
-            vector.rank = .None
             vector.from = 0
             vector.size = window.to_u64()
             requests.push(move vector)

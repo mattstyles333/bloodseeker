@@ -1,5 +1,21 @@
 namespace seeker_core
 
+/// The `failed_shards` entries of a search failure.
+pub struct FailedShards {
+    pub entries: Vec<JsonVal>,
+    /// Other shards succeeded, and the request refused a partial answer.
+    pub partial: bool,
+}
+
+impl std.Show for FailedShards {
+    fn show(x: FailedShards, mut s: str) {
+        let out = std.bytes.Bytes.with_capacity(64)
+        JsonVal.write_json(json_arr(x.entries.clone()), mut out)
+        let text: str = try { std.bytes.Bytes.into_vec(move out).to_str()? } catch { std.Malformed { .. } => "[]" }
+        s.push(text)
+    }
+}
+
 /// The engine-wide error, shaped like an Elasticsearch error response.
 @derive(Show)
 pub struct SeekerError {
@@ -11,10 +27,14 @@ pub struct SeekerError {
     pub caused_by: Option<str>,
     /// The failure is reported inside a `search_phase_execution_exception`, as the root cause.
     pub search_phase: bool,
+    /// The wrapper's `phase`, used when `search_phase`.
+    pub phase: str,
+    /// The wrapper's `failed_shards` entries, left out when empty.
+    pub failed_shards: FailedShards,
 }
 
 pub fn SeekerError.new(status: u16, err_type: str, reason: str) -> SeekerError {
-    SeekerError { status, err_type: err_type.clone(), reason: reason.clone(), index: .None, shard: .None, caused_by: .None, search_phase: false }
+    SeekerError { status, err_type: err_type.clone(), reason: reason.clone(), index: .None, shard: .None, caused_by: .None, search_phase: false, phase: "query", failed_shards: FailedShards { entries: [], partial: false } }
 }
 
 pub fn SeekerError.with_index(move e: SeekerError, index: str) -> SeekerError {
@@ -39,6 +59,39 @@ pub fn SeekerError.in_search_phase(move e: SeekerError) -> SeekerError {
     let out = e
     out.search_phase = true
     out
+}
+
+/// Wraps `e` as a failed search `phase` listing each shard failure; `e` stays the root cause.
+pub fn SeekerError.with_search_failures(move e: SeekerError, phase: str, move failures: Vec<JsonVal>) -> SeekerError {
+    let out = e
+    out.search_phase = true
+    out.phase = phase.clone()
+    out.failed_shards = FailedShards { entries: move failures, partial: false }
+    out
+}
+
+/// A search failure that other shards did not share.
+pub fn SeekerError.as_partial_search_failure(move e: SeekerError) -> SeekerError {
+    let out = e
+    out.failed_shards.partial = true
+    out
+}
+
+/// Whether a `_source` value selects paths, so that a hit's source has to be read.
+pub fn source_selector_active(v: JsonVal) -> bool {
+    match v {
+        .Str { val } => !val.is_empty(),
+        .Array { items } => !items.is_empty(),
+        .Object { .. } => {
+            for key in ["include", "includes", "exclude", "excludes"] {
+                if v.get(key) is .Some(paths) && source_selector_active(paths) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
 }
 
 pub fn SeekerError.not_found(reason: str) -> SeekerError {
@@ -103,13 +156,33 @@ pub fn SeekerError.to_es_json(e: SeekerError) -> JsonVal {
         cause.push(("shard", json_int(shard.to_i64())))
     }
     let error: Vec<(str, JsonVal)> = if e.search_phase {
-        [("type", json_str("search_phase_execution_exception")), ("reason", json_str("all shards failed")), ("phase", json_str("query")), ("grouped", json_bool(true))]
+        let summary: str = if e.failed_shards.partial { "Partial shards failure" } else { "all shards failed" }
+        [("type", json_str("search_phase_execution_exception")), ("reason", json_str(summary)), ("phase", json_str(e.phase)), ("grouped", json_bool(true))]
     } else {
         cause.clone()
+    }
+    if e.search_phase && !e.failed_shards.entries.is_empty() {
+        error.push(("failed_shards", json_arr(e.failed_shards.entries.clone())))
     }
     if e.caused_by is .Some(why) {
         error.push(("caused_by", json_obj([("type", json_str("exception")), ("reason", json_str(why))])))
     }
-    error.push(("root_cause", json_arr([json_obj(move cause)])))
+    // Each listed shard stands for one index and reason, so several of them are several causes.
+    let roots: Vec<JsonVal> = []
+    if e.search_phase && e.failed_shards.entries.len() > 1 {
+        for entry in e.failed_shards.entries {
+            if entry.get("reason") is .Some(reason) {
+                roots.push(reason.clone())
+            }
+        }
+    }
+    if roots.is_empty() {
+        roots.push(json_obj(move cause))
+    }
+    if e.search_phase && !e.failed_shards.partial && !e.failed_shards.entries.is_empty() && e.caused_by is .None && e.err_type == "illegal_argument_exception" {
+        let inner = json_obj([("type", json_str(e.err_type)), ("reason", json_str(e.reason))])
+        error.push(("caused_by", json_obj([("type", json_str(e.err_type)), ("reason", json_str(e.reason)), ("caused_by", move inner)])))
+    }
+    error.push(("root_cause", json_arr(move roots)))
     json_obj([("error", json_obj(move error)), ("status", json_int(e.status.to_i64()))])
 }

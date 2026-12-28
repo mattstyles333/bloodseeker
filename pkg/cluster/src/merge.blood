@@ -135,7 +135,8 @@ priv fn inferred_keys(responses: [seeker_core.SearchResponse]) -> Vec<SortKey> {
     keys
 }
 
-priv fn merge_with(responses: [seeker_core.SearchResponse], keys: [SortKey], from: u64, size: u64, track_total_hits: i64) -> seeker_core.SearchResponse {
+/// With `record`, `origins` gets the input response position of each returned hit.
+priv fn merge_with(responses: [seeker_core.SearchResponse], keys: [SortKey], from: u64, size: u64, track_total_hits: i64, record: bool, mut origins: Vec<u64>) -> seeker_core.SearchResponse {
     let out = seeker_core.SearchResponse.new(0)
     let all: Vec<Ranked> = []
     for s in 0..responses.len() {
@@ -180,6 +181,9 @@ priv fn merge_with(responses: [seeker_core.SearchResponse], keys: [SortKey], fro
     let i = from
     while i < all.len() && out.hits.len() < size {
         out.hits.push(all[i].hit.clone())
+        if record {
+            origins.push(all[i].shard)
+        }
         i += 1
     }
     out
@@ -190,9 +194,19 @@ priv fn merge_with(responses: [seeker_core.SearchResponse], keys: [SortKey], fro
 /// Prefer `merge_shard_responses_sorted` when the request has a `sort`: this form has to infer
 /// directions from the shard order.
 pub fn merge_shard_responses(responses: Vec<seeker_core.SearchResponse>, from: u64, size: u64, track_total_hits: i64) -> seeker_core.SearchResponse {
-    merge_with(responses, inferred_keys(responses), from, size, track_total_hits)
+    let unused: Vec<u64> = []
+    merge_with(responses, inferred_keys(responses), from, size, track_total_hits, false, mut unused)
 }
 
 pub fn merge_shard_responses_sorted(responses: Vec<seeker_core.SearchResponse>, sort: [seeker_core.JsonVal], from: u64, size: u64, track_total_hits: i64) -> seeker_core.SearchResponse {
-    merge_with(responses, sort_keys(sort), from, size, track_total_hits)
+    let unused: Vec<u64> = []
+    merge_with(responses, sort_keys(sort), from, size, track_total_hits, false, mut unused)
+}
+
+/// `merge_shard_responses_sorted`, also returning for each selected hit, in hit order, the
+/// position in `responses` of the response that supplied it.
+pub fn merge_shard_responses_with_origins(responses: Vec<seeker_core.SearchResponse>, sort: [seeker_core.JsonVal], from: u64, size: u64, track_total_hits: i64) -> (seeker_core.SearchResponse, Vec<u64>) {
+    let origins: Vec<u64> = []
+    let merged = merge_with(responses, sort_keys(sort), from, size, track_total_hits, true, mut origins)
+    (merged, origins)
 }
