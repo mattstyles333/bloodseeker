@@ -1,0 +1,340 @@
+namespace seeker_ingest
+
+// `uri_parts`: Java `java.net.URI` parsing with the lenient `java.net.URL` fallback.
+
+priv struct UriParts {
+    pub scheme: Option<str>,
+    pub domain: Option<str>,
+    pub port: Option<i64>,
+    pub path: Option<str>,
+    pub query: Option<str>,
+    pub fragment: Option<str>,
+    pub user_info: Option<str>,
+}
+
+priv fn uri_parts_processor(cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let field = need_str(cfg, "field")?
+    let target = str_or(cfg, "target_field", "url")
+    let .Some(v) = source_of(doc, field, cfg)? else { return }
+    let value = string_of(v, field)?
+    let parsed = strict_uri(value) ?? (lenient_url(value) ?? fail bad("unable to parse URI [$value]"))
+    let out = uri_fields(parsed)
+    if flag(cfg, "keep_original", true) {
+        out.push(("original", seeker_core.json_str(value)))
+    }
+    let before = doc.clone()
+    if flag(cfg, "remove_if_successful", false) && normal_path(target) != normal_path(field) {
+        let _ = drop_path(mut doc, field)
+    }
+    let written: Result<(), seeker_core.SeekerError> = try write(mut doc, target, seeker_core.json_obj(move out))
+    if written is .Err(e) {
+        doc = before
+        fail e.clone()
+    }
+}
+
+priv fn uri_fields(p: UriParts) -> Vec<(str, seeker_core.JsonVal)> {
+    // `domain` and `scheme` are always present, null when the URI has none.
+    let out: Vec<(str, seeker_core.JsonVal)> = [("domain", optional_json(p.domain)), ("scheme", optional_json(p.scheme))]
+    if p.fragment is .Some(fragment) {
+        out.push(("fragment", seeker_core.json_str(fragment)))
+    }
+    if p.path is .Some(path) {
+        out.push(("path", seeker_core.json_str(path)))
+        let slash: Option<u64> = .None
+        let dot: Option<u64> = .None
+        for i in 0..path.len() {
+            if path.byte(i) == '/' {
+                slash = .Some(i)
+                dot = .None
+            } else if path.byte(i) == '.' {
+                dot = .Some(i)
+            }
+        }
+        if slash.is_some() {
+            if dot is .Some(at) {
+                out.push(("extension", seeker_core.json_str(path[at + 1..path.len()].clone())))
+            }
+        }
+    }
+    if p.port is .Some(port) {
+        out.push(("port", seeker_core.json_int(port)))
+    }
+    if p.query is .Some(query) {
+        out.push(("query", seeker_core.json_str(query)))
+    }
+    if p.user_info is .Some(info) {
+        out.push(("user_info", seeker_core.json_str(info)))
+        if first_of(info, ":") < info.len() {
+            let at = first_of(info, ":")
+            out.push(("username", seeker_core.json_str(info[0..at].clone())))
+            out.push(("password", seeker_core.json_str(info[at + 1..info.len()].clone())))
+        }
+    }
+    out
+}
+
+priv fn optional_json(v: Option<str>) -> seeker_core.JsonVal {
+    if v is .Some(s) { seeker_core.json_str(s) } else { seeker_core.json_null() }
+}
+
+/// Position of the first byte found in `set`, or the length.
+priv fn first_of(s: str, set: str) -> u64 {
+    let wanted = std.bytes.of_str(set)
+    for i in 0..s.len() {
+        if wanted.contains(s.byte(i)) {
+            return i
+        }
+    }
+    s.len()
+}
+
+/// Whether every character may appear in a URI, with complete `%XX` escapes.
+priv fn uri_chars(s: str) -> bool {
+    for c in s.chars() {
+        if c <= 0x20 || c == 0x22 || c == 0x3C || c == 0x3E || c == 0x5C || c == 0x5E || c == 0x60 || (c >= 0x7B && c <= 0x7D) || (c >= 0x7F && c <= 0xA0) {
+            return false
+        }
+        if c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 {
+            return false
+        }
+    }
+    for i in 0..s.len() {
+        if s.byte(i) == '%' && (i + 2 >= s.len() || hex_value(s.byte(i + 1)).is_none() || hex_value(s.byte(i + 2)).is_none()) {
+            return false
+        }
+    }
+    true
+}
+
+/// Decodes `%XX`; `+` stays as it is. The input has passed `uri_chars`.
+priv fn percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() {
+            out.push_byte((hex_value(s.byte(i + 1)) ?? 0) * 16 + (hex_value(s.byte(i + 2)) ?? 0))
+            i += 3
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn scheme_name(s: str) -> bool {
+    if s.is_empty() || !is_alpha(s.byte(0)) {
+        return false
+    }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if !is_alpha(c) && !is_digit(c) && c != '+' && c != '-' && c != '.' {
+            return false
+        }
+    }
+    true
+}
+
+/// `.None` where `new URI(..)` would throw.
+priv fn strict_uri(s: str) -> Option<UriParts> {
+    if !uri_chars(s) {
+        return .None
+    }
+    let hash = first_of(s, "#")
+    let main = s[0..hash].clone()
+    let p = UriParts { scheme: .None, domain: .None, port: .None, path: .None, query: .None, fragment: .None, user_info: .None }
+    if hash < s.len() {
+        let fragment = s[hash + 1..s.len()].clone()
+        if fragment.contains("#") {
+            return .None
+        }
+        p.fragment = .Some(percent_decode(fragment))
+    }
+    let rest = main.clone()
+    let colon = first_of(main, ":/?")
+    if colon < main.len() && main.byte(colon) == ':' {
+        let scheme = main[0..colon].clone()
+        if !scheme_name(scheme) {
+            return .None
+        }
+        p.scheme = .Some(scheme)
+        rest = main[colon + 1..main.len()].clone()
+        if !rest.starts_with("/") {
+            // Opaque, such as `mailto:`: no authority, path or query.
+            return if rest.is_empty() { .None } else { .Some(move p) }
+        }
+    }
+    if rest.starts_with("//") {
+        let after = rest[2..rest.len()].clone()
+        let end = first_of(after, "/?")
+        let authority = after[0..end].clone()
+        rest = after[end..after.len()].clone()
+        if authority.is_empty() {
+            if rest.is_empty() && hash == s.len() {
+                return .None
+            }
+        } else if !server_authority(authority, mut p) && (authority.contains("[") || authority.contains("]")) {
+            return .None
+        }
+    }
+    let mark = first_of(rest, "?")
+    let path = rest[0..mark].clone()
+    if path.contains("[") || path.contains("]") {
+        return .None
+    }
+    p.path = .Some(percent_decode(path))
+    if mark < rest.len() {
+        p.query = .Some(percent_decode(rest[mark + 1..rest.len()].clone()))
+    }
+    .Some(move p)
+}
+
+/// Fills user, host and port; false (nothing set) for a registry-based authority.
+priv fn server_authority(authority: str, mut p: UriParts) -> bool {
+    let at = first_of(authority, "@")
+    let hostport = if at < authority.len() { authority[at + 1..authority.len()].clone() } else { authority.clone() }
+    let user = authority[0..at].clone()
+    if at < authority.len() && (hostport.contains("@") || user.contains("[") || user.contains("]")) {
+        return false
+    }
+    let end: u64 = 0
+    if hostport.starts_with("[") {
+        let close = first_of(hostport, "]")
+        if close == hostport.len() || !ipv6_text(hostport[1..close].clone()) {
+            return false
+        }
+        end = close + 1
+    } else {
+        end = first_of(hostport, ":")
+        if !host_name(hostport[0..end].clone()) {
+            return false
+        }
+    }
+    let port: Option<i64> = .None
+    if end < hostport.len() {
+        if hostport.byte(end) != ':' {
+            return false
+        }
+        let digits = hostport[end + 1..hostport.len()].clone()
+        if !digits.is_empty() {
+            let .Some(n) = port_number(digits) else { return false }
+            port = .Some(n)
+        }
+    }
+    if at < authority.len() {
+        p.user_info = .Some(percent_decode(user))
+    }
+    p.domain = .Some(hostport[0..end].clone())
+    p.port = port
+    true
+}
+
+priv fn port_number(digits: str) -> Option<i64> {
+    for i in 0..digits.len() {
+        if !is_digit(digits.byte(i)) {
+            return .None
+        }
+    }
+    let .Some(n) = parse_int(digits) else { return .None }
+    if n > 2147483647 { .None } else { .Some(n) }
+}
+
+priv fn ipv6_text(s: str) -> bool {
+    let address = s[0..first_of(s, "%")].clone()
+    let colons: u64 = 0
+    for i in 0..address.len() {
+        let c = address.byte(i)
+        if c == ':' {
+            colons += 1
+        } else if c != '.' && hex_value(c).is_none() {
+            return false
+        }
+    }
+    colons >= 2 && colons <= 7
+}
+
+/// A dotted IPv4 address, or labels of letters, digits and inner hyphens whose last one starts with a letter.
+priv fn host_name(host: str) -> bool {
+    let name = if host.ends_with(".") { host[0..host.len() - 1].clone() } else { host.clone() }
+    let labels = name.split(".")
+    let numeric = labels.len() == 4
+    for label in labels {
+        if label.is_empty() || label.starts_with("-") || label.ends_with("-") {
+            return false
+        }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if !is_alpha(c) && !is_digit(c) && c != '-' {
+                return false
+            }
+        }
+        if port_number(label) is .Some(n) {
+            if n > 255 {
+                numeric = false
+            }
+        } else {
+            numeric = false
+        }
+    }
+    numeric || (labels.len() > 0 && is_alpha(labels[labels.len() - 1].byte(0))) || labels.len() == 1
+}
+
+/// `.None` where `new URL(..)` would throw; nothing is percent-decoded.
+priv fn lenient_url(value: str) -> Option<UriParts> {
+    let s = value.trim().clone()
+    let colon = first_of(s, ":/?#")
+    if colon == s.len() || s.byte(colon) != ':' {
+        return .None
+    }
+    let scheme = lower(s[0..colon].clone())
+    if scheme != "http" && scheme != "https" && scheme != "ftp" && scheme != "file" && scheme != "mailto" {
+        return .None
+    }
+    let p = UriParts { scheme: .Some(scheme.clone()), domain: .Some(""), port: .None, path: .None, query: .None, fragment: .None, user_info: .None }
+    let rest = s[colon + 1..s.len()].clone()
+    let hash = first_of(rest, "#")
+    if hash < rest.len() {
+        p.fragment = .Some(rest[hash + 1..rest.len()].clone())
+        rest = rest[0..hash].clone()
+    }
+    if scheme == "mailto" {
+        p.path = .Some(rest)
+        return .Some(move p)
+    }
+    let mark = first_of(rest, "?")
+    if mark < rest.len() {
+        p.query = .Some(rest[mark + 1..rest.len()].clone())
+        rest = rest[0..mark].clone()
+    }
+    if rest.starts_with("//") {
+        let after = rest[2..rest.len()].clone()
+        let end = first_of(after, "/")
+        let authority = after[0..end].clone()
+        rest = after[end..after.len()].clone()
+        let parts = authority.split("@")
+        if parts.len() <= 2 {
+            if parts.len() == 2 {
+                p.user_info = .Some(parts[0].clone())
+            }
+            let hostport: str = if parts.len() == 0 { "" } else { parts[parts.len() - 1].clone() }
+            let end_host: u64 = if hostport.starts_with("[") { first_of(hostport, "]") + 1 } else { first_of(hostport, ":") }
+            if end_host > hostport.len() {
+                return .None
+            }
+            if end_host < hostport.len() {
+                if hostport.byte(end_host) != ':' {
+                    return .None
+                }
+                let digits = hostport[end_host + 1..hostport.len()].clone()
+                if !digits.is_empty() {
+                    let .Some(n) = port_number(digits) else { return .None }
+                    p.port = .Some(n)
+                }
+            }
+            p.domain = .Some(hostport[0..end_host].clone())
+        }
+    }
+    p.path = .Some(rest)
+    .Some(move p)
+}
