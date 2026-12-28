@@ -52,19 +52,7 @@ pub fn search_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_c
 }
 
 fn alias_filter(defs: Vec<seeker_core.AliasDef>, expr: str, index: str) -> Option<seeker_core.JsonVal> {
-    let filters: Vec<seeker_core.JsonVal> = []
-    for part in expr.split(",") {
-        if part == index {
-            return .None
-        }
-        for a in defs {
-            if a.index == index && a.alias == part {
-                let .Some(f) = a.filter else { return .None }
-                filters.push(f.clone())
-            }
-        }
-    }
-    if filters.is_empty() { .None } else { .Some(jo([("bool", jo([("should", ja(move filters)), ("minimum_should_match", ji(1))]))])) }
+    reach_filter(reach(defs, [], expr, index, false))
 }
 
 /// The indices behind `expr`, once each accepts the requested window.
@@ -335,7 +323,7 @@ fn count_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.S
     req
 }
 
-/// Every matching hit as `(index, id, source)`, for reindex and the by-query APIs.
+/// Every matching hit as `(index, id, source)`, for reindex.
 pub fn BloodseekerEngine.matching(mut e: BloodseekerEngine, expr: str, query: seeker_core.JsonVal, limit: u64) -> Vec<seeker_core.SearchHit> needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let req = seeker_core.SearchRequest.new([])
     req.query = query.clone()
@@ -344,53 +332,6 @@ pub fn BloodseekerEngine.matching(mut e: BloodseekerEngine, expr: str, query: se
     req.scroll_ttl_ms = .Some(60000)
     let resp = e.search(expr, req)?
     std.mem.replace(mut resp.hits, [])
-}
-
-pub fn BloodseekerEngine.by_query(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, delete: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let req = search_request(body, q)?
-    if req.pit_id is .Some(_) {
-        fail bad("point in time is only supported by _search")
-    }
-    let limit = (body.get("max_docs") ?? ju(1000000)).as_i64() ?? 1000000
-    let hits = e.matching(expr, req.query, limit.to_u64())?
-    e.batching = true
-    let applied: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.apply_by_query(hits, body, q, delete)
-    e.end_batch()?
-    let out = applied?
-    out.clone()
-}
-
-priv fn BloodseekerEngine.apply_by_query(mut e: BloodseekerEngine, hits: Vec<seeker_core.SearchHit>, body: seeker_core.JsonVal, q: Vec<(str, str)>, delete: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let done: u64 = 0
-    let failures: Vec<seeker_core.JsonVal> = []
-    for h in hits {
-        let a = WriteArgs.new(h.index, h.id)
-        if h.index.is_empty() {
-            continue
-        }
-        let i = e.need(h.index)?
-        let .Some(current) = e.get_record(i, h.id, "") else { continue }
-        a.routing = current.routing.clone()
-        let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = if delete {
-            try e.delete_document(a)
-        } else {
-            let source = current.source.clone()
-            if body.get("script") is .Some(script) {
-                let (code, params) = script_parts(script)
-                let (_, after) = seeker_query.eval_painless(code, source, params, 0.0)?
-                source = after.clone()
-            }
-            a.pipeline = param(q, "pipeline") ?? ""
-            try e.index_document(a, source)
-        }
-        match result {
-            .Ok(_) => done += 1,
-            .Err(err) => failures.push(seeker_core.SeekerError.to_es_json(err)),
-        }
-    }
-    let out = jo([("took", ji(0)), ("timed_out", jb(false)), ("total", ju(hits.len())), ("batches", ji(1)), ("version_conflicts", ji(0)), ("noops", ji(0)), ("failures", ja(move failures))])
-    out.set_field(if delete { "deleted" } else { "updated" }, ju(done))
-    out
 }
 
 pub fn BloodseekerEngine.reindex(mut e: BloodseekerEngine, body: seeker_core.JsonVal) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {

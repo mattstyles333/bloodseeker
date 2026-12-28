@@ -1,0 +1,944 @@
+namespace seeker_http
+
+// `_delete_by_query` and `_update_by_query`. Everything here is allowlisted: a request is
+// refused before the first write rather than read as something broader than it says.
+
+/// The most documents one request may select.
+priv const BY_QUERY_LIMIT: u64 = 1000000
+priv const BY_QUERY_DEPTH: u64 = 32
+
+priv fn refuse(what: str) -> seeker_core.SeekerError { bad("$what is not supported by the by-query APIs") }
+
+// ---------------------------------------------------------------- the request
+
+/// Walks one JSON value and fails on a key an object repeats.
+priv fn unique_keys(mut cur: std.json.Pull, depth: u64) -> () fails { std.json.Bad, seeker_core.SeekerError } {
+    if depth > BY_QUERY_DEPTH * 2 {
+        fail bad("request body is nested too deeply")
+    }
+    match cur.peek_kind()? {
+        .Null => cur.read_null()?,
+        .Bool => {
+            let _ = cur.read_bool()?
+        },
+        .Str => {
+            let _ = cur.read_str()?
+        },
+        .Number => {
+            let _ = cur.read_raw()?
+        },
+        .Array => {
+            cur.enter_array()?
+            while cur.next_elem_kind()? is .Some(_) {
+                unique_keys(mut cur, depth + 1)?
+            }
+        },
+        .Object => {
+            cur.enter_object()?
+            let seen: Set<str> = Set.new()
+            while cur.next_field_key()? is .Some(raw) {
+                let key = std.json.key_str(raw)?
+                if !seen.insert(key.clone()) {
+                    fail bad("duplicate field [$key]")
+                }
+                unique_keys(mut cur, depth + 1)?
+            }
+        },
+    }
+}
+
+/// The body as an object; a blank body is `.None`.
+priv fn strict_body(body: [u8]) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    if std.text.from_utf8_lossy(body).trim().is_empty() {
+        return .None
+    }
+    let v = seeker_core.JsonVal.parse_bytes(body)?
+    if !(v is .Object { .. }) {
+        fail bad("request body must be an object")
+    }
+    try {
+        let cur = std.json.Pull.new(body)
+        unique_keys(mut cur, 0)?
+    } catch {
+        std.json.Bad { .. } => fail bad("invalid JSON"),
+        _ => ?,
+    }
+    .Some(move v)
+}
+
+priv fn positive(text: str, name: str) -> u64 fails { seeker_core.SeekerError } {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    let .Some(x) = n else { fail bad("[$name] must be a positive integer") }
+    if x == 0 {
+        fail bad("[$name] must be a positive integer")
+    }
+    x
+}
+
+priv fn proceeds(mode: str) -> bool fails { seeker_core.SeekerError } {
+    if mode != "abort" && mode != "proceed" {
+        fail bad("conflicts may only be [proceed] or [abort] but was [$mode]")
+    }
+    mode == "proceed"
+}
+
+priv fn check_params(q: Vec<(str, str)>, delete: bool) -> () fails { seeker_core.SeekerError } {
+    let seen: Set<str> = Set.new()
+    for p in q {
+        let (name, value) = (p.0.clone(), p.1.clone())
+        if !seen.insert(name.clone()) {
+            fail bad("duplicate parameter [$name]")
+        }
+        match name {
+            "q" | "df" | "default_operator" | "max_docs" | "conflicts" | "pretty" | "human" | "error_trace" | "filter_path" => {},
+            "refresh" => {
+                if value != "" && value != "true" && value != "false" && value != "wait_for" {
+                    fail bad("invalid [refresh] value [$value]")
+                }
+            },
+            "wait_for_completion" => {
+                if value != "true" {
+                    fail refuse("[wait_for_completion=$value]")
+                }
+            },
+            "timeout" => {
+                let _ = seeker_core.parse_interval_ms(value)?
+            },
+            "scroll_size" => {
+                let _ = positive(value, name)?
+            },
+            "slices" => {
+                if value != "1" && value != "auto" {
+                    fail refuse("[slices=$value]")
+                }
+            },
+            "requests_per_second" => {
+                if value != "-1" {
+                    fail refuse("throttling")
+                }
+            },
+            "pipeline" => {
+                if delete {
+                    fail refuse("[pipeline] on delete")
+                }
+            },
+            _ => fail refuse("parameter [$name]"),
+        }
+    }
+    if param(q, "q") is .None && (param(q, "df") is .Some(_) || param(q, "default_operator") is .Some(_)) {
+        fail bad("[df] and [default_operator] require [q]")
+    }
+}
+
+priv fn plain_byte(c: u8) -> bool { c >= 128 || c == '_' || c == '.' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
+
+/// A bare word of a `q` string: no operators, wildcards or escapes.
+priv fn plain_word(s: str) -> bool {
+    if s.is_empty() || s.starts_with("-") {
+        return false
+    }
+    for i in 0..s.len() {
+        if !plain_byte(s.byte(i)) && s.byte(i) != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn plain_clause(token: str, has_df: bool) -> bool {
+    let at: u64 = 0
+    while at < token.len() && token.byte(at) != ':' {
+        at += 1
+    }
+    let value: str = token.clone()
+    if at < token.len() {
+        let field: str = token[0..at].clone()
+        if !plain_word(field) || (field.starts_with("_") && field != "_id") {
+            return false
+        }
+        value = token[at + 1..token.len()].clone()
+    } else if !has_df {
+        return false
+    }
+    if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+        let inner: str = value[1..value.len() - 1].clone()
+        return !inner.contains("\"") && !inner.contains("\\")
+    }
+    plain_word(value) && value != "AND" && value != "OR" && value != "NOT"
+}
+
+/// The query of a URL `q`, limited to `field:word` or `field:"phrase"` clauses joined by
+/// one kind of operator. Other query-string syntax is refused rather than approximated.
+priv fn url_query(q: Vec<(str, str)>, text: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let operator: str = std.text.upper(param(q, "default_operator") ?? "OR")
+    if operator != "OR" && operator != "AND" {
+        fail bad("[default_operator] must be [AND] or [OR]")
+    }
+    let df = param(q, "df")
+    if df is .Some(field) && !plain_word(field) {
+        fail refuse("[df=$field]")
+    }
+    if text == "*" || text == "*:*" {
+        return jo([("match_all", jobj0())])
+    }
+    let tokens: Vec<str> = []
+    let start: u64 = 0
+    let quoted = false
+    for i in 0..text.len() + 1 {
+        if i < text.len() && text.byte(i) == '"' {
+            quoted = !quoted
+        }
+        if i == text.len() || (text.byte(i) == ' ' && !quoted) {
+            if i > start {
+                tokens.push(text[start..i].clone())
+            }
+            start = i + 1
+        }
+    }
+    let joins: Set<str> = Set.new()
+    let clause_due = true
+    for t in tokens {
+        if t == "AND" || t == "OR" {
+            if clause_due {
+                fail refuse("query string [$text]")
+            }
+            let _ = joins.insert(t.clone())
+            clause_due = true
+            continue
+        }
+        if !plain_clause(t, df is .Some(_)) {
+            fail refuse("query string [$text]")
+        }
+        if !clause_due {
+            let _ = joins.insert("")
+        }
+        clause_due = false
+    }
+    if clause_due || quoted || joins.len() > 1 {
+        fail refuse("query string [$text]")
+    }
+    let qs = jo([("query", js(text)), ("default_operator", js(operator))])
+    if df is .Some(field) {
+        qs.set_field("default_field", js(field))
+    }
+    jo([("query_string", move qs)])
+}
+
+// ---------------------------------------------------------------- the query
+
+/// The object's fields, each one of `allowed`.
+priv fn only(v: seeker_core.JsonVal, allowed: [str], what: str) -> Vec<(str, seeker_core.JsonVal)> fails { seeker_core.SeekerError } {
+    let .Some(fields) = v.as_object() else { fail bad("[$what] must be an object") }
+    for f in fields {
+        let known = false
+        for name in allowed {
+            known = known || f.0 == name
+        }
+        if !known {
+            fail refuse("[${f.0}] in [$what]")
+        }
+    }
+    move fields
+}
+
+priv fn check_boost(v: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
+    if v.get("boost") is .Some(b) {
+        if b.as_f64() is .None || (b.as_f64() ?? -1.0) < 0.0 {
+            fail bad("[boost] must be a non-negative number")
+        }
+    }
+}
+
+/// The single `(field, body)` of a leaf clause.
+priv fn one_field(v: seeker_core.JsonVal, what: str) -> (str, seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let .Some(fields) = v.as_object() else { fail bad("[$what] must be an object") }
+    if fields.len() != 1 {
+        fail bad("[$what] query requires exactly one field")
+    }
+    let name = fields[0].0.clone()
+    if name.is_empty() || name.contains("*") || (name.starts_with("_") && name != "_id") {
+        fail refuse("field [$name] in [$what]")
+    }
+    (move name, fields[0].1.clone())
+}
+
+priv fn mapped_type(mapping: seeker_core.IndexMapping, field: str) -> str {
+    if mapping.lookup_field(field) is .Some(f) {
+        return seeker_core.FieldType.name(f.field_type)
+    }
+    ""
+}
+
+priv fn is_number_field(kind: str) -> bool {
+    kind == "long" || kind == "integer" || kind == "short" || kind == "byte" || kind == "double" || kind == "float" || kind == "half_float" || kind == "scaled_float" || kind == "unsigned_long"
+}
+
+priv fn is_stringy(kind: str) -> bool { kind.is_empty() || kind == "keyword" || kind == "text" || kind == "constant_keyword" || kind == "match_only_text" || kind == "wildcard" }
+
+/// A leaf value the field's type can hold. One it cannot would match nothing here, which a
+/// `must_not` turns into everything, so it is refused.
+priv fn check_value(kind: str, value: seeker_core.JsonVal, field: str) -> () fails { seeker_core.SeekerError } {
+    if value is .Object { .. } || value is .Array { .. } || value is .Null {
+        fail bad("field [$field] requires a scalar value")
+    }
+    let text: str = value.as_str() ?? value.to_json()
+    let fits = if is_number_field(kind) {
+        let n: Option<f64> = try std.num.parse_f64(text)
+        !(value is .Bool { .. }) && n is .Some(_)
+    } else if kind == "boolean" {
+        text == "true" || text == "false"
+    } else if kind == "date" || kind == "date_nanos" {
+        let at: Option<i64> = try seeker_core.eval_date_math(text, 0, false)
+        !(value is .Bool { .. }) && at is .Some(_)
+    } else {
+        is_stringy(kind) || kind == "ip"
+    }
+    if !fits {
+        fail bad("value [$text] does not fit field [$field] of type [$kind]")
+    }
+}
+
+priv fn check_bool_flag(v: seeker_core.JsonVal, key: str) -> () fails { seeker_core.SeekerError } {
+    if v.get(key) is .Some(x) && x.as_bool() is .None {
+        fail bad("[$key] must be a boolean")
+    }
+}
+
+priv fn check_clauses(v: seeker_core.JsonVal, mapping: seeker_core.IndexMapping, depth: u64) -> u64 fails { seeker_core.SeekerError } {
+    if v.as_array() is .Some(list) {
+        for item in list {
+            check_selector(item, mapping, depth + 1)?
+        }
+        return list.len()
+    }
+    check_selector(v, mapping, depth + 1)?
+    1
+}
+
+/// Accepts only the clauses whose selection this engine is known not to widen.
+priv fn check_selector(v: seeker_core.JsonVal, mapping: seeker_core.IndexMapping, depth: u64) -> () fails { seeker_core.SeekerError } {
+    if depth > BY_QUERY_DEPTH {
+        fail bad("query is nested too deeply")
+    }
+    let .Some(fields) = v.as_object() else { fail bad("query must be an object") }
+    if fields.len() != 1 {
+        fail bad("query must be an object with exactly one query type")
+    }
+    let kind = fields[0].0.clone()
+    let body = fields[0].1.clone()
+    match kind {
+        "match_all" | "match_none" => {
+            let _ = only(body, ["boost"], kind)?
+            check_boost(body)?
+        },
+        "term" => {
+            let (field, spec) = one_field(body, kind)?
+            let value = if spec is .Object { .. } {
+                let _ = only(spec, ["value", "boost", "case_insensitive"], kind)?
+                check_boost(spec)?
+                check_bool_flag(spec, "case_insensitive")?
+                if spec.get("case_insensitive") is .Some(_) && !is_stringy(mapped_type(mapping, field)) {
+                    fail refuse("[case_insensitive] on field [$field]")
+                }
+                let .Some(x) = spec.get("value") else { fail bad("[term] requires [value]") }
+                x.clone()
+            } else {
+                spec.clone()
+            }
+            check_value(mapped_type(mapping, field), value, field)?
+        },
+        "terms" => {
+            let rest = body.clone()
+            check_boost(rest)?
+            let _ = rest.remove_field("boost")
+            let (field, values) = one_field(rest, kind)?
+            let .Some(list) = values.as_array() else { fail bad("[terms] query requires an array of values") }
+            for x in list {
+                check_value(mapped_type(mapping, field), x, field)?
+            }
+        },
+        "ids" => {
+            let _ = only(body, ["values", "boost"], kind)?
+            check_boost(body)?
+            let .Some(list) = (body.get("values") ?? seeker_core.json_null()).as_array() else { fail bad("[ids] requires [values]") }
+            for x in list {
+                if x.as_str() is .None {
+                    fail bad("[ids] values must be strings")
+                }
+            }
+        },
+        "exists" => {
+            let _ = only(body, ["field", "boost"], kind)?
+            check_boost(body)?
+            let field: str = (body.get("field") ?? seeker_core.json_null()).as_str() ?? ""
+            if field.is_empty() || field.contains("*") || field.starts_with("_") {
+                fail bad("[exists] requires a concrete [field]")
+            }
+        },
+        "prefix" | "wildcard" => {
+            let (field, spec) = one_field(body, kind)?
+            let value = spec.clone()
+            if spec is .Object { .. } {
+                let _ = only(spec, ["value", "wildcard", "boost", "case_insensitive"], kind)?
+                check_boost(spec)?
+                check_bool_flag(spec, "case_insensitive")?
+                let own = spec.get("value")
+                let named = spec.get("wildcard")
+                if (own is .Some(_) && named is .Some(_)) || (kind == "prefix" && named is .Some(_)) {
+                    fail bad("[$kind] requires one [value]")
+                }
+                value = own ?? (named ?? seeker_core.json_null())
+            }
+            if value.as_str() is .None || !is_stringy(mapped_type(mapping, field)) || field == "_id" {
+                fail refuse("[$kind] on field [$field] with this value")
+            }
+        },
+        "match" => {
+            let (field, spec) = one_field(body, kind)?
+            let value = spec.clone()
+            if spec is .Object { .. } {
+                let _ = only(spec, ["query", "operator", "boost"], kind)?
+                check_boost(spec)?
+                if spec.get("operator") is .Some(op) {
+                    // The query parser reads any other spelling as `or`, which selects more.
+                    let text: str = op.as_str() ?? ""
+                    if text != "AND" && text != "OR" && text != "and" && text != "or" {
+                        fail bad("[operator] must be [and] or [or]")
+                    }
+                }
+                let .Some(x) = spec.get("query") else { fail bad("[match] requires [query]") }
+                value = x.clone()
+            }
+            check_value(mapped_type(mapping, field), value, field)?
+        },
+        "match_phrase" => {
+            let (field, spec) = one_field(body, kind)?
+            let value = spec.clone()
+            if spec is .Object { .. } {
+                let _ = only(spec, ["query", "slop", "boost"], kind)?
+                check_boost(spec)?
+                if spec.get("slop") is .Some(n) && (n.as_i64() ?? -1) < 0 {
+                    fail bad("[slop] must be a non-negative integer")
+                }
+                let .Some(x) = spec.get("query") else { fail bad("[match_phrase] requires [query]") }
+                value = x.clone()
+            }
+            check_value(mapped_type(mapping, field), value, field)?
+        },
+        "range" => {
+            let (field, spec) = one_field(body, kind)?
+            let bounds = only(spec, ["gt", "gte", "lt", "lte", "boost"], kind)?
+            check_boost(spec)?
+            let found = mapped_type(mapping, field)
+            // A range over analyzed text compares terms in the reference, not stored values.
+            if found == "text" || found == "match_only_text" || found == "boolean" || field == "_id" || !(is_stringy(found) || is_number_field(found) || found == "date" || found == "date_nanos" || found == "ip") {
+                fail refuse("[range] on field [$field] of type [$found]")
+            }
+            if (spec.get("gt") is .Some(_) && spec.get("gte") is .Some(_)) || (spec.get("lt") is .Some(_) && spec.get("lte") is .Some(_)) {
+                fail bad("[range] accepts one lower and one upper bound")
+            }
+            let given: u64 = 0
+            for b in bounds {
+                if b.0 == "boost" {
+                    continue
+                }
+                if b.1 is .Bool { .. } {
+                    fail bad("[range] bounds must be numbers or strings")
+                }
+                check_value(found, b.1, field)?
+                given += 1
+            }
+            if given == 0 {
+                fail bad("[range] requires a bound")
+            }
+        },
+        "bool" => {
+            let parts = only(body, ["must", "filter", "should", "must_not", "minimum_should_match", "boost"], kind)?
+            check_boost(body)?
+            let should: u64 = 0
+            for p in parts {
+                if p.0 == "boost" || p.0 == "minimum_should_match" {
+                    continue
+                }
+                let n = check_clauses(p.1, mapping, depth)?
+                if p.0 == "should" {
+                    should = n
+                }
+            }
+            if body.get("minimum_should_match") is .Some(m) {
+                let n = positive(m.as_str() ?? m.to_json(), "minimum_should_match")?
+                if n > should {
+                    fail refuse("[minimum_should_match] above the number of [should] clauses")
+                }
+            }
+        },
+        "constant_score" => {
+            let _ = only(body, ["filter", "boost"], kind)?
+            check_boost(body)?
+            let .Some(filter) = body.get("filter") else { fail bad("[constant_score] requires [filter]") }
+            check_selector(filter, mapping, depth + 1)?
+        },
+        "function_score" => {
+            let _ = only(body, ["query", "functions", "weight", "score_mode", "boost_mode", "boost"], kind)?
+            check_boost(body)?
+            if body.get("query") is .Some(inner) {
+                check_selector(inner, mapping, depth + 1)?
+            }
+            if body.get("weight") is .Some(w) && (w.as_f64() ?? -1.0) < 0.0 {
+                fail bad("[weight] must be a non-negative number")
+            }
+            for key in ["score_mode", "boost_mode"] {
+                if body.get(key) is .Some(mode) {
+                    let text: str = mode.as_str() ?? ""
+                    if text != "multiply" && text != "sum" && text != "avg" && text != "max" && text != "min" && !(key == "score_mode" && text == "first") && !(key == "boost_mode" && text == "replace") {
+                        fail bad("invalid [$key] value")
+                    }
+                }
+            }
+            if body.get("functions") is .Some(functions) {
+                let .Some(list) = functions.as_array() else { fail bad("[functions] must be an array") }
+                for f in list {
+                    let _ = only(f, ["filter", "weight"], "functions")?
+                    if (f.get("weight") ?? seeker_core.json_null()).as_f64() is .None {
+                        fail bad("a function requires a numeric [weight]")
+                    }
+                    if f.get("filter") is .Some(filter) {
+                        check_selector(filter, mapping, depth + 1)?
+                    }
+                }
+            }
+        },
+        _ => fail refuse("query [$kind]"),
+    }
+}
+
+// ---------------------------------------------------------------- the indices
+
+priv fn star_match(pattern: str, name: str) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    let star: u64 = 0
+    let mark: u64 = 0
+    let starred = false
+    while n < name.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            starred = true
+            star = p
+            mark = n
+            p += 1
+        } else if p < pattern.len() && pattern.byte(p) == name.byte(n) {
+            p += 1
+            n += 1
+        } else if starred {
+            p = star + 1
+            mark += 1
+            n = mark
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' {
+        p += 1
+    }
+    p == pattern.len()
+}
+
+/// How an index expression reaches one index.
+struct Reach {
+    /// Named or matched as an index or data stream, which no alias filter narrows.
+    pub direct: bool,
+    /// The aliases it was reached through.
+    pub via: Vec<seeker_core.AliasDef>,
+}
+
+fn reach(defs: Vec<seeker_core.AliasDef>, streams: Vec<seeker_core.DataStreamDef>, expr: str, index: str, hidden: bool) -> Reach {
+    let out = Reach { direct: false, via: [] }
+    for raw in expr.split(",") {
+        let part = raw.trim().clone()
+        if part.is_empty() || part.starts_with("-") {
+            continue
+        }
+        let all = part == "_all" || part == "*"
+        if all || part.contains("*") {
+            // `*` and `_all` never reach an `index.hidden` index, by name or through an alias.
+            if all && hidden {
+                continue
+            }
+            let pattern: str = if all { "*" } else { part.clone() }
+            let dotted = pattern.starts_with(".")
+            if star_match(pattern, index) && (dotted || !index.starts_with(".")) && (!hidden || (dotted && index.starts_with("."))) {
+                out.direct = true
+            }
+            for a in defs {
+                if a.index == index && star_match(pattern, a.alias) && (dotted || !a.alias.starts_with(".")) {
+                    out.via.push(a.clone())
+                }
+            }
+            for s in streams {
+                if star_match(pattern, s.name) && s.indices.contains(index) {
+                    out.direct = true
+                }
+            }
+        } else if part == index {
+            out.direct = true
+        } else {
+            for a in defs {
+                if a.index == index && a.alias == part {
+                    out.via.push(a.clone())
+                }
+            }
+            for s in streams {
+                if s.name == part && s.indices.contains(index) {
+                    out.direct = true
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The OR of the filters that narrow a reach; `.None` when any path to the index is open.
+fn reach_filter(r: Reach) -> Option<seeker_core.JsonVal> {
+    if r.direct {
+        return .None
+    }
+    let filters: Vec<seeker_core.JsonVal> = []
+    for a in r.via {
+        let .Some(f) = a.filter else { return .None }
+        filters.push(f.clone())
+    }
+    if filters.is_empty() { .None } else { .Some(jo([("bool", jo([("should", ja(move filters)), ("minimum_should_match", ji(1))]))])) }
+}
+
+/// Checks every part of the expression before anything is selected.
+priv fn BloodseekerEngine.check_parts(e: BloodseekerEngine, expr: str) -> () fails { seeker_core.SeekerError } {
+    for raw in expr.split(",") {
+        let part = raw.trim().clone()
+        if part.is_empty() {
+            fail bad("index expression [$expr] has a blank part")
+        }
+        if part.starts_with("-") {
+            fail refuse("exclusion [$part]")
+        }
+        if part == "_all" || part.contains("*") {
+            continue
+        }
+        let targets: Vec<str> = []
+        if e.find(part) is .Some(_) {
+            targets.push(part.clone())
+        }
+        for a in e.cm.cluster.aliases {
+            if a.alias == part {
+                targets.push(a.index.clone())
+            }
+        }
+        for s in e.cm.cluster.data_streams {
+            if s.name == part {
+                for index in s.indices {
+                    targets.push(index.clone())
+                }
+            }
+        }
+        if targets.is_empty() {
+            fail seeker_core.SeekerError.index_not_found(part)
+        }
+        for name in targets {
+            let i = e.need(name)?
+            if e.indices[i].closed {
+                fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$name]")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- selection and writes
+
+/// One matched document in the shard that returned it.
+struct Match {
+    pub index: u64,
+    pub shard: u64,
+    pub id: str,
+    pub seq_no: u64,
+    pub primary_term: u64,
+}
+
+struct Script {
+    pub source: str,
+    pub params: seeker_core.JsonVal,
+    /// `ctx._source` paths that must be numbers before and after.
+    pub counters: Vec<str>,
+}
+
+/// A write decided before the first one is made.
+struct Planned {
+    pub op: str,
+    pub routing: str,
+    pub source: seeker_core.JsonVal,
+    pub stale: bool,
+}
+
+struct Tally {
+    pub updated: u64,
+    pub deleted: u64,
+    pub noops: u64,
+    pub conflicts: u64,
+    pub failures: Vec<seeker_core.JsonVal>,
+    pub status: u16,
+}
+
+priv fn script_of(v: seeker_core.JsonVal) -> Script fails { seeker_core.SeekerError } {
+    let source: str = ""
+    let params = jobj0()
+    if v.as_str() is .Some(s) {
+        source = s.clone()
+    } else {
+        let _ = only(v, ["source", "lang", "params"], "script")?
+        source = (v.get("source") ?? seeker_core.json_null()).as_str() ?? ""
+        if v.get("lang") is .Some(lang) && (lang.as_str() ?? "") != "painless" {
+            fail refuse("a script language other than [painless]")
+        }
+        if v.get("params") is .Some(p) {
+            if !(p is .Object { .. }) {
+                fail bad("script [params] must be an object")
+            }
+            params = p.clone()
+        }
+    }
+    if source.trim().is_empty() {
+        fail bad("script requires [source]")
+    }
+    let counters = seeker_query.check_update_script(source)?
+    Script { source: move source, params: move params, counters: move counters }
+}
+
+priv fn counted(source: seeker_core.JsonVal, paths: Vec<str>) -> () fails { seeker_core.SeekerError } {
+    for path in paths {
+        let number = if source.get_path(path) is .Some(v) { v is .Int { .. } || v is .Float { .. } } else { false }
+        if !number {
+            fail bad("[++] and [--] require a number in [ctx._source.$path]")
+        }
+    }
+}
+
+/// Reads the matched document from its own shard and runs the script on it. Fails the whole
+/// request when a write could not be sent back to that shard.
+priv fn BloodseekerEngine.plan_write(e: BloodseekerEngine, m: Match, delete: bool, script: Option<Script>) -> Planned fails { seeker_core.SeekerError } {
+    let op: str = if delete { "delete" } else { "index" }
+    let .Some(record) = e.indices[m.index].shards[m.shard].shard.get_doc(m.id) else {
+        return Planned { op: move op, routing: "", source: seeker_core.json_null(), stale: true }
+    }
+    if shard_of(e, m.index, m.id, record.routing) != m.shard {
+        fail bad("cannot prove the shard of document [${m.id}] from its routing; nothing was written")
+    }
+    let stale = record.seq_no != m.seq_no || record.primary_term != m.primary_term
+    let source = record.source.clone()
+    if !stale && script is .Some(s) {
+        counted(source, s.counters)?
+        let (wanted, after) = seeker_query.eval_update_painless(s.source, source, s.params, "index")?
+        if wanted != "index" && wanted != "noop" && wanted != "delete" {
+            fail bad("Operation type [$wanted] not allowed, only [noop, index, delete] are allowed")
+        }
+        if wanted == "index" {
+            counted(after, s.counters)?
+        }
+        op = wanted.clone()
+        source = after.clone()
+    }
+    Planned { op: move op, routing: record.routing.clone(), source: move source, stale }
+}
+
+priv fn failure(index: str, id: str, err: seeker_core.SeekerError) -> seeker_core.JsonVal {
+    let cause = seeker_core.SeekerError.to_es_json(err)
+    jo([("index", js(index)), ("id", js(id)), ("cause", cause.get("error") ?? cause.clone()), ("status", ju(err.status.to_u64()))])
+}
+
+/// Applies the plan in order under each document's own sequence number.
+priv fn BloodseekerEngine.apply_plan(mut e: BloodseekerEngine, matches: Vec<Match>, plan: Vec<Planned>, proceed: bool, pipeline: str) -> Tally needs { std.sys.Fs, std.sys.Clock } {
+    let out = Tally { updated: 0, deleted: 0, noops: 0, conflicts: 0, failures: [], status: 200 }
+    for k in 0..plan.len() {
+        if plan[k].op == "noop" && !plan[k].stale {
+            out.noops += 1
+            continue
+        }
+        let name = e.indices[matches[k].index].name.clone()
+        let a = WriteArgs.new(name, matches[k].id)
+        a.routing = plan[k].routing.clone()
+        a.if_seq_no = .Some(matches[k].seq_no)
+        a.if_primary_term = .Some(matches[k].primary_term)
+        a.pipeline = pipeline.clone()
+        let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = if plan[k].stale {
+            .Err(seeker_core.SeekerError.version_conflict(name, a.id, "the document changed after it was matched"))
+        } else if plan[k].op == "delete" {
+            try e.delete_document(a)
+        } else {
+            try e.index_document(a, plan[k].source)
+        }
+        match result {
+            .Ok(done) => {
+                if sget(done.0, "result") == "noop" {
+                    out.noops += 1
+                } else if plan[k].op == "delete" {
+                    out.deleted += 1
+                } else {
+                    out.updated += 1
+                }
+            },
+            .Err(err) => {
+                let conflict = err.status == 409
+                if conflict {
+                    out.conflicts += 1
+                    if proceed {
+                        continue
+                    }
+                }
+                out.status = err.status
+                out.failures.push(failure(name, a.id, err))
+                break
+            },
+        }
+    }
+    out
+}
+
+/// Runs `_delete_by_query` or `_update_by_query`; the body and status of the reply.
+pub fn BloodseekerEngine.by_query(mut e: BloodseekerEngine, expr: str, body: [u8], q: Vec<(str, str)>, delete: bool) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let started = std.sys.Clock.now()
+    check_params(q, delete)?
+    let given = strict_body(body)?
+    let request = given ?? jobj0()
+    let _ = only(request, ["query", "max_docs", "conflicts", "script"], "request body")?
+    if delete && request.get("script") is .Some(_) {
+        fail refuse("[script] on delete")
+    }
+    let url_text = param(q, "q")
+    if delete && url_text is .None && request.get("query") is .None {
+        fail bad("query is missing")
+    }
+    if url_text is .Some(text) && text.trim().is_empty() {
+        fail bad("[q] must not be blank")
+    }
+
+    let max_docs: Option<u64> = .None
+    if request.get("max_docs") is .Some(n) {
+        if !(n is .Int { .. }) {
+            fail bad("[max_docs] must be a positive integer")
+        }
+        max_docs = .Some(positive(n.to_json(), "max_docs")?)
+    }
+    if param(q, "max_docs") is .Some(text) {
+        let n = positive(text, "max_docs")?
+        if max_docs is .Some(other) && other != n {
+            fail bad("[max_docs] set to two different values")
+        }
+        max_docs = .Some(n)
+    }
+    let proceed = false
+    let body_mode: str = ""
+    if request.get("conflicts") is .Some(mode) {
+        body_mode = mode.as_str() ?? mode.to_json()
+        proceed = proceeds(body_mode)?
+    }
+    if param(q, "conflicts") is .Some(mode) {
+        proceed = proceeds(mode)?
+        if !body_mode.is_empty() && body_mode != mode {
+            fail bad("[conflicts] set to two different values")
+        }
+    }
+    let script: Option<Script> = .None
+    if request.get("script") is .Some(v) {
+        script = .Some(script_of(v)?)
+    }
+    let from_url: Option<seeker_core.JsonVal> = .None
+    if url_text is .Some(text) {
+        from_url = .Some(url_query(q, text)?)
+    }
+
+    e.check_parts(expr)?
+    let selected: Vec<(u64, seeker_core.JsonVal)> = []
+    for i in 0..e.indices.len() {
+        if e.indices[i].closed {
+            continue
+        }
+        let name = e.indices[i].name.clone()
+        let flag_value = e.indices[i].settings.extra.get("hidden") ?? seeker_core.json_null()
+        let hidden = (flag_value.as_bool() ?? false) || (flag_value.as_str() ?? "") == "true"
+        let found = reach(e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name, hidden)
+        if !found.direct && found.via.is_empty() {
+            continue
+        }
+        for a in found.via {
+            if a.routing is .Some(_) {
+                fail refuse("alias routing (alias [${a.alias}])")
+            }
+        }
+        let mapping = e.merged_mapping(i)
+        let query = jo([("match_all", jobj0())])
+        // The body is checked even when `q` then replaces it.
+        if request.get("query") is .Some(own) {
+            check_selector(own, mapping, 0)?
+            query = own.clone()
+        }
+        if from_url is .Some(u) {
+            query = u.clone()
+        }
+        if reach_filter(found) is .Some(filter) {
+            check_selector(filter, mapping, 0)?
+            query = jo([("bool", jo([("must", ja([move query])), ("filter", ja([filter.clone()]))]))])
+        }
+        selected.push((i, move query))
+    }
+    // With no index to check the body against, it still has to be a clause the APIs accept.
+    if selected.is_empty() && request.get("query") is .Some(own) {
+        check_selector(own, seeker_core.IndexMapping.new(), 0)?
+    }
+
+    let cap = std.num.min(max_docs ?? BY_QUERY_LIMIT, BY_QUERY_LIMIT)
+    let now = now_ms()
+    let matches: Vec<Match> = []
+    let total: u64 = 0
+    for pick in selected {
+        let i = pick.0
+        e.prepare(i)?
+        for s in 0..e.indices[i].shards.len() {
+            let local = seeker_core.SearchRequest.new([e.indices[i].name.clone()])
+            local.query = pick.1.clone()
+            local.size = cap
+            local.track_total_hits = std.i64.MAX
+            local.seq_no_primary_term = true
+            let found = e.search_shard((0, i, s), local, [], false, now)?
+            total += found.response.total_hits
+            for h in found.response.hits {
+                if matches.len() >= cap {
+                    break
+                }
+                let .Some(seq_no) = h.seq_no else { fail bad("cannot prove the version of document [${h.id}]; nothing was written") }
+                let .Some(primary_term) = h.primary_term else { fail bad("cannot prove the version of document [${h.id}]; nothing was written") }
+                matches.push(Match { index: i, shard: s, id: h.id.clone(), seq_no, primary_term })
+            }
+        }
+    }
+    e.search_total += 1
+    if total > BY_QUERY_LIMIT && (max_docs ?? std.u64.MAX) > BY_QUERY_LIMIT {
+        fail bad("the query matches $total documents, more than the limit of $BY_QUERY_LIMIT; set [max_docs]")
+    }
+
+    let plan: Vec<Planned> = []
+    for m in matches {
+        if e.indices[m.index].settings.write_blocked || e.indices[m.index].settings.read_only {
+            let name = e.indices[m.index].name.clone()
+            fail seeker_core.SeekerError.cluster_block("index [$name] blocked by: [FORBIDDEN/8/index write (api)]")
+        }
+        plan.push(e.plan_write(m, delete, script)?)
+    }
+
+    e.batching = true
+    let tally = e.apply_plan(matches, plan, proceed, param(q, "pipeline") ?? "")
+    e.end_batch()?
+
+    let batches: u64 = if matches.is_empty() { 0 } else { 1 }
+    let out = jo([("took", ju(((std.sys.Clock.now() - started) / 1_000_000))), ("timed_out", jb(false)), ("total", ju(matches.len())), ("deleted", ju(tally.deleted)), ("batches", ju(batches)), ("version_conflicts", ju(tally.conflicts)), ("noops", ju(tally.noops)), ("failures", ja(tally.failures.clone()))])
+    if !delete {
+        out.set_field("updated", ju(tally.updated))
+    }
+    (move out, tally.status)
+}

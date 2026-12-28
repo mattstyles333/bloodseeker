@@ -1,0 +1,126 @@
+namespace seeker_query
+
+/// Whether a token finishes an operand, so that another operand cannot follow it directly.
+priv fn ends_operand(s: Sym) -> bool {
+    if s.kind == 'n' || s.kind == 's' {
+        return true
+    }
+    if s.kind == 'w' {
+        return !is_type_name(s.text) && s.text != "return" && s.text != "else" && s.text != "new" && s.text != "in" && s.text != "instanceof"
+    }
+    s.text == ")" || s.text == "]" || s.text == "++" || s.text == "--"
+}
+
+priv fn starts_operand(s: Sym) -> bool {
+    if s.kind == 'w' {
+        return s.text != "instanceof" && s.text != "in" && s.text != "else"
+    }
+    s.kind == 'n' || s.kind == 's' || s.text == "(" || s.text == "!" || s.text == "{"
+}
+
+/// Whether the `)` at `at` closes a statement head or a cast, which a statement may follow.
+priv fn closes_head(t: Vec<Sym>, at: u64) -> bool {
+    let depth: u64 = 0
+    let i = at
+    loop {
+        let text = peek(t, i)
+        if text == ")" {
+            depth += 1
+        } else if text == "(" {
+            depth -= 1
+            if depth == 0 {
+                break
+            }
+        }
+        if i == 0 {
+            return false
+        }
+        i -= 1
+    }
+    let before = if i == 0 { "" } else { peek(t, i - 1) }
+    before == "if" || before == "while" || before == "for" || (i + 2 == at && is_type_name(peek(t, i + 1)))
+}
+
+/// The `ctx._source` path that starts at `at`, and the position after it.
+priv fn source_path_at(t: Vec<Sym>, at: u64) -> (str, u64) {
+    let path: str = ""
+    if peek(t, at) != "ctx" || peek(t, at + 1) != "." || peek(t, at + 2) != "_source" {
+        return (path, at)
+    }
+    let i = at + 3
+    while peek(t, i) == "." && i + 1 < t.len() && t[i + 1].kind == 'w' {
+        if !path.is_empty() {
+            path.push(".")
+        }
+        path.push(t[i + 1].text)
+        i += 2
+    }
+    (path, i)
+}
+
+/// A local declared `int` or `long` and never assigned again.
+priv fn counter(t: Vec<Sym>, name: str) -> bool {
+    let declared = false
+    for i in 0..t.len() {
+        if t[i].kind != 'w' || t[i].text != name {
+            continue
+        }
+        let before = if i == 0 { "" } else { peek(t, i - 1) }
+        if before == "int" || before == "long" {
+            declared = true
+        } else if peek(t, i + 1) == "=" {
+            return false
+        }
+    }
+    declared
+}
+
+/// Refuses script text the evaluator reads more leniently than Painless does, for scripts
+/// that select writes. Returns the `ctx._source` paths the script increments or decrements:
+/// the caller must see that each holds a number before and after the run.
+pub fn check_update_script(source: str) -> Vec<str> fails { seeker_core.SeekerError } {
+    let t = lex_script(source)?
+    let _ = parse_script(source)?
+    let paths: Vec<str> = []
+    for i in 0..t.len() {
+        let text = peek(t, i)
+        if (text == "." || text == "?.") && !(i + 1 < t.len() && t[i + 1].kind == 'w') {
+            fail script_error("expected a name after [.]")
+        }
+        if i + 1 < t.len() && ends_operand(t[i]) && starts_operand(t[i + 1]) {
+            let next = peek(t, i + 1)
+            // A call's `(` follows its name, and a block follows a head's `)`.
+            let call = next == "(" && t[i].kind == 'w'
+            let head = text == ")" && closes_head(t, i)
+            if !call && !head {
+                fail script_error("expected [;] or an operator after [${t[i].text}]")
+            }
+        }
+        if text != "++" && text != "--" {
+            continue
+        }
+        let prefix = i == 0 || !ends_operand(t[i - 1])
+        let start = i
+        if prefix {
+            start = i + 1
+        } else {
+            while start > 0 && (t[start - 1].kind == 'w' || peek(t, start - 1) == ".") {
+                start -= 1
+                if peek(t, start) == "ctx" {
+                    break
+                }
+            }
+        }
+        let (path, end) = source_path_at(t, start)
+        if !path.is_empty() && (prefix && peek(t, end) != "[" && peek(t, end) != "(" || !prefix && end == i) {
+            paths.push(move path)
+            continue
+        }
+        let local = if prefix { peek(t, i + 1) } else { peek(t, i - 1) }
+        let plain = if prefix { peek(t, i + 2) != "." && peek(t, i + 2) != "[" } else { i < 2 || peek(t, i - 2) != "." }
+        if !plain || !counter(t, local) {
+            fail script_error("[$text] is only supported on a numeric [ctx._source] field or a local [int] counter")
+        }
+    }
+    paths
+}
