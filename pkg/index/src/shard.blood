@@ -609,6 +609,25 @@ fn Shard.record(s: Shard, d: StoredDoc) -> seeker_core.DocRecord {
     seeker_core.DocRecord { doc_id: d.doc_id, index: s.index_name.clone(), id: d.id.clone(), routing: d.routing.clone(), version: d.version, seq_no: d.seq_no, primary_term: d.primary_term, source, deleted: false }
 }
 
+/// See `seeker_core.ShardReader.doc_for_output`.
+fn Shard.output_record(s: Shard, d: StoredDoc) -> (seeker_core.DocRecord, seeker_core.ReadSource) {
+    let (source, view) = std.sync.Shared.with(s.meta, { m =>
+        if !m.mapping.source_enabled {
+            (seeker_core.json_obj([]), seeker_core.ReadSource.Disabled)
+        } else {
+            let stored = stored_json(d)
+            if m.mapping.source_includes.is_empty() && m.mapping.source_excludes.is_empty() {
+                (stored, seeker_core.ReadSource.Same)
+            } else {
+                let view = filter_source(stored, m.mapping.source_includes, m.mapping.source_excludes)
+                (filter_stored(stored, m.mapping.source_includes, m.mapping.source_excludes, "", false), seeker_core.ReadSource.Filtered(move view))
+            }
+        }
+    })
+    let record = seeker_core.DocRecord { doc_id: d.doc_id, index: s.index_name.clone(), id: d.id.clone(), routing: d.routing.clone(), version: d.version, seq_no: d.seq_no, primary_term: d.primary_term, source, deleted: false }
+    (move record, move view)
+}
+
 /// Applies the mapping's `_source.includes` / `excludes`.
 fn filter_stored(v: seeker_core.JsonVal, includes: Vec<str>, excludes: Vec<str>, prefix: str, included: bool) -> seeker_core.JsonVal {
     if includes.is_empty() && excludes.is_empty() {
@@ -648,26 +667,12 @@ fn matches_any(patterns: Vec<str>, path: str) -> bool {
 
 /// Real-time get: sees writes that have not been refreshed yet.
 pub fn Shard.get_doc(s: Shard, id: str) -> Option<seeker_core.DocRecord> {
-    if s.buffer_at.lookup(id) is .Some(i) {
-        return .Some(s.record(s.buffer[i].doc))
+    let .Some(slot) = s.live_slot(id) else { return .None }
+    match slot {
+        .Buffered(i) => .Some(s.record(s.buffer[i].doc)),
+        .Pending(at) => .Some(s.record(std.sync.Shared.with(s.pending_segments[at.0], { g => g.doc(at.1) }))),
+        .Sealed(at) => .Some(s.record(s.stored(at))),
     }
-    for i in 0..s.pending_segments.len_linear() {
-        let found = std.sync.Shared.with(s.pending_segments[i], { g =>
-            if g.find_live(s.pending_live[i], id) is .Some(at) { Option.Some(g.doc(at)) } else { Option.None }
-        })
-        if found is .Some(d) {
-            return .Some(s.record(d))
-        }
-    }
-    for i in 0..s.segments.len_linear() {
-        let found = std.sync.Shared.with(s.segments[i], { g =>
-            if g.find_live(s.seg_live[i], id) is .Some(at) { Option.Some(g.doc(at)) } else { Option.None }
-        })
-        if found is .Some(d) {
-            return .Some(s.record(d))
-        }
-    }
-    .None
 }
 
 /// The `doc_id` of a live `_id`, refreshed or not, without reading its source.
