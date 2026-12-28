@@ -78,14 +78,33 @@ pub fn ScrollStore.next(mut s: ScrollStore, id: str, keep_alive_ms: Option<i64>,
     out
 }
 
-/// `_all` drops every context.
-pub fn ScrollStore.clear(mut s: ScrollStore, id: str) -> bool {
+/// Removes `id` (or every context for `_all`) and returns whether a context was present
+/// beside the freed shard contexts: successful minus skipped shards, or one for `_all` on
+/// this single node even when no context was open.
+priv fn clear_context(mut s: ScrollStore, id: str) -> (bool, u64) {
     if id == "_all" {
         let had = s.contexts.len() > 0
         s.contexts = Map.new()
-        return had
+        return (had, 1)
     }
-    s.contexts.remove(id.clone()).is_some()
+    if s.contexts.remove(id.clone()) is .Some(ctx) {
+        let shards = ctx.result.shards
+        let freed: u64 = if shards.successful > shards.skipped { (shards.successful - shards.skipped).to_u64() } else { 0 }
+        return (true, freed)
+    }
+    (false, 0)
+}
+
+/// `_all` drops every context.
+pub fn ScrollStore.clear(mut s: ScrollStore, id: str) -> bool {
+    let (removed, _) = clear_context(mut s, id)
+    removed
+}
+
+/// Frees shard contexts for `id`: 0 when no context was removed, or one for `_all`.
+pub fn ScrollStore.clear_count(mut s: ScrollStore, id: str) -> u64 {
+    let (_, freed) = clear_context(mut s, id)
+    freed
 }
 
 pub fn ScrollStore.sweep_expired(mut s: ScrollStore, now_ms: i64) -> u64 {
