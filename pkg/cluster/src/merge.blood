@@ -135,8 +135,10 @@ priv fn inferred_keys(responses: [seeker_core.SearchResponse]) -> Vec<SortKey> {
     keys
 }
 
-/// With `record`, `origins` gets the input response position of each returned hit.
-priv fn merge_with(responses: [seeker_core.SearchResponse], keys: [SortKey], from: u64, size: u64, track_total_hits: i64, record: bool, mut origins: Vec<u64>) -> seeker_core.SearchResponse {
+/// With `record`, `origins` gets the input response position of each returned hit. A non-empty
+/// `groups` holds each response's collapse keys in hit order: only the first hit of a key in
+/// global order is kept, before `from` and `size` apply.
+priv fn merge_with(responses: [seeker_core.SearchResponse], keys: [SortKey], from: u64, size: u64, track_total_hits: i64, groups: [Vec<str>], record: bool, mut origins: Vec<u64>) -> seeker_core.SearchResponse {
     let out = seeker_core.SearchResponse.new(0)
     let all: Vec<Ranked> = []
     for s in 0..responses.len() {
@@ -178,13 +180,24 @@ priv fn merge_with(responses: [seeker_core.SearchResponse], keys: [SortKey], fro
         out.total_relation = "gte"
     }
     all.sort_by({ a, b => cmp_ranked(a, b, keys) })
-    let i = from
+    let seen = Set.new()
+    let skipped: u64 = 0
+    let i: u64 = 0
     while i < all.len() && out.hits.len() < size {
-        out.hits.push(all[i].hit.clone())
-        if record {
-            origins.push(all[i].shard)
-        }
+        let at = i
         i += 1
+        // A shard that did not collapse supplies no keys.
+        if !groups.is_empty() && groups[all[at].shard].get_cloned(all[at].pos) is .Some(key) && !seen.insert(move key) {
+            continue
+        }
+        if skipped < from {
+            skipped += 1
+            continue
+        }
+        out.hits.push(all[at].hit.clone())
+        if record {
+            origins.push(all[at].shard)
+        }
     }
     out
 }
@@ -195,18 +208,26 @@ priv fn merge_with(responses: [seeker_core.SearchResponse], keys: [SortKey], fro
 /// directions from the shard order.
 pub fn merge_shard_responses(responses: Vec<seeker_core.SearchResponse>, from: u64, size: u64, track_total_hits: i64) -> seeker_core.SearchResponse {
     let unused: Vec<u64> = []
-    merge_with(responses, inferred_keys(responses), from, size, track_total_hits, false, mut unused)
+    merge_with(responses, inferred_keys(responses), from, size, track_total_hits, [], false, mut unused)
 }
 
 pub fn merge_shard_responses_sorted(responses: Vec<seeker_core.SearchResponse>, sort: [seeker_core.JsonVal], from: u64, size: u64, track_total_hits: i64) -> seeker_core.SearchResponse {
     let unused: Vec<u64> = []
-    merge_with(responses, sort_keys(sort), from, size, track_total_hits, false, mut unused)
+    merge_with(responses, sort_keys(sort), from, size, track_total_hits, [], false, mut unused)
 }
 
 /// `merge_shard_responses_sorted`, also returning for each selected hit, in hit order, the
 /// position in `responses` of the response that supplied it.
 pub fn merge_shard_responses_with_origins(responses: Vec<seeker_core.SearchResponse>, sort: [seeker_core.JsonVal], from: u64, size: u64, track_total_hits: i64) -> (seeker_core.SearchResponse, Vec<u64>) {
     let origins: Vec<u64> = []
-    let merged = merge_with(responses, sort_keys(sort), from, size, track_total_hits, true, mut origins)
+    let merged = merge_with(responses, sort_keys(sort), from, size, track_total_hits, [], true, mut origins)
+    (merged, origins)
+}
+
+/// `merge_shard_responses_with_origins` for a collapsed search. `groups[s][p]` is the collapse
+/// key of hit `p` of `responses[s]`; every shard must supply its top `from + size` group heads.
+pub fn merge_collapsed_responses(responses: Vec<seeker_core.SearchResponse>, groups: [Vec<str>], sort: [seeker_core.JsonVal], from: u64, size: u64, track_total_hits: i64) -> (seeker_core.SearchResponse, Vec<u64>) {
+    let origins: Vec<u64> = []
+    let merged = merge_with(responses, sort_keys(sort), from, size, track_total_hits, groups, true, mut origins)
     (merged, origins)
 }
