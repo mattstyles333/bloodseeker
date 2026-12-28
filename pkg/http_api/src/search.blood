@@ -125,7 +125,7 @@ struct ShardOut {
     pub response: seeker_core.SearchResponse,
     pub aggs: Vec<seeker_agg.ShardAggState>,
     pub suggest: Option<seeker_core.JsonVal>,
-    /// Set when this shard cannot show the source of its hits.
+    /// Set when this shard fails its query, or cannot show the source of its hits.
     pub blocked: Option<BlockedShard>,
 }
 
@@ -136,24 +136,24 @@ fn BloodseekerEngine.search_shard(e: BloodseekerEngine, t: (u64, u64, u64), loca
 fn search_reader<R: ?Discard + seeker_core.ShardReader>(reader: R, shard: u32, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> ShardOut fails { seeker_core.SeekerError } {
     let out = seeker_query.execute_search(reader, local, now)?
     let aggs: Vec<seeker_agg.ShardAggState> = []
-    let refused = false
+    let failure: Option<seeker_core.SeekerError> = .None
     if has_aggs {
         let matched: Vec<(u32, f64)> = []
         for d in out.matched_docs {
             matched.push((d.doc_id, d.score))
         }
         if source_checked(local) {
-            if seeker_agg.accumulate_search_shard(reader, specs, matched.view_of(), now, local.read_view)? is .Some(state) {
-                aggs.push(state.clone())
-            } else {
-                refused = true
+            match seeker_agg.accumulate_search_outcome(reader, specs, matched.view_of(), now, local.read_view)? {
+                .Complete { state } => aggs.push(move state),
+                .SourceDisabled => failure = .Some(source_failure(reader.index_name())),
+                .ZeroHitWindow { error } => failure = .Some(move error),
             }
         } else {
             aggs.push(seeker_agg.accumulate_shard_view(reader, specs, matched.view_of(), now, local.read_view)?)
         }
     }
-    let blocked: Option<BlockedShard> = if refused || (!out.hits.is_empty() && source_blocked(reader, local)) {
-        .Some(BlockedShard { index: reader.index_name(), shard, query: refused })
+    let blocked: Option<BlockedShard> = if failure is .Some(_) || (!out.hits.is_empty() && source_blocked(reader, local)) {
+        .Some(BlockedShard { index: reader.index_name(), shard, query: move failure })
     } else {
         .None
     }
@@ -176,7 +176,7 @@ fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<se
     for k in 0..outs.len() {
         any_blocked = any_blocked || outs[k].blocked is .Some(_)
         // A shard that failed its query contributes nothing, but keeps its position.
-        if outs[k].blocked is .Some(part) && part.query {
+        if outs[k].blocked is .Some(part) && part.query is .Some(_) {
             refused += 1
             responses.push(seeker_core.SearchResponse.new(1))
             blocked.push(std.mem.replace(mut outs[k].blocked, .None))
