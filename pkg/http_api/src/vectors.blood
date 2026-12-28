@@ -47,25 +47,83 @@ priv fn inline_value(doc: seeker_core.JsonVal, field: str) -> Vec<str> {
     []
 }
 
-/// The `fields` of the body, else of the URL; empty when neither names any.
+/// The last URL `fields`; an empty value is the same as none.
+priv fn url_fields(q: Vec<(str, str)>) -> Option<str> {
+    let spec: str = ""
+    for p in q {
+        if p.0 == "fields" {
+            spec = p.1.clone()
+        }
+    }
+    if spec.is_empty() {
+        return .None
+    }
+    .Some(spec)
+}
+
+/// The `fields` of the body, else of the URL, which an empty body array leaves in force; empty
+/// when neither names any. URL names are trimmed and empty ones dropped; a URL left with none
+/// names the empty field, so that it selects nothing rather than the default.
 priv fn named_fields(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> Vec<str> {
     let out: Vec<str> = []
     if body.get("fields") is .Some(list) {
         for f in list.as_array() ?? [] {
             out.push(f.as_str() ?? "")
         }
-    } else if param(q, "fields") is .Some(spec) {
-        for f in spec.split(",") {
-            out.push(f.clone())
+        if !(list is .Array { .. }) || !out.is_empty() {
+            return out
+        }
+    }
+    if url_fields(q) is .Some(spec) {
+        for part in spec.split(",") {
+            let name = java_trim(part)
+            if !name.is_empty() {
+                out.push(name)
+            }
+        }
+        if out.is_empty() {
+            out.push("")
         }
     }
     out
 }
 
+/// The body of a single-document `_termvectors` with its URL applied, which `_mtermvectors`
+/// does not do: a flag the URL sets drops the body's, the URL `fields` join the body array,
+/// and an array left empty is no selection.
+fn single_vector_body(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal {
+    if !(body is .Object { .. }) {
+        return body.clone()
+    }
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for f in fields_of(body) {
+        if url_sets_flag(q, f.0) {
+            continue
+        }
+        if f.0 != "fields" || !(f.1 is .Array { .. }) {
+            out.push(f.clone())
+        }
+    }
+    let listed = body.get("fields") ?? ja([])
+    if listed.as_array() is .Some(items) {
+        let names: Vec<seeker_core.JsonVal> = []
+        for item in items {
+            names.push(item.clone())
+        }
+        for name in named_fields(jobj0(), q) {
+            names.push(js(name))
+        }
+        if !names.is_empty() {
+            out.push(("fields", ja(move names)))
+        }
+    }
+    jo(move out)
+}
+
 /// The named fields, else every string field of `doc` with its mapped multi-fields.
 priv fn wanted_fields<R: ?Discard + seeker_core.ShardReader>(shard: R, body: seeker_core.JsonVal, q: Vec<(str, str)>, doc: seeker_core.JsonVal) -> Vec<str> {
     let named = named_fields(body, q)
-    if body.get("fields") is .Some(_) || param(q, "fields") is .Some(_) {
+    if body.get("fields") is .Some(_) || url_fields(q) is .Some(_) {
         return named
     }
     let out: Vec<str> = []
@@ -294,6 +352,7 @@ priv fn java_trim(text: str) -> str {
 /// id of the `ids` parameter and body list, in the order first seen. The last `ids` parameter
 /// wins and its ids lose their spaces; body strings are kept as sent.
 fn mtermvector_specs(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    check_mtermvectors_url(q)?
     check_mtermvectors(body)?
     let wanted: Vec<seeker_core.JsonVal> = []
     if body.get("docs") is .Some(docs) {

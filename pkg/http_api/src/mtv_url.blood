@@ -1,0 +1,53 @@
+namespace seeker_http
+
+/// URL keys `_mtermvectors` accepts: its own and the ones every request may carry.
+priv fn mtv_url_key(key: str) -> bool {
+    match key {
+        "ids" | "fields" | "offsets" | "positions" | "payloads" => true,
+        "term_statistics" | "termStatistics" | "field_statistics" | "fieldStatistics" => true,
+        "routing" | "preference" | "realtime" | "version" | "version_type" | "index" => true,
+        "pretty" | "human" | "error_trace" | "filter_path" | "format" | "source" | "source_content_type" => true,
+        _ => false,
+    }
+}
+
+/// The URL booleans of `_mtermvectors`, in the order the references read them.
+priv fn mtv_url_flags() -> Vec<str> {
+    ["offsets", "positions", "payloads", "termStatistics", "term_statistics", "fieldStatistics", "field_statistics", "realtime", "pretty", "human"]
+}
+
+/// Refuses an `_mtermvectors` URL the references cannot read: a malformed `version` or
+/// boolean, then any unknown key. The last occurrence of a key counts; a blank boolean
+/// means unset.
+fn check_mtermvectors_url(q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
+    let last: Map<str, str> = Map.new()
+    let unknown: Vec<str> = []
+    for p in q {
+        if !mtv_url_key(p.0) && !last.lookup(p.0).is_some() {
+            unknown.push(p.0.clone())
+        }
+        last.insert(p.0.clone(), p.1.clone())
+    }
+    if last.lookup("version") is .Some(text) {
+        try { let _ = std.num.parse_i64(text)? } catch {
+            std.Malformed { .. } => fail bad_guard("Failed to parse long parameter [version] with value [$text]"),
+            std.Overflow { .. } => fail bad_guard("Failed to parse long parameter [version] with value [$text]"),
+        }
+    }
+    for name in mtv_url_flags() {
+        let .Some(text) = last.lookup(name) else { continue }
+        if text != "true" && text != "false" && !text.trim().is_empty() {
+            fail bad_guard("Failed to parse value [$text] as only [true] or [false] are allowed.")
+        }
+    }
+    if !unknown.is_empty() {
+        unknown.sort_by({ a, b => a.cmp(b) })
+        let noun: str = if unknown.len() == 1 { "parameter" } else { "parameters" }
+        let names: Vec<str> = []
+        for name in unknown {
+            names.push("[$name]")
+        }
+        let listed = std.text.join(names, ", ")
+        fail bad_guard("request contains unrecognized $noun: $listed")
+    }
+}
