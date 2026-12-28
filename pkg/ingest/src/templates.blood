@@ -169,6 +169,33 @@ pub fn resolve_templates(index_name: str, templates: [seeker_core.IndexTemplateD
         }
     }
     merge_settings(mut settings, templates[best].settings)
+    if templates[best].legacy_template && settings.window_origin == .Missing {
+        let pick = templates.len()
+        for i in 0..templates.len() {
+            if i == best || !templates[i].legacy_template || templates[i].priority >= templates[best].priority {
+                continue
+            }
+            if templates[i].settings.window_origin != .Explicit && templates[i].settings.window_origin != .Null {
+                continue
+            }
+            let matched = false
+            for p in templates[i].index_patterns {
+                if glob(p, index_name) {
+                    matched = true
+                }
+            }
+            if !matched {
+                continue
+            }
+            if pick == templates.len() || templates[i].priority > templates[pick].priority || (templates[i].priority == templates[pick].priority && templates[i].name < templates[pick].name) {
+                pick = i
+            }
+        }
+        if pick != templates.len() {
+            settings.max_result_window = templates[pick].settings.max_result_window
+            settings.window_origin = templates[pick].settings.window_origin
+        }
+    }
     merge_mapping(mut mapping, templates[best].mapping)
     merge_aliases(mut aliases, templates[best].aliases, index_name)
     mapping.from_template = true
