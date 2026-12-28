@@ -67,8 +67,21 @@ priv fn hit_json<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, 
         d.obj.clone()
     }
     let hit: Vec<(str, seeker_core.JsonVal)> = [("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(cache.ids.lookup(d.id) ?? "")), ("_score", if shows_scores(spec.params) { jf(d.score) } else { seeker_core.json_null() })]
-    if filter_source(source, spec.params) is .Some(kept) {
-        hit.push(("_source", kept.clone()))
+    let shown: Option<seeker_core.JsonVal> = .Some(move source)
+    // Root hits only: a nested element keeps the record's source.
+    if cache.read_view && d.path.is_empty() && !r.source_unfiltered() {
+        if r.doc_for_output(d.id) is .Some(found) {
+            match found.1 {
+                .Same => {},
+                .Filtered(view) => shown = .Some(view.clone()),
+                .Disabled => shown = .None,
+            }
+        }
+    }
+    if shown is .Some(value) {
+        if filter_source(value, spec.params) is .Some(kept) {
+            hit.push(("_source", kept.clone()))
+        }
     }
     if !by_relevance(spec.params) {
         hit.push(("sort", get_or_null(entry, "o")))

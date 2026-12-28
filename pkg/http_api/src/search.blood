@@ -1,14 +1,17 @@
 namespace seeker_http
 
 /// Builds a request from the body and the URI search parameters; a URL source
-/// selector replaces the body's `_source`.
+/// selector replaces the body's `_source`. The request is a display read
+/// (`read_view`): its hits are never written back.
 pub fn search_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
     let selected = body.clone()
     if url_source(q)? is .Some(spec) {
         selected = if body is .Object { .. } { body.clone() } else { jobj0() }
         selected.set_field("_source", spec.clone())
     }
-    uri_request(selected, q)?
+    let req = uri_request(selected, q)?
+    req.read_view = true
+    req
 }
 
 /// `search_request` without the source selector, for callers that never return hits.
@@ -130,7 +133,7 @@ fn search_reader<R: ?Discard + seeker_core.ShardReader>(reader: R, local: seeker
         for d in out.matched_docs {
             matched.push((d.doc_id, d.score))
         }
-        aggs.push(seeker_agg.accumulate_shard(reader, specs, matched.view_of(), now)?)
+        aggs.push(seeker_agg.accumulate_shard_view(reader, specs, matched.view_of(), now, local.read_view)?)
     }
     let resp = seeker_core.SearchResponse.new(1)
     resp.total_hits = out.total_hits
