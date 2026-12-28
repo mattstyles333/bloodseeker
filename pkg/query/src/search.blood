@@ -635,16 +635,18 @@ priv fn check_docvalue_formats<R: ?Discard + seeker_core.ShardReader>(r: R, req:
 }
 
 /// Adds the `fields`, `docvalue_fields`, `stored_fields` and `script_fields` of one hit.
-priv fn hit_fields<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, doc: ScoredDoc, source: seeker_core.JsonVal, mut ctx: Ctx) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+priv fn hit_fields<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, doc: ScoredDoc, source: seeker_core.JsonVal, stored_source: seeker_core.JsonVal, mut ctx: Ctx) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
     let out = seeker_core.json_obj([])
     let any = false
     let requested: Vec<str> = []
     for f in req.fields {
         requested.push(f.clone())
     }
-    for f in req.stored_fields {
-        if f != "_source" && f != "_none_" {
-            requested.push(f.clone())
+    if !req.read_view {
+        for f in req.stored_fields {
+            if f != "_source" && f != "_none_" {
+                requested.push(f.clone())
+            }
         }
     }
     for pattern in requested {
@@ -661,6 +663,9 @@ priv fn hit_fields<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core
                 any = true
             }
         }
+    }
+    if req.read_view {
+        stored_fields_projection(r, req, stored_source, mut out, mut any, mut ctx)
     }
     for f in req.docvalue_fields {
         let target = real_field(r, f.name, mut ctx)
@@ -1229,20 +1234,25 @@ pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_c
                     hit.raw_source = std.mem.replace(mut found.1, .None)
                 }
                 // Only `docvalue_fields` can be asked for here, which need no `_source`.
-                hit.fields = hit_fields(r, req, rows[at].doc, seeker_core.json_null(), mut ctx)?
+                hit.fields = hit_fields(r, req, rows[at].doc, seeker_core.json_null(), seeker_core.json_null(), mut ctx)?
                 fill_hit(r, req, query, rows[at], scoring, found.0.version, found.0.seq_no, found.0.primary_term, now_ms, mut hit)?
                 out.push(move hit)
                 continue
             }
         }
-        let .Some((record, view)) = output_record(r, doc_id, req.read_view && show_source, mut ctx) else { continue }
+        let .Some((record, view)) = output_record(r, doc_id, req.read_view, mut ctx) else { continue }
         let hit = seeker_core.SearchHit.new(r.index_name(), record.id)
         hit.hide_id = hit_hides_id(req)
         hit.routing = hit_routing(req, record.routing)
         if show_source {
             hit.source = shown_source(record.source, view, req.source_filter)
         }
-        hit.fields = hit_fields(r, req, rows[at].doc, record.source, mut ctx)?
+        let visible: seeker_core.JsonVal = match view {
+            .Same => record.source.clone(),
+            .Filtered(shown) => shown.clone(),
+            .Disabled => seeker_core.json_obj([]),
+        }
+        hit.fields = hit_fields(r, req, rows[at].doc, record.source, visible, mut ctx)?
         fill_hit(r, req, query, rows[at], scoring, record.version, record.seq_no, record.primary_term, now_ms, mut hit)?
         if req.highlight is .Some(config) {
             let marked = highlight_source(r, query, record.source, config)

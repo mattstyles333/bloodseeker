@@ -1,0 +1,162 @@
+namespace seeker_query
+
+/// Whether a mapping entry is a stored leaf field that stored projection may answer.
+priv fn stored_leaf(f: seeker_core.FieldMapping) -> bool {
+    f.store && f.properties.is_empty() && f.field_type != .Object && f.field_type != .Nested && f.field_type != .Alias
+}
+
+/// Collects the stored leaf fields matching a wildcard selector, in mapping order.
+/// Descendants of a nested mapping are never projected.
+priv fn collect_stored_leaves(fields: Vec<seeker_core.FieldMapping>, prefix: str, pattern: str, mut out: Vec<(str, seeker_core.FieldMapping)>) {
+    for f in fields {
+        let path = if prefix.is_empty() { f.name.clone() } else { "$prefix.${f.name}" }
+        if stored_leaf(f) && glob_match(pattern, path) {
+            out.push((path.clone(), f.clone()))
+        }
+        if f.field_type != .Nested {
+            collect_stored_leaves(f.properties, path, pattern, mut out)
+            collect_stored_leaves(f.sub_fields, path, pattern, mut out)
+        }
+    }
+}
+
+/// Whether a dotted field path has a nested mapping ancestor.
+priv fn under_nested<R: ?Discard + seeker_core.ShardReader>(r: R, name: str, mut ctx: Ctx) -> bool {
+    let parts = name.split(".")
+    if parts.len() < 2 {
+        return false
+    }
+    let prefix = ""
+    for i in 0..parts.len() - 1 {
+        prefix = if prefix.is_empty() { parts[i].clone() } else { "$prefix.${parts[i]}" }
+        if field_of(r, prefix, mut ctx) is .Some(parent) && parent.field_type == .Nested {
+            return true
+        }
+    }
+    false
+}
+
+priv fn stored_exact<R: ?Discard + seeker_core.ShardReader>(r: R, name: str, mut ctx: Ctx) -> Option<seeker_core.FieldMapping> {
+    let .Some(f) = field_of(r, name, mut ctx) else { return .None }
+    if !stored_leaf(f) || under_nested(r, name, mut ctx) {
+        return .None
+    }
+    .Some(f.clone())
+}
+
+priv fn stored_text(v: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> {
+    match v {
+        .Str { val } => .Some(seeker_core.json_str(val)),
+        .Int { .. } | .Float { .. } | .Bool { .. } => .Some(seeker_core.json_str(scalar_text(v))),
+        _ => .None,
+    }
+}
+
+priv fn stored_float(v: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> {
+    let .Some(x) = num_of(v) else { return .None }
+    if !std.f64.is_finite(x) { return .None }
+    .Some(seeker_core.json_float(x))
+}
+
+priv fn stored_bool(v: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> {
+    match v {
+        .Bool { val } => .Some(seeker_core.json_bool(val)),
+        .Str { val } => {
+            if val == "true" {
+                .Some(seeker_core.json_bool(true))
+            } else if val == "false" || val.is_empty() {
+                .Some(seeker_core.json_bool(false))
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn stored_integer(v: seeker_core.JsonVal, lo: i64, hi: i64) -> Option<seeker_core.JsonVal> {
+    let n: Option<i64> = match v {
+        .Int { val } => .Some(val),
+        .Float { val } => if std.f64.is_finite(val) && val > -9223372036854775807.0 && val < 9223372036854775807.0 { .Some(val.to_i64()) } else { .None },
+        .Str { val } => {
+            let whole: Option<i64> = try std.num.parse_i64(val)
+            if whole is .Some(x) {
+                .Some(x)
+            } else {
+                let parsed: Option<f64> = try std.num.parse_f64(val)
+                if parsed is .Some(x) && std.f64.is_finite(x) && x > -9223372036854775807.0 && x < 9223372036854775807.0 { .Some(x.to_i64()) } else { .None }
+            }
+        },
+        _ => .None,
+    }
+    let .Some(x) = n else { return .None }
+    if x < lo || x > hi { return .None }
+    .Some(seeker_core.json_int(x))
+}
+
+priv fn stored_date(v: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> {
+    match v {
+        .Int { val } => .Some(seeker_core.json_str(seeker_core.format_iso_utc(val))),
+        .Str { val } => {
+            let ms: Option<i64> = try seeker_core.parse_epoch_ms(val)
+            if ms is .Some(n) {
+                .Some(seeker_core.json_str(seeker_core.format_iso_utc(n)))
+            } else {
+                .Some(seeker_core.json_str(val))
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// One visible source value coerced to the field's mapped type; unsupported shapes and values are omitted.
+priv fn stored_value(f: seeker_core.FieldMapping, v: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> {
+    match f.field_type {
+        .Text | .Keyword | .Completion => stored_text(v),
+        .Ip => match v {
+            .Str { val } => .Some(seeker_core.json_str(val)),
+            _ => .None,
+        },
+        .Long => stored_integer(v, std.i64.MIN, std.i64.MAX),
+        .Integer => stored_integer(v, -2147483648, 2147483647),
+        .Short => stored_integer(v, -32768, 32767),
+        .Byte => stored_integer(v, -128, 127),
+        .Double | .Float | .RankFeature => stored_float(v),
+        .Boolean => stored_bool(v),
+        .Date => stored_date(v),
+        _ => .None,
+    }
+}
+
+/// Projects HTTP root `stored_fields` from stored leaf mappings and the request's visible source.
+/// This is the mapping-driven projection only; it invents no values and has no parent fallback.
+priv fn stored_fields_projection<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, source: seeker_core.JsonVal, mut out: seeker_core.JsonVal, mut any: bool, mut ctx: Ctx) {
+    for pattern in req.stored_fields {
+        if pattern == "_source" || pattern == "_none_" {
+            continue
+        }
+        let selected: Vec<(str, seeker_core.FieldMapping)> = []
+        if pattern.contains("*") || pattern.contains("?") {
+            if ctx.full_mapping is .None {
+                ctx.full_mapping = .Some(r.mapping())
+            }
+            if ctx.full_mapping is .Some(m) {
+                collect_stored_leaves(m.properties, "", pattern, mut selected)
+            }
+        } else if stored_exact(r, pattern, mut ctx) is .Some(f) {
+            selected.push((pattern.clone(), f.clone()))
+        }
+        for entry in selected {
+            let values: Vec<seeker_core.JsonVal> = []
+            for value in values_at(source, entry.0) {
+                if stored_value(entry.1, value) is .Some(x) {
+                    values.push(move x)
+                }
+            }
+            if !values.is_empty() {
+                out.set_field(entry.0, seeker_core.json_arr(move values))
+                any = true
+            }
+        }
+    }
+}
