@@ -1,0 +1,144 @@
+namespace seeker_query
+
+/// The string `range` bounds of a search that no number parser reads, as `(field, text)`.
+/// A query or `post_filter` that does not parse is left for execution to report.
+pub fn malformed_range_bounds(query: seeker_core.JsonVal, post_filter: Option<seeker_core.JsonVal>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let parsed: Option<Query> = try parse_query(query)
+    let .Some(found) = parsed else { return out }
+    bad_bounds(found, mut out)
+    if post_filter is .Some(filter) {
+        let post: Option<Query> = try parse_query(filter)
+        let .Some(clause) = post else { return [] }
+        bad_bounds(clause, mut out)
+    }
+    move out
+}
+
+/// The first of `bounds` whose field `mapping` holds as a number, following a field alias.
+pub fn numeric_bound(bounds: [(str, str)], mapping: seeker_core.IndexMapping) -> Option<str> {
+    for b in bounds {
+        let .Some(f) = seeker_core.IndexMapping.lookup_field(mapping, b.0) else { continue }
+        let kind = f.field_type
+        if f.field_type == .Alias && seeker_core.IndexMapping.lookup_field(mapping, f.alias_path) is .Some(target) {
+            kind = target.field_type
+        }
+        if kind == .Long || kind == .Integer || kind == .Short || kind == .Byte || kind == .Double || kind == .Float {
+            return .Some(b.1.clone())
+        }
+    }
+    .None
+}
+
+/// Walks the clauses every shard builds. A `bool` that requires `match_none` builds none.
+priv fn bad_bounds(q: Query, mut out: Vec<(str, str)>) {
+    match q {
+        .Range { field, gt, gte, lt, lte, .. } => {
+            for bound in [gt.clone(), gte.clone(), lt.clone(), lte.clone()] {
+                let .Some(v) = bound else { continue }
+                let .Some(text) = v.as_str() else { continue }
+                if !number_text(text.trim()) {
+                    out.push((field.clone(), text.clone()))
+                }
+            }
+        },
+        .Bool { must, filter, should, must_not, .. } => {
+            for c in must {
+                if c is .MatchNone {
+                    return
+                }
+            }
+            for c in filter {
+                if c is .MatchNone {
+                    return
+                }
+            }
+            for c in must {
+                bad_bounds(c, mut out)
+            }
+            for c in filter {
+                bad_bounds(c, mut out)
+            }
+            for c in should {
+                bad_bounds(c, mut out)
+            }
+            for c in must_not {
+                bad_bounds(c, mut out)
+            }
+        },
+        .Boosting { positive, negative, .. } => {
+            bad_bounds(positive[0], mut out)
+            bad_bounds(negative[0], mut out)
+        },
+        .ConstantScore { filter, .. } => bad_bounds(filter[0], mut out),
+        .DisMax { queries, .. } => {
+            for c in queries {
+                bad_bounds(c, mut out)
+            }
+        },
+        .FunctionScore { query, functions, .. } => {
+            for c in query {
+                bad_bounds(c, mut out)
+            }
+            for f in functions {
+                for c in f.filter {
+                    bad_bounds(c, mut out)
+                }
+            }
+        },
+        .Nested { query, .. } => bad_bounds(query[0], mut out),
+        .Named { inner, .. } => bad_bounds(inner[0], mut out),
+        _ => {},
+    }
+}
+
+/// Whether a trimmed text has the syntax of a number as the references read it: decimal with an
+/// optional exponent and `f` or `d` suffix, a hexadecimal float, `NaN` or `Infinity`. Range and
+/// precision are not judged.
+priv fn number_text(text: str) -> bool {
+    let n = text.len()
+    let at: u64 = 0
+    if at < n && (text.byte(at) == '+' || text.byte(at) == '-') {
+        at += 1
+    }
+    let rest = text[at..n]
+    if rest == "NaN" || rest == "Infinity" {
+        return true
+    }
+    if rest.starts_with("0x") || rest.starts_with("0X") {
+        return rest.contains("p") || rest.contains("P")
+    }
+    let digits: u64 = 0
+    let dot = false
+    while at < n {
+        let c = text.byte(at)
+        if c >= '0' && c <= '9' {
+            digits += 1
+        } else if c == '.' && !dot {
+            dot = true
+        } else {
+            break
+        }
+        at += 1
+    }
+    if digits == 0 {
+        return false
+    }
+    if at < n && (text.byte(at) == 'e' || text.byte(at) == 'E') {
+        at += 1
+        if at < n && (text.byte(at) == '+' || text.byte(at) == '-') {
+            at += 1
+        }
+        let exponent = at
+        while at < n && text.byte(at) >= '0' && text.byte(at) <= '9' {
+            at += 1
+        }
+        if at == exponent {
+            return false
+        }
+    }
+    if at < n && (text.byte(at) == 'f' || text.byte(at) == 'F' || text.byte(at) == 'd' || text.byte(at) == 'D') {
+        at += 1
+    }
+    at == n
+}
