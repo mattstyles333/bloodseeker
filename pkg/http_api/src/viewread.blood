@@ -47,7 +47,7 @@ fn is_point_read(c: Call) -> bool {
     if c.segs[0] == "_settings" {
         return n <= 2
     }
-    if n > 1 && index && c.segs[1] == "_settings" {
+    if is_all_settings(c) || (n > 1 && index && c.segs[1] == "_settings") {
         return true
     }
     (n == 1 && c.segs[0] == "_stats") || (n == 2 && index && c.segs[1] == "_stats")
@@ -187,14 +187,17 @@ priv fn view_stats(v: View, expr: str) -> seeker_core.JsonVal fails { seeker_cor
     stats_body(rows)
 }
 
-priv fn view_settings(v: View, expr: str, pattern: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+priv fn view_settings(v: View, expr: str, pattern: str, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let flags = settings_flags(q)?
     let out: Vec<(str, seeker_core.JsonVal)> = []
     for name in v.resolve(expr)? {
         let i = v.need(name)?
         std.sync.Shared.with(v.indices[i], { x =>
             std.sync.Shared.with(x.published, { p =>
                 std.sync.Shared.with(x.settings, { s =>
-                    out.push((name.clone(), settings_entry(settings_body(s, x.uuid, p.created_ms, name), pattern)))
+                    if settings_entry(settings_body(s, x.uuid, p.created_ms, name), pattern, flags) is .Some(entry) {
+                        out.push((name.clone(), entry.clone()))
+                    }
                 })
             })
         })
@@ -212,14 +215,14 @@ priv fn point_route(v: View, c: Call, body: [u8]) -> Option<HttpResponseData> fa
         return .Some(view_cat_indices(v, c)?)
     }
     if c.segs[0] == "_settings" {
-        return .Some(ok(view_settings(v, "", if n > 1 { c.segs[1].clone() } else { "" })?))
+        return .Some(ok(view_settings(v, "", if n > 1 { c.segs[1].clone() } else { "" }, c.q)?))
     }
     if n == 1 {
         return .Some(ok(view_stats(v, "")?))
     }
     match c.segs[1] {
         "_stats" => .Some(ok(view_stats(v, index)?)),
-        "_settings" => .Some(ok(view_settings(v, index, if n > 2 { c.segs[2].clone() } else { "" })?)),
+        "_settings" => .Some(ok(view_settings(v, index, if n > 2 { c.segs[2].clone() } else { "" }, c.q)?)),
         _ => view_doc(v, c)?,
     }
 }
@@ -414,6 +417,7 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
     }
     let parsed = parse_body(body)?
     check_window(parsed, q)?
+    check_search_flags(parsed, q)?
     let req = search_request(parsed, q)?
     let .Some(resp) = view_run(v, ctx, expr, parsed, req)? else { return .None }
     let complete = resp.failures.is_empty()
@@ -449,6 +453,7 @@ priv fn view_one_search(v: View, ctx: ReadContext, index: str, text: str, q: Vec
 priv fn view_msearch(v: View, ctx: ReadContext, default_index: str, body: [u8], q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let body_text = std.text.from_utf8_lossy(body)
     let lines = lines_of(body_text)
+    check_msearch_headers(lines)?
     let params = msearch_params(default_index, q)?
     check_msearch_window(lines, params)?
     let responses: Vec<seeker_core.JsonVal> = []
