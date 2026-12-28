@@ -19,7 +19,8 @@ priv fn mtv_illegal(reason: str) -> seeker_core.SeekerError {
     seeker_core.SeekerError.new(400, "illegal_argument_exception", reason)
 }
 
-/// One `docs` entry or `parameters`: known keys, a scalar `_id` and `_index`, not `_id` with `doc`.
+/// One `docs` entry or `parameters`: known keys, a scalar `_id` and `_index`, an array
+/// `fields`, a boolean term statistics flag, not `_id` with `doc`.
 priv fn check_mtv_entry(entry: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
     for f in fields_of(entry) {
         if f.0 == "dfs" {
@@ -31,22 +32,27 @@ priv fn check_mtv_entry(entry: seeker_core.JsonVal) fails { seeker_core.SeekerEr
         if (f.0 == "_id" || f.0 == "_index") && (f.1 is .Null || f.1 is .Array { .. } || f.1 is .Object { .. }) {
             fail mtv_illegal("Expected text for [${f.0}]")
         }
+        if f.0 == "fields" && !(f.1 is .Array { .. }) {
+            fail mtv_parse("failed to parse term vectors request. field [fields] must be an array")
+        }
+        if (f.0 == "term_statistics" || f.0 == "termStatistics") && f.1.as_str() is .Some(text) {
+            if text != "true" && text != "false" {
+                fail mtv_illegal("Failed to parse value [$text] as only [true] or [false] are allowed.")
+            }
+        }
     }
     if entry.get("_id") is .Some(_) && entry.get("doc") is .Some(_) {
         fail mtv_parse("failed to parse term vectors request. either [id] or [doc] can be specified, but not both!")
     }
 }
 
-/// Refuses a malformed `_mtermvectors` body before any document is looked up. Blank ids,
-/// absent indices and unknown top-level keys pass.
+/// Refuses a malformed `_mtermvectors` body before any document is looked up. Blank ids
+/// and absent indices pass.
 fn check_mtermvectors(body: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
     for part in fields_of(body) {
         let name: str = part.0.clone()
-        if name != "docs" && name != "ids" && name != "parameters" {
-            continue
-        }
         if part.1 is .Array { .. } {
-            if name == "parameters" {
+            if name != "docs" && name != "ids" {
                 fail mtv_parse("no parameter named [$name] and type ARRAY")
             }
         } else if part.1 is .Object { .. } {
