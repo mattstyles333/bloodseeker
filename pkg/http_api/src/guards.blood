@@ -66,6 +66,12 @@ priv fn WriteArgs.read_guards(mut a: WriteArgs, verb: str, guards: Vec<(str, see
 }
 
 priv fn WriteArgs.check_versions(a: WriteArgs, verb: str) fails { seeker_core.SeekerError } {
+    if a.if_seq_no.is_some() && a.id.is_empty() {
+        fail invalid_guard("an id must be provided for compare and write operations")
+    }
+    if a.if_seq_no.is_some() && verb == "create" {
+        fail invalid_guard("create operations do not support compare and write")
+    }
     let external = a.version_type != "internal"
     if !external && a.version.is_some() {
         fail invalid_guard("internal versioning can not be used for optimistic concurrency control")
@@ -94,46 +100,51 @@ fn WriteArgs.set_guards(mut a: WriteArgs, verb: str, guards: Vec<(str, seeker_co
     }
 }
 
-/// Fails before anything is touched when the request's versioning cannot apply to `verb`.
+/// Fails before anything is touched when `op_type` or versioning cannot apply to `verb`.
 fn WriteArgs.check(a: WriteArgs, verb: str) fails { seeker_core.SeekerError } {
     if a.error is .Some(err) {
         fail err.clone()
     }
+    if a.op_type != "index" && a.op_type != "create" {
+        fail invalid_guard("unknown op_type [${a.op_type}]")
+    }
+    if a.op_given && (verb == "delete" || verb == "update") {
+        fail invalid_guard("$verb operations do not accept op_type")
+    }
     a.check_versions(verb)?
 }
 
-/// Whether one action line gives a versioning key twice, which parsing would silently merge.
-fn repeats_guard(line: view str) -> bool {
-    let found: Result<bool, std.json.Bad> = try scan_repeats(std.bytes.of_str(line))
+/// Whether an action line is one verb whose metadata is an object without repeated keys.
+fn action_shape(line: Vec<u8>) -> bool {
+    let found: Result<bool, std.json.Bad> = try scan_action(line)
     match found {
-        .Ok(repeated) => repeated,
+        .Ok(sound) => sound,
         .Err(_) => false,
     }
 }
 
-fn scan_repeats(line: Vec<u8>) -> bool fails { std.json.Bad } {
+fn scan_action(line: Vec<u8>) -> bool fails { std.json.Bad } {
     let cur = std.json.Pull.new(line.view_of())
-    let verbs: Set<str> = Set.new()
+    if !(cur.peek_kind()? is .Object) {
+        return false
+    }
+    let verbs: u64 = 0
     let keys: Set<str> = Set.new()
-    let repeated_verb = false
-    let repeated = false
     cur.enter_object()?
-    while cur.next_field_key()? is .Some(raw) {
-        repeated_verb = !verbs.insert(std.json.key_str(raw)?) || repeated_verb
-        if cur.peek_kind()? is .Object {
-            cur.enter_object()?
-            while cur.next_field_key()? is .Some(name) {
-                let key = std.json.key_str(name)?
-                if is_guard(key) {
-                    repeated = !keys.insert(key) || repeated
-                }
-                cur.skip_value()?
+    while cur.next_field_key()? is .Some(_) {
+        verbs += 1
+        if !(cur.peek_kind()? is .Object) {
+            return false
+        }
+        cur.enter_object()?
+        while cur.next_field_key()? is .Some(name) {
+            if !keys.insert(std.json.key_str(name)?) {
+                return false
             }
-        } else {
             cur.skip_value()?
         }
     }
-    repeated || (repeated_verb && !keys.is_empty())
+    verbs == 1
 }
 
 /// The query a peer needs to apply the same write: routing and external versioning.

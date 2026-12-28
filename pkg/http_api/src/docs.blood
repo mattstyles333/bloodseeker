@@ -67,7 +67,39 @@ struct BulkReply {
     pub errors: bool,
 }
 
-/// Appends the action lines to `ops`; unusable versioning is recorded on its action.
+/// Refuses metadata that is unknown, of the wrong type or meaningless for `verb`.
+priv fn check_metadata(verb: str, meta: seeker_core.JsonVal, at: u64) fails { seeker_core.SeekerError } {
+    for field in fields_of(meta) {
+        let key = field.0.clone()
+        if key == "_source" || is_guard(key) && !key.starts_with("_") {
+            continue
+        }
+        let text = field.1.as_str()
+        let ok = if key == "_index" {
+            !(text ?? "").is_empty()
+        } else if key == "_id" {
+            (field.1 is .Int { .. }) || !(text ?? "").is_empty()
+        } else if key == "op_type" {
+            let op = text ?? ""
+            (verb == "index" && (op == "index" || op == "create")) || (verb == "create" && op == "create")
+        } else if key == "routing" || key == "_routing" || key == "pipeline" || key == "retry_on_conflict" || key == "require_alias" {
+            (field.1 is .Str { .. }) || (field.1 is .Int { .. }) || (field.1 is .Bool { .. })
+        } else {
+            fail bad("Action/metadata line [$at] contains an unknown parameter [$key]")
+        }
+        if !ok {
+            fail bad("Action/metadata line [$at] has an invalid [$key]")
+        }
+    }
+    if meta.get("routing").is_some() && meta.get("_routing").is_some() {
+        fail bad("Action/metadata line [$at] repeats [routing]")
+    }
+    if (verb == "update" || verb == "delete") && meta.get("_id").is_none() {
+        fail bad("Action/metadata line [$at] is missing [_id]")
+    }
+}
+
+/// Appends the action lines to `ops`; a malformed one fails, unusable versioning is recorded.
 priv fn parse_actions(default_index: str, lines: Vec<view str>, q: Vec<(str, str)>, mut ops: Vec<BulkOp>) fails { seeker_core.SeekerError } {
     let at: u64 = 0
     while at < lines.len() {
@@ -81,11 +113,11 @@ priv fn parse_actions(default_index: str, lines: Vec<view str>, q: Vec<(str, str
                 continue
             },
         }
-        let repeated = repeats_guard(lines[at - 1])
-        let entry = fields_of(line)
-        if entry.len() != 1 {
+        // The parsed tree has already merged repeated keys, so the text is scanned for them.
+        if !action_shape(std.bytes.of_str(lines[at - 1])) {
             fail bad("Malformed action/metadata line [$at]")
         }
+        let entry = fields_of(line)
         let verb = entry[0].0.clone()
         let meta = entry[0].1.clone()
         if verb != "index" && verb != "create" && verb != "update" && verb != "delete" {
@@ -94,12 +126,16 @@ priv fn parse_actions(default_index: str, lines: Vec<view str>, q: Vec<(str, str
         if verb != "delete" && at >= lines.len() {
             fail bad("missing source line for [$verb] on line [$at]")
         }
+        check_metadata(verb, meta, at)?
         // A delete has no source line.
         let source_at = at
         if verb != "delete" {
             at += 1
         }
         let index = meta_text(meta, "_index", default_index)
+        if index.is_empty() {
+            fail bad("Action/metadata line [${source_at}] is missing [_index]")
+        }
         let a = WriteArgs.new(index, sget(meta, "_id"))
         a.routing = meta_text(meta, "routing", sget(meta, "_routing"))
         if a.routing.is_empty() {
@@ -115,9 +151,6 @@ priv fn parse_actions(default_index: str, lines: Vec<view str>, q: Vec<(str, str
         }
         let kind: str = if verb == "index" { a.op_type.clone() } else { verb.clone() }
         a.set_guards(kind, guards)
-        if repeated {
-            a.error = .Some(invalid_guard("versioning parameters must not be repeated"))
-        }
         for p in q {
             if is_guard(p.0) {
                 a.error = .Some(invalid_guard("[_bulk] does not accept the [${p.0}] parameter"))
@@ -272,6 +305,7 @@ priv fn BloodseekerEngine.apply_ready(mut e: BloodseekerEngine, i: u64, op: Bulk
 }
 
 priv fn BloodseekerEngine.commit_prepared(mut e: BloodseekerEngine, i: u64, s: u64, id: str, a: WriteArgs, move prepared: seeker_index.PreparedBulkDoc) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    a.check(a.op_type)?
     let op_type: str = if a.id.is_empty() { "create" } else { a.op_type.clone() }
     e.indices[i].shards[s].shard.set_bulk_mode(e.batching)
     let outcome = e.indices[i].shards[s].shard.index_doc_prepared(id, a.routing, move prepared, op_type, a.if_seq_no, a.if_primary_term, a.version, a.version_type)?

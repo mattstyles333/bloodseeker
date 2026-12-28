@@ -479,14 +479,14 @@ fn Shard.next_write(s: Shard, id: str, op_type: str, if_seq_no: Option<u64>, if_
     if !op_type.is_empty() && op_type != "index" && op_type != "create" {
         fail seeker_core.SeekerError.bad_request("unknown op_type [$op_type]")
     }
+    let external = check_versioning(if_seq_no, if_primary_term, ext_version, version_type)?
+    if op_type == "create" && (external || if_seq_no.is_some()) {
+        fail seeker_core.SeekerError.bad_request("create operations only support internal versioning without compare and write")
+    }
     let current = s.current(id)
     let live = if current is .Some(c) { c.live } else { false }
     if op_type == "create" && live {
         fail s.conflict(id, "document already exists")
-    }
-    let external = check_versioning(if_seq_no, if_primary_term, ext_version, version_type)?
-    if external && op_type == "create" {
-        fail seeker_core.SeekerError.bad_request("create operations only support internal versioning")
     }
     s.check_condition(id, current, if_seq_no, if_primary_term)?
     let version = s.next_version(id, current, ext_version, version_type)?
@@ -500,6 +500,9 @@ fn Shard.next_write(s: Shard, id: str, op_type: str, if_seq_no: Option<u64>, if_
 fn check_versioning(if_seq_no: Option<u64>, if_primary_term: Option<u64>, ext_version: Option<u64>, version_type: str) -> bool fails { seeker_core.SeekerError } {
     if if_seq_no.is_some() != if_primary_term.is_some() {
         fail seeker_core.SeekerError.bad_request("if_seq_no and if_primary_term must be set together")
+    }
+    if (if_primary_term ?? 1) == 0 {
+        fail seeker_core.SeekerError.bad_request("if_primary_term must be positive")
     }
     let external = version_type == "external" || version_type == "external_gt" || version_type == "external_gte"
     if !external && !version_type.is_empty() && version_type != "internal" {

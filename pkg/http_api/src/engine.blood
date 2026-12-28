@@ -54,6 +54,8 @@ pub struct WriteArgs {
     pub id: str,
     pub routing: str,
     pub op_type: str,
+    /// The request named `op_type`, which only indexing accepts.
+    pub op_given: bool,
     pub if_seq_no: Option<u64>,
     pub if_primary_term: Option<u64>,
     pub version: Option<u64>,
@@ -64,13 +66,14 @@ pub struct WriteArgs {
 }
 
 pub fn WriteArgs.new(index: str, id: str) -> WriteArgs {
-    WriteArgs { index: index.clone(), id: id.clone(), routing: "", op_type: "index", if_seq_no: .None, if_primary_term: .None, version: .None, version_type: "internal", pipeline: "", error: .None }
+    WriteArgs { index: index.clone(), id: id.clone(), routing: "", op_type: "index", op_given: false, if_seq_no: .None, if_primary_term: .None, version: .None, version_type: "internal", pipeline: "", error: .None }
 }
 
 pub fn WriteArgs.from_query(index: str, id: str, q: Vec<(str, str)>) -> WriteArgs {
     let a = WriteArgs.new(index, id)
     a.routing = param(q, "routing") ?? ""
     a.op_type = param(q, "op_type") ?? "index"
+    a.op_given = param(q, "op_type").is_some()
     a.pipeline = param(q, "pipeline") ?? ""
     let guards: Vec<(str, seeker_core.JsonVal)> = []
     for p in q {
@@ -78,8 +81,8 @@ pub fn WriteArgs.from_query(index: str, id: str, q: Vec<(str, str)>) -> WriteArg
             guards.push((p.0.clone(), js(p.1)))
         }
     }
-    let verb = a.op_type.clone()
-    a.set_guards(verb, guards)
+    // The method is unknown here; `check` applies the rules of the actual verb.
+    a.set_guards("index", guards)
     a
 }
 
@@ -590,15 +593,15 @@ pub fn BloodseekerEngine.index_document(mut e: BloodseekerEngine, a: WriteArgs, 
     if !(source is .Object { .. }) {
         fail seeker_core.SeekerError.mapper_error("document must be a JSON object")
     }
+    if a.id.len() > 512 {
+        fail bad("_id is too long, must be no longer than 512 bytes")
+    }
     let i = e.write_index(a.index)?
     let id = a.id.clone()
     let op = a.op_type.clone()
     if id.is_empty() {
         id = e.new_id()
         op = "create"
-    }
-    if id.len() > 512 {
-        fail bad("_id is too long, must be no longer than 512 bytes")
     }
     let pipeline = a.pipeline.clone()
     if pipeline.is_empty() {
