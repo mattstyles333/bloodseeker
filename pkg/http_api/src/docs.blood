@@ -535,8 +535,9 @@ priv fn scroll_id_kind(v: seeker_core.JsonVal) -> str {
         .Null => "VALUE_NULL",
         .Bool { .. } => "VALUE_BOOLEAN",
         .Int { .. } | .Float { .. } => "VALUE_NUMBER",
+        .Array { .. } => "START_ARRAY",
         .Object { .. } => "START_OBJECT",
-        _ => "START_ARRAY",
+        .Str { .. } => "VALUE_STRING",
     }
 }
 
@@ -559,8 +560,12 @@ priv fn valid_scroll_id(id: str) -> bool { id == "_all" || scroll_id_shape(id) }
 /// with their own measured parser error.
 priv fn push_scroll_ids(v: seeker_core.JsonVal, clearing: bool, mut ids: Vec<str>) fails { seeker_core.SeekerError } {
     if v.as_array() is .Some(list) {
+        if !clearing {
+            let kind = scroll_id_kind(v)
+            fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "Unknown parameter [scroll_id] in request body or parameter is of the wrong type[$kind] ")
+        }
         for x in list {
-            if clearing && (x is .Null || x is .Object { .. } || x is .Array { .. }) {
+            if x is .Null || x is .Object { .. } || x is .Array { .. } {
                 fail bad("scroll_id array element should only contain scroll_id")
             }
             ids.push(x.as_str() ?? "")
@@ -603,14 +608,17 @@ pub fn BloodseekerEngine.scroll(mut e: BloodseekerEngine, c: Call, body: [u8]) -
     let request = parse_body(body)?
     let ids: Vec<str> = []
     let clearing = c.method == "DELETE"
+    if clearing && param(c.q, "scroll") is .Some(_) {
+        fail bad("request [/_search/scroll] contains unrecognized parameter: [scroll] -> did you mean [scroll_id]?")
+    }
     let from_query = param(c.q, "scroll_id")
     let from_path: Option<str> = if c.segs.len() > 2 { .Some(c.segs[2].clone()) } else { .None }
     let given = request.get("scroll_id")
     if given is .Some(v) {
         push_scroll_ids(v, clearing, mut ids)?
-    } else if from_query is .Some(v) {
-        ids.push(v.clone())
     } else if from_path is .Some(v) {
+        ids.push(v.clone())
+    } else if from_query is .Some(v) {
         ids.push(v.clone())
     } else if clearing {
         fail invalid_guard("no scroll ids specified")
