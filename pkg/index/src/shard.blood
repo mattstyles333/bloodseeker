@@ -1,7 +1,11 @@
 namespace seeker_index
 
-/// Segments beyond this count are merged, this many at a time.
+/// Segments merged at a time.
 const MERGE_FACTOR: u64 = 10
+
+/// Most segments a shard keeps before the writer merges inline. Set well above `MERGE_FACTOR`
+/// so a bulk load followed by `_refresh` and `_forcemerge` rewrites its documents once.
+const MAX_SEGMENTS: u64 = 32
 
 /// Buffered documents beyond this count are sealed early, freeing their analyzed form.
 const BUFFER_DOCS: u64 = 1000
@@ -977,21 +981,33 @@ pub fn Shard.force_merge<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A,
     s.commit()?
 }
 
-/// Merges when there are too many segments or one is mostly deleted.
+/// Merges when there are too many segments or one is mostly deleted. Commits after a merge,
+/// and once enough segments are uncommitted, which bounds the translog to replay.
 pub fn Shard.maybe_tiered_merge<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     s.check_writable()?
     s.refresh(analyzer)?
     let changed = false
-    while s.segments.len_linear() > MERGE_FACTOR {
+    while s.segments.len_linear() > MAX_SEGMENTS {
         s.merge_smallest(MERGE_FACTOR)?
         changed = true
     }
     if s.expunge(33)? {
         changed = true
     }
-    if changed {
+    if changed || s.uncommitted() > MERGE_FACTOR {
         s.commit()?
     }
+}
+
+/// Segments the last commit point does not name.
+fn Shard.uncommitted(s: Shard) -> u64 {
+    let count: u64 = 0
+    for i in 0..s.segments.len_linear() {
+        if !s.committed.contains(std.sync.Shared.with(s.segments[i], { g => g.seg_id })) {
+            count += 1
+        }
+    }
+    count
 }
 
 /// A copy of the mapping, dynamic fields included.
