@@ -10,6 +10,9 @@ const BURST_SEGMENTS: u64 = 32
 /// Buffered documents beyond this count are sealed early, freeing their analyzed form.
 const BUFFER_DOCS: u64 = 1000
 
+/// The highest version a caller may supply; one below `i64::MAX`, so it can still be deleted.
+const MAX_EXTERNAL_VERSION: u64 = 9223372036854775806
+
 struct BufferedDoc {
     pub doc: StoredDoc,
     /// Missing for documents recovered from the translog and not yet analyzed.
@@ -481,32 +484,58 @@ fn Shard.next_write(s: Shard, id: str, op_type: str, if_seq_no: Option<u64>, if_
     if op_type == "create" && live {
         fail s.conflict(id, "document already exists")
     }
+    let external = check_versioning(if_seq_no, if_primary_term, ext_version, version_type)?
+    if external && op_type == "create" {
+        fail seeker_core.SeekerError.bad_request("create operations only support internal versioning")
+    }
     s.check_condition(id, current, if_seq_no, if_primary_term)?
-    let previous: Option<u64> = if current is .Some(c) { .Some(c.version) } else { .None }
-    let version: u64 = 1
-    if version_type == "external" || version_type == "external_gt" || version_type == "external_gte" {
+    let version = s.next_version(id, current, ext_version, version_type)?
+    if s.next_doc_id == std.u32.MAX {
+        fail seeker_core.SeekerError.internal("shard is out of document ids; reindex it")
+    }
+    (version, live)
+}
+
+/// Refuses inconsistent preconditions; `true` for external versioning.
+fn check_versioning(if_seq_no: Option<u64>, if_primary_term: Option<u64>, ext_version: Option<u64>, version_type: str) -> bool fails { seeker_core.SeekerError } {
+    if if_seq_no.is_some() != if_primary_term.is_some() {
+        fail seeker_core.SeekerError.bad_request("if_seq_no and if_primary_term must be set together")
+    }
+    let external = version_type == "external" || version_type == "external_gt" || version_type == "external_gte"
+    if !external && !version_type.is_empty() && version_type != "internal" {
+        fail seeker_core.SeekerError.bad_request("unknown version_type [$version_type]")
+    }
+    if if_seq_no.is_some() && (external || ext_version.is_some()) {
+        fail seeker_core.SeekerError.bad_request("compare and write operations can not use versioning")
+    }
+    if external {
         let .Some(wanted) = ext_version else { fail seeker_core.SeekerError.bad_request("external versioning requires a version") }
+        if wanted > MAX_EXTERNAL_VERSION {
+            fail seeker_core.SeekerError.bad_request("illegal version value [$wanted]")
+        }
+    } else if ext_version is .Some(_) {
+        fail seeker_core.SeekerError.bad_request("internal versioning does not accept a version; use if_seq_no and if_primary_term")
+    }
+    external
+}
+
+/// The version a checked write or delete records over `current`, which may be a tombstone.
+fn Shard.next_version(s: Shard, id: str, current: Option<Current>, ext_version: Option<u64>, version_type: str) -> u64 fails { seeker_core.SeekerError } {
+    let previous: Option<u64> = if current is .Some(c) { .Some(c.version) } else { .None }
+    if ext_version is .Some(wanted) {
         if previous is .Some(have) {
             let ok = if version_type == "external_gte" { wanted >= have } else { wanted > have }
             if !ok {
                 fail s.conflict(id, "current version [$have] is higher or equal to the one provided [$wanted]")
             }
         }
-        version = wanted
-    } else if version_type.is_empty() || version_type == "internal" {
-        if ext_version is .Some(_) {
-            fail seeker_core.SeekerError.bad_request("internal versioning does not accept a version; use if_seq_no and if_primary_term")
-        }
-        if previous is .Some(have) {
-            version = have + 1
-        }
-    } else {
-        fail seeker_core.SeekerError.bad_request("unknown version_type [$version_type]")
+        return wanted
     }
-    if s.next_doc_id == std.u32.MAX {
-        fail seeker_core.SeekerError.internal("shard is out of document ids; reindex it")
+    let have = previous ?? 0
+    if have > MAX_EXTERNAL_VERSION {
+        fail s.conflict(id, "version [$have] cannot be incremented")
     }
-    (version, live)
+    have + 1
 }
 
 fn Shard.write_parsed(mut s: Shard, id: str, routing: str, source: seeker_core.JsonVal, move parsed: ParsedDoc, move added: Vec<seeker_core.IndexMapping>, version: u64, live: bool) -> WriteOutcome needs { std.sys.Fs } fails { seeker_core.SeekerError } {
@@ -519,23 +548,37 @@ fn Shard.write_parsed(mut s: Shard, id: str, routing: str, source: seeker_core.J
     WriteOutcome { created: !live, result: result.clone(), id: id.clone(), version, seq_no: op.seq_no, primary_term: op.primary_term, doc_id: op.doc_id }
 }
 
-/// Deletes by `_id`. A missing document reports `not_found` and writes nothing.
+/// Deletes by `_id` with internal versioning. A missing document reports `not_found` and
+/// writes nothing.
 pub fn Shard.delete_doc(mut s: Shard, id: str, if_seq_no: Option<u64>, if_primary_term: Option<u64>) -> WriteOutcome needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    s.delete_versioned(id, if_seq_no, if_primary_term, .None, "internal")?
+}
+
+/// `delete_doc` with external versioning, which also records a tombstone for a missing
+/// document so that older writes of it are refused.
+pub fn Shard.delete_versioned(mut s: Shard, id: str, if_seq_no: Option<u64>, if_primary_term: Option<u64>, ext_version: Option<u64>, version_type: str) -> WriteOutcome needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     s.check_writable()?
     if s.settings.read_only || s.settings.write_blocked {
         fail seeker_core.SeekerError.cluster_block("index [${s.index_name}] is blocked for writes")
     }
+    if id.is_empty() {
+        fail seeker_core.SeekerError.bad_request("_id must not be empty")
+    }
+    let external = check_versioning(if_seq_no, if_primary_term, ext_version, version_type)?
     let current = s.current(id)
     s.check_condition(id, current, if_seq_no, if_primary_term)?
-    let found: Option<Current> = if current is .Some(c) { if c.live { .Some(c) } else { .None } } else { .None }
-    let .Some(c) = found else {
+    let live = if current is .Some(c) { c.live } else { false }
+    if !live && !external {
         let seq_no = if s.next_seq_no == 0 { 0 } else { s.next_seq_no - 1 }
         return WriteOutcome { created: false, result: "not_found", id: id.clone(), version: 1, seq_no, primary_term: s.primary_term, doc_id: 0 }
     }
-    let op = WalOp { delete: true, doc_id: c.doc_id, id: id.clone(), routing: "", version: c.version + 1, seq_no: s.next_seq_no, primary_term: s.primary_term, source: "" }
+    let version = s.next_version(id, current, ext_version, version_type)?
+    let doc_id: u32 = if current is .Some(c) { if c.live { c.doc_id } else { 0 } } else { 0 }
+    let op = WalOp { delete: true, doc_id, id: id.clone(), routing: "", version, seq_no: s.next_seq_no, primary_term: s.primary_term, source: "" }
     s.log(op)?
     s.apply(op, .None)
-    WriteOutcome { created: false, result: "deleted", id: id.clone(), version: op.version, seq_no: op.seq_no, primary_term: op.primary_term, doc_id: c.doc_id }
+    let result = if live { "deleted" } else { "not_found" }
+    WriteOutcome { created: false, result: result.clone(), id: id.clone(), version: op.version, seq_no: op.seq_no, primary_term: op.primary_term, doc_id }
 }
 
 /// The JSON of a stored document.
