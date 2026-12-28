@@ -77,14 +77,25 @@ priv fn view_realtime(v: View, i: u64, id: str, routing: str) -> Option<(str, Op
     }
 }
 
+priv fn shard_realtime(shard: std.sync.Shared<PublishedShard>, id: str) -> Option<seeker_index.RealtimeDoc> fails { seeker_core.SeekerError } {
+    let done: Result<Option<seeker_index.RealtimeDoc>, seeker_core.SeekerError> = std.sync.Shared.with(shard, { x =>
+        let found: Result<Option<seeker_index.RealtimeDoc>, seeker_core.SeekerError> = try x.snap.get_realtime(id)
+        move found
+    })
+    match move done {
+        .Ok(found) => move found,
+        .Err(err) => fail err.clone(),
+    }
+}
+
 priv fn published_get(p: PublishedIndex, id: str, routing: str) -> Option<seeker_index.RealtimeDoc> fails { seeker_core.SeekerError } {
     let count = p.shards.len()
     let first = shard_at(count, id, routing)
-    let found = p.shards[first].snap.get_realtime(id)?
+    let found = shard_realtime(p.shards[first], id)?
     if found is .None && routing.is_empty() {
         for s in 0..count {
             if found is .None && s != first {
-                found = p.shards[s].snap.get_realtime(id)?
+                found = shard_realtime(p.shards[s], id)?
             }
         }
     }
@@ -141,7 +152,7 @@ priv fn view_cat_indices(v: View, c: Call) -> HttpResponseData fails { seeker_co
                 let docs: u64 = 0
                 let deleted: u64 = 0
                 for k in 0..p.shards.len() {
-                    let part = p.shards[k].snap.stats_docs()
+                    let part = std.sync.Shared.with(p.shards[k], { h => h.snap.stats_docs() })
                     docs += part.0
                     deleted += part.1
                 }
@@ -165,7 +176,7 @@ priv fn view_stats(v: View, expr: str) -> seeker_core.JsonVal fails { seeker_cor
                 let docs: u64 = 0
                 let deleted: u64 = 0
                 for s in 0..p.shards.len() {
-                    let part = p.shards[s].snap.stats_docs()
+                    let part = std.sync.Shared.with(p.shards[s], { h => h.snap.stats_docs() })
                     docs += part.0
                     deleted += part.1
                 }
@@ -242,7 +253,10 @@ priv fn view_shard(v: View, t: (u64, u64, u64), local: seeker_core.SearchRequest
     let out: Option<Result<ShardOut, seeker_core.SeekerError>> = .None
     std.sync.Shared.with(v.indices[t.1], { x =>
         std.sync.Shared.with(x.published, { p =>
-            let done: Result<ShardOut, seeker_core.SeekerError> = try search_reader(p.shards[t.2], local, specs, has_aggs, now)
+            let done: Result<ShardOut, seeker_core.SeekerError> = std.sync.Shared.with(p.shards[t.2], { h =>
+                let ran: Result<ShardOut, seeker_core.SeekerError> = try search_reader(h, local, specs, has_aggs, now)
+                move ran
+            })
             out = .Some(move done)
         })
     })
@@ -499,7 +513,7 @@ priv fn view_vectors(v: View, ctx: ReadContext, target: str, body: seeker_core.J
     std.sync.Shared.with(v.indices[i], { x =>
         std.sync.Shared.with(x.published, { p =>
             shards = p.shards.len()
-            out = artificial_vectors(p.shards.view_of(), name, doc, body, q)
+            out = published_vectors(p.shards.view_of(), name, doc, body, q)
         })
     })
     check_inline_routing(shards, vector_routing(body, q))?

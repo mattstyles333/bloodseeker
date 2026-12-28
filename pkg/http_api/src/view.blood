@@ -21,7 +21,8 @@ struct PublishedIndex {
     pub settings: std.sync.Shared<seeker_core.IndexSettings>,
     pub mapping: seeker_core.IndexMapping,
     pub analyzer: std.sync.Shared<seeker_analysis.AnalyzerRegistry>,
-    pub shards: Vec<PublishedShard>,
+    /// Each shard is released with its last reference.
+    pub shards: Vec<std.sync.Shared<PublishedShard>>,
 }
 
 /// What readers and bulk preparation know about one index.
@@ -78,7 +79,7 @@ priv fn PublishedIndex.close(move p: PublishedIndex) {
     let PublishedIndex { uuid: _, gen: _, schema: _, closed: _, clean: _, created_ms: _, settings, mapping: _, analyzer, shards } = move p
     std.sync.Shared.release(move settings)
     std.sync.Shared.release(move analyzer)
-    std.Vec.drain_with(move shards, { move s => PublishedShard.close(move s) })
+    std.Vec.drain_with(move shards, { move s => std.sync.Shared.release_with(move s, { move x => PublishedShard.close(move x) }) })
 }
 
 priv fn ViewIndex.close(move x: ViewIndex) {
@@ -171,14 +172,14 @@ priv fn index_dirty(e: BloodseekerEngine, i: u64) -> bool {
 }
 
 fn published_of(e: BloodseekerEngine, i: u64, move analyzer: std.sync.Shared<seeker_analysis.AnalyzerRegistry>, move settings: std.sync.Shared<seeker_core.IndexSettings>, clean: bool) -> PublishedIndex {
-    let shards: Vec<PublishedShard> = Vec.new_linear()
+    let shards: Vec<std.sync.Shared<PublishedShard>> = Vec.new_linear()
     for s in 0..e.indices[i].shards.len() {
-        shards.push_linear(PublishedShard {
+        shards.push_linear(std.sync.Shared.new(PublishedShard {
             snap: e.indices[i].shards[s].shard.snapshot(),
             graphs: e.indices[i].shards[s].graphs.clone(),
             analyzer: std.sync.Shared.share(analyzer),
             filter_cache: std.sync.Shared.new_mutex(FilterBitsetCache.new()),
-        })
+        }))
     }
     PublishedIndex {
         uuid: e.indices[i].uuid.clone(),

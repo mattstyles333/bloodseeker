@@ -417,7 +417,14 @@ priv fn frozen_shards(p: PublishedIndex, req: seeker_core.SearchRequest, local: 
     }
     let outs: Vec<ShardOut> = []
     for s in 0..p.shards.len() {
-        outs.push(search_reader(p.shards[s], local, specs, has_aggs, now)?)
+        let done: Result<ShardOut, seeker_core.SeekerError> = std.sync.Shared.with(p.shards[s], { h =>
+            let ran: Result<ShardOut, seeker_core.SeekerError> = try search_reader(h, local, specs, has_aggs, now)
+            move ran
+        })
+        match move done {
+            .Ok(found) => outs.push(move found),
+            .Err(err) => fail err.clone(),
+        }
     }
     move outs
 }
