@@ -126,14 +126,19 @@ fn Shard.live_postings(s: Shard, field: str, term: str) -> Vec<seeker_core.Posti
 fn Shard.live_stats(s: Shard, field: str, term: str) -> seeker_core.TermStats {
     let df: u64 = 0
     let ttf: u64 = 0
+    let field_docs: u64 = 0
     for i in 0..s.segments.len_linear() {
         let .Some(part) = std.sync.Shared.with(s.segments[i], { seg =>
-            if seg.field_at.lookup(field) is .Some(k) { Option.Some(seg.reading({ m => seg.fields[k].live_term_stats(m.view_of(), s.seg_live[i], term) })) } else { Option.None }
+            if seg.field_at.lookup(field) is .Some(k) {
+                let stats = seg.reading({ m => seg.fields[k].live_term_stats(m.view_of(), s.seg_live[i], term) })
+                Option.Some((stats.0, stats.1, seg.fields[k].field_doc_count(s.seg_live[i])))
+            } else { Option.None }
         }) else { continue }
         df += part.0
         ttf += part.1
+        field_docs += part.2
     }
-    seeker_core.TermStats { df, ttf }
+    seeker_core.TermStats { df, ttf, field_docs }
 }
 
 /// Terms with at least one live document.
@@ -349,11 +354,13 @@ pub fn Shard.r_all_terms(s: Shard, field: str) -> Vec<str> { s.live_terms(field,
 
 pub fn Shard.r_term_stats(s: Shard, field: str, term: str) -> seeker_core.TermStats { s.live_stats(field, term) }
 
+/// The field's length for ranking: tokens sharing a position count once.
 pub fn Shard.r_field_length(s: Shard, field: str, doc_id: u32) -> u32 {
     let .Some(at) = s.locate(doc_id) else { return 0 }
-    (std.sync.Shared.with(s.segments[at.0], { seg =>
+    let stored = (std.sync.Shared.with(s.segments[at.0], { seg =>
             if seg.field_at.lookup(field) is .Some(k) { Option.Some(seg.reading({ m => seg.fields[k].length_of(m.view_of(), doc_id) })) } else { Option.None }
         })) ?? 0
+    ranking_length(stored)
 }
 
 pub fn Shard.r_avg_field_length(s: Shard, field: str) -> f64 {

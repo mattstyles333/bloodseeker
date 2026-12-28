@@ -190,6 +190,27 @@ fn FieldIndex.add_values(mut f: FieldIndex, doc_id: u32, values: Vec<seeker_core
     }
 }
 
+/// A stored length is the token count. When some tokens overlap, this bit is set, the low half
+/// holds the token count and the bits between hold how many overlap.
+const OVERLAPPED: u32 = 0x80000000
+const LENGTH_HALF: u32 = 0xFFFF
+const MOST_OVERLAPS: u32 = 0x7FFF
+
+/// Fields too long for the packed form keep the plain count, so totals stay exact.
+fn stored_length(tokens: u32, overlaps: u32) -> u32 {
+    if overlaps == 0 || tokens > LENGTH_HALF || overlaps > MOST_OVERLAPS { tokens } else { OVERLAPPED | (overlaps << 16) | tokens }
+}
+
+/// All tokens of a stored length.
+fn token_length(stored: u32) -> u32 {
+    if (stored & OVERLAPPED) == 0 { stored } else { stored & LENGTH_HALF }
+}
+
+/// A stored length less its overlapping tokens.
+fn ranking_length(stored: u32) -> u32 {
+    if (stored & OVERLAPPED) == 0 { stored } else { (stored & LENGTH_HALF) - ((stored >> 16) & MOST_OVERLAPS) }
+}
+
 /// Documents must be appended in ascending `doc_id` order.
 fn FieldIndex.add_length(mut f: FieldIndex, doc_id: u32, length: u32) {
     if length > 0 {

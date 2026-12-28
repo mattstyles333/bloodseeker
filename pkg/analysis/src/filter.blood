@@ -5,7 +5,9 @@ enum TokenFilter {
     Uppercase,
     AsciiFolding { preserve: bool },
     Stop { words: Set<str>, fold: bool },
-    Porter,
+    /// Original Porter; `lucene` adds Porter's later `bli` and `logi` rules.
+    Porter { lucene: bool },
+    Porter2,
     Light { language: str },
     Override { rules: Map<str, str> },
     IcuFolding,
@@ -43,6 +45,7 @@ struct WordDelimiter {
     on_numerics: bool,
     preserve: bool,
     possessive: bool,
+    graph: bool,
     protected: Set<str>,
 }
 
@@ -179,53 +182,58 @@ priv fn ngram_tokens(tokens: Vec<seeker_core.Token>, min: u64, max: u64, edge: b
     out
 }
 
-/// Joins runs of up to `max` positions; gaps left by removed tokens become `filler`.
+/// Joins runs of up to `max` tokens, as Lucene's `ShingleFilter`: stacked tokens follow one
+/// another, gaps left by removed tokens become `filler`, and positions count the starts.
 fn shingles(tokens: Vec<seeker_core.Token>, min: u64, max: u64, unigrams: bool, separator: str, filler: str) -> Vec<seeker_core.Token> {
     let slots: Vec<seeker_core.Token> = []
     let next: u64 = 0
     for t in tokens {
-        if !slots.is_empty() {
-            if t.position < next {
-                continue
-            }
-            let gap = next
-            while gap < t.position {
-                slots.push(seeker_core.Token { term: filler.clone(), start_offset: t.start_offset, end_offset: t.start_offset, position: gap, position_length: 1, token_type: "filler" })
-                gap += 1
+        if !slots.is_empty() && t.position > next {
+            // No shingle is wider than `max`, so a longer run of fillers adds nothing.
+            for gap in 0..std.num.min(t.position - next, max - 1) {
+                slots.push(seeker_core.Token { term: filler.clone(), start_offset: t.start_offset, end_offset: t.start_offset, position: next + gap, position_length: 1, token_type: "filler" })
             }
         }
         slots.push(t.clone())
-        next = t.position + 1
+        next = std.num.max(next, t.position + 1)
     }
     let out: Vec<seeker_core.Token> = []
+    let position: u64 = 0
     for i in 0..slots.len() {
         let real = slots[i].token_type != "filler"
+        let before = out.len()
         if unigrams && real {
-            out.push(slots[i].clone())
+            let single = slots[i].clone()
+            single.position = position
+            single.position_length = 1
+            out.push(move single)
         }
-        for size in min..=max {
+        let term = slots[i].term.clone()
+        let has_word = real
+        for size in 2..=max {
             if i + size > slots.len() || out.len() >= MAX_GRAMS {
                 break
             }
-            let term = slots[i].term.clone()
-            let words: u64 = if real { 1 } else { 0 }
-            for k in 1..size {
-                term.push(separator)
-                term.push(slots[i + k].term)
-                if slots[i + k].token_type != "filler" {
-                    words += 1
-                }
+            let last = i + size - 1
+            term.push(separator)
+            term.push(slots[last].term)
+            has_word = has_word || slots[last].token_type != "filler"
+            if size >= min && has_word {
+                let start = slots[i].start_offset
+                // Without unigrams Lucene counts lengths from the smallest shingle.
+                let length = if unigrams { size } else { size - min + 1 }
+                out.push(seeker_core.Token { term: term.clone(), start_offset: start, end_offset: std.num.max(start, slots[last].end_offset), position, position_length: length, token_type: "shingle" })
             }
-            if words == 0 {
-                continue
-            }
-            out.push(seeker_core.Token { term: move term, start_offset: slots[i].start_offset, end_offset: slots[i + size - 1].end_offset, position: slots[i].position, position_length: size, token_type: "shingle" })
+        }
+        if out.len() > before {
+            position += 1
         }
     }
     out
 }
 
-/// One delimiter-separated part of a token, as byte bounds within its term.
+/// One delimiter-separated part of a token, as byte bounds within its term. Its first
+/// scalar decides whether it counts as a number.
 @derive(Copy)
 struct Part { lo: u64, hi: u64, numeric: bool }
 
@@ -250,7 +258,6 @@ fn delimiter_parts(term: str, w: WordDelimiter) -> Vec<Part> {
             i += 1
             continue
         }
-        let numeric = is_digit(cs[i].c)
         let j = i + 1
         while j < cs.len() && is_alnum(cs[j].c) {
             let prev = cs[j - 1].c
@@ -258,23 +265,15 @@ fn delimiter_parts(term: str, w: WordDelimiter) -> Vec<Part> {
             if w.on_numerics && is_digit(prev) != is_digit(here) {
                 break
             }
-            if w.on_case && is_upper(here) {
-                if is_lower(prev) {
-                    break
-                }
-                // `HTMLParser`: the last capital starts the next word.
-                if is_upper(prev) && j + 1 < cs.len() && is_lower(cs[j + 1].c) {
-                    break
-                }
-            }
-            if !is_digit(here) {
-                numeric = false
+            // Only lower to upper is a case change: `HTMLParser` stays whole.
+            if w.on_case && is_lower(prev) && is_upper(here) {
+                break
             }
             j += 1
         }
-        out.push(Part { lo: cs[i].at, hi: byte_at(cs, j, term.len()), numeric })
+        out.push(Part { lo: cs[i].at, hi: byte_at(cs, j, term.len()), numeric: is_digit(cs[i].c) })
         // A trailing possessive is not a part of its own.
-        if w.possessive && j + 1 < cs.len() && (cs[j].c == '\'' || cs[j].c == 0x2019) && (cs[j + 1].c == 's' || cs[j + 1].c == 'S') && (j + 2 >= cs.len() || !is_alnum(cs[j + 2].c)) {
+        if w.possessive && is_letter(cs[j - 1].c) && j + 1 < cs.len() && cs[j].c == '\'' && (cs[j + 1].c == 's' || cs[j + 1].c == 'S') && (j + 2 >= cs.len() || !is_alnum(cs[j + 2].c)) {
             j += 2
         }
         i = j
@@ -295,121 +294,191 @@ fn part_token(t: seeker_core.Token, term: str, lo: u64, hi: u64, position: u64, 
     }
 }
 
-/// Catenates runs of parts that `pick` selects (1 numbers, 0 words, 2 all).
-fn catenate(t: seeker_core.Token, parts: Vec<Part>, pick: u8, base: u64, mut out: Vec<seeker_core.Token>) {
-    let i: u64 = 0
-    while i < parts.len() {
-        if pick != 2 && parts[i].numeric != (pick == 1) {
-            i += 1
-            continue
-        }
-        let term = ""
-        let j = i
-        while j < parts.len() && (pick == 2 || parts[j].numeric == (pick == 1)) {
-            term.push(cut(t.term, parts[j].lo, parts[j].hi))
-            j += 1
-        }
-        out.push(part_token(t, term, parts[i].lo, parts[j - 1].hi, base + i, j - i))
-        i = j
-    }
+/// A run of parts being catenated: its text, byte bounds, first position and part count.
+struct Run { term: str, lo: u64, hi: u64, start: u64, count: u64, numeric: bool }
+
+fn Run.new() -> Run {
+    Run { term: "", lo: 0, hi: 0, start: 0, count: 0, numeric: false }
 }
 
-/// The kind of a term that is certainly one part: `.Some(true)` for ASCII digits,
-/// `.Some(false)` for ASCII letters with no case boundary, else `.None`.
-fn single_part(term: str) -> Option<bool> {
-    let bytes: [u8] = term
-    if bytes.is_empty() {
-        return .None
+fn Run.add(mut r: Run, t: seeker_core.Token, part: Part, position: u64) {
+    if r.count == 0 {
+        r.lo = part.lo
+        r.start = position
+        r.numeric = part.numeric
     }
+    r.term.push(cut(t.term, part.lo, part.hi))
+    r.hi = part.hi
+    r.count += 1
+}
+
+/// A token of one input's graph, positioned from 0.
+fn Run.token(r: Run, t: seeker_core.Token, end: u64) -> seeker_core.Token {
+    part_token(t, r.term, r.lo, r.hi, r.start, std.num.max(end - r.start, 1))
+}
+
+fn WordDelimiter.generates(w: WordDelimiter, numeric: bool) -> bool {
+    if numeric { w.numbers } else { w.words }
+}
+
+/// Ends a run of like parts and returns how many it held. A single part that is emitted
+/// anyway is not repeated.
+fn WordDelimiter.flush(w: WordDelimiter, t: seeker_core.Token, mut run: Run, mut position: u64, mut out: Vec<seeker_core.Token>) -> u64 {
+    if position == run.start {
+        position += 1
+    }
+    let count = run.count
+    if count != 1 || !w.generates(run.numeric) {
+        out.push(run.token(t, position))
+    }
+    run = Run.new()
+    count
+}
+
+/// Appends the graph of one token that has delimiters, positioned from 0, and returns how
+/// many positions it spans. The order and positions follow Lucene's graph filter.
+fn WordDelimiter.graph_of(w: WordDelimiter, t: seeker_core.Token, parts: Vec<Part>, mut out: Vec<seeker_core.Token>) -> u64 {
+    if w.preserve {
+        out.push(part_token(t, t.term, 0, t.term.len(), 0, 1))
+    }
+    let position: u64 = 0
+    if parts.len() == 1 {
+        out.push(part_token(t, cut(t.term, parts[0].lo, parts[0].hi), parts[0].lo, parts[0].hi, 0, 1))
+        position = 1
+    } else {
+        let run = Run.new()
+        let all = Run.new()
+        let flushed: u64 = 0
+        for part in parts {
+            if run.count > 0 && run.numeric != part.numeric {
+                flushed = w.flush(t, mut run, mut position, mut out)
+            }
+            if (part.numeric && w.cat_numbers) || (!part.numeric && w.cat_words) {
+                run.add(t, part, position)
+            }
+            if w.cat_all {
+                all.add(t, part, position)
+            }
+            if w.generates(part.numeric) {
+                out.push(part_token(t, cut(t.term, part.lo, part.hi), part.lo, part.hi, position, 1))
+                position += 1
+            }
+        }
+        if run.count > 0 {
+            flushed = w.flush(t, mut run, mut position, mut out)
+        }
+        if all.count > flushed {
+            position = std.num.max(position, 1)
+            out.push(all.token(t, position))
+        }
+    }
+    let width = std.num.max(position, 1)
+    if w.preserve {
+        out[0].position_length = width
+    }
+    width
+}
+
+/// Orders a graph by start, longer tokens first; ties keep the order they were made in.
+fn sort_graph(mut group: Vec<seeker_core.Token>) {
+    let order: Vec<(u64, u64, u64)> = []
+    for i in 0..group.len() {
+        order.push((group[i].position, std.u64.MAX - group[i].position_length, i))
+    }
+    order.sort()
+    let sorted: Vec<seeker_core.Token> = []
+    for o in order {
+        sorted.push(group[o.2].clone())
+    }
+    group = move sorted
+}
+
+/// Whether `term` is certainly one whole part: ASCII digits, or ASCII letters with no
+/// lower-to-upper change.
+fn single_part(term: str) -> bool {
+    let bytes: [u8] = term
     let digits: u64 = 0
-    let upper: u64 = 0
-    let lower: u64 = 0
-    let later_upper = false
+    let lower = false
     for i in 0..bytes.len() {
         let b = bytes[i]
         if b >= 'a' && b <= 'z' {
-            lower += 1
+            lower = true
         } else if b >= 'A' && b <= 'Z' {
-            upper += 1
-            if i > 0 {
-                later_upper = true
+            if lower {
+                return false
             }
         } else if b >= '0' && b <= '9' {
             digits += 1
         } else {
-            return .None
+            return false
         }
     }
-    if digits == bytes.len() {
-        return .Some(true)
-    }
-    if digits > 0 || (later_upper && lower > 0) {
-        return .None
-    }
-    .Some(false)
+    !bytes.is_empty() && (digits == 0 || digits == bytes.len())
 }
 
 fn word_delimiter(tokens: Vec<seeker_core.Token>, w: WordDelimiter) -> Vec<seeker_core.Token> {
     let out: Vec<seeker_core.Token> = Vec.with_capacity(tokens.len())
+    // Positions added so far, and those the current input position will add once passed.
     let shift: u64 = 0
+    let pending: u64 = 0
+    let at: u64 = 0
     for t in tokens {
-        let base = t.position + shift
-        if single_part(t.term) is .Some(numeric) {
-            // Every variant of a one-part term is the term itself, so at most one survives.
-            let emitted = w.protected.contains(t.term) || w.preserve || w.cat_all || (numeric && (w.cat_numbers || w.numbers)) || (!numeric && (w.cat_words || w.words))
-            if emitted {
-                let kept = t.clone()
-                kept.position = base
-                if !w.protected.contains(t.term) {
-                    kept.position_length = 1
-                }
-                out.push(move kept)
-            }
-            continue
+        if t.position != at {
+            shift += pending
+            pending = 0
+            at = t.position
         }
-        if w.protected.contains(t.term) {
+        let base = t.position + shift
+        let whole = single_part(t.term) || w.protected.contains(t.term)
+        let parts: Vec<Part> = if whole { [] } else { delimiter_parts(t.term, w) }
+        if whole || (parts.len() == 1 && parts[0].lo == 0 && parts[0].hi == t.term.len()) {
             let kept = t.clone()
             kept.position = base
             out.push(move kept)
             continue
         }
-        let parts = delimiter_parts(t.term, w)
-        let group: Vec<seeker_core.Token> = []
-        if w.preserve {
-            group.push(part_token(t, t.term, 0, t.term.len(), base, if parts.len() > 1 { parts.len() } else { 1 }))
-        }
-        if w.cat_all {
-            catenate(t, parts, 2, base, mut group)
-        }
-        if w.cat_words {
-            catenate(t, parts, 0, base, mut group)
-        }
-        if w.cat_numbers {
-            catenate(t, parts, 1, base, mut group)
-        }
-        for i in 0..parts.len() {
-            if (parts[i].numeric && w.numbers) || (!parts[i].numeric && w.words) {
-                group.push(part_token(t, cut(t.term, parts[i].lo, parts[i].hi), parts[i].lo, parts[i].hi, base + i, 1))
-            }
-        }
-        if parts.len() > 1 {
-            shift += parts.len() - 1
-        }
-        if group.len() < 2 {
-            for g in group {
-                out.push(g.clone())
-            }
+        // Delimiters only: dropped, leaving its position empty.
+        if parts.is_empty() && !w.preserve {
             continue
         }
-        group.sort_by({ a, b => by_position(a, b) })
-        let seen: Set<str> = Set.new()
+        let group: Vec<seeker_core.Token> = []
+        pending = std.num.max(pending, w.graph_of(t, parts, mut group) - 1)
+        sort_graph(mut group)
         for g in group {
-            if seen.insert("${g.position}:${g.term}") {
-                out.push(g.clone())
+            let made = g.clone()
+            made.position += base
+            if !w.graph {
+                made.position_length = 1
             }
+            out.push(move made)
         }
     }
+    sort_positions(mut out)
     out
+}
+
+/// Restores position order after stacked inputs each added a graph; ties keep their order.
+fn sort_positions(mut tokens: Vec<seeker_core.Token>) {
+    let ordered = for i in 1..tokens.len() {
+        if tokens[i].position < tokens[i - 1].position {
+            break false
+        }
+    } else {
+        true
+    }
+    if ordered {
+        return
+    }
+    let order: Vec<(u64, u64)> = []
+    for i in 0..tokens.len() {
+        order.push((tokens[i].position, i))
+    }
+    order.sort()
+    let sorted: Vec<seeker_core.Token> = []
+    for o in order {
+        sorted.push(tokens[o.1].clone())
+    }
+    tokens = move sorted
 }
 
 fn fingerprint(tokens: Vec<seeker_core.Token>, separator: str, max_size: u64) -> Vec<seeker_core.Token> {
@@ -465,7 +534,8 @@ fn TokenFilter.apply(f: TokenFilter, move tokens: Vec<seeker_core.Token>) -> Vec
             }
             out
         },
-        .Porter => stem_each(move tokens, { s => porter2(s) }),
+        .Porter { lucene } => stem_each(move tokens, { s => porter(s, lucene) }),
+        .Porter2 => stem_each(move tokens, { s => porter2(s) }),
         .Light { language } => stem_each(move tokens, { s => light_stem(s, language) }),
         .Override { rules } => override_tokens(move tokens, rules),
         .IcuFolding => icu_fold_terms(move tokens),
@@ -476,7 +546,7 @@ fn TokenFilter.apply(f: TokenFilter, move tokens: Vec<seeker_core.Token>) -> Vec
         .StemExclusion { words } => {
             for i in 0..tokens.len() {
                 if !words.contains(tokens[i].term) && !is_keyword(tokens[i]) {
-                    let stem = porter2(tokens[i].term)
+                    let stem = porter(tokens[i].term, true)
                     tokens[i].term = stem
                 }
             }
@@ -597,7 +667,9 @@ fn TokenFilter.apply(f: TokenFilter, move tokens: Vec<seeker_core.Token>) -> Vec
 
 fn stemmer_for(language: str) -> TokenFilter fails { seeker_core.SeekerError } {
     let out: TokenFilter = match lower_text(language) {
-        "english" | "porter" | "porter2" | "lovins" => .Porter,
+        "english" => .Porter { lucene: true },
+        "porter" => .Porter { lucene: false },
+        "porter2" | "lovins" => .Porter2,
         "light_english" | "kstem" => .Kstem,
         "minimal_english" | "plural_stemmer" => .Plural,
         "possessive_english" => .Possessive,
@@ -613,6 +685,14 @@ fn stemmer_for(language: str) -> TokenFilter fails { seeker_core.SeekerError } {
         },
     }
     out
+}
+
+/// The `snowball` filter and analyzer, where `english` is the Snowball stemmer (Porter2).
+fn snowball_for(language: str) -> TokenFilter fails { seeker_core.SeekerError } {
+    if lower_text(language) == "english" {
+        return .Porter2
+    }
+    stemmer_for(language)?
 }
 
 fn words_param(p: seeker_core.JsonVal, key: str, fallback: str) -> Vec<str> {
@@ -632,13 +712,13 @@ fn build_filter(kind: str, p: seeker_core.JsonVal, tokenizer: Tokenizer, prior: 
             let fold = p_bool(p, "ignore_case", false)
             .Stop { words: word_set(stopword_list(p, "_english_")?, fold), fold }
         },
-        "porter_stem" | "english" => .Porter,
+        "porter_stem" | "english" => .Porter { lucene: true },
         "stemmer" => stemmer_for(p_str(p, "language", p_str(p, "name", "english")))?,
         "stemmer_override" => .Override { rules: override_rules(p)? },
         "remove_duplicates" => .Unique { same_position: true },
         "icu_folding" => .IcuFolding,
         "icu_normalizer" => .IcuNormalizer,
-        "snowball" => stemmer_for(p_str(p, "language", "english"))?,
+        "snowball" => snowball_for(p_str(p, "language", "english"))?,
         "kstem" => .Kstem,
         "possessive_english" => .Possessive,
         "synonym" | "synonym_graph" => .Synonym { rules: build_synonyms(p, tokenizer, prior)?, graph: kind == "synonym_graph" },
@@ -670,6 +750,7 @@ fn build_filter(kind: str, p: seeker_core.JsonVal, tokenizer: Tokenizer, prior: 
                 on_numerics: p_bool(p, "split_on_numerics", true),
                 preserve: p_bool(p, "preserve_original", false),
                 possessive: p_bool(p, "stem_english_possessive", true),
+                graph: kind == "word_delimiter_graph",
                 protected: word_set(p_list(p, "protected_words"), false),
             },
         },
