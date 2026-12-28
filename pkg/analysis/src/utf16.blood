@@ -1,0 +1,65 @@
+namespace seeker_analysis
+
+/// Bytes between two recorded UTF-16 counts.
+const UTF16_STRIDE: u64 = 64
+
+/// Converts byte offsets into one text to the UTF-16 offsets the REST API reports.
+pub struct Utf16Map {
+    /// UTF-16 units before each stride of the text; empty for ASCII.
+    priv marks: Vec<u64>,
+}
+
+/// UTF-16 units of the character a byte starts: none for a continuation byte,
+/// two for the lead byte of a four-byte character.
+fn utf16_units(b: u8) -> u64 {
+    if b >= 0xF0 {
+        2
+    } else if b >= 0x80 && b < 0xC0 {
+        0
+    } else {
+        1
+    }
+}
+
+pub fn Utf16Map.new(text: str) -> Utf16Map {
+    let ascii = for i in 0..text.len() {
+        if text.byte(i) >= 0x80 {
+            break false
+        }
+    } else {
+        true
+    }
+    let marks: Vec<u64> = []
+    if ascii {
+        return Utf16Map { marks }
+    }
+    let units: u64 = 0
+    for i in 0..=text.len() {
+        if i % UTF16_STRIDE == 0 {
+            marks.push(units)
+        }
+        if i < text.len() {
+            units += utf16_units(text.byte(i))
+        }
+    }
+    Utf16Map { marks }
+}
+
+/// The UTF-16 offset of byte offset `at` in `text`, which must be the text the map was
+/// built from. Offsets may come in any order; one inside a character rounds down to its
+/// start and one past the end becomes the end.
+pub fn Utf16Map.offset(m: Utf16Map, text: str, at: u64) -> u64 {
+    let end = std.num.min(at, text.len())
+    if m.marks.is_empty() {
+        return end
+    }
+    while end > 0 && end < text.len() && utf16_units(text.byte(end)) == 0 {
+        end -= 1
+    }
+    let stride = end / UTF16_STRIDE
+    let units = m.marks[stride]
+    for i in stride * UTF16_STRIDE..end {
+        units += utf16_units(text.byte(i))
+    }
+    units
+}
