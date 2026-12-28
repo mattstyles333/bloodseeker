@@ -1,0 +1,85 @@
+namespace seeker_http
+
+/// A malformed URL number or range is refused before the scroll TTL is parsed.
+fn check_scroll_url(q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
+    for name in ["from", "size"] {
+        let .Some(text) = param(q, name) else { continue }
+        let parsed: Option<i64> = try std.num.parse_i64(text)
+        let .Some(n) = parsed else {
+            fail bad("Failed to parse int parameter [$name] with value [$text]")
+        }
+        if n < 0 {
+            fail bad("[$name] parameter cannot be negative, found [$n]")
+        }
+    }
+    if param(q, "track_total_hits") is .Some(text) {
+        if text != "true" && text != "false" {
+            let parsed: Option<i64> = try std.num.parse_i64(text)
+            if parsed is .None {
+                fail bad("Failed to parse int parameter [track_total_hits] with value [$text]")
+            }
+        }
+    }
+}
+
+/// A string `track_total_hits` in the body must parse as an integer before the TTL is checked.
+fn check_scroll_body_total(body: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let .Some(track) = body.get("track_total_hits") else { return }
+    if track is .Str { val } {
+        let parsed: Option<i64> = try std.num.parse_i64(val)
+        if parsed is .None {
+            fail seeker_core.SeekerError.new(400, "number_format_exception", "For input string: \"$val\"")
+        }
+    }
+}
+
+/// A scroll needs exact totals: the URL value overrides the body, and only omitted or
+/// `true` may open a context.
+fn check_scroll_total(body: seeker_core.JsonVal, q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
+    if param(q, "track_total_hits") is .Some(text) {
+        if text == "true" {
+            return
+        }
+        fail invalid_guard("disabling [track_total_hits] is not allowed in a scroll context")
+    }
+    let .Some(track) = body.get("track_total_hits") else { return }
+    let disabled = match track {
+        .Bool { val } => !val,
+        .Int { .. } => true,
+        .Float { .. } => true,
+        .Str { val } => {
+            let parsed: Option<i64> = try std.num.parse_i64(val)
+            parsed.is_some()
+        },
+        _ => false,
+    }
+    if disabled {
+        fail invalid_guard("disabling [track_total_hits] is not allowed in a scroll context")
+    }
+}
+
+/// Scroll-opening options: malformed URL numbers and body totals, then the TTL syntax, then
+/// effective `from`, zero `size`, exact totals and nonempty rescore. Accepted scrolls count
+/// every hit.
+fn scroll_open_request(body: seeker_core.JsonVal, q: Vec<(str, str)>, req: seeker_core.SearchRequest) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
+    if req.pit_id is .Some(_) || req.rank is .Some(_) {
+        return req.clone()
+    }
+    let .Some(ttl) = param(q, "scroll") else { return req.clone() }
+    check_scroll_body_total(body)?
+    check_scroll_url(q)?
+    let _ = seeker_core.parse_interval_ms(ttl)?
+    if req.from > 0 {
+        fail invalid_guard("using [from] is not allowed in a scroll context")
+    }
+    if req.size == 0 {
+        fail invalid_guard("[size] cannot be [0] in a scroll context")
+    }
+    check_scroll_total(body, q)?
+    if !req.rescore.is_empty() {
+        fail invalid_guard("using [rescore] is not allowed in a scroll context")
+    }
+    let out = req.clone()
+    out.track_total_hits = std.i64.MAX
+    out
+}
