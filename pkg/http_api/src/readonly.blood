@@ -151,6 +151,16 @@ fn BloodseekerEngine.search_readonly(e: BloodseekerEngine, aux: std.sync.Shared<
     let specs = seeker_agg.parse_aggs(req.aggs)?
     let has_aggs = !fields_of(req.aggs).is_empty()
     let (locals, targets, refusals) = e.search_targets(expr, req, names, specs.view_of())?
+    if expands_groups(req) {
+        let windows: Vec<u64> = []
+        for t in targets {
+            windows.push(e.indices[t.1].settings.max_result_window)
+        }
+        // The engine runs both passes and words the refusal.
+        if targets.len() > 1 || expansion_over(req, windows.view_of()) {
+            return .None
+        }
+    }
     let outs: Vec<ShardOut> = []
     if targets.len() > 1 {
         let ran = std.tasks.par_map(targets.view_of(), { t =>
@@ -170,7 +180,7 @@ fn BloodseekerEngine.search_readonly(e: BloodseekerEngine, aux: std.sync.Shared<
             outs.push(e.search_shard(t, locals[t.0], specs, has_aggs, now, refusals[t.0])?)
         }
     }
-    let merged = finish_search(req, names.len(), specs, has_aggs, e.config.node_id, move outs)?
+    let (merged, _) = finish_search(req, names.len(), specs, has_aggs, e.config.node_id, move outs)?
     merged.took_ms = (std.sys.Clock.now() - started) / 1_000_000
     std.sync.Shared.with_mutex(aux, { mut a => a.search_total += 1 })
     .Some(move merged)
@@ -227,7 +237,7 @@ priv fn BloodseekerEngine.search_read(e: BloodseekerEngine, aux: std.sync.Shared
         })
         return .Some(json_reply(with_took(move found, ns / 1_000_000)))
     }
-    let parsed = parse_body(body)?
+    let parsed = drop_empty_inner_hits(parse_body(body)?)
     check_window(parsed, q)?
     check_search_flags(parsed, q)?
     let req = search_request(parsed, q)?
@@ -279,7 +289,7 @@ priv fn BloodseekerEngine.msearch_read(e: BloodseekerEngine, aux: std.sync.Share
 }
 
 priv fn BloodseekerEngine.one_search_read(e: BloodseekerEngine, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, index: str, text: str, q: Vec<(str, str)>) -> Option<seeker_core.JsonVal> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
-    let body = seeker_core.JsonVal.parse(text)?
+    let body = drop_empty_inner_hits(seeker_core.JsonVal.parse(text)?)
     let req = search_request(body, q)?
     let .Some(resp) = e.run_search_read(aux, index, body, req)? else { return .None }
     .Some(search_json(resp, req.track_total_hits))
