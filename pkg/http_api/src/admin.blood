@@ -63,14 +63,20 @@ pub fn BloodseekerEngine.settings_json(e: BloodseekerEngine, expr: str, pattern:
     jo(move out)
 }
 
-pub fn BloodseekerEngine.put_mapping(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+/// `skip_missing` is the caller's `skips_missing_targets`: absent names in the list are passed over.
+pub fn BloodseekerEngine.put_mapping(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, skip_missing: bool) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     if body.as_object() is .None {
         fail bad("mapping request body must be an object")
     }
     seeker_core.IndexMapping.check_source_input(body)?
     let incoming = seeker_core.IndexMapping.from_json(body)?
     let names = e.resolve(expr)?
-    e.check_named_targets(expr)?
+    if !skip_missing {
+        e.check_named_targets(expr)?
+    }
+    if names.is_empty() && (skip_missing || only_globs(expr, q)) {
+        fail seeker_core.SeekerError.index_not_found(expr)
+    }
     // A refused `term_vector` or `_source` change must leave every target untouched, so all are checked first.
     for name in names {
         let i = e.need(name)?
@@ -111,6 +117,53 @@ pub fn BloodseekerEngine.put_mapping(mut e: BloodseekerEngine, expr: str, body: 
         e.save_meta(i)?
         e.rebuild_graphs(i, false)?
     }
+}
+
+/// Whether `ignore_unavailable` applies: given once as `true`, on a list of plain index names
+/// none of which is an alias or a data stream. Anything else keeps the strict check.
+pub fn BloodseekerEngine.skips_missing_targets(e: BloodseekerEngine, expr: str, q: Vec<(str, str)>) -> bool {
+    let given: u64 = 0
+    for p in q {
+        if p.0 == "ignore_unavailable" {
+            if p.1 != "true" {
+                return false
+            }
+            given += 1
+        }
+    }
+    if given != 1 {
+        return false
+    }
+    for raw in expr.split(",") {
+        let part = raw.trim().clone()
+        if part.is_empty() || part != raw || part.contains("*") || part.contains("?") || part.contains(":") || part.starts_with("-") || part.starts_with("+") || part.starts_with("_") || part.starts_with("<") {
+            return false
+        }
+        if e.find(part) is .None {
+            let resolved: Result<Vec<str>, seeker_core.SeekerError> = try e.resolve(part)
+            if resolved.is_ok() {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Whether every target is a plain `*` pattern, so that matching nothing is a missing index
+/// unless `allow_no_indices` asks otherwise.
+fn only_globs(expr: str, q: Vec<(str, str)>) -> bool {
+    for p in q {
+        if p.0 == "allow_no_indices" && p.1 != "false" {
+            return false
+        }
+    }
+    for raw in expr.split(",") {
+        let part = raw.trim().clone()
+        if part == "*" || !part.contains("*") || part.starts_with("-") || part.starts_with("<") || part.contains(":") {
+            return false
+        }
+    }
+    true
 }
 
 /// `resolve` skips a missing name inside a list; here every name spelled out must exist.
