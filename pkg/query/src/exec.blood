@@ -62,6 +62,30 @@ priv fn idf(total: u64, df: u64) -> f64 {
     std.f64.ln(1.0 + ((total - d).to_f64() + 0.5) / (d.to_f64() + 0.5))
 }
 
+/// Scores are single precision in Lucene; rounding the same way keeps ties tied.
+priv fn single(score: f64) -> f64 { score.to_f32().to_f64() }
+
+/// Lengths below this are stored exactly by Lucene's one-byte norms.
+const EXACT_LENGTHS: u64 = 24
+
+/// The length Lucene's one-byte norm gives back: past the exact range, four significant bits.
+priv fn norm_length(length: u64) -> u64 {
+    if length < EXACT_LENGTHS {
+        return length
+    }
+    let rest = length - EXACT_LENGTHS
+    let shift: u64 = 0
+    while (rest >> shift) >= 16 {
+        shift += 1
+    }
+    EXACT_LENGTHS + ((rest >> shift) << shift)
+}
+
+/// idf over the documents that have the field.
+priv fn stats_idf<R: ?Discard + seeker_core.ShardReader>(r: R, stats: seeker_core.TermStats) -> f64 {
+    idf(if stats.field_docs == 0 { r.doc_count() } else { stats.field_docs }, stats.df)
+}
+
 /// Lucene's saturated, length-normalised term frequency; length is ignored when `b` is zero
 /// or the field has no average length.
 priv fn tf_norm(tf: f64, k1: f64, b: f64, dl: f64, avgdl: f64) -> f64 {
@@ -76,21 +100,25 @@ priv struct Norms {
     k1: f64
     b: f64
     avgdl: f64
+    /// No norms and no frequencies: every match reads as one term in a field of length one.
+    keyword: bool
 }
 
-/// Keyword fields have no length norms.
+/// Keyword fields omit norms.
 priv fn norms<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, mut ctx: Ctx) -> Norms {
     let flat = field_type(r, field, mut ctx) is .Some(t) && t == .Keyword
-    Norms { k1: ctx.k1, b: if flat { 0.0 } else { ctx.b }, avgdl: r.avg_field_length(field) }
+    Norms { k1: ctx.k1, b: ctx.b, avgdl: r.avg_field_length(field), keyword: flat }
 }
 
 priv fn bm25<R: ?Discard + seeker_core.ShardReader>(r: R, n: Norms, field: str, doc: u32, tf: f64) -> f64 {
-    tf_norm(tf, n.k1, n.b, r.field_length(field, doc).to_f64(), n.avgdl)
+    if n.keyword {
+        return tf_norm(1.0, n.k1, n.b, 1.0, n.avgdl)
+    }
+    tf_norm(tf, n.k1, n.b, norm_length(r.field_length(field, doc).to_u64()).to_f64(), n.avgdl)
 }
 
 priv fn term_idf<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, term: str) -> f64 {
-    let stats = r.term_stats(field, term)
-    idf(r.doc_count(), stats.df)
+    stats_idf(r, r.term_stats(field, term))
 }
 
 priv fn term_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, term: str, boost: f64, mut ctx: Ctx) -> Vec<Hit> {
@@ -100,9 +128,48 @@ priv fn term_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, term:
     let posts = r.postings(field, term)
     for p in posts {
         if r.is_live(p.doc_id) {
-            out.push(Hit { doc: p.doc_id, score: weight * bm25(r, n, field, p.doc_id, p.tf.to_f64()) })
+            out.push(Hit { doc: p.doc_id, score: single(weight * bm25(r, n, field, p.doc_id, p.tf.to_f64())) })
         }
     }
+    out
+}
+
+/// Terms at one position score as one term, as Lucene's synonym query does: their
+/// frequencies add up and the most common of them sets the idf.
+priv fn synonym_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, terms: Vec<str>, mut ctx: Ctx) -> Vec<Hit> {
+    if terms.len() == 1 {
+        return term_hits(r, field, terms[0], 1.0, mut ctx)
+    }
+    let weight: Option<f64> = .None
+    let index: Map<u32, u64> = Map.new()
+    let docs: Vec<u32> = []
+    let freqs: Vec<u64> = []
+    for t in terms {
+        let rarity = term_idf(r, field, t)
+        let posts = r.postings(field, t)
+        if posts.is_empty() {
+            continue
+        }
+        weight = .Some(std.f64.min(weight ?? rarity, rarity))
+        for p in posts {
+            if !r.is_live(p.doc_id) {
+                continue
+            }
+            if index.lookup(p.doc_id) is .Some(at) {
+                freqs[at] += p.tf.to_u64()
+            } else {
+                index.insert(p.doc_id, docs.len())
+                docs.push(p.doc_id)
+                freqs.push(p.tf.to_u64())
+            }
+        }
+    }
+    let n = norms(r, field, mut ctx)
+    let out: Vec<Hit> = []
+    for i in 0..docs.len() {
+        out.push(Hit { doc: docs[i], score: single((weight ?? 0.0) * bm25(r, n, field, docs[i], freqs[i].to_f64())) })
+    }
+    by_doc(mut out)
     out
 }
 
@@ -149,7 +216,7 @@ priv fn combine(groups: Vec<Vec<Hit>>, need: u64, best: bool, tie: f64, boost: f
     for i in 0..docs.len() {
         if counts[i] >= need {
             let score = if best { tops[i] + tie * (sums[i] - tops[i]) } else { sums[i] }
-            out.push(Hit { doc: docs[i], score: score * boost })
+            out.push(Hit { doc: docs[i], score: single(score * boost) })
         }
     }
     out
@@ -465,8 +532,8 @@ priv fn phrase_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, gro
     let weight: f64 = 0.0
     for g in groups {
         lists.push(term_spans(r, field, g.1))
-        if !g.1.is_empty() {
-            weight += term_idf(r, field, g.1[0])
+        for t in g.1 {
+            weight += term_idf(r, field, t)
         }
     }
     let indexes: Vec<Map<u32, u64>> = []
@@ -512,7 +579,7 @@ priv fn phrase_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, gro
             }
         }
         if freq > 0.0 {
-            out.push(Hit { doc: first.doc, score: boost * weight * bm25(r, n, field, first.doc, freq) })
+            out.push(Hit { doc: first.doc, score: single(boost * weight * bm25(r, n, field, first.doc, freq)) })
         }
     }
     out
@@ -609,13 +676,13 @@ priv fn match_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ct
     let tokens = term_groups(r, name, text, analyzer)
     let groups: Vec<Vec<Hit>> = []
     for g in tokens {
+        if fuzziness.is_empty() {
+            groups.push(synonym_hits(r, name, g.1, mut ctx))
+            continue
+        }
         let alternatives: Vec<Vec<Hit>> = []
         for t in g.1 {
-            if fuzziness.is_empty() {
-                alternatives.push(term_hits(r, name, t, 1.0, mut ctx))
-            } else {
-                alternatives.push(fuzzy_hits(r, name, t, fuzziness, prefix_length, max_expansions, 1.0, mut ctx))
-            }
+            alternatives.push(fuzzy_hits(r, name, t, fuzziness, prefix_length, max_expansions, 1.0, mut ctx))
         }
         groups.push(combine(alternatives, 1, true, 0.0, 1.0))
     }
@@ -629,11 +696,7 @@ priv fn bool_prefix_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str
         if i + 1 == tokens.len() && !tokens[i].1.is_empty() {
             groups.push(any_term(r, field, r.terms_with_prefix(field, tokens[i].1[0]), 1.0))
         } else {
-            let alternatives: Vec<Vec<Hit>> = []
-            for t in tokens[i].1 {
-                alternatives.push(term_hits(r, field, t, 1.0, mut ctx))
-            }
-            groups.push(combine(alternatives, 1, true, 0.0, 1.0))
+            groups.push(synonym_hits(r, field, tokens[i].1, mut ctx))
         }
     }
     combine(groups, msm_need(require_all, msm, tokens.len()), false, 0.0, boost)
@@ -751,7 +814,7 @@ priv fn span_scores<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, wei
     let n = norms(r, field, mut ctx)
     for d in spans {
         if r.is_live(d.doc) {
-            out.push(Hit { doc: d.doc, score: boost * weight * bm25(r, n, field, d.doc, d.spans.len().to_f64()) })
+            out.push(Hit { doc: d.doc, score: single(boost * weight * bm25(r, n, field, d.doc, d.spans.len().to_f64())) })
         }
     }
     out
@@ -932,7 +995,7 @@ priv fn bool_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within:
         if excluded.contains(h.doc) || bitset_contains(barred, h.doc) || (matched.lookup(h.doc) ?? 0) < need {
             continue
         }
-        out.push(Hit { doc: h.doc, score: (h.score + (extra.lookup(h.doc) ?? 0.0)) * boost })
+        out.push(Hit { doc: h.doc, score: single((h.score + (extra.lookup(h.doc) ?? 0.0)) * boost) })
     }
     out
 }
@@ -1091,7 +1154,7 @@ priv fn like_this<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx
             let tf = counts.lookup(term) ?? 0
             let stats = r.term_stats(field, term)
             if tf >= min_tf && stats.df >= min_df {
-                found.push((field.clone(), term.clone(), tf.to_f64() * idf(r.doc_count(), stats.df)))
+                found.push((field.clone(), term.clone(), tf.to_f64() * stats_idf(r, stats)))
             }
         }
     }
