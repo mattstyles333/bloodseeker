@@ -55,29 +55,37 @@ priv fn cmp_hits(order: [(str, bool)], a: seeker_core.JsonVal, b: seeker_core.Js
 }
 
 priv fn hit_json<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, d: Doc, entry: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> {
-    if !fetch(r, mut cache, d.id) {
-        return .None
-    }
-    let source = if d.path.is_empty() {
-        cache.sources.lookup(d.id) ?? seeker_core.json_null()
-    } else if d.columnar {
-        let .Some(backed) = materialize(r, mut cache, d) else { return .None }
-        backed.obj.clone()
-    } else {
-        d.obj.clone()
-    }
-    let hit: Vec<(str, seeker_core.JsonVal)> = [("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(cache.ids.lookup(d.id) ?? "")), ("_score", if shows_scores(spec.params) { jf(d.score) } else { seeker_core.json_null() })]
-    let shown: Option<seeker_core.JsonVal> = .Some(move source)
-    // Root hits only: a nested element keeps the record's source.
+    let id: str = ""
+    let shown: Option<seeker_core.JsonVal> = .None
+    // Root hits of a filtering or disabled mapping: id and view from one read. A nested
+    // element keeps the record's source.
+    let output: Option<(seeker_core.DocRecord, seeker_core.ReadSource)> = .None
     if cache.read_view && d.path.is_empty() && !r.source_unfiltered() {
-        if r.doc_for_output(d.id) is .Some(found) {
-            match found.1 {
-                .Same => {},
-                .Filtered(view) => shown = .Some(view.clone()),
-                .Disabled => shown = .None,
-            }
-        }
+        output = r.doc_for_output(d.id)
     }
+    if output is .Some(found) {
+        id = found.0.id.clone()
+        match found.1 {
+            .Same => shown = .Some(found.0.source.clone()),
+            .Filtered(view) => shown = .Some(view.clone()),
+            .Disabled => {},
+        }
+    } else {
+        if d.path.is_empty() {
+            if !fetch(r, mut cache, d.id) {
+                return .None
+            }
+            shown = .Some(cache.sources.lookup(d.id) ?? seeker_core.json_null())
+        } else if d.columnar {
+            let .Some(backed) = materialize(r, mut cache, d) else { return .None }
+            shown = .Some(backed.obj.clone())
+        } else {
+            shown = .Some(d.obj.clone())
+        }
+        let .Some(known) = external_id(r, mut cache, d.id) else { return .None }
+        id = known.clone()
+    }
+    let hit: Vec<(str, seeker_core.JsonVal)> = [("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(id)), ("_score", if shows_scores(spec.params) { jf(d.score) } else { seeker_core.json_null() })]
     if shown is .Some(value) {
         if filter_source(value, spec.params) is .Some(kept) {
             hit.push(("_source", kept.clone()))
@@ -109,7 +117,7 @@ priv fn accumulate_top_hits<R: ?Discard + seeker_core.ShardReader>(r: R, mut cac
                 sorts.push(ks.get_cloned(at) ?? seeker_core.json_null())
             }
         }
-        let id = if fetch(r, mut cache, d.id) { cache.ids.lookup(d.id) ?? "" } else { "" }
+        let id = external_id(r, mut cache, d.id) ?? ""
         max = .Some(std.f64.max(max ?? d.score, d.score))
         entries.push(seeker_core.json_obj([("o", seeker_core.json_arr(move sorts)), ("id", seeker_core.json_str(id)), ("i", jint(i)), ("score", jf(d.score))]))
     }
