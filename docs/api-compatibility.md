@@ -1,6 +1,6 @@
 # REST API compatibility
 
-Checked by reading the source, not by running it against a reference engine. Term vectors, sorting and cursors, the request cache, `profile`, bulk ids and the write gaps (including disabled `_source` and refresh behaviour) were checked at `c23bc14959e0`; `_source` reads and selectors and `_mtermvectors` request handling at `eada3c699d7c`; the rest at `f40279259c10`. Nothing here is certified against the OpenSearch or Elasticsearch test suites. "Supported" means the route exists with the usual request and response shapes, not that every parameter or edge case matches. Unrecognised options are often ignored without an error, so an HTTP 200 is not proof that an option took effect.
+Checked by reading the source, not by running it against a reference engine. Term vectors, sorting and cursors, the request cache, `profile`, bulk ids and the write gaps (including disabled `_source` and refresh behaviour) were checked at `c23bc14959e0`; `_mtermvectors` request handling at `eada3c699d7c`; `_source` reads, search output and selectors at `acd3299faab3`; the rest at `f40279259c10`. Nothing here is certified against the OpenSearch or Elasticsearch test suites. "Supported" means the route exists with the usual request and response shapes, not that every parameter or edge case matches. Unrecognised options are often ignored without an error, so an HTTP 200 is not proof that an option took effect.
 
 ## Supported routes
 
@@ -56,21 +56,24 @@ To guard against overwriting a newer write, read the document immediately before
 - **Scripts cannot change the operation.** `ctx.op` is ignored by `_update_by_query` and `_reindex`: `ctx.op = 'delete'` keeps the document and counts it as updated, and `ctx.op = 'noop'` does not stop a write or copy. Use a narrower query or `_delete_by_query` instead.
 - **Sliced scroll is not implemented.** `slice` is ignored, so each slice is likely to return every match.
 - **`GET /{index}/_search_shards` returns index statistics,** not shard routing.
-- **Mapping `_source` filters are weaker on search than on document reads.** Search hits and `top_hits` can still return excluded fields inside arrays or under literal dotted keys. See [Reading `_source`](#reading-_source).
+- **Mapping `_source` filters do not cover everything a search returns.** The `_source` of search hits and `top_hits` is filtered as on document reads, but highlights, `fields`, nested hits and some other outputs can still show excluded values. See [Reading `_source`](#reading-_source).
 
 ### Reading `_source`
 
 `GET /{index}/_doc/{id}`, `_source` and `_mget` return the latest write, refreshed or not. Search returns hits through its own path, so the two can differ.
 
-**Mapping filters** (`_source.includes`, `_source.excludes` and `enabled` in the mapping):
+**Mapping settings** (`_source.includes`, `_source.excludes` and `enabled`) apply to `_source` in `_doc`, `_source`, `_mget`, ordinary search hits (including `_msearch`, point in time and collapse `inner_hits`) and root-document `top_hits`:
 
-| | `_doc`, `_source`, `_mget` | Search hits, `top_hits` |
-|---|---|---|
-| Objects inside arrays | filtered | not filtered |
-| Literal dotted keys such as `"a.b"` under a pattern `a` | treated as below `a` | not treated as below `a` |
-| `_source` disabled | no `_source` in `_doc` and `_mget`; `GET` and `HEAD /{index}/_source/{id}` return 404 | `"_source": {}` unless the request turns the source off |
+- Includes and excludes reach into objects inside arrays, and a literal dotted key such as `"a.b"` counts as below `a`.
+- With `_source` disabled, `_doc`, `_mget`, search hits and root-document `top_hits` have no `_source` key. `GET` and `HEAD /{index}/_source/{id}` return 404.
+- A missing `_source` is not the same as `"_source": {}`, which is what an empty document, or a filter that leaves no fields, returns. Client code should allow for both.
 
-Do not rely on a mapping exclude to keep a field out of search responses.
+**Other search output is not filtered this way.** Do not rely on a mapping exclude to keep a value out of search responses:
+
+- Highlights, `fields`, fields named in `stored_fields`, `script_fields`, nested `inner_hits` and `top_hits` of nested objects read the source under weaker rules. They can show excluded fields inside arrays or under literal dotted keys, and can miss included fields inside arrays.
+- With `_source` disabled, do not expect highlights, `fields` values or nested `inner_hits` that depend on the source.
+- SQL, PPL and EQL also use the weaker rules, and a disabled source is empty to them (EQL events show `"_source": {}`).
+- `docvalue_fields`, sort values and aggregations can return indexed values of excluded fields.
 
 **Request filters** (`_source`, `_source_includes`, `_source_excludes`) apply on top of the mapping filter, on `_doc`, `_source`, `_mget`, `_search` and `_msearch`, including point in time. A literal dotted key counts as below its prefix.
 
@@ -78,9 +81,11 @@ Do not rely on a mapping exclude to keep a field out of search responses.
 - `_mget` is the other way round: a `_source` on an individual `docs` entry wins over the URL.
 - `_source=false` turns the source off whatever the other two say, and is a 400 on the `_source` endpoint. `_source_includes` replaces a path list given in `_source`.
 - The singular `_source_include` and `_source_exclude` are a 400.
-- `top_hits` takes its own `_source` option; the search's selector does not apply to it.
+- Request filters select what appears in `_source`. They do not filter highlights, `fields` or the other outputs listed above.
+- `top_hits` takes its own `_source` option; the search's selector and URL parameters do not apply to it. In that option use `false`, a pattern, a list, or `includes` / `excludes`. The singular keys `include` and `exclude` are ignored there, so they narrow nothing.
+- A search whose `stored_fields` does not list `_source` returns its main hits without it.
 
-**Stored bytes are not necessarily the bytes you sent.** Single-document writes and updates rewrite the JSON, while a bulk source line can be stored as written. Filtered reads rewrite it too. Compare `_source` as parsed JSON, not byte for byte.
+**Stored bytes are not necessarily the bytes you sent.** Single-document writes and updates rewrite the JSON, while a bulk source line can be stored as written. Filtered reads rewrite it too, as do `top_hits`. An ordinary search with no mapping or request filtering may pass the stored bytes through, but do not depend on it. Compare `_source` as parsed JSON, not byte for byte.
 
 ### Point in time
 
