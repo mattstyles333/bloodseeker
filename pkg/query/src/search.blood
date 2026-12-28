@@ -849,6 +849,16 @@ priv fn element_keys<R: ?Discard + seeker_core.ShardReader>(r: R, options: seeke
     out
 }
 
+/// What a nested hit reports for a missing value under `k`: the OpenSearch limit of an
+/// `integer` sent to the end `_first` or `_last` names, else as `missing_value`.
+priv fn element_missing<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey, mut ctx: Ctx) -> seeker_core.JsonVal {
+    let placed = scalar_text(k.missing)
+    if (placed == "_first" || placed == "_last") && field_type(r, real_field(r, k.field, mut ctx), mut ctx) is .Some(t) && t == .Integer {
+        return seeker_core.json_int(if k.missing_first == k.desc { 2147483647 } else { -2147483648 })
+    }
+    missing_value(k)
+}
+
 /// Adds the `inner_hits` of `q` for the element `scope` (the whole document at the root).
 priv fn nested_inner_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, id: str, scope: seeker_core.JsonVal, parent: str, above: Vec<(str, u64)>, mut ctx: Ctx, mut out: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
     let .Nested { path, query, inner_hits, .. } = q else { return }
@@ -906,14 +916,14 @@ priv fn nested_inner_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query,
             break
         }
         let at = order[i].0
-        let hit = seeker_core.json_obj([("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(id)), ("_nested", nested_identity(matches[at].0)), ("_score", seeker_core.json_float(matches[at].2))])
+        let hit = seeker_core.json_obj([("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(id)), ("_nested", nested_identity(matches[at].0)), ("_score", if keys.is_empty() { seeker_core.json_float(matches[at].2) } else { seeker_core.json_null() })])
         if element_source(r, path, matches[at].1, filter) is .Some(s) {
             hit.set_field("_source", s.clone())
         }
         if !keys.is_empty() {
             let values: Vec<seeker_core.JsonVal> = []
             for k in 0..keys.len() {
-                values.push(sort_cell(ranked[k].col, at) ?? missing_value(keys[k]))
+                values.push(sort_cell(ranked[k].col, at) ?? element_missing(r, keys[k], mut ctx))
             }
             hit.set_field("sort", seeker_core.json_arr(move values))
         }
