@@ -329,6 +329,13 @@ priv fn reap(gate: std.sync.Shared<std.sync.Mutex<GateState>>) needs { std.sys.C
 /// the engine. A write to one index takes only that index's cell. Catalog changes, and what
 /// neither covers, take the engine alone, which first takes every cell.
 priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, hub: std.sync.Shared<std.sync.Mutex<Hub>>, request: Inbound, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    // Before any shortcut, so that none runs a path the engine router would refuse.
+    if request.early is .None {
+        let shaped: Result<(), seeker_core.SeekerError> = try check_shape(request.call)
+        if shaped is .Err(err) {
+            return error_reply(err.clone())
+        }
+    }
     let ahead: Vec<Option<Ready>> = []
     let split = false
     let tries: u64 = 0

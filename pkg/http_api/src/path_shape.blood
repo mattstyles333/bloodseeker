@@ -1,0 +1,174 @@
+namespace seeker_http
+
+// The one list of path shapes and their methods. The split server and the engine router both
+// check it before dispatching, so a path that is not listed never reaches a handler.
+
+/// Refuses an unlisted path with 400, and a listed path with the wrong method with 405.
+fn check_shape(c: Call) -> () fails { seeker_core.SeekerError } {
+    let methods = shape_methods(c.segs.view_of())
+    if methods.is_empty() {
+        fail unsupported(c)
+    }
+    for m in methods.split(" ") {
+        if m == c.method {
+            return
+        }
+    }
+    fail seeker_core.SeekerError.new(405, "method_not_allowed_exception", "incorrect HTTP method for uri [${c.path}] and method [${c.method}], allowed: [$methods]")
+}
+
+/// The methods a path takes, space separated; empty when the path is not one we serve. A
+/// document id is any segment, including one that starts with `_`.
+priv fn shape_methods(segs: [str]) -> str {
+    if segs.len() == 0 {
+        return "GET HEAD"
+    }
+    let first = segs[0].clone()
+    // `_all` names indices only for the by-query actions.
+    let by_query = first == "_all" && segs.len() == 2 && (segs[1] == "_delete_by_query" || segs[1] == "_update_by_query")
+    if first.starts_with("_") && !by_query {
+        return cluster_shape(segs)
+    }
+    index_shape(segs)
+}
+
+priv fn index_shape(segs: [str]) -> str {
+    let n = segs.len()
+    if n == 1 {
+        return "GET HEAD PUT POST DELETE"
+    }
+    let third: str = if n > 2 { segs[2].clone() } else { "" }
+    match segs[1] {
+        "_doc" => if n == 2 { "POST" } else if n == 3 { "GET HEAD PUT POST DELETE" } else { "" },
+        "_create" => if n == 3 { "PUT POST" } else { "" },
+        "_source" => if n == 3 { "GET HEAD" } else { "" },
+        "_update" => if n == 3 { "POST" } else { "" },
+        "_bulk" => if n == 2 { "POST PUT" } else { "" },
+        "_search" => if n == 2 { "GET POST" } else if n == 3 && third == "point_in_time" { "POST" } else { "" },
+        "_mget" | "_msearch" | "_knn_search" | "_count" | "_mtermvectors" | "_analyze" | "_field_caps" | "_search_shards" => if n == 2 { "GET POST" } else { "" },
+        "_explain" => if n == 3 { "GET POST" } else { "" },
+        "_termvectors" => if n <= 3 { "GET POST" } else { "" },
+        "_pit" | "_update_by_query" | "_delete_by_query" | "_open" | "_close" | "_forcemerge" => if n == 2 { "POST" } else { "" },
+        "_refresh" | "_flush" => if n == 2 { "GET POST" } else { "" },
+        "_cache" => if n == 3 && third == "clear" { "POST" } else { "" },
+        "_mapping" | "_mappings" => if n == 2 { "GET HEAD PUT POST" } else if n == 4 && third == "field" { "GET" } else { "" },
+        "_settings" => if n == 2 { "GET HEAD PUT" } else if n == 3 { "GET" } else { "" },
+        "_stats" => if n <= 3 { "GET" } else { "" },
+        "_segments" => if n == 2 { "GET" } else { "" },
+        "_validate" => if n == 3 && third == "query" { "GET POST" } else { "" },
+        "_alias" | "_aliases" => if n == 2 { "GET HEAD" } else if n == 3 { "GET HEAD PUT POST DELETE" } else { "" },
+        "_rollover" => if n <= 3 { "POST" } else { "" },
+        "_eql" => if n == 3 && third == "search" { "GET POST" } else { "" },
+        _ => "",
+    }
+}
+
+priv fn cluster_shape(segs: [str]) -> str {
+    let n = segs.len()
+    let second: str = if n > 1 { segs[1].clone() } else { "" }
+    let third: str = if n > 2 { segs[2].clone() } else { "" }
+    match segs[0] {
+        "_search" => search_shape(segs),
+        "_msearch" | "_mget" | "_count" | "_analyze" | "_mtermvectors" | "_field_caps" => if n == 1 { "GET POST" } else { "" },
+        "_bulk" => if n == 1 { "POST PUT" } else { "" },
+        "_reindex" | "_forcemerge" => if n == 1 { "POST" } else { "" },
+        "_refresh" | "_flush" => if n == 1 { "GET POST" } else { "" },
+        "_cache" => if n == 2 && second == "clear" { "POST" } else { "" },
+        "_pit" => if n == 1 { "DELETE" } else { "" },
+        "_aliases" => if n == 1 { "GET HEAD PUT POST" } else { "" },
+        "_alias" => if n <= 2 { "GET HEAD" } else { "" },
+        "_mapping" => if n == 1 || (n == 3 && second == "field") { "GET" } else { "" },
+        "_settings" | "_stats" => if n <= 2 { "GET" } else { "" },
+        "_cluster" => match second {
+            "health" => if n <= 3 { "GET" } else { "" },
+            "state" => if n <= 4 { "GET" } else { "" },
+            "stats" => if n == 2 { "GET" } else { "" },
+            "settings" => if n == 2 { "GET PUT" } else { "" },
+            "allocation" => if n == 3 && third == "explain" { "GET POST" } else { "" },
+            _ => "",
+        },
+        "_nodes" => "GET",
+        "_cat" => if n <= 3 { "GET" } else { "" },
+        "_tasks" => if n <= 2 { "GET" } else if n == 3 && third == "_cancel" { "POST" } else { "" },
+        "_ui" => if n == 1 { "GET HEAD" } else { "" },
+        "_prometheus" => if n == 1 || (n == 2 && second == "metrics") { "GET" } else { "" },
+        "_security" => security_shape(segs),
+        "_ingest" => ingest_shape(segs),
+        "_index_template" | "_component_template" | "_template" => named(segs, 1, "GET HEAD", "GET HEAD PUT POST DELETE"),
+        "_data_stream" => named(segs, 1, "GET", "GET PUT DELETE"),
+        "_ilm" => if second == "policy" { named(segs, 2, "GET", "GET PUT POST DELETE") } else { "" },
+        "_plugins" => match second {
+            "_sql" | "_ppl" => if n == 2 || (n == 3 && third == "_explain") { "GET POST" } else { "" },
+            "_ism" => if third == "policies" { named(segs, 3, "GET", "GET PUT POST DELETE") } else { "" },
+            _ => "",
+        },
+        "_sql" | "_ppl" => if n == 1 || (n == 2 && second == "translate") { "GET POST" } else { "" },
+        "_snapshot" => snapshot_shape(segs),
+        "_internal" => if n == 3 { "POST" } else { "" },
+        _ => "",
+    }
+}
+
+/// A collection at `segs[..at]` whose items are one segment deeper. Names starting with `_`
+/// are reserved, so they can be read (`_all`) but never written.
+priv fn named(segs: [str], at: u64, list: str, item: str) -> str {
+    let n = segs.len()
+    if n == at {
+        return list.clone()
+    }
+    if n != at + 1 {
+        return ""
+    }
+    if segs[at].starts_with("_") { list.clone() } else { item.clone() }
+}
+
+priv fn search_shape(segs: [str]) -> str {
+    let n = segs.len()
+    if n == 1 {
+        return "GET POST"
+    }
+    if segs[1] == "scroll" {
+        return if n <= 3 { "GET POST DELETE" } else { "" }
+    }
+    if segs[1] != "point_in_time" {
+        return ""
+    }
+    if n == 2 { "DELETE" } else if n == 3 && segs[2] == "_all" { "GET DELETE" } else { "" }
+}
+
+priv fn security_shape(segs: [str]) -> str {
+    let n = segs.len()
+    if n < 2 || n > 3 {
+        return ""
+    }
+    match segs[1] {
+        "user" | "role" => named(segs, 2, "GET", "GET PUT POST DELETE"),
+        "api_key" => if n == 2 { "GET PUT POST DELETE" } else { "" },
+        _ => "",
+    }
+}
+
+priv fn ingest_shape(segs: [str]) -> str {
+    let n = segs.len()
+    if n < 2 || segs[1] != "pipeline" {
+        return ""
+    }
+    if (n == 3 && segs[2] == "_simulate") || (n == 4 && segs[3] == "_simulate") {
+        return "GET POST"
+    }
+    named(segs, 2, "GET", "GET PUT POST DELETE")
+}
+
+priv fn snapshot_shape(segs: [str]) -> str {
+    let n = segs.len()
+    if n <= 2 {
+        return named(segs, 1, "GET", "GET PUT POST DELETE")
+    }
+    if segs[1].starts_with("_") {
+        return ""
+    }
+    if n == 4 {
+        return if !segs[2].starts_with("_") && segs[3] == "_restore" { "POST" } else { "" }
+    }
+    named(segs, 2, "GET", "GET PUT POST DELETE")
+}

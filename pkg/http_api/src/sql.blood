@@ -21,6 +21,72 @@ priv fn hydrate(mut resp: seeker_core.SearchResponse) {
     }
 }
 
+/// The keyword sub-field to group on, when `f` is text that cannot be aggregated itself.
+priv fn keyword_of(f: seeker_core.FieldMapping) -> Option<str> {
+    if !(f.field_type == .Text && f.fielddata is .Some(on) && !on) {
+        return .None
+    }
+    let found: Option<str> = .None
+    for sub in f.sub_fields {
+        if sub.field_type == .Keyword && (found is .None || sub.name == "keyword") {
+            found = .Some(sub.name.clone())
+        }
+    }
+    found
+}
+
+/// The name to group `field` by: every index that maps it must agree on the sub-field.
+priv fn group_field(mappings: [seeker_core.IndexMapping], field: str) -> str {
+    let chosen = ""
+    for m in mappings {
+        let .Some(f) = seeker_core.IndexMapping.lookup_field(m, field) else { continue }
+        let .Some(sub) = keyword_of(f) else { return field.clone() }
+        let name = "$field.$sub"
+        if !chosen.is_empty() && chosen != name {
+            return field.clone()
+        }
+        chosen = name
+    }
+    if chosen.is_empty() { field.clone() } else { chosen }
+}
+
+/// Points the `terms` groups `g{depth}`, `g{depth+1}`, .. at keyword sub-fields. Row labels keep the SQL names.
+priv fn keyword_groups(mut aggs: seeker_core.JsonVal, mappings: [seeker_core.IndexMapping], depth: u64) {
+    let .Some(found) = aggs.get("g$depth") else { return }
+    let group = found
+    if group.get("terms") is .Some(body) {
+        let terms = body
+        if terms.get("field") is .Some(named) && named.as_str() is .Some(field) {
+            terms.set_field("field", js(group_field(mappings, field)))
+            group.set_field("terms", move terms)
+        }
+    }
+    if group.get("aggs") is .Some(inner) {
+        let subs = inner
+        keyword_groups(mut subs, mappings, depth + 1)
+        group.set_field("aggs", move subs)
+    }
+    aggs.set_field("g$depth", move group)
+}
+
+/// Groups on the keyword sub-field of text fields, as the OpenSearch SQL plugin does.
+priv fn BloodseekerEngine.group_on_keywords(e: BloodseekerEngine, mut plan: seeker_sql.SqlPlan) {
+    let .Some(found) = plan.dsl_body.get("aggs") else { return }
+    // A missing target is reported by the search itself; `_explain` answers without one.
+    let resolved: Option<Vec<str>> = try e.resolve(plan.target_index)
+    let .Some(names) = resolved else { return }
+    let mappings: Vec<seeker_core.IndexMapping> = []
+    for name in names {
+        let at: Option<u64> = try e.need(name)
+        if at is .Some(i) && !e.indices[i].closed {
+            mappings.push(e.merged_mapping(i))
+        }
+    }
+    let aggs = found
+    keyword_groups(mut aggs, mappings.view_of(), 0)
+    plan.dsl_body.set_field("aggs", move aggs)
+}
+
 /// Rows for `SHOW TABLES` and `DESCRIBE`.
 priv fn meta_rows(e: BloodseekerEngine, plan: seeker_sql.SqlPlan) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
     let resp = seeker_core.SearchResponse.new(1)
@@ -52,6 +118,7 @@ pub fn BloodseekerEngine.sql(mut e: BloodseekerEngine, c: Call, body: [u8], mode
     }
     let fetch = (request.get("fetch_size") ?? ji(1000)).as_i64() ?? 1000
     let plan = if ppl { seeker_sql.translate_ppl(text)? } else { seeker_sql.translate_sql(text, fetch.to_u64())? }
+    e.group_on_keywords(mut plan)
     if translate {
         return ok(plan.dsl_body)
     }
