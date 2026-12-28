@@ -34,12 +34,6 @@ priv fn meta_text(meta: seeker_core.JsonVal, key: str, fallback: str) -> str {
     if v.is_empty() { fallback.clone() } else { v }
 }
 
-priv fn meta_num(meta: seeker_core.JsonVal, key: str) -> Option<u64> {
-    let .Some(v) = meta.get(key) else { return .None }
-    let .Some(n) = v.as_i64() else { return .None }
-    .Some(n.to_u64())
-}
-
 /// NDJSON bulk; a failing item is reported in place and the rest still run.
 pub fn BloodseekerEngine.bulk(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let text = std.text.from_utf8_lossy(body)
@@ -50,7 +44,7 @@ pub fn BloodseekerEngine.bulk(mut e: BloodseekerEngine, default_index: str, body
     e.bulk_total += 1
     e.batching = true
     let done: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.bulk_lines(default_index, lines, q)
-    // Items applied before a malformed line stay applied, so they are synced on failure too.
+    // Synced on failure too: a later step can fail after items were applied.
     e.end_batch()?
     let reply = done?
     e.after_write(default_index, q)?
@@ -73,7 +67,39 @@ struct BulkReply {
     pub errors: bool,
 }
 
-/// Appends the action lines to `ops`; a request-level fault leaves the ones before it.
+/// Refuses metadata that is unknown, of the wrong type or meaningless for `verb`.
+priv fn check_metadata(verb: str, meta: seeker_core.JsonVal, at: u64) fails { seeker_core.SeekerError } {
+    for field in fields_of(meta) {
+        let key = field.0.clone()
+        if key == "_source" || is_guard(key) && !key.starts_with("_") {
+            continue
+        }
+        let text = field.1.as_str()
+        let ok = if key == "_index" {
+            !(text ?? "").is_empty()
+        } else if key == "_id" {
+            (field.1 is .Int { .. }) || !(text ?? "").is_empty()
+        } else if key == "op_type" {
+            let op = text ?? ""
+            (verb == "index" && (op == "index" || op == "create")) || (verb == "create" && op == "create")
+        } else if key == "routing" || key == "_routing" || key == "pipeline" || key == "retry_on_conflict" || key == "require_alias" {
+            (field.1 is .Str { .. }) || (field.1 is .Int { .. }) || (field.1 is .Bool { .. })
+        } else {
+            fail bad("Action/metadata line [$at] contains an unknown parameter [$key]")
+        }
+        if !ok {
+            fail bad("Action/metadata line [$at] has an invalid [$key]")
+        }
+    }
+    if meta.get("routing").is_some() && meta.get("_routing").is_some() {
+        fail bad("Action/metadata line [$at] repeats [routing]")
+    }
+    if (verb == "update" || verb == "delete") && meta.get("_id").is_none() {
+        fail bad("Action/metadata line [$at] is missing [_id]")
+    }
+}
+
+/// Appends the action lines to `ops`; a malformed one fails, unusable versioning is recorded.
 priv fn parse_actions(default_index: str, lines: Vec<view str>, q: Vec<(str, str)>, mut ops: Vec<BulkOp>) fails { seeker_core.SeekerError } {
     let at: u64 = 0
     while at < lines.len() {
@@ -87,10 +113,11 @@ priv fn parse_actions(default_index: str, lines: Vec<view str>, q: Vec<(str, str
                 continue
             },
         }
-        let entry = fields_of(line)
-        if entry.len() != 1 {
+        // The parsed tree has already merged repeated keys, so the text is scanned for them.
+        if !action_shape(std.bytes.of_str(lines[at - 1])) {
             fail bad("Malformed action/metadata line [$at]")
         }
+        let entry = fields_of(line)
         let verb = entry[0].0.clone()
         let meta = entry[0].1.clone()
         if verb != "index" && verb != "create" && verb != "update" && verb != "delete" {
@@ -99,23 +126,36 @@ priv fn parse_actions(default_index: str, lines: Vec<view str>, q: Vec<(str, str
         if verb != "delete" && at >= lines.len() {
             fail bad("missing source line for [$verb] on line [$at]")
         }
+        check_metadata(verb, meta, at)?
         // A delete has no source line.
         let source_at = at
         if verb != "delete" {
             at += 1
         }
         let index = meta_text(meta, "_index", default_index)
+        if index.is_empty() {
+            fail bad("Action/metadata line [${source_at}] is missing [_index]")
+        }
         let a = WriteArgs.new(index, sget(meta, "_id"))
         a.routing = meta_text(meta, "routing", sget(meta, "_routing"))
         if a.routing.is_empty() {
             a.routing = param(q, "routing") ?? ""
         }
         a.pipeline = meta_text(meta, "pipeline", param(q, "pipeline") ?? "")
-        a.if_seq_no = meta_num(meta, "if_seq_no")
-        a.if_primary_term = meta_num(meta, "if_primary_term")
-        a.version = meta_num(meta, "version")
-        a.version_type = meta_text(meta, "version_type", "internal")
         a.op_type = if verb == "create" { "create" } else { meta_text(meta, "op_type", "index") }
+        let guards: Vec<(str, seeker_core.JsonVal)> = []
+        for field in fields_of(meta) {
+            if is_guard(field.0) {
+                guards.push((field.0.clone(), field.1.clone()))
+            }
+        }
+        let kind: str = if verb == "index" { a.op_type.clone() } else { verb.clone() }
+        a.set_guards(kind, guards)
+        for p in q {
+            if is_guard(p.0) {
+                a.error = .Some(invalid_guard("[_bulk] does not accept the [${p.0}] parameter"))
+            }
+        }
         ops.push(BulkOp { verb: verb.clone(), args: move a, source_at, broken: .None })
     }
 }
@@ -160,11 +200,6 @@ priv fn BloodseekerEngine.bulk_target(e: BloodseekerEngine, op: BulkOp) -> Optio
 }
 
 priv fn BloodseekerEngine.bulk_one(mut e: BloodseekerEngine, op: BulkOp, lines: Vec<view str>, mut out: BulkReply) needs { std.sys.Fs, std.sys.Clock } {
-    if op.broken is .Some(err) {
-        out.errors = true
-        out.items.push(jo([("index", jo([("status", ji(400)), ("error", seeker_core.SeekerError.to_es_json(err))]))]))
-        return
-    }
     let source: view str = if op.verb == "delete" { "" } else { lines[op.source_at] }
     let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.bulk_item(op.verb, op.args, source)
     add_item(mut out, op, move result)
@@ -263,13 +298,14 @@ priv fn BloodseekerEngine.apply_ready(mut e: BloodseekerEngine, i: u64, op: Bulk
         // These bytes parsed when they were prepared.
         let parsed: Option<seeker_core.JsonVal> = try seeker_core.JsonVal.parse_bytes(source)
         if parsed is .Some(tree) {
-            e.replicate_index(e.indices[i].name, id, op.args.routing, tree)
+            e.replicate_index(e.indices[i].name, id, op.args, tree)
         }
     }
     add_item(mut out, op, move result)
 }
 
 priv fn BloodseekerEngine.commit_prepared(mut e: BloodseekerEngine, i: u64, s: u64, id: str, a: WriteArgs, move prepared: seeker_index.PreparedBulkDoc) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    a.check(a.op_type)?
     let op_type: str = if a.id.is_empty() { "create" } else { a.op_type.clone() }
     e.indices[i].shards[s].shard.set_bulk_mode(e.batching)
     let outcome = e.indices[i].shards[s].shard.index_doc_prepared(id, a.routing, move prepared, op_type, a.if_seq_no, a.if_primary_term, a.version, a.version_type)?
@@ -284,7 +320,16 @@ priv fn BloodseekerEngine.commit_prepared(mut e: BloodseekerEngine, i: u64, s: u
 /// every core, after its first one has had the chance to create the index and its fields.
 priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, default_index: str, lines: Vec<view str>, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let ops: Vec<BulkOp> = []
-    let parsed: Result<(), seeker_core.SeekerError> = try parse_actions(default_index, lines, q, mut ops)
+    parse_actions(default_index, lines, q, mut ops)?
+    // Every action line is checked before the first write.
+    for op in ops {
+        if op.broken is .Some(err) {
+            fail err.clone()
+        }
+        if op.args.error is .Some(err) {
+            fail err.clone()
+        }
+    }
     let out = BulkReply { items: [], errors: false }
     let slots: Vec<Option<Ready>> = std.mem.replace(mut e.ahead, [])
     while slots.len() < ops.len() {
@@ -323,10 +368,6 @@ priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, default_index: st
                 e.prepare_rest(i, ops, k, lines, mut slots)
             }
         }
-    }
-    // The actions before a faulty line are applied first, then the request fails.
-    if parsed is .Err(err) {
-        fail err.clone()
     }
     jo([("took", ji(0)), ("errors", jb(out.errors)), ("items", ja(std.mem.replace(mut out.items, [])))])
 }

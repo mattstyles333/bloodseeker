@@ -54,26 +54,35 @@ pub struct WriteArgs {
     pub id: str,
     pub routing: str,
     pub op_type: str,
+    /// The request named `op_type`, which only indexing accepts.
+    pub op_given: bool,
     pub if_seq_no: Option<u64>,
     pub if_primary_term: Option<u64>,
     pub version: Option<u64>,
     pub version_type: str,
     pub pipeline: str,
+    /// Set when the request's versioning parameters are unusable; no write may then happen.
+    pub error: Option<seeker_core.SeekerError>,
 }
 
 pub fn WriteArgs.new(index: str, id: str) -> WriteArgs {
-    WriteArgs { index: index.clone(), id: id.clone(), routing: "", op_type: "index", if_seq_no: .None, if_primary_term: .None, version: .None, version_type: "internal", pipeline: "" }
+    WriteArgs { index: index.clone(), id: id.clone(), routing: "", op_type: "index", op_given: false, if_seq_no: .None, if_primary_term: .None, version: .None, version_type: "internal", pipeline: "", error: .None }
 }
 
 pub fn WriteArgs.from_query(index: str, id: str, q: Vec<(str, str)>) -> WriteArgs {
     let a = WriteArgs.new(index, id)
     a.routing = param(q, "routing") ?? ""
     a.op_type = param(q, "op_type") ?? "index"
-    a.if_seq_no = num_param(q, "if_seq_no")
-    a.if_primary_term = num_param(q, "if_primary_term")
-    a.version = num_param(q, "version")
-    a.version_type = param(q, "version_type") ?? "internal"
+    a.op_given = param(q, "op_type").is_some()
     a.pipeline = param(q, "pipeline") ?? ""
+    let guards: Vec<(str, seeker_core.JsonVal)> = []
+    for p in q {
+        if is_guard(p.0) {
+            guards.push((p.0.clone(), js(p.1)))
+        }
+    }
+    // The method is unknown here; `check` applies the rules of the actual verb.
+    a.set_guards("index", guards)
     a
 }
 
@@ -567,9 +576,8 @@ fn BloodseekerEngine.replicates(e: BloodseekerEngine) -> bool {
     e.replicate && !e.cm.raft.peers.is_empty()
 }
 
-fn BloodseekerEngine.replicate_index(mut e: BloodseekerEngine, index: str, id: str, routing: str, doc: seeker_core.JsonVal) {
-    let routing_query = if routing.is_empty() { "" } else { "routing=${encode_part(routing)}" }
-    e.replicate_op(("PUT", "/${encode_part(index)}/_doc/${encode_part(id)}", routing_query), doc.to_json())
+fn BloodseekerEngine.replicate_index(mut e: BloodseekerEngine, index: str, id: str, a: WriteArgs, doc: seeker_core.JsonVal) {
+    e.replicate_op(("PUT", "/${encode_part(index)}/_doc/${encode_part(id)}", replica_query(a.routing, a)), doc.to_json())
 }
 
 pub fn BloodseekerEngine.replicate_op(mut e: BloodseekerEngine, request: (str, str, str), body: str) {
@@ -581,8 +589,12 @@ pub fn BloodseekerEngine.replicate_op(mut e: BloodseekerEngine, request: (str, s
 
 /// Indexes one document; returns the response body and the HTTP status.
 pub fn BloodseekerEngine.index_document(mut e: BloodseekerEngine, a: WriteArgs, source: seeker_core.JsonVal) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    a.check(a.op_type)?
     if !(source is .Object { .. }) {
         fail seeker_core.SeekerError.mapper_error("document must be a JSON object")
+    }
+    if a.id.len() > 512 {
+        fail bad("_id is too long, must be no longer than 512 bytes")
     }
     let i = e.write_index(a.index)?
     let id = a.id.clone()
@@ -590,9 +602,6 @@ pub fn BloodseekerEngine.index_document(mut e: BloodseekerEngine, a: WriteArgs, 
     if id.is_empty() {
         id = e.new_id()
         op = "create"
-    }
-    if id.len() > 512 {
-        fail bad("_id is too long, must be no longer than 512 bytes")
     }
     let pipeline = a.pipeline.clone()
     if pipeline.is_empty() {
@@ -645,13 +654,14 @@ priv fn BloodseekerEngine.store_document(mut e: BloodseekerEngine, i: u64, a: Wr
     e.indexed_total += 1
     e.indices[i].gen += 1
     if e.replicates() {
-        e.replicate_index(name, id, a.routing, doc)
+        e.replicate_index(name, id, a, doc)
     }
     let status: u16 = if outcome.created { 201 } else { 200 }
     (write_json(name, outcome), status)
 }
 
 pub fn BloodseekerEngine.delete_document(mut e: BloodseekerEngine, a: WriteArgs) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    a.check("delete")?
     let target = seeker_ingest.resolve_write_target(e.cm.cluster, a.index)?
     let _ = e.need(target)?
     let i = e.write_index(target)?
@@ -661,7 +671,7 @@ pub fn BloodseekerEngine.delete_document(mut e: BloodseekerEngine, a: WriteArgs)
         old = e.indices[i].shards[s].shard.live_doc_id(a.id)
     }
     e.indices[i].shards[s].shard.set_bulk_mode(e.batching)
-    let outcome = e.indices[i].shards[s].shard.delete_doc(a.id, a.if_seq_no, a.if_primary_term)?
+    let outcome = e.indices[i].shards[s].shard.delete_versioned(a.id, a.if_seq_no, a.if_primary_term, a.version, a.version_type)?
     e.indices[i].shards[s].dirty = true
     e.indices[i].gen += 1
     for g in 0..e.indices[i].shards[s].graphs.len() {
@@ -669,8 +679,7 @@ pub fn BloodseekerEngine.delete_document(mut e: BloodseekerEngine, a: WriteArgs)
             e.indices[i].shards[s].graphs[g].1.delete(d)
         }
     }
-    let routing_query = if a.routing.is_empty() { "" } else { "routing=${encode_part(a.routing)}" }
-    e.replicate_op(("DELETE", "/${encode_part(target)}/_doc/${encode_part(a.id)}", routing_query), "")
+    e.replicate_op(("DELETE", "/${encode_part(target)}/_doc/${encode_part(a.id)}", replica_query(a.routing, a)), "")
     let status: u16 = if outcome.result == "not_found" { 404 } else { 200 }
     (write_json(target, outcome), status)
 }
@@ -693,6 +702,7 @@ pub fn BloodseekerEngine.get_record(e: BloodseekerEngine, i: u64, id: str, routi
 
 /// The `_update` API: partial `doc`, `script`, `upsert` and `doc_as_upsert`.
 pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs, body: seeker_core.JsonVal) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    a.check("update")?
     let i = e.write_index(a.index)?
     let name = e.indices[i].name.clone()
     let found = e.get_record(i, a.id, a.routing)

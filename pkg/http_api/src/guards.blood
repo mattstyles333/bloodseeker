@@ -1,0 +1,160 @@
+namespace seeker_http
+
+/// The highest `version` a request may supply.
+const MAX_VERSION: u64 = 9223372036854775806
+
+/// The highest `if_seq_no` and `if_primary_term`.
+const MAX_SEQ: u64 = 9223372036854775807
+
+/// Whether a parameter or metadata key decides if a write may happen.
+fn is_guard(key: str) -> bool {
+    key == "version" || key == "version_type" || key == "if_seq_no" || key == "if_primary_term" || key == "_version" || key == "_version_type"
+}
+
+fn invalid_guard(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "action_request_validation_exception", "Validation Failed: 1: $reason;")
+}
+
+fn bad_guard(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "illegal_argument_exception", reason)
+}
+
+/// A decimal integer in `0..=max`, given as a JSON integer or a string.
+fn guard_number(key: str, v: seeker_core.JsonVal, max: u64) -> u64 fails { seeker_core.SeekerError } {
+    let text: str = match v {
+        .Int { val } => "$val",
+        .Str { val } => val.clone(),
+        _ => fail bad_guard("[$key] must be an integer"),
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(text)
+    let .Some(n) = parsed else { fail bad_guard("failed to parse [$key] value [$text]") }
+    if n < 0 || n.to_u64() > max {
+        fail invalid_guard("illegal $key value [$n]")
+    }
+    n.to_u64()
+}
+
+/// Strictly reads the versioning parameters into `a`. `verb` is `delete`, `update`,
+/// `create` or `index`.
+priv fn WriteArgs.read_guards(mut a: WriteArgs, verb: str, guards: Vec<(str, seeker_core.JsonVal)>) fails { seeker_core.SeekerError } {
+    let seen: Set<str> = Set.new()
+    for g in guards {
+        let key = g.0.clone()
+        if !seen.insert(key.clone()) {
+            fail invalid_guard("[$key] must not be repeated")
+        }
+        if key == "version" {
+            a.version = .Some(guard_number(key, g.1, MAX_VERSION)?)
+        } else if key == "if_seq_no" {
+            a.if_seq_no = .Some(guard_number(key, g.1, MAX_SEQ)?)
+        } else if key == "if_primary_term" {
+            a.if_primary_term = .Some(guard_number(key, g.1, MAX_SEQ)?)
+        } else if key == "version_type" {
+            let kind = g.1.as_str() ?? ""
+            if kind != "internal" && kind != "external" && kind != "external_gt" && kind != "external_gte" {
+                fail bad_guard("version type [$kind] is not supported")
+            }
+            a.version_type = kind.clone()
+        } else {
+            fail bad_guard("unknown parameter [$key]")
+        }
+    }
+    if a.if_seq_no.is_some() != a.if_primary_term.is_some() || (a.if_primary_term ?? 1) == 0 {
+        fail invalid_guard("if_seq_no and if_primary_term must be set together, with a positive primary term")
+    }
+    a.check_versions(verb)?
+}
+
+priv fn WriteArgs.check_versions(a: WriteArgs, verb: str) fails { seeker_core.SeekerError } {
+    if a.if_seq_no.is_some() && a.id.is_empty() {
+        fail invalid_guard("an id must be provided for compare and write operations")
+    }
+    if a.if_seq_no.is_some() && verb == "create" {
+        fail invalid_guard("create operations do not support compare and write")
+    }
+    let external = a.version_type != "internal"
+    if !external && a.version.is_some() {
+        fail invalid_guard("internal versioning can not be used for optimistic concurrency control")
+    }
+    if external && a.version.is_none() {
+        fail invalid_guard("version type [${a.version_type}] requires a version")
+    }
+    if !external {
+        return
+    }
+    if a.if_seq_no.is_some() {
+        fail invalid_guard("compare and write operations can not use versioning")
+    }
+    if verb == "create" || verb == "update" {
+        fail invalid_guard("$verb operations only support internal versioning")
+    }
+    if a.id.is_empty() {
+        fail invalid_guard("an id must be provided if version type or value are set")
+    }
+}
+
+fn WriteArgs.set_guards(mut a: WriteArgs, verb: str, guards: Vec<(str, seeker_core.JsonVal)>) {
+    let read: Result<(), seeker_core.SeekerError> = try a.read_guards(verb, guards)
+    if read is .Err(err) {
+        a.error = .Some(err.clone())
+    }
+}
+
+/// Fails before anything is touched when `op_type` or versioning cannot apply to `verb`.
+fn WriteArgs.check(a: WriteArgs, verb: str) fails { seeker_core.SeekerError } {
+    if a.error is .Some(err) {
+        fail err.clone()
+    }
+    if a.op_type != "index" && a.op_type != "create" {
+        fail invalid_guard("unknown op_type [${a.op_type}]")
+    }
+    if a.op_given && (verb == "delete" || verb == "update") {
+        fail invalid_guard("$verb operations do not accept op_type")
+    }
+    a.check_versions(verb)?
+}
+
+/// Whether an action line is one verb whose metadata is an object without repeated keys.
+fn action_shape(line: Vec<u8>) -> bool {
+    let found: Result<bool, std.json.Bad> = try scan_action(line)
+    match found {
+        .Ok(sound) => sound,
+        .Err(_) => false,
+    }
+}
+
+fn scan_action(line: Vec<u8>) -> bool fails { std.json.Bad } {
+    let cur = std.json.Pull.new(line.view_of())
+    if !(cur.peek_kind()? is .Object) {
+        return false
+    }
+    let verbs: u64 = 0
+    let keys: Set<str> = Set.new()
+    cur.enter_object()?
+    while cur.next_field_key()? is .Some(_) {
+        verbs += 1
+        if !(cur.peek_kind()? is .Object) {
+            return false
+        }
+        cur.enter_object()?
+        while cur.next_field_key()? is .Some(name) {
+            if !keys.insert(std.json.key_str(name)?) {
+                return false
+            }
+            cur.skip_value()?
+        }
+    }
+    verbs == 1
+}
+
+/// The query a peer needs to apply the same write: routing and external versioning.
+fn replica_query(routing: str, a: WriteArgs) -> str {
+    let parts: Vec<str> = []
+    if !routing.is_empty() {
+        parts.push("routing=${encode_part(routing)}")
+    }
+    if a.version is .Some(v) {
+        parts.push("version=$v&version_type=${a.version_type}")
+    }
+    std.text.join(parts, "&")
+}
