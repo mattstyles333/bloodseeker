@@ -555,18 +555,21 @@ priv fn scroll_id_shape(id: str) -> bool {
 priv fn valid_scroll_id(id: str) -> bool { id == "_all" || scroll_id_shape(id) }
 
 /// Body `scroll_id`: a string or an array of strings, unchanged; any other type is refused
-/// before the scroll store is touched. Clear parses scalar null and other wrong types with
-/// their own measured parser error.
+/// before the scroll store is touched. Clear parses scalar and array-element structural types
+/// with their own measured parser error.
 priv fn push_scroll_ids(v: seeker_core.JsonVal, clearing: bool, mut ids: Vec<str>) fails { seeker_core.SeekerError } {
     if v.as_array() is .Some(list) {
         for x in list {
+            if clearing && (x is .Null || x is .Object { .. } || x is .Array { .. }) {
+                fail bad("scroll_id array element should only contain scroll_id")
+            }
             ids.push(x.as_str() ?? "")
         }
         return
     }
     let .Some(text) = v.as_str() else {
         if clearing {
-            if v is .Null {
+            if v is .Null || v is .Object { .. } {
                 fail bad("scroll_id element should only contain scroll_id")
             }
             fail bad("Cannot parse scroll id")
