@@ -529,25 +529,109 @@ fn scroll_phase_error(move err: seeker_core.SeekerError) -> seeker_core.SeekerEr
     err
 }
 
+/// The reference's parser token for a body `scroll_id` that is neither a string nor an array.
+priv fn scroll_id_kind(v: seeker_core.JsonVal) -> str {
+    match v {
+        .Null => "VALUE_NULL",
+        .Bool { .. } => "VALUE_BOOLEAN",
+        .Int { .. } | .Float { .. } => "VALUE_NUMBER",
+        .Array { .. } => "START_ARRAY",
+        .Object { .. } => "START_OBJECT",
+        .Str { .. } => "VALUE_STRING",
+    }
+}
+
+/// Locally issued scroll cursors are 64 lowercase hexadecimal characters.
+priv fn scroll_id_shape(id: str) -> bool {
+    id.len() == 64 && for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            break false
+        }
+    } else {
+        true
+    }
+}
+
+priv fn valid_scroll_id(id: str) -> bool { id == "_all" || scroll_id_shape(id) }
+
+/// Body `scroll_id`: a string or an array of strings, unchanged; any other type is refused
+/// before the scroll store is touched. Clear parses scalar and array-element structural types
+/// with their own measured parser error.
+priv fn push_scroll_ids(v: seeker_core.JsonVal, clearing: bool, mut ids: Vec<str>) fails { seeker_core.SeekerError } {
+    if v.as_array() is .Some(list) {
+        if !clearing {
+            let kind = scroll_id_kind(v)
+            fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "Unknown parameter [scroll_id] in request body or parameter is of the wrong type[$kind] ")
+        }
+        for x in list {
+            if x is .Null || x is .Object { .. } || x is .Array { .. } {
+                fail bad("scroll_id array element should only contain scroll_id")
+            }
+            ids.push(x.as_str() ?? "")
+        }
+        return
+    }
+    let .Some(text) = v.as_str() else {
+        if clearing {
+            if v is .Null || v is .Object { .. } {
+                fail bad("scroll_id element should only contain scroll_id")
+            }
+            fail bad("Cannot parse scroll id")
+        }
+        let kind = scroll_id_kind(v)
+        fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "Unknown parameter [scroll_id] in request body or parameter is of the wrong type[$kind] ")
+    }
+    ids.push(text)
+}
+
+/// Validate every clear id before the first removal: issued-shape cursors, or `_all` alone.
+/// Malformed and mixed-`_all` lists fail closed without touching the scroll store.
+priv fn check_clear_scroll_ids(ids: Vec<str>) fails { seeker_core.SeekerError } {
+    if ids.is_empty() {
+        fail invalid_guard("no scroll ids specified")
+    }
+    let all = false
+    for id in ids {
+        if id == "_all" {
+            all = true
+        } else if !scroll_id_shape(id) {
+            fail bad("Cannot parse scroll id")
+        }
+    }
+    if all && ids.len() > 1 {
+        fail bad("Cannot parse scroll id")
+    }
+}
+
 pub fn BloodseekerEngine.scroll(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Clock } fails { seeker_core.SeekerError } {
     let request = parse_body(body)?
     let ids: Vec<str> = []
-    let given = request.get("scroll_id") ?? js(param(c.q, "scroll_id") ?? (if c.segs.len() > 2 { c.segs[2].clone() } else { "" }))
-    if given.as_array() is .Some(list) {
-        for x in list {
-            ids.push(x.as_str() ?? "")
-        }
-    } else {
-        ids.push(given.as_str() ?? "")
+    let clearing = c.method == "DELETE"
+    if clearing && param(c.q, "scroll") is .Some(_) {
+        fail bad("request [/_search/scroll] contains unrecognized parameter: [scroll] -> did you mean [scroll_id]?")
     }
-    if c.method == "DELETE" {
+    let from_query = param(c.q, "scroll_id")
+    let from_path: Option<str> = if c.segs.len() > 2 { .Some(c.segs[2].clone()) } else { .None }
+    let given = request.get("scroll_id")
+    if given is .Some(v) {
+        push_scroll_ids(v, clearing, mut ids)?
+    } else if from_path is .Some(v) {
+        ids.push(v.clone())
+    } else if from_query is .Some(v) {
+        ids.push(v.clone())
+    } else if clearing {
+        fail invalid_guard("no scroll ids specified")
+    } else {
+        fail invalid_guard("scrollId is missing")
+    }
+    if clearing {
+        check_clear_scroll_ids(ids)?
         let freed: u64 = 0
         for id in ids {
-            if e.cm.scroll_clear(id) {
-                freed += 1
-            }
+            freed += e.cm.scroll_clear_count(id)
         }
-        return ok(jo([("succeeded", jb(true)), ("num_freed", ju(freed))]))
+        return coded(if freed == 0 { 404 } else { 200 }, jo([("succeeded", jb(true)), ("num_freed", ju(freed))]))
     }
     if ids.is_empty() {
         fail bad("missing scroll id")
@@ -557,6 +641,9 @@ pub fn BloodseekerEngine.scroll(mut e: BloodseekerEngine, c: Call, body: [u8]) -
     let text: str = if ttl.is_empty() { param(c.q, "scroll") ?? "" } else { ttl }
     if !text.is_empty() {
         keep = .Some(seeker_core.parse_interval_ms(text)?)
+    }
+    if !valid_scroll_id(ids[0]) {
+        fail bad("Cannot parse scroll id")
     }
     let result: Result<seeker_core.SearchResponse, seeker_core.SeekerError> = try e.cm.scroll_next(ids[0], keep, now_ms())
     let resp = match result {
