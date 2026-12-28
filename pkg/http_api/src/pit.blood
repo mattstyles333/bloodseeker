@@ -450,9 +450,20 @@ priv fn frozen_shards(p: PublishedIndex, req: seeker_core.SearchRequest, local: 
     if !source_checked(req) && (req.from > window || req.size > window - req.from) {
         fail bad("Result window is too large, from + size must be less than or equal to: [$window]")
     }
+    let refusal = refused.clone()
+    if source_checked(req) && refusal is .None {
+        let bounds = seeker_query.malformed_range_bounds(local.query, local.post_filter)
+        if !bounds.is_empty() {
+            let mappings: Vec<seeker_core.IndexMapping> = [p.mapping.clone()]
+            for s in 0..p.shards.len() {
+                std.sync.Shared.with(p.shards[s], { h => mappings.push(h.mapping().clone()) })
+            }
+            refusal = bound_refusal(bounds.view_of(), mappings.view_of())
+        }
+    }
     let outs: Vec<ShardOut> = []
     for s in 0..p.shards.len() {
-        if refused is .Some(error) {
+        if refusal is .Some(error) {
             outs.push(refused_shard(local, s.to_u32(), error))
             continue
         }
