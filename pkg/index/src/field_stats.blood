@@ -1,0 +1,94 @@
+namespace seeker_index
+
+/// `(doc_count, sum_doc_freq, sum_ttf)` of the live documents of `field`, read in one pass.
+pub fn Shard.r_field_totals(s: Shard, field: str) -> (u64, u64, u64) {
+    // One bit per `doc_id`, so a document counts once however many terms it holds.
+    let seen: Vec<u64> = Vec.filled((s.next_doc_id.to_u64() + 63) / 64, 0)
+    let docs: u64 = 0
+    let df: u64 = 0
+    let ttf: u64 = 0
+    for i in 0..s.segments.len_linear() {
+        let untouched = s.untouched(i)
+        let .Some(part) = std.sync.Shared.with(s.segments[i], { seg =>
+            if seg.field_at.lookup(field) is .Some(k) { Option.Some(seg.reading({ m => seg.fields[k].live_totals(m.view_of(), s.seg_live[i], untouched, mut seen) })) } else { Option.None }
+        }) else { continue }
+        docs += part.0
+        df += part.1
+        ttf += part.2
+    }
+    (docs, df, ttf)
+}
+
+/// One segment's share of `r_field_totals`. Text and keyword fields add one to a document's
+/// length per token, so a segment without deletions needs only its lengths and dictionary.
+/// Deleted documents, and fields without lengths, take a walk of the posting lists.
+fn FieldRef.live_totals(f: FieldRef, src: [u8], live: bitmap.Dense, untouched: bool, mut seen: Vec<u64>) -> (u64, u64, u64) {
+    let lengths_suffice = untouched && u32_count(f.len_doc) > 0
+    let docs: u64 = 0
+    let df: u64 = 0
+    let ttf: u64 = 0
+    let cache = PostCache.new()
+    for b in 0..f.dict_blocks() {
+        let d = f.dict(src, b)
+        let buf = if f.terms_blocked { d.body.view_of() } else { src }
+        for i in 0..d.terms.count {
+            if lengths_suffice {
+                df += u32_at(buf, d.terms.df, i).to_u64()
+                continue
+            }
+            let range = d.terms.postings(buf, i)
+            let part = f.with_posts(src, range.0, range.1, mut cache, { posts => tally_postings(posts, live, mut seen) })
+            docs += part.0
+            df += part.1
+            ttf += part.2
+        }
+    }
+    if lengths_suffice {
+        return (u32_count(f.len_doc), df, f.total_len)
+    }
+    (docs, df, ttf)
+}
+
+/// Moves `pos` past `n` varints: each ends at its first byte below `0x80`.
+fn skip_varints(src: [u8], mut pos: u64, n: u64) {
+    let left = n
+    while left > 0 && pos < src.len() {
+        if src[pos] < 0x80 {
+            left -= 1
+        }
+        pos += 1
+    }
+}
+
+/// `(documents not yet in seen, live postings, their total term frequency)` of one term.
+fn tally_postings(posts: [u8], live: bitmap.Dense, mut seen: Vec<u64>) -> (u64, u64, u64) {
+    let docs: u64 = 0
+    let df: u64 = 0
+    let ttf: u64 = 0
+    let pos: u64 = 0
+    let doc: u64 = 0
+    while pos < posts.len() {
+        doc += read_n(posts, mut pos)
+        let head = read_n(posts, mut pos)
+        let tf = head >> 2
+        let kind = head & 3
+        if kind == PER_TOKEN {
+            skip_varints(posts, mut pos, tf * 3)
+        } else if kind == COUNTED {
+            let positions = read_n(posts, mut pos)
+            skip_varints(posts, mut pos, positions)
+            let offsets = read_n(posts, mut pos)
+            skip_varints(posts, mut pos, offsets * 2)
+        }
+        if live.contains(doc) {
+            df += 1
+            ttf += tf
+            let bit = 1u64 << (doc % 64)
+            if (seen[doc / 64] & bit) == 0 {
+                seen[doc / 64] |= bit
+                docs += 1
+            }
+        }
+    }
+    (docs, df, ttf)
+}

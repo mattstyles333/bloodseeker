@@ -137,12 +137,23 @@ priv fn view_cat_indices(v: View, c: Call) -> HttpResponseData fails { seeker_co
     render(out, c.q)
 }
 
+/// Document counts come from the published snapshot, so roots and nested rows agree with each
+/// other and publishing a write never walks the nested tables.
 priv fn view_stats(v: View, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let rows: Vec<IndexFigures> = []
     for name in v.resolve(expr)? {
         let i = v.need(name)?
         std.sync.Shared.with(v.indices[i], { x =>
-            rows.push(IndexFigures { name: name.clone(), uuid: x.uuid.clone(), shards: x.shard_mappings.len(), totals: x.totals })
+            std.sync.Shared.with(x.published, { p =>
+                let docs: u64 = 0
+                let deleted: u64 = 0
+                for s in 0..p.shards.len() {
+                    let part = p.shards[s].snap.stats_docs()
+                    docs += part.0
+                    deleted += part.1
+                }
+                rows.push(IndexFigures { name: name.clone(), uuid: x.uuid.clone(), shards: x.shard_mappings.len(), totals: (docs, deleted, x.totals.2, x.totals.3) })
+            })
         })
     }
     stats_body(rows)

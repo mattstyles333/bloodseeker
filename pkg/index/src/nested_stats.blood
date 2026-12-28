@@ -1,0 +1,40 @@
+namespace seeker_index
+
+/// Nested rows of one segment table as `(live, deleted)`, from its element counts alone.
+fn TableRef.row_counts(t: TableRef, src: [u8], live: bitmap.Dense, untouched: bool) -> (u64, u64) {
+    let alive: u64 = 0
+    let dead: u64 = 0
+    for slot in 0..u32_count(t.doc_ids) {
+        let n = u32_at(src, t.elem_count, slot).to_u64()
+        if untouched || live.contains(u32_at(src, t.doc_ids, slot).to_u64()) {
+            alive += n
+        } else {
+            dead += n
+        }
+    }
+    (alive, dead)
+}
+
+/// Searchable documents as `_stats` counts them, roots and nested rows alike, as
+/// `(live, deleted)`. `_count` and scoring stay with roots.
+pub fn Shard.stats_docs(s: Shard) -> (u64, u64) {
+    let alive: u64 = 0
+    let dead: u64 = 0
+    for i in 0..s.segments.len_linear() {
+        let untouched = s.untouched(i)
+        let part = std.sync.Shared.with(s.segments[i], { g =>
+            let roots = s.seg_live[i].len()
+            let sum = (roots, g.doc_ids.len() - roots)
+            for k in 0..g.tables.len() {
+                let rows = g.reading({ m => g.tables[k].row_counts(m.view_of(), s.seg_live[i], untouched) })
+                sum = (sum.0 + rows.0, sum.1 + rows.1)
+            }
+            sum
+        })
+        alive += part.0
+        dead += part.1
+    }
+    (alive, dead)
+}
+
+pub fn ShardSnapshot.stats_docs(s: ShardSnapshot) -> (u64, u64) { s.shard.stats_docs() }

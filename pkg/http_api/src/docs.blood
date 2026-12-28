@@ -120,11 +120,11 @@ priv fn parse_actions(default_index: str, lines: Vec<view str>, q: Vec<(str, str
     }
 }
 
-priv fn add_item(mut out: BulkReply, op: BulkOp, result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError>) {
-    match result {
-        .Ok(r) => {
-            let item = r.0.clone()
-            item.set_field("status", ju(r.1.to_u64()))
+priv fn add_item(mut out: BulkReply, op: BulkOp, move result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError>) {
+    match move result {
+        .Ok(pair) => {
+            let (item, status) = move pair
+            item.set_field("status", ju(status.to_u64()))
             out.items.push(jo([(op.verb.clone(), move item)]))
         },
         .Err(err) => {
@@ -167,7 +167,7 @@ priv fn BloodseekerEngine.bulk_one(mut e: BloodseekerEngine, op: BulkOp, lines: 
     }
     let source: view str = if op.verb == "delete" { "" } else { lines[op.source_at] }
     let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.bulk_item(op.verb, op.args, source)
-    add_item(mut out, op, result)
+    add_item(mut out, op, move result)
 }
 
 /// A bulk document parsed and analyzed before its turn to be written.
@@ -176,6 +176,7 @@ struct Ready {
     pub schema: u64,
     /// Empty when the id is still to be generated.
     pub id: str,
+    /// The parsed source, kept only for a document that `needs_dynamic`; null otherwise.
     pub doc: seeker_core.JsonVal,
     pub prepared: seeker_index.PreparedBulkDoc,
 }
@@ -205,6 +206,8 @@ fn prepare_all<A: seeker_core.TextAnalyzer>(mappings: Vec<seeker_core.IndexMappi
         match move one {
             .Ok(pair) => {
                 let (doc, prepared) = move pair
+                // An unused tree is freed here, on the workers, not by the one writer.
+                let doc = if prepared.needs_dynamic { move doc } else { seeker_core.json_null() }
                 slots[todo[n].op] = .Some(Ready { uuid: uuid.clone(), schema, id: todo[n].id.clone(), doc: move doc, prepared: move prepared })
             },
             .Err(_) => {},
@@ -246,20 +249,24 @@ priv fn BloodseekerEngine.prepare_rest(mut e: BloodseekerEngine, i: u64, ops: Ve
 }
 
 /// Writes a prepared document; one that brings new fields is indexed the ordinary way.
-priv fn BloodseekerEngine.apply_ready(mut e: BloodseekerEngine, i: u64, op: BulkOp, move ready: Ready, mut out: BulkReply) needs { std.sys.Fs, std.sys.Clock } {
+priv fn BloodseekerEngine.apply_ready(mut e: BloodseekerEngine, i: u64, op: BulkOp, move ready: Ready, source: str, mut out: BulkReply) needs { std.sys.Fs, std.sys.Clock } {
     let Ready { uuid: _, schema: _, id: chosen, doc, prepared } = move ready
     if prepared.needs_dynamic {
         let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.index_document(op.args, doc)
-        add_item(mut out, op, result)
+        add_item(mut out, op, move result)
         return
     }
     let id = if !chosen.is_empty() { move chosen } else if op.args.id.is_empty() { e.new_id() } else { op.args.id.clone() }
     let s = shard_of(e, i, id, op.args.routing)
     let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.commit_prepared(i, s, id, op.args, move prepared)
     if result is .Ok(_) && e.replicates() {
-        e.replicate_index(e.indices[i].name, id, op.args.routing, doc)
+        // These bytes parsed when they were prepared.
+        let parsed: Option<seeker_core.JsonVal> = try seeker_core.JsonVal.parse_bytes(source)
+        if parsed is .Some(tree) {
+            e.replicate_index(e.indices[i].name, id, op.args.routing, tree)
+        }
     }
-    add_item(mut out, op, result)
+    add_item(mut out, op, move result)
 }
 
 priv fn BloodseekerEngine.commit_prepared(mut e: BloodseekerEngine, i: u64, s: u64, id: str, a: WriteArgs, move prepared: seeker_index.PreparedBulkDoc) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
@@ -300,7 +307,7 @@ priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, default_index: st
                 if e.usable(i, slots[k]) || warmed.contains(ops[k].args.index) {
                     if std.mem.replace(mut slots[k], .None) is .Some(r) {
                         if r.uuid == e.indices[i].uuid && r.schema == e.indices[i].schema && r.id.len() <= 512 && ops[k].args.id.len() <= 512 {
-                            e.apply_ready(i, ops[k], move r, mut out)
+                            e.apply_ready(i, ops[k], move r, lines[ops[k].source_at], mut out)
                             done = true
                         }
                     }

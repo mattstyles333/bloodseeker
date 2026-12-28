@@ -36,6 +36,9 @@ struct ParsedNested {
     pub elems: Vec<ParsedElem>,
 }
 
+/// Raw bytes of one document whose token streams are kept for reuse.
+const MEMO_BYTES: u64 = 32768
+
 /// An analyzed document, ready to be indexed.
 pub struct ParsedDoc {
     fields: Vec<ParsedField>,
@@ -43,10 +46,13 @@ pub struct ParsedDoc {
     nested: Vec<ParsedNested>,
     /// The `(nested, element)` slots being walked, innermost last.
     open: Vec<(u64, u64)>,
+    /// Token streams by analyzer and text: `copy_to` and multi-fields repeat both.
+    memo: Map<(str, str), Vec<seeker_core.Token>>,
+    memo_bytes: u64,
 }
 
 fn ParsedDoc.new() -> ParsedDoc {
-    ParsedDoc { fields: [], at: Map.new(), nested: [], open: [] }
+    ParsedDoc { fields: [], at: Map.new(), nested: [], open: [], memo: Map.new(), memo_bytes: 0 }
 }
 
 /// The index of `name`'s entry, creating it (which marks the field as existing).
@@ -130,6 +136,7 @@ fn ParsedDoc.add_value(mut p: ParsedDoc, field: u64, keep: bool, move value: see
 
 /// Packs the postings, dropping the per-term vectors a buffered document would hold.
 fn ParsedDoc.pack(mut p: ParsedDoc) {
+    p.memo = Map.new()
     for i in 0..p.fields.len() {
         let terms = std.mem.take(mut p.fields[i].terms)
         p.fields[i].term_at = Map.new()

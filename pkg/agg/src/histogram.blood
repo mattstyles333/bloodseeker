@@ -1,0 +1,100 @@
+namespace seeker_agg
+
+// Numeric `histogram` over one column of a nested batch. Buckets, their first-seen order and
+// the once-per-element count match `group_histogram` over the same elements.
+
+/// The resolved `histogram` parameters and the bucket already found for each small ordinal.
+priv struct Histogram {
+    interval: f64,
+    offset: f64,
+    hard: seeker_core.JsonVal,
+    /// Bucket per `floor((x - offset) / interval)` in `0..MAX_BUCKETS`, grown on demand.
+    bucket_of: Vec<u64>,
+}
+
+/// The bucket of `x`, or `REJECTED` outside `hard_bounds`.
+priv fn histogram_slot(mut h: Histogram, mut t: Tally, x: f64) -> u64 fails { seeker_core.SeekerError } {
+    let q = std.f64.floor((x - h.offset) / h.interval)
+    let dense = q >= 0.0 && q < MAX_BUCKETS.to_f64()
+    let i = if dense { q.to_u64() } else { 0 }
+    if dense {
+        if h.bucket_of.len() <= i {
+            h.bucket_of.reserve(i + 1 - h.bucket_of.len())
+            for _ in h.bucket_of.len()..i + 1 {
+                h.bucket_of.push(UNSEEN)
+            }
+        }
+        if h.bucket_of[i] != UNSEEN {
+            return h.bucket_of[i]
+        }
+    }
+    let key = q * h.interval + h.offset
+    let at = if within_bounds(key, h.hard) { slot_of(mut t, .None, canon_num(key))? } else { REJECTED }
+    if dense {
+        h.bucket_of[i] = at
+    }
+    at
+}
+
+priv fn histogram_value(mut h: Histogram, mut t: Tally, x: f64, n: u64, item: u32, grouped: bool, mut members: Vec<Vec<u32>>) fails { seeker_core.SeekerError } {
+    if std.f64.is_finite(x) {
+        let at = histogram_slot(mut h, mut t, x)?
+        count_item(mut t, at, n, item, grouped, mut members)
+    }
+}
+
+/// Counts every element once into each of its buckets; `members` collects them when `grouped`.
+priv fn tally_histogram(mut h: Histogram, mut t: Tally, f: Field, col: seeker_core.TypedCol, items: [u32], grouped: bool, mut members: Vec<Vec<u32>>) fails { seeker_core.SeekerError } {
+    let buf: Vec<seeker_core.DocValue> = []
+    let coerce = coerces(f)
+    for n in 0..items.len() {
+        let item = items[n]
+        let i = item.to_u64()
+        // Numeric columns are read in place; an empty cell goes through `cell` for `missing`.
+        match col {
+            .Floats { off, vals } if off[i] < off[i + 1] => {
+                for j in off[i].to_u64()..off[i + 1].to_u64() {
+                    histogram_value(mut h, mut t, vals[j], n, item, grouped, mut members)?
+                }
+            },
+            .Ints { off, vals } if off[i] < off[i + 1] => {
+                for j in off[i].to_u64()..off[i + 1].to_u64() {
+                    histogram_value(mut h, mut t, vals[j].to_f64(), n, item, grouped, mut members)?
+                }
+            },
+            _ => {
+                cell(col, i, f, coerce, mut buf)?
+                for v in buf {
+                    if as_number(f, v) is .Some(x) {
+                        histogram_value(mut h, mut t, x, n, item, grouped, mut members)?
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn elem_histogram<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, nest: Nest, spec: AggSpec, docs: [Doc], items: [u32], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let f = field_of(r, mut cache, spec.params)?
+    let c = column_of(nest, f)?
+    let h = Histogram {
+        interval: p_f64(spec.params, "interval", 1.0),
+        offset: p_f64(spec.params, "offset", 0.0),
+        hard: bounds_pair(spec.params, "hard_bounds", false, now_ms)?,
+        bucket_of: [],
+    }
+    let grouped = !spec.subs.is_empty()
+    let t = new_tally()
+    let members: Vec<Vec<u32>> = []
+    tally_histogram(mut h, mut t, f, nest.batch.cols[c], items, grouped, mut members)?
+    let buckets: Vec<seeker_core.JsonVal> = []
+    for i in 0..t.keys.len() {
+        if grouped {
+            // Every opened bucket counted an element, so it has members.
+            buckets.push(elem_bucket(r, mut cache, nest, spec, t.keys[i], docs, members[i].view_of(), now_ms)?)
+        } else {
+            buckets.push(leaf_bucket(t.keys[i], t.counts[i]))
+        }
+    }
+    multi_state(move buckets, [])
+}
