@@ -120,10 +120,11 @@ fn single_vector_body(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_c
     jo(move out)
 }
 
-/// The named fields, else every string field of `doc` with its mapped multi-fields.
+/// The named fields, else every string field of `doc` with its mapped multi-fields. An empty
+/// body array names none; a body `fields` that is not an array selects only what it names.
 priv fn wanted_fields<R: ?Discard + seeker_core.ShardReader>(shard: R, body: seeker_core.JsonVal, q: Vec<(str, str)>, doc: seeker_core.JsonVal) -> Vec<str> {
     let named = named_fields(body, q)
-    if body.get("fields") is .Some(_) || url_fields(q) is .Some(_) {
+    if !named.is_empty() || !((body.get("fields") ?? ja([])) is .Array { .. }) {
         return named
     }
     let out: Vec<str> = []
@@ -183,42 +184,70 @@ priv fn seen_in<R: ?Discard + seeker_core.ShardReader>(shard: R, field: str, tex
 /// `_termvectors` of an inline `doc`: analyzed, never indexed, with statistics from the index.
 /// `took` is for the caller to overwrite.
 fn artificial_vectors<R: ?Discard + seeker_core.ShardReader>(shards: [R], index: str, doc: seeker_core.JsonVal, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal {
-    let flags = vector_flags(body, q)
+    let fields: Vec<str> = if shards.len() == 0 { [] } else { wanted_fields(shards[0], body, q, doc) }
+    vectors_reply(fields, index, doc, vector_flags(body, q), { field, texts, flags => seen_in(shards[0], field, texts, flags) }, { field, term =>
+        let df: u64 = 0
+        let ttf: u64 = 0
+        for s in 0..shards.len() {
+            let stats = shards[s].term_stats(field, term)
+            df += stats.df
+            ttf += stats.ttf
+        }
+        (df, ttf)
+    }, { field =>
+        let totals: Vec<u64> = [0, 0, 0]
+        for s in 0..shards.len() {
+            let shard_totals = field_totals(shards[s], field)
+            for k in 0..3 {
+                totals[k] += shard_totals[k]
+            }
+        }
+        move totals
+    })
+}
+
+/// `artificial_vectors` over published shards, borrowing each one in turn.
+fn published_vectors(shards: [std.sync.Shared<PublishedShard>], index: str, doc: seeker_core.JsonVal, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal {
+    let fields: Vec<str> = if shards.len() == 0 { [] } else { std.sync.Shared.with(shards[0], { h => wanted_fields(h, body, q, doc) }) }
+    vectors_reply(fields, index, doc, vector_flags(body, q), { field, texts, flags => std.sync.Shared.with(shards[0], { h => seen_in(h, field, texts, flags) }) }, { field, term =>
+        let df: u64 = 0
+        let ttf: u64 = 0
+        for s in 0..shards.len() {
+            let stats = std.sync.Shared.with(shards[s], { h => h.term_stats(field, term) })
+            df += stats.df
+            ttf += stats.ttf
+        }
+        (df, ttf)
+    }, { field =>
+        let totals: Vec<u64> = [0, 0, 0]
+        for s in 0..shards.len() {
+            let shard_totals = std.sync.Shared.with(shards[s], { h => field_totals(h, field) })
+            for k in 0..3 {
+                totals[k] += shard_totals[k]
+            }
+        }
+        move totals
+    })
+}
+
+priv fn vectors_reply(fields: Vec<str>, index: str, doc: seeker_core.JsonVal, flags: VectorFlags, seen: |str, Vec<str>, VectorFlags| -> Vec<TermSeen>, stats: |str, str| -> (u64, u64), totals: |str| -> Vec<u64>) -> seeker_core.JsonVal {
     let out: Vec<(str, seeker_core.JsonVal)> = []
     let done: Set<str> = Set.new()
-    let fields: Vec<str> = if shards.len() == 0 { [] } else { wanted_fields(shards[0], body, q, doc) }
     for field in fields {
         let texts = inline_value(doc, field)
         if texts.is_empty() || !done.insert(field.clone()) {
             continue
         }
         let terms: Vec<(str, seeker_core.JsonVal)> = []
-        for one in seen_in(shards[0], field, texts, flags) {
-            let df: u64 = 0
-            let ttf: u64 = 0
-            if flags.term_statistics {
-                for s in 0..shards.len() {
-                    let stats = shards[s].term_stats(field, one.term)
-                    df += stats.df
-                    ttf += stats.ttf
-                }
-            }
-            terms.push((one.term.clone(), term_entry(df, ttf, one.tokens)))
+        for one in seen(field, texts, flags) {
+            let counts: (u64, u64) = if flags.term_statistics { stats(field, one.term) } else { (0, 0) }
+            terms.push((one.term.clone(), term_entry(counts.0, counts.1, one.tokens)))
         }
         if terms.is_empty() {
             continue
         }
-        let totals: Vec<u64> = []
-        if flags.field_statistics {
-            totals = [0, 0, 0]
-            for s in 0..shards.len() {
-                let shard_totals = field_totals(shards[s], field)
-                for k in 0..3 {
-                    totals[k] += shard_totals[k]
-                }
-            }
-        }
-        out.push((field.clone(), field_block(totals, move terms)))
+        let summed: Vec<u64> = if flags.field_statistics { totals(field) } else { [] }
+        out.push((field.clone(), field_block(summed, move terms)))
     }
     jo([("_index", js(index)), ("_version", ju(0)), ("found", jb(true)), ("took", ju(0)), ("term_vectors", jo(java_field_order(out)))])
 }

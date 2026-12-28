@@ -196,6 +196,29 @@ fn BloodseekerEngine.reap_pits(mut e: BloodseekerEngine, now: i64) {
     }
 }
 
+/// Releases at once every context holding `name`, with all its indices, so that no snapshot
+/// outlives a removed or closed index until the next reap. Only a removal is remembered.
+fn BloodseekerEngine.release_pits(mut e: BloodseekerEngine, name: str, removed: bool) {
+    let k = e.pits.contexts.len()
+    while k > 0 {
+        k -= 1
+        let holds = for n in 0..e.pits.contexts[k].indices.len() {
+            if e.pits.contexts[k].indices[n].name == name {
+                break true
+            }
+        } else {
+            false
+        }
+        if holds {
+            if removed {
+                let id = e.pits.contexts[k].id.clone()
+                e.pits.note_lost(id, name)
+            }
+            e.pits.remove_at(k)
+        }
+    }
+}
+
 /// Freezes every open index behind `expr` as a search would see it now.
 priv fn BloodseekerEngine.open_pit(mut e: BloodseekerEngine, expr: str, q: Vec<(str, str)>) -> (str, u64, i64) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let .Some(text) = param(q, "keep_alive") else { fail invalid_request("point in time requires [keep_alive]") }
@@ -247,14 +270,19 @@ priv fn BloodseekerEngine.open_pit(mut e: BloodseekerEngine, expr: str, q: Vec<(
 priv fn BloodseekerEngine.freeze_index(e: BloodseekerEngine, i: u64) -> std.sync.Shared<PublishedIndex> {
     for k in 0..e.pits.contexts.len() {
         for n in 0..e.pits.contexts[k].indices.len() {
-            if e.pits.contexts[k].indices[n].uuid == e.indices[i].uuid && e.pits.contexts[k].indices[n].gen == e.indices[i].gen && e.pits.contexts[k].indices[n].schema == e.indices[i].schema {
-                return std.sync.Shared.share(e.pits.contexts[k].indices[n].frozen)
+            // A restored index can repeat another's uuid, gen and schema, so the name and slot stamps must match too.
+            if e.pits.contexts[k].indices[n].name == e.indices[i].name && e.pits.contexts[k].indices[n].uuid == e.indices[i].uuid && e.pits.contexts[k].indices[n].gen == e.indices[i].gen && e.pits.contexts[k].indices[n].schema == e.indices[i].schema {
+                let same = false
+                std.sync.Shared.with(e.pits.contexts[k].indices[n].frozen, { p => same = stamps_match(e, i, p) })
+                if same {
+                    return std.sync.Shared.share(e.pits.contexts[k].indices[n].frozen)
+                }
             }
         }
     }
     let analyzer = std.sync.Shared.new(e.indices[i].analyzer.clone())
     let settings = std.sync.Shared.new(e.indices[i].settings.clone())
-    std.sync.Shared.new(published_of(e, i, move analyzer, move settings, true))
+    std.sync.Shared.new(published_of(e, i, move analyzer, move settings, true, .None))
 }
 
 /// OpenSearch `POST /{index}/_search/point_in_time`.
@@ -417,7 +445,14 @@ priv fn frozen_shards(p: PublishedIndex, req: seeker_core.SearchRequest, local: 
     }
     let outs: Vec<ShardOut> = []
     for s in 0..p.shards.len() {
-        outs.push(search_reader(p.shards[s], local, specs, has_aggs, now)?)
+        let done: Result<ShardOut, seeker_core.SeekerError> = std.sync.Shared.with(p.shards[s], { h =>
+            let ran: Result<ShardOut, seeker_core.SeekerError> = try search_reader(h, local, specs, has_aggs, now)
+            move ran
+        })
+        match move done {
+            .Ok(found) => outs.push(move found),
+            .Err(err) => fail err.clone(),
+        }
     }
     move outs
 }
