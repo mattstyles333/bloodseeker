@@ -1,0 +1,62 @@
+namespace seeker_http
+
+/// The `_source` selector a URL names with `_source`, `_source_includes` and
+/// `_source_excludes`; `.None` when it names none.
+fn url_source(q: Vec<(str, str)>) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    for name in ["_source_include", "_source_exclude"] {
+        if param(q, name) is .Some(_) {
+            fail bad("request contains unrecognized parameter: [$name]")
+        }
+    }
+    let source = param(q, "_source")
+    let includes = param(q, "_source_includes")
+    let excludes = param(q, "_source_excludes")
+    if source is .None && includes is .None && excludes is .None {
+        return .None
+    }
+    let flag: str = source ?? "true"
+    if flag == "false" {
+        return .Some(jb(false))
+    }
+    // `_source` is a switch or a list of paths; `_source_includes` replaces the list.
+    let listed: str = if flag == "true" || flag.is_empty() { "" } else { flag.clone() }
+    let wanted = source_paths(includes ?? listed)
+    let dropped = source_paths(excludes ?? "")
+    if wanted.is_empty() && dropped.is_empty() {
+        return .Some(jb(true))
+    }
+    .Some(jo([("includes", ja(move wanted)), ("excludes", ja(move dropped))]))
+}
+
+priv fn source_paths(list: str) -> Vec<seeker_core.JsonVal> {
+    let out: Vec<seeker_core.JsonVal> = []
+    for path in list.split(",") {
+        if !path.is_empty() {
+            out.push(js(path))
+        }
+    }
+    out
+}
+
+/// The selector of a document read: the whole source unless the URL says otherwise.
+fn read_source(q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    url_source(q)? ?? jb(true)
+}
+
+/// The selector of the `_source` endpoint, which cannot switch the source off.
+fn endpoint_source(q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let spec = read_source(q)?
+    if spec is .Bool { val } && !val {
+        fail seeker_core.SeekerError.new(400, "action_request_validation_exception", "Validation Failed: 1: fetching source can not be disabled;")
+    }
+    move spec
+}
+
+/// The `_source` endpoint's reply for what was found.
+fn source_reply(index: str, id: str, found: Option<seeker_core.DocRecord>, spec: seeker_core.JsonVal) -> HttpResponseData fails { seeker_core.SeekerError } {
+    let .Some(d) = found else { fail seeker_core.SeekerError.not_found("Source not found [$index]/[$id]") }
+    if spec is .Bool { .. } {
+        return ok(d.source)
+    }
+    ok(seeker_query.filter_source(d.source, spec) ?? jobj0())
+}

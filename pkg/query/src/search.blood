@@ -844,8 +844,11 @@ pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_c
     }
     let keys: Vec<SortKey> = []
     for s in req.sort {
-        keys.push(sort_key(s)?)
+        let k = sort_key(s)?
+        check_sort_field(r, k, s, mut ctx)?
+        keys.push(move k)
     }
+    let after = after_values(r, keys, req, mut ctx)?
     let scoring = keys.is_empty() || req.track_scores
     for k in keys {
         if k.kind == "score" {
@@ -853,7 +856,7 @@ pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_c
         }
     }
     let max_score: Option<f64> = .None
-    if scoring {
+    if scoring && req.size > 0 {
         for d in selected {
             max_score = .Some(std.f64.max(max_score ?? d.score, d.score))
         }
@@ -868,7 +871,7 @@ pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_c
         }
         rows = rows_of(r, keys, selected, limit, mut ctx)?
     }
-    if keys.is_empty() {
+    if keys.is_empty() && req.size > 0 {
         for spec in req.rescore {
             rows = rescore_rows(r, rows, spec, mut ctx)?
             max_score = .None
@@ -908,16 +911,8 @@ pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_c
             break
         }
         let at = order[position]
-        if !req.search_after.is_empty() {
-            let after = if keys.is_empty() {
-                let .Some(last) = num_of(req.search_after[0]) else { fail bad("search_after on a score sort needs a number") }
-                rows[at].doc.score < last
-            } else {
-                values_order(keys, rows[at].values, req.search_after) > 0
-            }
-            if !after {
-                continue
-            }
+        if !after.is_empty() && values_order(keys, rows[at].values, after) <= 0 {
+            continue
         }
         if skipped < req.from {
             skipped += 1

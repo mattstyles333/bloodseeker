@@ -1,0 +1,96 @@
+namespace seeker_http
+
+// Alias reads and the path shapes of the read-like routes.
+
+/// Refuses a longer path under `_search`, `_count` or `_doc` rather than running the parent route.
+fn check_suffix(c: Call) -> () fails { seeker_core.SeekerError } {
+    let n = c.segs.len()
+    if n == 0 {
+        return
+    }
+    let at: u64 = if c.segs[0].starts_with("_") { 0 } else { 1 }
+    if at >= n {
+        return
+    }
+    let extra = n - at - 1
+    let sub: str = if extra > 0 { c.segs[at + 1].clone() } else { "" }
+    let known = match c.segs[at] {
+        "_search" => {
+            if extra == 0 {
+                true
+            } else if sub == "point_in_time" {
+                extra == 1 || (at == 0 && extra == 2 && c.segs[2] == "_all")
+            } else {
+                at == 0 && sub == "scroll" && extra <= 2
+            }
+        },
+        "_count" => extra == 0,
+        "_doc" => extra <= 1,
+        _ => true,
+    }
+    if !known {
+        fail unsupported(c)
+    }
+}
+
+/// Whether `alias` is picked by a comma-separated name list; `-name` excludes once a wildcard has
+/// been listed.
+fn alias_wanted(names: str, alias: str) -> bool {
+    if names.is_empty() || names == "_all" {
+        return true
+    }
+    let wanted = false
+    let starred = false
+    for p in names.split(",") {
+        if starred && p.starts_with("-") {
+            wanted = wanted && !seeker_query.glob_match(p[1..p.len()], alias)
+        } else {
+            starred = starred || p.contains("*")
+            wanted = wanted || p == "_all" || seeker_query.glob_match(p, alias)
+        }
+    }
+    wanted
+}
+
+/// `GET` and `HEAD` of `_alias`: a literal name that matched nothing is a 404, which still carries
+/// the aliases that were found. An unmatched wildcard is an empty 200.
+fn BloodseekerEngine.alias_reply(e: BloodseekerEngine, c: Call, expr: str, names: str) -> HttpResponseData fails { seeker_core.SeekerError } {
+    let head = c.method == "HEAD"
+    if head && expr.is_empty() && names.is_empty() {
+        fail not_allowed()
+    }
+    for part in expr.split(",") {
+        let literal = !part.is_empty() && part != "_all" && !part.contains("*") && !part.starts_with("-")
+        if literal && e.resolve(part)?.is_empty() {
+            fail seeker_core.SeekerError.index_not_found(part)
+        }
+    }
+    let out = e.aliases_json(expr, names)?
+    let missing: Vec<str> = []
+    let starred = false
+    for p in names.split(",") {
+        let excluding = starred && p.starts_with("-")
+        starred = starred || p.contains("*")
+        if excluding || p.is_empty() || p == "_all" || p.contains("*") || missing.contains(p) {
+            continue
+        }
+        let found = false
+        for index in fields_of(out) {
+            found = found || (index.1.get("aliases") ?? jobj0()).get(p) is .Some(_)
+        }
+        if !found {
+            missing.push(p.clone())
+        }
+    }
+    if missing.is_empty() {
+        return ok(out)
+    }
+    if head {
+        return exists(false)
+    }
+    missing.sort()
+    let kind = if missing.len() == 1 { "alias" } else { "aliases" }
+    out.set_field("error", js("$kind [${std.text.join(missing, ",")}] missing"))
+    out.set_field("status", ji(404))
+    coded(404, out)
+}
