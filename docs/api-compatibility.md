@@ -43,7 +43,7 @@ curl -X PUT 'localhost:9200/archive/_doc/1?refresh=true' -H 'Content-Type: appli
 
 To guard against overwriting a newer write, read the document immediately before replacing it and send that response's `_seq_no` and `_primary_term` as `if_seq_no` and `if_primary_term`, both from the same read. Add `routing` to the read if the document uses it. Do not reuse a pair recorded earlier. A 409 means the document changed: read it again, check that your replacement is still current, then retry. The pair only detects writes made after the read; it does not show that your own data is up to date. If a partial update has already run, replace the affected documents the same way from your original data.
 
-`_source` includes and excludes in the mapping have a related limit: updates and `_reindex` work from a filtered source, so omitted fields can be lost. Replace those documents in full as well, from your own data: reads do not return the omitted fields.
+`_source` includes and excludes in the mapping have a related limit: updates and `_reindex` work from a filtered source, so omitted fields can be lost. Replace those documents in full as well, from your own data: do not rely on reading them back from Bloodseeker.
 
 ## Known limits
 
@@ -145,7 +145,7 @@ curl 'localhost:9200/notes/_mtermvectors?ids=1,2&fields=body'
 - Statistics for a stored document come from its shard only. `term_statistics` is off by default, `field_statistics` on.
 - `_termvectors` takes the stored id from the URL; an `_id` in its body is ignored. Send an unindexed `doc` to `/{index}/_termvectors` to analyze it instead.
 - `_mtermvectors` handles `docs` first, then each distinct id from the `ids` URL parameter (comma-separated) and the body `ids`. The last `ids` URL parameter wins, and spaces are removed from its ids.
-- In `_mtermvectors`, each item needs one index name or an alias of one index. A missing index, pattern or list gives an error on that item, as does an empty id. The whole request is a 400 if an item has no index at all, an alias covers several indices, or the body is malformed (for example an unknown field in `docs` or `parameters`, or an entry with neither `_id` nor `doc` and no shared one in `parameters`). Unknown top-level body keys are not rejected, so check the response items as well as the status.
+- In `_mtermvectors`, each item needs one index name or an alias of one index. A missing index, pattern or list gives an error on that item, as does an empty id. The whole request is a 400 if an item has no index at all, an alias covers several indices, or the body is malformed (for example an unknown field in `docs` or `parameters`, or an entry with neither `_id` nor `doc` and no shared one in `parameters`). Unknown top-level body keys are not rejected, so check the response items as well as the status. Some errors raised while reading an item, such as a closed index, still fail the whole request.
 - **Existing indices:** one created by a binary that did not keep `term_vector` behaves as `no`, and a mapping update cannot change the mode. Create a new index with the mode and reindex into it.
 - A mapping update that restates such a field must repeat its mode; leaving it out means `no` and is refused.
 
