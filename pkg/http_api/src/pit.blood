@@ -285,17 +285,21 @@ priv fn BloodseekerEngine.freeze_index(e: BloodseekerEngine, i: u64) -> std.sync
     std.sync.Shared.new(published_of(e, i, move analyzer, move settings, true, .None))
 }
 
+/// Shard counts reported when a point in time opens, for both API dialects.
+priv fn pit_shards(shards: u64) -> seeker_core.JsonVal {
+    jo([("total", ju(shards)), ("successful", ju(shards)), ("skipped", ji(0)), ("failed", ji(0))])
+}
+
 /// OpenSearch `POST /{index}/_search/point_in_time`.
 fn BloodseekerEngine.create_pit(mut e: BloodseekerEngine, expr: str, q: Vec<(str, str)>) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let (id, shards, created) = e.open_pit(expr, q)?
-    let counts = jo([("total", ju(shards)), ("successful", ju(shards)), ("skipped", ji(0)), ("failed", ji(0))])
-    ok(jo([("pit_id", js(id)), ("_shards", counts), ("creation_time", ji(created))]))
+    ok(jo([("pit_id", js(id)), ("_shards", pit_shards(shards)), ("creation_time", ji(created))]))
 }
 
 /// Elasticsearch `POST /{index}/_pit`.
 fn BloodseekerEngine.create_es_pit(mut e: BloodseekerEngine, expr: str, q: Vec<(str, str)>) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let (id, _, _) = e.open_pit(expr, q)?
-    ok(jo([("id", js(id))]))
+    let (id, shards, _) = e.open_pit(expr, q)?
+    ok(jo([("id", js(id)), ("_shards", pit_shards(shards))]))
 }
 
 fn BloodseekerEngine.list_pits(mut e: BloodseekerEngine) -> HttpResponseData needs { std.sys.Clock } {
