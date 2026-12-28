@@ -342,3 +342,25 @@ priv fn filter_source(source: seeker_core.JsonVal, params: seeker_core.JsonVal) 
     let all = includes.is_empty()
     .Some(seeker_core.json_obj(prune_fields(fields, "", all, with_descendants(includes), with_descendants(excludes))))
 }
+
+/// `from` or `size` as `p_u64` reads it, but before its clamp.
+priv fn window_value(p: seeker_core.JsonVal, key: str, fallback: u64) -> u64 {
+    let .Some(x) = p_opt_f64(p, key) else { return fallback }
+    if x >= 18000000000000000000.0 { std.u64.MAX } else if x > 0.0 { x.to_u64() } else { 0 }
+}
+
+priv fn collect_windows(specs: [AggSpec], mut out: Vec<(str, u64, u64)>) {
+    for spec in specs {
+        if spec.kind == "top_hits" {
+            out.push((spec.name.clone(), window_value(spec.params, "from", 0), window_value(spec.params, "size", 3)))
+        }
+        collect_windows(spec.subs.view_of(), mut out)
+    }
+}
+
+/// `(name, from, size)` of every `top_hits` in `specs`, at any depth.
+pub fn top_hits_windows(specs: [AggSpec]) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = []
+    collect_windows(specs, mut out)
+    move out
+}

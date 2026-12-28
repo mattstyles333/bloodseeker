@@ -249,7 +249,10 @@ priv fn readable(v: View, names: Vec<str>, ctx: ReadContext) -> bool fails { see
     all_ok
 }
 
-priv fn view_shard(v: View, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> ShardOut fails { seeker_core.SeekerError } {
+priv fn view_shard(v: View, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>) -> ShardOut fails { seeker_core.SeekerError } {
+    if refused is .Some(error) {
+        return refused_shard(local, t.2.to_u32(), error)
+    }
     let out: Option<Result<ShardOut, seeker_core.SeekerError>> = .None
     std.sync.Shared.with(v.indices[t.1], { x =>
         std.sync.Shared.with(x.published, { p =>
@@ -276,7 +279,7 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
         let i = v.need(name)?
         let window: u64 = 0
         std.sync.Shared.with(v.indices[i], { x => window = x.window })
-        if req.scroll_ttl_ms is .None && (req.from > window || req.size > window - req.from) {
+        if !source_checked(req) && req.scroll_ttl_ms is .None && (req.from > window || req.size > window - req.from) {
             fail bad("Result window is too large, from + size must be less than or equal to: [$window]")
         }
     }
@@ -287,10 +290,17 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
     let has_aggs = !fields_of(req.aggs).is_empty()
     let locals: Vec<seeker_core.SearchRequest> = []
     let targets: Vec<(u64, u64, u64)> = []
+    let refusals: Vec<Option<seeker_core.SeekerError>> = []
     for name in names {
         let i = v.need(name)?
         let shards: u64 = 0
+        let max_window: u64 = 0
+        let inner_window: u64 = 0
         std.sync.Shared.with(v.indices[i], { x =>
+            std.sync.Shared.with(x.settings, { s =>
+                max_window = s.max_result_window
+                inner_window = s.inner_window()
+            })
             if !x.closed {
                 shards = x.shard_mappings.len()
             }
@@ -302,12 +312,13 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
         for s in 0..shards {
             targets.push((locals.len(), i, s))
         }
+        refusals.push(if source_checked(req) { index_window_refusal(req, local, specs.view_of(), max_window, inner_window) } else { .None })
         locals.push(move local)
     }
     let outs: Vec<ShardOut> = []
     if targets.len() > 1 {
         let ran = std.tasks.par_map(targets.view_of(), { t =>
-            let done: Result<ShardOut, seeker_core.SeekerError> = try view_shard(v, t, locals[t.0], specs, has_aggs, now)
+            let done: Result<ShardOut, seeker_core.SeekerError> = try view_shard(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0])
             let slot: Option<Result<ShardOut, seeker_core.SeekerError>> = .Some(move done)
             move slot
         })
@@ -320,7 +331,7 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
         }
     } else {
         for t in targets {
-            outs.push(view_shard(v, t, locals[t.0], specs, has_aggs, now)?)
+            outs.push(view_shard(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0])?)
         }
     }
     let merged = finish_search(req, names.len(), specs, has_aggs, v.cluster.master_node_id, move outs)?
@@ -355,6 +366,8 @@ priv fn view_cache_key(v: View, endpoint: str, expr: str, body: [u8], q: Vec<(st
         let .Some(i) = v.find(name) else { return .None }
         let cacheable = true
         std.sync.Shared.with(v.indices[i], { x =>
+            // Current limits: a dirty index's snapshot, and so its generation, can predate them.
+            std.sync.Shared.with(x.settings, { s => key.push("^${s.max_result_window}/${s.inner_window()}") })
             std.sync.Shared.with(x.published, { p =>
                 // A snapshot taken mid-write does not stand for its generation.
                 if !p.clean {

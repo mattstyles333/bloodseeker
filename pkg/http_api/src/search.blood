@@ -76,23 +76,26 @@ fn alias_filter(defs: Vec<seeker_core.AliasDef>, expr: str, index: str) -> Optio
     if filters.is_empty() { .None } else { .Some(jo([("bool", jo([("should", ja(move filters)), ("minimum_should_match", ji(1))]))])) }
 }
 
-/// The indices behind `expr`, once each accepts the requested window.
+/// The indices behind `expr`, once each accepts the requested window. An HTTP search is checked
+/// per index instead, by `search_targets`.
 fn BloodseekerEngine.search_names(e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest) -> Vec<str> fails { seeker_core.SeekerError } {
     let names = e.resolve(expr)?
     for name in names {
         let i = e.need(name)?
         let window = e.indices[i].settings.max_result_window
-        if req.scroll_ttl_ms is .None && (req.from > window || req.size > window - req.from) {
+        if !source_checked(req) && req.scroll_ttl_ms is .None && (req.from > window || req.size > window - req.from) {
             fail bad("Result window is too large, from + size must be less than or equal to: [$window]")
         }
     }
     names
 }
 
-/// One request per open index, and every `(request, index, shard)` it has to search.
-fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest, names: Vec<str>) -> (Vec<seeker_core.SearchRequest>, Vec<(u64, u64, u64)>) fails { seeker_core.SeekerError } {
+/// One request per open index, every `(request, index, shard)` it has to search, and for each
+/// request why its index refuses the window.
+fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest, names: Vec<str>, specs: [seeker_agg.AggSpec]) -> (Vec<seeker_core.SearchRequest>, Vec<(u64, u64, u64)>, Vec<Option<seeker_core.SeekerError>>) fails { seeker_core.SeekerError } {
     let locals: Vec<seeker_core.SearchRequest> = []
     let targets: Vec<(u64, u64, u64)> = []
+    let refusals: Vec<Option<seeker_core.SeekerError>> = []
     for name in names {
         let i = e.need(name)?
         if e.indices[i].closed {
@@ -102,9 +105,14 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
         for s in 0..e.indices[i].shards.len() {
             targets.push((locals.len(), i, s))
         }
+        refusals.push(if source_checked(req) {
+            index_window_refusal(req, local, specs, e.indices[i].settings.max_result_window, e.indices[i].settings.inner_window())
+        } else {
+            .None
+        })
         locals.push(move local)
     }
-    (move locals, move targets)
+    (move locals, move targets, move refusals)
 }
 
 /// The request one index's shards run: its own window, and the alias filter if it has one.
@@ -129,7 +137,10 @@ struct ShardOut {
     pub blocked: Option<BlockedShard>,
 }
 
-fn BloodseekerEngine.search_shard(e: BloodseekerEngine, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> ShardOut fails { seeker_core.SeekerError } {
+fn BloodseekerEngine.search_shard(e: BloodseekerEngine, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>) -> ShardOut fails { seeker_core.SeekerError } {
+    if refused is .Some(error) {
+        return refused_shard(local, t.2.to_u32(), error)
+    }
     search_reader(e.indices[t.1].shards[t.2], t.2.to_u32(), local, specs, has_aggs, now)?
 }
 
@@ -232,10 +243,10 @@ pub fn BloodseekerEngine.search(mut e: BloodseekerEngine, expr: str, req: seeker
             e.prepare(i)?
         }
     }
-    let (locals, targets) = e.search_targets(expr, req, names)?
+    let (locals, targets, refusals) = e.search_targets(expr, req, names, specs.view_of())?
     let outs: Vec<ShardOut> = []
     for t in targets {
-        outs.push(e.search_shard(t, locals[t.0], specs, has_aggs, now)?)
+        outs.push(e.search_shard(t, locals[t.0], specs, has_aggs, now, refusals[t.0])?)
     }
     let merged = finish_search(req, names.len(), specs, has_aggs, e.config.node_id, move outs)?
     merged.took_ms = (std.sys.Clock.now() - started) / 1_000_000
@@ -377,6 +388,8 @@ fn count_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.S
     if req.pit_id is .Some(_) {
         fail bad("point in time is only supported by _search")
     }
+    // It returns no hits, and keeps the whole-request window check.
+    req.read_view = false
     req.size = 0
     req.track_total_hits = std.i64.MAX
     req.aggs = jobj0()
