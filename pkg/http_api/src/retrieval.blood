@@ -1,7 +1,7 @@
 namespace seeker_http
 
 // Replies for `_doc`, `_source` and `_mget` reads. The writers take a `RealtimeDoc` from any
-// reader; only `realtime_get` and `mget_reply` touch the engine.
+// reader; only `realtime_get`, `mget_item` and `mget_reply` touch the engine.
 
 /// The latest copy of a document, refreshed or not. Fails when the index is closed or the
 /// stored copy is damaged.
@@ -146,35 +146,52 @@ fn source_get_reply(index: str, id: str, found: Option<seeker_index.RealtimeDoc>
     json_reply(std.bytes.Bytes.into_vec(move out))
 }
 
+/// One `_mget` result object, written apart so that a failure leaves nothing in the reply.
+fn mget_entry(name: str, id: str, found: Option<seeker_index.RealtimeDoc>, spec: seeker_core.JsonVal) -> std.bytes.Bytes fails { seeker_core.SeekerError } {
+    let item = std.bytes.Bytes.new()
+    let _ = write_doc(mut item, name, id, found, spec)?
+    move item
+}
+
+fn mget_open() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"docs\":[")
+    out
+}
+
+/// Appends result number `k`: the written document, or the error its index or stored copy raised.
+fn mget_push(mut out: std.bytes.Bytes, k: u64, index: str, id: str, item: Result<std.bytes.Bytes, seeker_core.SeekerError>) {
+    if k > 0 {
+        out.push_byte(',')
+    }
+    match item {
+        .Ok(written) => out.push_bytes(written.view_of()),
+        .Err(err) => seeker_core.JsonVal.write_json(mget_error(index, id, err), mut out),
+    }
+}
+
+fn mget_close(move out: std.bytes.Bytes) -> HttpResponseData {
+    out.push_str("]}")
+    json_reply(std.bytes.Bytes.into_vec(move out))
+}
+
 /// One `_mget` result: a document, or the error its index or stored copy raised.
 priv fn BloodseekerEngine.mget_item(e: BloodseekerEngine, index: str, w: seeker_core.JsonVal, base: seeker_core.JsonVal) -> std.bytes.Bytes fails { seeker_core.SeekerError } {
     let i = e.single(index)?
     let id = sget(w, "_id")
     let found = e.realtime_get(i, id, sget(w, "routing"))?
-    let item = std.bytes.Bytes.new()
-    let _ = write_doc(mut item, e.indices[i].name, id, found, w.get("_source") ?? base)?
-    move item
+    mget_entry(e.indices[i].name, id, found, w.get("_source") ?? base)?
 }
 
 /// The `_mget` reply, stored sources copied unparsed.
 fn BloodseekerEngine.mget_reply(e: BloodseekerEngine, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> HttpResponseData fails { seeker_core.SeekerError } {
     let wanted = mget_specs(body)?
     let base = read_source(q)?
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"docs\":[")
-    let first = true
-    for w in wanted {
-        let index = meta_text(w, "_index", default_index)
-        if !first {
-            out.push_byte(',')
-        }
-        first = false
-        let item: Result<std.bytes.Bytes, seeker_core.SeekerError> = try e.mget_item(index, w, base)
-        match item {
-            .Ok(written) => out.push_bytes(written.view_of()),
-            .Err(err) => seeker_core.JsonVal.write_json(mget_error(index, sget(w, "_id"), err), mut out),
-        }
+    let out = mget_open()
+    for k in 0..wanted.len() {
+        let index = meta_text(wanted[k], "_index", default_index)
+        let item: Result<std.bytes.Bytes, seeker_core.SeekerError> = try e.mget_item(index, wanted[k], base)
+        mget_push(mut out, k, index, sget(wanted[k], "_id"), item)
     }
-    out.push_str("]}")
-    json_reply(std.bytes.Bytes.into_vec(move out))
+    mget_close(move out)
 }
