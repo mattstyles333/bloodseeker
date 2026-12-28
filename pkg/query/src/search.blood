@@ -834,6 +834,21 @@ priv fn inner_matches<R: ?Discard + seeker_core.ShardReader>(r: R, scope: seeker
     }
 }
 
+/// The `inner_hits` sort keys, when every one names a mapped field by its full name under
+/// `path`; empty otherwise, which leaves the hits in score order.
+priv fn element_keys<R: ?Discard + seeker_core.ShardReader>(r: R, options: seeker_core.JsonVal, path: str, mut ctx: Ctx) -> Vec<SortKey> {
+    let out: Vec<SortKey> = []
+    let specs = list_of(options.get("sort"))
+    for s in specs {
+        let .Ok(k) = try sort_key(s) else { return [] }
+        if k.kind != "field" || !k.scopes.is_empty() || !k.field.starts_with("$path.") || field_type(r, real_field(r, k.field, mut ctx), mut ctx) is .None {
+            return []
+        }
+        out.push(move k)
+    }
+    out
+}
+
 /// Adds the `inner_hits` of `q` for the element `scope` (the whole document at the root).
 priv fn nested_inner_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, id: str, scope: seeker_core.JsonVal, parent: str, above: Vec<(str, u64)>, mut ctx: Ctx, mut out: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
     let .Nested { path, query, inner_hits, .. } = q else { return }
@@ -845,6 +860,32 @@ priv fn nested_inner_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query,
         order.push((i, matches[i].2))
     }
     order.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.0.cmp(b.0) } }
+    // Field sorts rank the matches instead, ties in document order.
+    let keys = element_keys(r, options, path, mut ctx)
+    let ranked: Vec<Ranked> = []
+    if !keys.is_empty() {
+        let docs: Vec<ScoredDoc> = []
+        let elements: Vec<seeker_core.JsonVal> = []
+        for i in 0..matches.len() {
+            docs.push(ScoredDoc { doc_id: i.to_u32(), score: matches[i].2, matched_queries: [] })
+            let element = seeker_core.json_obj([])
+            element.set_path(path, matches[i].1.clone())
+            elements.push(move element)
+        }
+        for k in keys {
+            let name = real_field(r, k.field, mut ctx)
+            let vals: Vec<Option<seeker_core.JsonVal>> = []
+            for element in elements {
+                vals.push(reduce_field(r, k.mode, name, source_values(element, name), mut ctx))
+            }
+            ranked.push(rank(k, .Boxed { vals: move vals }, docs.len()))
+        }
+        let chosen = first_in_order(ranked, docs, docs.len())
+        order.clear()
+        for n in chosen {
+            order.push((n, matches[n].2))
+        }
+    }
     let from = opt_count(options, "from", 0)
     let size = opt_count(options, "size", 3)
     let filter = options.get("_source") ?? seeker_core.json_bool(true)
@@ -857,7 +898,7 @@ priv fn nested_inner_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query,
     let past_end = unsorted && size > 0 && from > 0 && from >= order.len()
     let total: u64 = if past_end { 0 } else { order.len() }
     let max: Option<f64> = .None
-    if !order.is_empty() && !(unsorted && size == 0 && from == 0) {
+    if keys.is_empty() && !order.is_empty() && !(unsorted && size == 0 && from == 0) {
         max = .Some(order[0].1)
     }
     for i in from..order.len() {
@@ -868,6 +909,13 @@ priv fn nested_inner_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query,
         let hit = seeker_core.json_obj([("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(id)), ("_nested", nested_identity(matches[at].0)), ("_score", seeker_core.json_float(matches[at].2))])
         if filter_source(matches[at].1, filter) is .Some(s) {
             hit.set_field("_source", s.clone())
+        }
+        if !keys.is_empty() {
+            let values: Vec<seeker_core.JsonVal> = []
+            for k in 0..keys.len() {
+                values.push(sort_cell(ranked[k].col, at) ?? missing_value(keys[k]))
+            }
+            hit.set_field("sort", seeker_core.json_arr(move values))
         }
         if !children.is_empty() {
             let element = seeker_core.json_obj([])
