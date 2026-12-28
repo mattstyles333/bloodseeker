@@ -203,19 +203,30 @@ pub fn nested_count_path_sort(req: seeker_core.SearchRequest) -> Option<(str, Ve
     .Some((move path, move sort_fields))
 }
 
-/// Whether any selected target can resolve through an alias with a filter, including wildcard,
-/// `_all`, or mixed expressions that name a filtered alias beside a concrete index.
-pub fn nested_count_alias_blocked(defs: Vec<seeker_core.AliasDef>, expr: str, names: Vec<str>) -> bool {
-    let parts = expr.split(",")
+/// Whether `expr` is exactly one unpadded literal concrete index name selecting only that index.
+/// Root/implicit, alias, data stream, glob, `_all`, comma-list, exclusion and whitespace-normalised
+/// expressions are ineligible.
+pub fn nested_count_concrete_target(defs: Vec<seeker_core.AliasDef>, expr: str, names: Vec<str>) -> bool {
+    if names.len() != 1 || expr.is_empty() {
+        return false
+    }
+    let name = names[0].clone()
+    if expr != name || expr.trim() != expr || name.trim() != name {
+        return false
+    }
+    if expr == "_all" || expr == "*" || expr.starts_with("-") || expr.contains("*") || expr.contains(",") {
+        return false
+    }
     for d in defs {
-        if d.filter is .None || !names.contains(d.index.clone()) {
-            continue
-        }
-        for part in parts {
-            if part == "*" || part == "_all" || seeker_query.glob_match(part, d.alias) {
-                return true
-            }
+        if d.alias == expr {
+            return false
         }
     }
-    false
+    true
+}
+
+/// Whether the nested count fast path must be bypassed for `expr`; true unless it is one literal
+/// concrete target, so callers keep their existing gate.
+pub fn nested_count_alias_blocked(defs: Vec<seeker_core.AliasDef>, expr: str, names: Vec<str>) -> bool {
+    !nested_count_concrete_target(defs, expr, names)
 }
