@@ -131,6 +131,7 @@ pub fn BloodseekerEngine.route(mut e: BloodseekerEngine, c: Call, body: [u8]) ->
         }
         fail not_allowed()
     }
+    check_suffix(c)?
     if !first.starts_with("_") {
         return e.index_route(c, body)?
     }
@@ -170,12 +171,12 @@ pub fn BloodseekerEngine.route(mut e: BloodseekerEngine, c: Call, body: [u8]) ->
         },
         "_aliases" => {
             if !writes(c.method) {
-                return ok(e.aliases_json("", "")?)
+                return e.alias_reply(c, "", "")?
             }
             e.alias_actions(parse_body(body)?)?
             ok(ack())
         },
-        "_alias" => ok(e.aliases_json("", seg(c, 1))?),
+        "_alias" => e.alias_reply(c, "", seg(c, 1))?,
         "_mapping" => ok(e.mapping_json("")?),
         "_settings" => ok(e.settings_json("", seg(c, 1))?),
         "_stats" => ok(e.stats_json("")?),
@@ -453,15 +454,7 @@ pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u
                 e.alias_actions(jo([("actions", ja([jo([("remove", move spec)])]))]))?
                 return ok(ack())
             }
-            let out = e.aliases_json(target, id)?
-            let empty = fields_of(out).is_empty() && !id.is_empty()
-            if c.method == "HEAD" {
-                return exists(!empty)
-            }
-            if empty {
-                return coded(404, jo([("error", js("alias [$id] missing")), ("status", ji(404))]))
-            }
-            ok(out)
+            e.alias_reply(c, target, id)?
         },
         "_rollover" => ok(e.rollover(target, id, parse_body(body)?, c.q)?),
         "_eql" => e.eql(target, parse_body(body)?)?,
