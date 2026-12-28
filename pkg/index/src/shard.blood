@@ -648,26 +648,12 @@ fn matches_any(patterns: Vec<str>, path: str) -> bool {
 
 /// Real-time get: sees writes that have not been refreshed yet.
 pub fn Shard.get_doc(s: Shard, id: str) -> Option<seeker_core.DocRecord> {
-    if s.buffer_at.lookup(id) is .Some(i) {
-        return .Some(s.record(s.buffer[i].doc))
+    let .Some(slot) = s.live_slot(id) else { return .None }
+    match slot {
+        .Buffered(i) => .Some(s.record(s.buffer[i].doc)),
+        .Pending(at) => .Some(s.record(std.sync.Shared.with(s.pending_segments[at.0], { g => g.doc(at.1) }))),
+        .Sealed(at) => .Some(s.record(s.stored(at))),
     }
-    for i in 0..s.pending_segments.len_linear() {
-        let found = std.sync.Shared.with(s.pending_segments[i], { g =>
-            if g.find_live(s.pending_live[i], id) is .Some(at) { Option.Some(g.doc(at)) } else { Option.None }
-        })
-        if found is .Some(d) {
-            return .Some(s.record(d))
-        }
-    }
-    for i in 0..s.segments.len_linear() {
-        let found = std.sync.Shared.with(s.segments[i], { g =>
-            if g.find_live(s.seg_live[i], id) is .Some(at) { Option.Some(g.doc(at)) } else { Option.None }
-        })
-        if found is .Some(d) {
-            return .Some(s.record(d))
-        }
-    }
-    .None
 }
 
 /// The `doc_id` of a live `_id`, refreshed or not, without reading its source.

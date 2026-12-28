@@ -1,0 +1,108 @@
+namespace seeker_index
+
+/// Where the latest live copy of an `_id` is held: a buffer position, or segment and slot.
+@derive(Copy)
+enum LiveSlot {
+    Buffered(u64),
+    Pending((u64, u64)),
+    Sealed((u64, u64)),
+}
+
+/// The `_source` of a document as the current mapping lets it be read.
+pub enum RealtimeSource {
+    /// The stored bytes, decompressed but not parsed. Only for unfiltered `_source`.
+    Stored(Vec<u8>),
+    /// `_source.includes` / `excludes` already applied.
+    Filtered(seeker_core.JsonVal),
+    /// `_source.enabled` is false: nothing was decompressed.
+    Disabled,
+}
+
+pub struct RealtimeDoc {
+    pub meta: seeker_core.DocMeta,
+    pub source: RealtimeSource,
+}
+
+/// Refreshed or not: the buffer wins over pending segments, and those over searchable ones.
+fn Shard.live_slot(s: Shard, id: str) -> Option<LiveSlot> {
+    if s.buffer_at.lookup(id) is .Some(i) {
+        return .Some(.Buffered(i))
+    }
+    for i in 0..s.pending_segments.len_linear() {
+        if std.sync.Shared.with(s.pending_segments[i], { g => g.find_live(s.pending_live[i], id) }) is .Some(at) {
+            return .Some(.Pending((i, at)))
+        }
+    }
+    for i in 0..s.segments.len_linear() {
+        if std.sync.Shared.with(s.segments[i], { g => g.find_live(s.seg_live[i], id) }) is .Some(at) {
+            return .Some(.Sealed((i, at)))
+        }
+    }
+    .None
+}
+
+fn corrupt_source() -> seeker_core.SeekerError {
+    seeker_core.SeekerError.io_error("corrupt _source")
+}
+
+/// `Segment.doc` that reports a damaged record instead of trapping.
+fn Segment.checked_doc(g: Segment, slot: u64) -> StoredDoc fails { seeker_core.SeekerError } {
+    let at = g.records_off + slot * RECORD
+    let read = g.reading({ m => record_at(m.view_of(), at) })
+    let .Some(d) = move read else { fail seeker_core.SeekerError.io_error("corrupt stored document") }
+    move d
+}
+
+fn source_bytes(packed: [u8]) -> Vec<u8> fails { seeker_core.SeekerError } {
+    let out: Option<Vec<u8>> = try lz4.decompress_frame(packed, 0x40000000)
+    let .Some(raw) = move out else { fail corrupt_source() }
+    if raw.is_empty() {
+        fail corrupt_source()
+    }
+    move raw
+}
+
+fn Shard.realtime_doc(s: Shard, d: StoredDoc) -> RealtimeDoc fails { seeker_core.SeekerError } {
+    let (enabled, unfiltered, includes, excludes) = std.sync.Shared.with(s.meta, { m =>
+        (m.mapping.source_enabled, m.source_unfiltered, m.mapping.source_includes.clone(), m.mapping.source_excludes.clone())
+    })
+    let source: RealtimeSource = if !enabled {
+        .Disabled
+    } else if unfiltered {
+        .Stored(source_bytes(d.source.view_of())?)
+    } else {
+        let raw = source_bytes(d.source.view_of())?
+        let parsed: Option<seeker_core.JsonVal> = try {
+            try {
+                seeker_core.JsonVal.parse_bytes(raw.view_of())?
+            } catch {
+                _ => fail corrupt_source(),
+            }
+        }
+        let .Some(value) = move parsed else { fail corrupt_source() }
+        // `filter_source` passes a non-object through whole.
+        if value.as_object() is .None {
+            fail corrupt_source()
+        }
+        .Filtered(filter_source(value, includes, excludes))
+    }
+    let meta = seeker_core.DocMeta { doc_id: d.doc_id, index: s.index_name.clone(), id: d.id.clone(), routing: d.routing.clone(), version: d.version, seq_no: d.seq_no, primary_term: d.primary_term }
+    RealtimeDoc { meta, source }
+}
+
+/// Real-time get that keeps unfiltered `_source` as stored bytes. `.None` is a missing
+/// document; damaged storage fails.
+pub fn Shard.get_realtime(s: Shard, id: str) -> Option<RealtimeDoc> fails { seeker_core.SeekerError } {
+    let .Some(slot) = s.live_slot(id) else { return .None }
+    match slot {
+        .Buffered(i) => .Some(s.realtime_doc(s.buffer[i].doc)?),
+        .Pending(at) => {
+            let d = std.sync.Shared.with(s.pending_segments[at.0], { g => try g.checked_doc(at.1) })?
+            .Some(s.realtime_doc(d)?)
+        }
+        .Sealed(at) => {
+            let d = std.sync.Shared.with(s.segments[at.0], { g => try g.checked_doc(at.1) })?
+            .Some(s.realtime_doc(d)?)
+        }
+    }
+}
