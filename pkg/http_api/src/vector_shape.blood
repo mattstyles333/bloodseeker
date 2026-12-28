@@ -1,0 +1,103 @@
+namespace seeker_http
+
+/// What a term vector reply keeps, from the request body or its URL parameters.
+@derive(Copy)
+struct VectorFlags {
+    pub term_statistics: bool,
+    pub field_statistics: bool,
+    pub positions: bool,
+    pub offsets: bool,
+}
+
+priv fn asked(body: seeker_core.JsonVal, q: Vec<(str, str)>, key: str, fallback: bool) -> bool {
+    if body.get(key) is .Some(v) {
+        return v.as_bool() ?? fallback
+    }
+    if param(q, key) is .Some(v) {
+        return v != "false"
+    }
+    fallback
+}
+
+fn vector_flags(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> VectorFlags {
+    VectorFlags {
+        term_statistics: asked(body, q, "term_statistics", false),
+        field_statistics: asked(body, q, "field_statistics", true),
+        positions: asked(body, q, "positions", true),
+        offsets: asked(body, q, "offsets", true),
+    }
+}
+
+/// Java's `String.hashCode`, spread as `HashMap` does, over UTF-16 units.
+priv fn java_hash(name: str) -> u64 {
+    let h: u64 = 0
+    for c in name.chars() {
+        let point = c.to_u64()
+        if point < 65536 {
+            h = (31 * h + point) % 4294967296
+        } else {
+            let above = point - 65536
+            h = (31 * h + 55296 + above / 1024) % 4294967296
+            h = (31 * h + 56320 + above % 1024) % 4294967296
+        }
+    }
+    h ^ (h / 65536)
+}
+
+/// Fields as the reference lists them, in `HashMap` bucket order: the PHP client keeps the first
+/// field that matches at a position. Names sharing a bucket go by name.
+fn java_field_order(fields: Vec<(str, seeker_core.JsonVal)>) -> Vec<(str, seeker_core.JsonVal)> {
+    let buckets: u64 = 16
+    while fields.len() * 4 > buckets * 3 {
+        buckets *= 2
+    }
+    let order: Vec<(u64, str, u64)> = []
+    for i in 0..fields.len() {
+        order.push((java_hash(fields[i].0) % buckets, fields[i].0.clone(), i))
+    }
+    order.sort_by({ a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for at in order {
+        out.push(fields[at.2].clone())
+    }
+    out
+}
+
+fn token_json(position: u64, start: u64, end: u64, flags: VectorFlags) -> seeker_core.JsonVal {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    if flags.positions {
+        out.push(("position", ju(position)))
+    }
+    if flags.offsets {
+        out.push(("start_offset", ju(start)))
+        out.push(("end_offset", ju(end)))
+    }
+    jo(move out)
+}
+
+/// One term's entry. A term no document holds (`df` 0) has no `doc_freq` or `ttf`.
+fn term_entry(df: u64, ttf: u64, tokens: Vec<seeker_core.JsonVal>) -> seeker_core.JsonVal {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    if df > 0 {
+        out.push(("doc_freq", ju(df)))
+        out.push(("ttf", ju(ttf)))
+    }
+    out.push(("term_freq", ju(tokens.len())))
+    out.push(("tokens", ja(tokens.clone())))
+    jo(move out)
+}
+
+/// One field's block; `totals` is `(doc_count, sum_doc_freq, sum_ttf)`, empty when not asked for.
+fn field_block(totals: Vec<u64>, move terms: Vec<(str, seeker_core.JsonVal)>) -> seeker_core.JsonVal {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    if !totals.is_empty() {
+        out.push(("field_statistics", jo([("sum_doc_freq", ju(totals[1])), ("doc_count", ju(totals[0])), ("sum_ttf", ju(totals[2]))])))
+    }
+    out.push(("terms", jo(move terms)))
+    jo(move out)
+}
+
+/// The reply for a stored `_id` that no shard holds. `took` is for the caller to overwrite.
+pub fn missing_vectors(index: str, id: str) -> seeker_core.JsonVal {
+    jo([("_index", js(index)), ("_id", js(id)), ("_version", ju(0)), ("found", jb(false)), ("took", ju(0))])
+}

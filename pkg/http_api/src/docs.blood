@@ -71,18 +71,25 @@ struct BulkReply {
 priv fn check_metadata(verb: str, meta: seeker_core.JsonVal, at: u64) fails { seeker_core.SeekerError } {
     for field in fields_of(meta) {
         let key = field.0.clone()
-        if key == "_source" || is_guard(key) && !key.starts_with("_") {
+        if is_guard(key) && !key.starts_with("_") {
             continue
         }
         let text = field.1.as_str()
-        let ok = if key == "_index" {
+        let ok = if key == "_source" {
+            !((field.1 is .Int { .. }) || (field.1 is .Float { .. }))
+        } else if key == "_index" {
             !(text ?? "").is_empty()
         } else if key == "_id" {
             (field.1 is .Int { .. }) || !(text ?? "").is_empty()
         } else if key == "op_type" {
             let op = text ?? ""
             (verb == "index" && (op == "index" || op == "create")) || (verb == "create" && op == "create")
-        } else if key == "routing" || key == "_routing" || key == "pipeline" || key == "retry_on_conflict" || key == "require_alias" {
+        } else if key == "require_alias" {
+            (field.1 is .Null) || require_alias_value(field.1).is_some()
+        } else if key == "retry_on_conflict" {
+            let count: Option<i64> = try std.num.parse_i64(text ?? "")
+            (field.1 is .Int { .. }) || count.is_some()
+        } else if key == "routing" || key == "_routing" || key == "pipeline" {
             (field.1 is .Str { .. }) || (field.1 is .Int { .. }) || (field.1 is .Bool { .. })
         } else {
             fail bad("Action/metadata line [$at] contains an unknown parameter [$key]")
@@ -101,6 +108,7 @@ priv fn check_metadata(verb: str, meta: seeker_core.JsonVal, at: u64) fails { se
 
 /// Appends the action lines to `ops`; a malformed one fails, unusable versioning is recorded.
 priv fn parse_actions(default_index: str, lines: Vec<view str>, q: Vec<(str, str)>, mut ops: Vec<BulkOp>) fails { seeker_core.SeekerError } {
+    let require_alias = require_alias_param(q)?
     let at: u64 = 0
     while at < lines.len() {
         let action: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse_bytes(lines[at])
@@ -142,6 +150,10 @@ priv fn parse_actions(default_index: str, lines: Vec<view str>, q: Vec<(str, str
             a.routing = param(q, "routing") ?? ""
         }
         a.pipeline = meta_text(meta, "pipeline", param(q, "pipeline") ?? "")
+        // The item's flag overrides the URL's, including with `false`; deletes have none.
+        // A null flag is unset, so the URL's applies; the metadata was type-checked above.
+        let flagged = if meta.get("require_alias") is .Some(v) { require_alias_value(v) ?? require_alias } else { require_alias }
+        a.require_alias = verb != "delete" && flagged
         a.op_type = if verb == "create" { "create" } else { meta_text(meta, "op_type", "index") }
         let guards: Vec<(str, seeker_core.JsonVal)> = []
         for field in fields_of(meta) {
@@ -183,7 +195,8 @@ priv fn BloodseekerEngine.bulk_target(e: BloodseekerEngine, op: BulkOp) -> Optio
     if op.broken is .Some(_) || (op.verb != "index" && op.verb != "create") || a.index.is_empty() {
         return .None
     }
-    if !a.pipeline.is_empty() && a.pipeline != "_none" {
+    // A refused alias takes the one-by-one path, which reports it, and is never written prepared.
+    if (!a.pipeline.is_empty() && a.pipeline != "_none") || !e.alias_allows(a) {
         return .None
     }
     let resolved: Option<str> = try seeker_ingest.resolve_write_target(e.cm.cluster, a.index)
@@ -536,37 +549,62 @@ pub fn BloodseekerEngine.explain(mut e: BloodseekerEngine, target: str, id: str,
     jo([("_index", js(name)), ("_id", js(id)), ("matched", jb(false))])
 }
 
+/// The routing of one term vector request: its own, else the URL's.
+fn vector_routing(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> str {
+    meta_text(body, "routing", meta_text(body, "_routing", param(q, "routing") ?? ""))
+}
+
+/// Inline statistics add up every shard, so routing to one of several cannot be honoured.
+fn check_inline_routing(shards: u64, routing: str) -> () fails { seeker_core.SeekerError } {
+    if shards > 1 && !routing.is_empty() {
+        fail bad("[routing] is not supported for term vectors of an artificial document on an index with more than one shard")
+    }
+}
+
 pub fn BloodseekerEngine.termvectors(mut e: BloodseekerEngine, target: str, id: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let totals: Map<str, Vec<u64>> = Map.new()
+    e.one_termvectors(target, id, body, q, mut totals)?
+}
+
+/// `totals` carries the stored-document field totals of one request.
+priv fn BloodseekerEngine.one_termvectors(mut e: BloodseekerEngine, target: str, id: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, mut totals: Map<str, Vec<u64>>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
     let i = e.single(target)?
     e.prepare(i)?
+    let routing = vector_routing(body, q)
     if body.get("doc") is .Some(doc) {
+        check_inline_routing(e.indices[i].shards.len(), routing)?
         let out = artificial_vectors(e.indices[i].shards.view_of(), e.indices[i].name, doc, body, q)
         out.set_field("took", ju(((std.sys.Clock.now() - started) / 1_000_000)))
         return out
     }
-    let fields: Vec<str> = []
-    if body.get("fields") is .Some(list) {
-        for f in list.as_array() ?? [] {
-            fields.push(f.as_str() ?? "")
-        }
-    } else if param(q, "fields") is .Some(spec) {
-        for f in spec.split(",") {
-            fields.push(f.clone())
-        }
-    }
-    for s in 0..e.indices[i].shards.len() {
-        if e.indices[i].shards[s].shard.exists_doc(id) {
-            return e.indices[i].shards[s].shard.termvectors(id, fields.view_of())
+    // The order of `get_record`: the placed shard, then the others only without routing.
+    let first = shard_of(e, i, id, routing)
+    let order: Vec<u64> = [first]
+    if routing.is_empty() {
+        for s in 0..e.indices[i].shards.len() {
+            if s != first {
+                order.push(s)
+            }
         }
     }
-    jo([("_index", js(e.indices[i].name)), ("_id", js(id)), ("found", jb(false))])
+    for s in order {
+        if stored_vectors(e.indices[i].shards[s], s, id, body, q, mut totals) is .Some(found) {
+            let out = found.clone()
+            out.set_field("took", ju(((std.sys.Clock.now() - started) / 1_000_000)))
+            return out
+        }
+    }
+    let out = missing_vectors(e.indices[i].name, id)
+    out.set_field("took", ju(((std.sys.Clock.now() - started) / 1_000_000)))
+    out
 }
 
 pub fn BloodseekerEngine.mtermvectors(mut e: BloodseekerEngine, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let docs: Vec<seeker_core.JsonVal> = []
+    let totals: Map<str, Vec<u64>> = Map.new()
     for w in mtermvector_specs(body) {
-        docs.push(e.termvectors(meta_text(w, "_index", default_index), sget(w, "_id"), w, q)?)
+        docs.push(e.one_termvectors(meta_text(w, "_index", default_index), sget(w, "_id"), w, q, mut totals)?)
     }
     jo([("docs", ja(move docs))])
 }
