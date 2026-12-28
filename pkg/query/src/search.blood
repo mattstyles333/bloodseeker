@@ -986,6 +986,7 @@ pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_c
     let plain_stored = req.stored_fields.is_empty() || (req.stored_fields.len() == 1 && show_source)
     let can_use_raw = req.source_filter is .Bool { .. } && plain_stored && req.highlight is .None && inner.is_empty() && collapse_field.is_empty() && req.fields.is_empty() && (req.script_fields.as_object() ?? []).is_empty()
     let out: Vec<seeker_core.SearchHit> = []
+    let out_keys: Vec<str> = []
     let skipped: u64 = 0
     for position in 0..order.len() {
         if out.len() >= req.size {
@@ -1046,11 +1047,14 @@ pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_c
         if !(extra.as_object() ?? []).is_empty() {
             hit.inner_hits = .Some(move extra)
         }
+        if !collapse_field.is_empty() {
+            out_keys.push(group_keys[position].clone())
+        }
         out.push(move hit)
     }
     let suggest: Option<seeker_core.JsonVal> = .None
     if req.suggest is .Some(spec) {
         suggest = .Some(run_suggesters(r, spec, ctx.now_ms))
     }
-    ShardSearchOutput { total_hits: total, total_relation: move relation, max_score, hits: move out, matched_docs: move matched, suggest: move suggest }
+    ShardSearchOutput { total_hits: total, total_relation: move relation, max_score, hits: move out, collapse_keys: move out_keys, matched_docs: move matched, suggest: move suggest }
 }
