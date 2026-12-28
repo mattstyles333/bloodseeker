@@ -325,22 +325,29 @@ priv fn reap(gate: std.sync.Shared<std.sync.Mutex<GateState>>) needs { std.sys.C
     }
 }
 
-/// An action that takes no further path segment, given one. The routes ignore the extra
-/// segment, so it would run the parent action, a write included.
+/// An action given more path segments than it takes. The routes ignore the extra ones, so it
+/// would run the parent action, a write included.
 priv fn suffixed_action(c: Call) -> bool {
     let n = c.segs.len()
     if n < 2 {
         return false
     }
+    let puts = c.method == "PUT" || c.method == "POST"
+    let changes = c.method == "PUT" || c.method == "DELETE"
     if c.segs[0].starts_with("_") {
         return match c.segs[0] {
-            "_bulk" | "_mget" | "_msearch" | "_reindex" | "_analyze" | "_refresh" | "_flush" | "_forcemerge" | "_mtermvectors" | "_field_caps" => true,
+            "_bulk" | "_mget" | "_msearch" | "_reindex" | "_analyze" | "_refresh" | "_flush" | "_forcemerge" | "_mtermvectors" | "_field_caps" | "_pit" => true,
             "_search" | "_count" | "_doc" => c.segs[1] == "_bulk" || c.segs[1] == "_mget",
+            "_aliases" => puts,
+            "_index_template" | "_component_template" | "_template" | "_data_stream" => changes && n > 2,
+            "_ingest" => changes && n > 3,
             _ => false,
         }
     }
-    n > 2 && match c.segs[1] {
-        "_bulk" | "_mget" | "_msearch" | "_refresh" | "_flush" | "_forcemerge" | "_mtermvectors" | "_field_caps" | "_analyze" | "_update_by_query" | "_delete_by_query" => true,
+    match c.segs[1] {
+        "_bulk" | "_mget" | "_msearch" | "_refresh" | "_flush" | "_forcemerge" | "_mtermvectors" | "_field_caps" | "_analyze" | "_update_by_query" | "_delete_by_query" | "_open" | "_close" | "_pit" => n > 2,
+        "_create" | "_update" | "_rollover" | "_alias" | "_aliases" => n > 3,
+        "_settings" | "_mapping" | "_mappings" => puts && n > 2,
         _ => false,
     }
 }
