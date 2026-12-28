@@ -82,29 +82,29 @@ priv fn shape_settings(full: seeker_core.JsonVal, pattern: str, flat: bool) -> s
 /// One index's entry of a `_settings` reply, shaped by the name filter and `flat_settings`.
 /// `include_defaults` lists only the inner result window, the one setting stored only when set.
 /// Without it, an index with no matching setting has no entry.
-fn settings_entry(full: seeker_core.JsonVal, pattern: str, q: Vec<(str, str)>) -> Option<seeker_core.JsonVal> {
-    let flat = flag(q, "flat_settings")
-    let settings = shape_settings(full, pattern, flat)
-    if !flag(q, "include_defaults") && fields_of(settings).is_empty() {
+fn settings_entry(full: seeker_core.JsonVal, pattern: str, flags: SettingsFlags) -> Option<seeker_core.JsonVal> {
+    let settings = shape_settings(full, pattern, flags.flat)
+    if !flags.include_defaults && fields_of(settings).is_empty() {
         return .None
     }
     let out = jo([("settings", move settings)])
-    if flag(q, "include_defaults") {
+    if flags.include_defaults {
         let defaults = jobj0()
         let index = full.get("index") ?? jobj0()
         if index.get("max_inner_result_window") is .None {
             defaults.set_path("index.max_inner_result_window", js("100"))
         }
-        out.set_field("defaults", shape_settings(defaults, pattern, flat))
+        out.set_field("defaults", shape_settings(defaults, pattern, flags.flat))
     }
     .Some(move out)
 }
 
 pub fn BloodseekerEngine.settings_json(e: BloodseekerEngine, expr: str, pattern: str, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let flags = settings_flags(q)?
     let out: Vec<(str, seeker_core.JsonVal)> = []
     for name in e.resolve(expr)? {
         let i = e.need(name)?
-        if settings_entry(e.settings_of(i), pattern, q) is .Some(entry) {
+        if settings_entry(e.settings_of(i), pattern, flags) is .Some(entry) {
             out.push((name.clone(), entry.clone()))
         }
     }
