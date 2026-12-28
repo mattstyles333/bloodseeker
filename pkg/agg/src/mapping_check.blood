@@ -1,0 +1,47 @@
+namespace seeker_agg
+
+// Requests the mapping rules out fail even when no document matched, as in OpenSearch 2.19.
+
+/// Checks every aggregation and sub-aggregation against the shard's mapping.
+priv fn check_mappings<R: ?Discard + seeker_core.ShardReader>(r: R, specs: [AggSpec]) fails { seeker_core.SeekerError } {
+    for spec in specs {
+        match spec.kind {
+            "geotile_grid" => check_geo_field(r, spec)?,
+            "terms" | "rare_terms" | "significant_terms" => check_fielddata(r, spec.params)?,
+            "multi_terms" => {
+                for source in p_arr(spec.params, "terms") {
+                    check_fielddata(r, source)?
+                }
+            },
+            "composite" => {
+                for source in composite_sources(spec)? {
+                    if source.kind == "terms" {
+                        check_fielddata(r, source.params)?
+                    }
+                }
+            },
+            _ => {},
+        }
+        check_mappings(r, spec.subs.view_of())?
+    }
+}
+
+/// `geotile_grid` reads geo fields only; unmapped names and objects give no buckets.
+priv fn check_geo_field<R: ?Discard + seeker_core.ShardReader>(r: R, spec: AggSpec) fails { seeker_core.SeekerError } {
+    let name = p_str(spec.params, "field", "")
+    let .Some(f) = r.field_mapping(name) else { return }
+    let t = f.field_type
+    if t == .GeoPoint || t == .GeoShape || t == .Object || t == .Nested || t == .Alias {
+        return
+    }
+    let type_name = t.name()
+    fail bad("Field [$name] of type [$type_name] is not supported for aggregation [geotile_grid]").in_search_phase()
+}
+
+/// Text has per-document values only with `fielddata`; an unknown flag (an older mapping) is let through.
+priv fn check_fielddata<R: ?Discard + seeker_core.ShardReader>(r: R, params: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let name = p_str(params, "field", "")
+    if r.field_mapping(name) is .Some(f) && f.field_type == .Text && f.fielddata is .Some(on) && !on {
+        fail bad("Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [$name] in order to load field data by uninverting the inverted index. Note that this can use significant memory.").in_search_phase()
+    }
+}
