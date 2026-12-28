@@ -434,6 +434,7 @@ pub fn BloodseekerEngine.msearch(mut e: BloodseekerEngine, default_index: str, b
     let body_text = std.text.from_utf8_lossy(body)
     let lines = lines_of(body_text)
     let params = msearch_params(default_index, q)?
+    check_msearch_headers(lines)?
     check_msearch_window(lines, params)?
     let responses: Vec<seeker_core.JsonVal> = []
     let at: u64 = 0
@@ -465,10 +466,11 @@ fn msearch_index(header: seeker_core.JsonVal, default_index: str) -> str {
 }
 
 /// The URL parameters each `_msearch` line inherits. Every `_msearch` path calls this before its
-/// first line, so a URL source selector refuses the whole request; line bodies keep their own.
+/// first line, so a URL source selector or `allow_partial_search_results` refuses the whole
+/// request; line bodies keep their own.
 fn msearch_params(default_index: str, q: Vec<(str, str)>) -> Vec<(str, str)> fails { seeker_core.SeekerError } {
     let unknown: Vec<str> = []
-    for name in ["_source", "_source_excludes", "_source_includes"] {
+    for name in ["_source", "_source_excludes", "_source_includes", "allow_partial_search_results"] {
         if param(q, name) is .Some(_) {
             unknown.push("[$name]")
         }
@@ -488,19 +490,13 @@ fn msearch_params(default_index: str, q: Vec<(str, str)>) -> Vec<(str, str)> fai
     params
 }
 
-/// The URL parameters of one line pair: its header's `allow_partial_search_results` replaces
-/// the URL's. A value that is not a boolean fails that item alone, as it does in the URL.
+/// The URL parameters of one line pair, plus its header's `allow_partial_search_results`,
+/// which `check_msearch_headers` has already checked.
 fn msearch_line_params(header: seeker_core.JsonVal, params: Vec<(str, str)>) -> Vec<(str, str)> {
     let name = "allow_partial_search_results"
-    let .Some(v) = header.get(name) else { return params.clone() }
-    if v is .Null {
-        return params.clone()
-    }
-    let line: Vec<(str, str)> = [(name.clone(), v.as_str() ?? v.to_json())]
-    for p in params {
-        if p.0 != name {
-            line.push(p.clone())
-        }
+    let line = params.clone()
+    if header.get(name) is .Some(v) {
+        line.push((name.clone(), v.as_str() ?? v.to_json()))
     }
     line
 }
