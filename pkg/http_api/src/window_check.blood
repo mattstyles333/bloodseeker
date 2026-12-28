@@ -82,3 +82,36 @@ priv fn negative_int(v: seeker_core.JsonVal) -> Option<i64> {
 priv fn negative_window(name: str, n: i64) -> seeker_core.SeekerError {
     seeker_core.SeekerError.new(400, "illegal_argument_exception", "[$name] parameter cannot be negative, found [$n]")
 }
+
+/// Why an index with these windows refuses the search, checked before any of its shards runs:
+/// nested `inner_hits`, then `top_hits`, then the request's own `from` and `size`. `req` is the
+/// whole request, `local` the one the index's shards would run.
+fn index_window_refusal(req: seeker_core.SearchRequest, local: seeker_core.SearchRequest, specs: [seeker_agg.AggSpec], max_window: u64, inner_window: u64) -> Option<seeker_core.SeekerError> {
+    for w in seeker_query.inner_hit_windows(local) {
+        let n = w.1.saturating_add(w.2)
+        if n > inner_window {
+            return .Some(window_refusal("Inner result window is too large, the inner hit definition's [${w.0}]'s from + size must be less than or equal to: [$inner_window] but was [$n]. This limit can be set by changing the [index.max_inner_result_window] index level setting."))
+        }
+    }
+    for w in seeker_agg.top_hits_windows(specs) {
+        let n = w.1.saturating_add(w.2)
+        if n > inner_window {
+            return .Some(window_refusal("Top hits result window is too large, the top hits aggregator [${w.0}]'s from + size must be less than or equal to: [$inner_window] but was [$n]. This limit can be set by changing the [index.max_inner_result_window] index level setting."))
+        }
+    }
+    let n = req.from.saturating_add(req.size)
+    if n > max_window {
+        return .Some(window_refusal("Result window is too large, from + size must be less than or equal to: [$max_window] but was [$n]. See the scroll api for a more efficient way to request large data sets. This limit can be set by changing the [index.max_result_window] index level setting."))
+    }
+    .None
+}
+
+priv fn window_refusal(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "illegal_argument_exception", reason)
+}
+
+/// What a shard of a refused index contributes: its query failure, without reading the shard.
+fn refused_shard(local: seeker_core.SearchRequest, shard: u32, error: seeker_core.SeekerError) -> ShardOut {
+    let index = local.indices.get_cloned(0) ?? ""
+    ShardOut { response: seeker_core.SearchResponse.new(1), aggs: [], suggest: .None, blocked: .Some(BlockedShard { index: move index, shard, query: .Some(error.clone()) }) }
+}

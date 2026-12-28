@@ -423,9 +423,16 @@ priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, req: seeke
     for n in 0..count {
         let name = e.pits.contexts[k].indices[n].name.clone()
         let local = local_request(e.pits.contexts[k].aliases, e.pits.contexts[k].expr, name, req)
+        // The current limits, not those of the open-time clone. `pit_lost_index` has made sure
+        // the name is still the same index.
+        let refused: Option<seeker_core.SeekerError> = .None
+        if source_checked(req) {
+            let i = e.need(name)?
+            refused = index_window_refusal(req, local, specs.view_of(), e.indices[i].settings.max_result_window, e.indices[i].settings.inner_window())
+        }
         let done: Option<Result<Vec<ShardOut>, seeker_core.SeekerError>> = .None
         std.sync.Shared.with(e.pits.contexts[k].indices[n].frozen, { p =>
-            let ran: Result<Vec<ShardOut>, seeker_core.SeekerError> = try frozen_shards(p, req, local, specs, has_aggs, now)
+            let ran: Result<Vec<ShardOut>, seeker_core.SeekerError> = try frozen_shards(p, req, local, specs, has_aggs, now, refused)
             done = .Some(move ran)
         })
         let .Some(ran) = std.mem.replace(mut done, .None) else { fail seeker_core.SeekerError.internal("shard search did not run") }
@@ -437,14 +444,18 @@ priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, req: seeke
     finish_search(req, count, specs, has_aggs, e.config.node_id, move outs)?
 }
 
-priv fn frozen_shards(p: PublishedIndex, req: seeker_core.SearchRequest, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> Vec<ShardOut> fails { seeker_core.SeekerError } {
+priv fn frozen_shards(p: PublishedIndex, req: seeker_core.SearchRequest, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>) -> Vec<ShardOut> fails { seeker_core.SeekerError } {
     let window: u64 = 0
     std.sync.Shared.with(p.settings, { s => window = s.max_result_window })
-    if req.from > window || req.size > window - req.from {
+    if !source_checked(req) && (req.from > window || req.size > window - req.from) {
         fail bad("Result window is too large, from + size must be less than or equal to: [$window]")
     }
     let outs: Vec<ShardOut> = []
     for s in 0..p.shards.len() {
+        if refused is .Some(error) {
+            outs.push(refused_shard(local, s.to_u32(), error))
+            continue
+        }
         let done: Result<ShardOut, seeker_core.SeekerError> = std.sync.Shared.with(p.shards[s], { h =>
             let ran: Result<ShardOut, seeker_core.SeekerError> = try search_reader(h, s.to_u32(), local, specs, has_aggs, now)
             move ran

@@ -709,6 +709,33 @@ priv fn wants_inner(q: Query, mut out: Vec<Query>) {
     }
 }
 
+/// `opt_count`, saturating for a value past `u64`.
+priv fn window_count(v: seeker_core.JsonVal, key: str, fallback: u64) -> u64 {
+    if opt_num(v, key, fallback.to_f64()) >= 18000000000000000000.0 { std.u64.MAX } else { opt_count(v, key, fallback) }
+}
+
+/// `(name, from, size)` of every nested `inner_hits` a search of `req` would show, `query` before
+/// `post_filter`. A clause that does not parse is left for execution to report.
+pub fn inner_hit_windows(req: seeker_core.SearchRequest) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = []
+    let inner: Vec<Query> = []
+    let main = if req.hybrid is .Some(hybrid) { seeker_core.json_obj([("hybrid", hybrid.clone())]) } else { req.query.clone() }
+    let parsed: Option<Query> = try parse_query(main)
+    let .Some(query) = parsed else { return out }
+    wants_inner(query, mut inner)
+    if req.post_filter is .Some(filter) {
+        let post: Option<Query> = try parse_query(filter)
+        let .Some(found) = post else { return [] }
+        wants_inner(found, mut inner)
+    }
+    for q in inner {
+        let .Nested { path, inner_hits, .. } = q else { continue }
+        let options = inner_hits ?? seeker_core.json_obj([])
+        out.push((opt_str(options, "name", path), window_count(options, "from", 0), window_count(options, "size", 3)))
+    }
+    move out
+}
+
 priv fn hits_block(total: u64, max: Option<f64>, move hits: Vec<seeker_core.JsonVal>) -> seeker_core.JsonVal {
     let max_json = match max {
         .Some(m) => seeker_core.json_float(m),
