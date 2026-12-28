@@ -239,10 +239,11 @@ pub fn nested_count_path_sort(req: seeker_core.SearchRequest) -> Option<(str, Ve
     .Some((move path, move sort_fields))
 }
 
-/// Whether `expr` is one or more explicit, unpadded comma-separated literal concrete index names
-/// resolving in order. `names` may omit concrete targets whose shards a valid preference excludes,
-/// but every resolved name must match a part in order. Root/implicit, alias, data stream, glob,
-/// `_all`, duplicate, empty, exclusion and whitespace-normalised expressions are ineligible.
+/// Whether `expr` is an exact, ordered, unpadded comma-separated list of literal concrete index
+/// names matching fully resolved open targets one-to-one. `names` is the resolved open concrete
+/// target list taken before shard selection. Root/implicit, unresolved, closed, alias, data
+/// stream, glob, `_all`, duplicate, empty, exclusion and whitespace-normalised expressions are
+/// ineligible.
 pub fn nested_count_concrete_target(defs: Vec<seeker_core.AliasDef>, expr: str, names: Vec<str>) -> bool {
     if expr.is_empty() || expr.trim() != expr {
         return false
@@ -251,53 +252,33 @@ pub fn nested_count_concrete_target(defs: Vec<seeker_core.AliasDef>, expr: str, 
         return false
     }
     let parts = expr.split(",")
-    if parts.is_empty() || names.is_empty() || names.len() > parts.len() {
+    if parts.is_empty() || parts.len() != names.len() {
         return false
     }
     let seen: Set<str> = Set.new()
     for k in 0..parts.len() {
         let part = parts[k].clone()
-        if part.is_empty() || part.trim() != part || !seen.insert(part.clone()) {
-            return false
-        }
-        if part == "_all" || part == "*" || part.starts_with("-") || part.contains("*") || part.contains("?") || part.starts_with(".ds-") {
-            return false
-        }
-        for d in defs {
-            if d.alias == part {
-                return false
-            }
-        }
-    }
-    let at: u64 = 0
-    for k in 0..names.len() {
         let name = names[k].clone()
-        if name.is_empty() || name.trim() != name || name.starts_with(".ds-") {
+        if part.is_empty() || name.is_empty() || part.trim() != part || name.trim() != name {
+            return false
+        }
+        if part != name || !seen.insert(part.clone()) {
+            return false
+        }
+        if part == "_all" || part == "*" || part.starts_with("-") || part.contains("*") || part.contains("?") || part.starts_with(".ds-") || name.starts_with(".ds-") {
             return false
         }
         for d in defs {
-            if d.alias == name {
+            if d.alias == part || d.alias == name {
                 return false
             }
-        }
-        let matched = false
-        while at < parts.len() {
-            let part = parts[at].clone()
-            at += 1
-            if part == name {
-                matched = true
-                break
-            }
-        }
-        if !matched {
-            return false
         }
     }
     true
 }
 
-/// Whether the nested count fast path must be bypassed for `expr`; true unless it is one literal
-/// concrete target, so callers keep their existing gate.
+/// Whether the nested count fast path must be bypassed for `expr`; true unless `names` is its
+/// exact ordered fully resolved open literal concrete target list, before shard selection.
 pub fn nested_count_alias_blocked(defs: Vec<seeker_core.AliasDef>, expr: str, names: Vec<str>) -> bool {
     !nested_count_concrete_target(defs, expr, names)
 }

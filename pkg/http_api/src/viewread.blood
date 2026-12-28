@@ -305,6 +305,19 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
     let now = now_ms()
     let resolved = v.resolve(expr)?
     let selection = request_shard_selection(req)?
+    let nested_ok = true
+    if req.nested_count_read {
+        let resolved_open: Vec<str> = []
+        for name in resolved {
+            let i = v.need(name)?
+            let closed = false
+            std.sync.Shared.with(v.indices[i], { x => closed = x.closed })
+            if !closed {
+                resolved_open.push(name.clone())
+            }
+        }
+        nested_ok = !nested_count_alias_blocked(v.cluster.aliases, expr, resolved_open)
+    }
     let names: Vec<str> = []
     for name in resolved {
         let i = v.need(name)?
@@ -386,7 +399,7 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
     }
     if req.nested_count_read {
         let shape = nested_count_path_sort(req)
-        let ready = shape is .Some(_) && !nested_count_alias_blocked(v.cluster.aliases, expr, names)
+        let ready = nested_ok && shape is .Some(_)
         if ready {
             let path: str = ""
             let sort_fields: Vec<str> = []
