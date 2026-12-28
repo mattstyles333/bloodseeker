@@ -56,7 +56,7 @@ To guard against overwriting a newer write, read the document immediately before
 - **Scripts cannot change the operation.** `ctx.op` is ignored by `_update_by_query` and `_reindex`: `ctx.op = 'delete'` keeps the document and counts it as updated, and `ctx.op = 'noop'` does not stop a write or copy. Use a narrower query or `_delete_by_query` instead.
 - **Sliced scroll is not implemented.** `slice` is ignored, so each slice is likely to return every match.
 - **`GET /{index}/_search_shards` returns index statistics,** not shard routing.
-- **Mapping `_source` filters do not cover everything a search returns.** The `_source` of search hits and `top_hits` is filtered as on document reads, but highlights, `fields`, nested hits and some other outputs can still show excluded values. See [Reading `_source`](#reading-_source).
+- **Mapping `_source` filters do not cover everything a search returns.** The `_source` of search hits and `top_hits` is filtered as on document reads, but completion suggestions, highlights, `fields`, nested hits and some other outputs can still show excluded values. See [Reading `_source`](#reading-_source).
 
 ### Reading `_source`
 
@@ -71,6 +71,7 @@ To guard against overwriting a newer write, read the document immediately before
 **Other search output is not filtered this way.** Do not rely on a mapping exclude to keep a value out of search responses:
 
 - Highlights, `fields`, fields named in `stored_fields`, `script_fields`, nested `inner_hits` and `top_hits` of nested objects read the source under weaker rules. They can show excluded fields inside arrays or under literal dotted keys, and can miss included fields inside arrays.
+- The `_source` of completion suggestions follows the same weaker rules, and is `{}` rather than missing when `_source` is disabled. The suggester takes its own `_source` option; the search's selector does not apply to it.
 - With `_source` disabled, do not expect highlights, `fields` values or nested `inner_hits` that depend on the source.
 - SQL, PPL and EQL also use the weaker rules, and a disabled source is empty to them (EQL events show `"_source": {}`).
 - `docvalue_fields`, sort values and aggregations can return indexed values of excluded fields.
@@ -83,7 +84,7 @@ To guard against overwriting a newer write, read the document immediately before
 - The singular `_source_include` and `_source_exclude` are a 400.
 - Request filters select what appears in `_source`. They do not filter highlights, `fields` or the other outputs listed above.
 - `top_hits` takes its own `_source` option; the search's selector and URL parameters do not apply to it. In that option use `false`, a pattern, a list, or `includes` / `excludes`. The singular keys `include` and `exclude` are ignored there, so they narrow nothing.
-- A search whose `stored_fields` does not list `_source` returns its main hits without it.
+- A search with a non-empty `stored_fields` that does not list `_source` returns its main hits without it.
 
 **Stored bytes are not necessarily the bytes you sent.** Single-document writes and updates rewrite the JSON, while a bulk source line can be stored as written. Filtered reads rewrite it too, as do `top_hits`. An ordinary search with no mapping or request filtering may pass the stored bytes through, but do not depend on it. Compare `_source` as parsed JSON, not byte for byte.
 
