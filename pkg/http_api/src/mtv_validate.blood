@@ -19,8 +19,36 @@ priv fn mtv_illegal(reason: str) -> seeker_core.SeekerError {
     seeker_core.SeekerError.new(400, "illegal_argument_exception", reason)
 }
 
+priv fn mtv_flag_key(key: str) -> bool {
+    match key {
+        "offsets" | "positions" | "payloads" => true,
+        "term_statistics" | "termStatistics" | "field_statistics" | "fieldStatistics" => true,
+        _ => false,
+    }
+}
+
+/// A body boolean: `true`, `false`, or the strings `"true"`, `"false"` and `""`.
+priv fn check_mtv_flag(value: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let token: str = match value {
+        .Null => "VALUE_NULL",
+        .Int { .. } => "VALUE_NUMBER_INT",
+        .Float { .. } => "VALUE_NUMBER_FLOAT",
+        .Array { .. } => "START_ARRAY",
+        .Object { .. } => "START_OBJECT",
+        _ => "",
+    }
+    if !token.is_empty() {
+        fail seeker_core.SeekerError.new(400, "json_parse_exception", "Current token ($token) not of boolean type")
+    }
+    if value.as_str() is .Some(text) {
+        if text != "true" && text != "false" && !text.is_empty() {
+            fail mtv_illegal("Failed to parse value [$text] as only [true] or [false] are allowed.")
+        }
+    }
+}
+
 /// One `docs` entry or `parameters`: known keys, a scalar `_id` and `_index`, an array
-/// `fields`, a boolean term statistics flag, not `_id` with `doc`.
+/// `fields`, boolean flags, not `_id` with `doc`.
 priv fn check_mtv_entry(entry: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
     for f in fields_of(entry) {
         if f.0 == "dfs" {
@@ -35,10 +63,8 @@ priv fn check_mtv_entry(entry: seeker_core.JsonVal) fails { seeker_core.SeekerEr
         if f.0 == "fields" && !(f.1 is .Array { .. }) {
             fail mtv_parse("failed to parse term vectors request. field [fields] must be an array")
         }
-        if (f.0 == "term_statistics" || f.0 == "termStatistics") && f.1.as_str() is .Some(text) {
-            if text != "true" && text != "false" {
-                fail mtv_illegal("Failed to parse value [$text] as only [true] or [false] are allowed.")
-            }
+        if mtv_flag_key(f.0) {
+            check_mtv_flag(f.1)?
         }
     }
     if entry.get("_id") is .Some(_) && entry.get("doc") is .Some(_) {

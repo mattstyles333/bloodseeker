@@ -47,25 +47,42 @@ priv fn inline_value(doc: seeker_core.JsonVal, field: str) -> Vec<str> {
     []
 }
 
-/// The URL `fields`; an empty value is the same as none.
+/// The last URL `fields`; an empty value is the same as none.
 priv fn url_fields(q: Vec<(str, str)>) -> Option<str> {
-    let .Some(spec) = param(q, "fields") else { return .None }
+    let spec: str = ""
+    for p in q {
+        if p.0 == "fields" {
+            spec = p.1.clone()
+        }
+    }
     if spec.is_empty() {
         return .None
     }
     .Some(spec)
 }
 
-/// The `fields` of the body, else of the URL; empty when neither names any.
+/// The `fields` of the body, else of the URL, which an empty body array leaves in force; empty
+/// when neither names any. URL names are trimmed and empty ones dropped; a URL left with none
+/// names the empty field, so that it selects nothing rather than the default.
 priv fn named_fields(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> Vec<str> {
     let out: Vec<str> = []
     if body.get("fields") is .Some(list) {
         for f in list.as_array() ?? [] {
             out.push(f.as_str() ?? "")
         }
-    } else if url_fields(q) is .Some(spec) {
-        for f in spec.split(",") {
-            out.push(f.clone())
+        if !(list is .Array { .. }) || !out.is_empty() {
+            return out
+        }
+    }
+    if url_fields(q) is .Some(spec) {
+        for part in spec.split(",") {
+            let name = java_trim(part)
+            if !name.is_empty() {
+                out.push(name)
+            }
+        }
+        if out.is_empty() {
+            out.push("")
         }
     }
     out

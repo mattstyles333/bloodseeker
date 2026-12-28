@@ -9,22 +9,53 @@ struct VectorFlags {
     pub offsets: bool,
 }
 
-priv fn asked(body: seeker_core.JsonVal, q: Vec<(str, str)>, key: str, fallback: bool) -> bool {
-    if body.get(key) is .Some(v) {
+/// One URL value of a boolean: empty asks for it, blank leaves `current`.
+priv fn url_flag(q: Vec<(str, str)>, key: str, current: bool) -> bool {
+    let found: Option<str> = .None
+    for p in q {
+        if p.0 == key {
+            found = .Some(p.1.clone())
+        }
+    }
+    let .Some(v) = found else { return current }
+    if v.is_empty() {
+        return true
+    }
+    if v.trim().is_empty() {
+        return current
+    }
+    v != "false"
+}
+
+/// A flag under `key` or its camelCase spelling `alias`. In the body the last of either
+/// wins; in the URL `key` wins over `alias`, and the last occurrence of each counts.
+priv fn asked(body: seeker_core.JsonVal, q: Vec<(str, str)>, key: str, alias: str, fallback: bool) -> bool {
+    let found: Option<seeker_core.JsonVal> = .None
+    for f in fields_of(body) {
+        if f.0 == key || f.0 == alias {
+            found = .Some(f.1.clone())
+        }
+    }
+    if found is .Some(v) {
+        if v.as_str() is .Some(text) {
+            if text == "true" {
+                return true
+            }
+            if text == "false" || text.is_empty() {
+                return false
+            }
+        }
         return v.as_bool() ?? fallback
     }
-    if param(q, key) is .Some(v) {
-        return v != "false"
-    }
-    fallback
+    url_flag(q, key, url_flag(q, alias, fallback))
 }
 
 fn vector_flags(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> VectorFlags {
     VectorFlags {
-        term_statistics: asked(body, q, "term_statistics", false),
-        field_statistics: asked(body, q, "field_statistics", true),
-        positions: asked(body, q, "positions", true),
-        offsets: asked(body, q, "offsets", true),
+        term_statistics: asked(body, q, "term_statistics", "termStatistics", false),
+        field_statistics: asked(body, q, "field_statistics", "fieldStatistics", true),
+        positions: asked(body, q, "positions", "positions", true),
+        offsets: asked(body, q, "offsets", "offsets", true),
     }
 }
 
