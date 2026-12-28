@@ -76,6 +76,44 @@ priv fn put(cell: std.sync.Shared<std.sync.Atomic<u64>>, value: u64) {
     std.sync.Shared.with(cell, { a => a.store(value, std.sync.Ordering.Release) })
 }
 
+/// Stores `value` unless a longer keep-alive is already there, and returns the one kept.
+priv fn raise(cell: std.sync.Shared<std.sync.Atomic<u64>>, value: u64) -> u64 {
+    let kept = value
+    std.sync.Shared.with(cell, { a =>
+        loop (seen: u64 = a.load(std.sync.Ordering.Acquire)) {
+            if seen >= value {
+                kept = seen
+                break
+            }
+            let (found, swapped) = a.compare_exchange(seen, value, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+            if swapped {
+                break
+            }
+            continue(found)
+        }
+    })
+    kept
+}
+
+/// Rejects text that cannot be an id issued here (a SHA-256 in hex).
+priv fn check_pit_id(id: str) fails { seeker_core.SeekerError } {
+    let valid = id.len() == 64 && for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            break false
+        }
+    } else {
+        true
+    }
+    if !valid {
+        fail bad("invalid point in time id [$id]")
+    }
+}
+
+priv fn invalid_request(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "action_request_validation_exception", reason)
+}
+
 priv fn pit_missing(id: str) -> seeker_core.SeekerError {
     seeker_core.SeekerError.new(404, "search_context_missing_exception", "No search context found for id [$id]")
 }
@@ -124,7 +162,7 @@ fn BloodseekerEngine.reap_pits(mut e: BloodseekerEngine, now: i64) {
 
 /// Freezes every open index behind `expr` as a search would see it now.
 priv fn BloodseekerEngine.open_pit(mut e: BloodseekerEngine, expr: str, q: Vec<(str, str)>) -> (str, u64, i64) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let .Some(text) = param(q, "keep_alive") else { fail bad("point in time requires [keep_alive]") }
+    let .Some(text) = param(q, "keep_alive") else { fail invalid_request("point in time requires [keep_alive]") }
     let keep = pit_keep_alive(text)?
     let now = now_ms()
     e.reap_pits(now)
@@ -231,15 +269,17 @@ fn BloodseekerEngine.delete_pits(mut e: BloodseekerEngine, all: bool, body: [u8]
         }
     } else {
         ids = given_ids(body, "pit_id")?
+        for id in ids {
+            check_pit_id(id)?
+        }
     }
     let out: Vec<seeker_core.JsonVal> = []
     for id in ids {
-        let found = false
+        // Closing an id that is already gone succeeds, as it does in OpenSearch.
         if e.pits.position(id) is .Some(k) {
             e.pits.remove_at(k)
-            found = true
         }
-        out.push(jo([("pit_id", js(id)), ("successful", jb(found))]))
+        out.push(jo([("pit_id", js(id)), ("successful", jb(true))]))
     }
     ok(jo([("pits", ja(move out))]))
 }
@@ -263,7 +303,7 @@ fn BloodseekerEngine.pit_search(e: BloodseekerEngine, expr: str, body: seeker_co
     let now = now_ms()
     let .Some(id) = req.pit_id else { fail seeker_core.SeekerError.internal("search has no point in time") }
     if !expr.is_empty() {
-        fail bad("[indices] cannot be used with point in time")
+        fail invalid_request("[indices] cannot be used with point in time")
     }
     if req.routing is .Some(_) {
         fail bad("[routing] cannot be used with point in time")
@@ -271,6 +311,7 @@ fn BloodseekerEngine.pit_search(e: BloodseekerEngine, expr: str, body: seeker_co
     if req.scroll_ttl_ms is .Some(_) {
         fail bad("using [point in time] is not allowed in a scroll context")
     }
+    check_pit_id(id)?
     let .Some(k) = e.pits.position(id) else { fail pit_missing(id) }
     if e.pit_dead(k, now) {
         fail pit_missing(id)
@@ -278,8 +319,11 @@ fn BloodseekerEngine.pit_search(e: BloodseekerEngine, expr: str, body: seeker_co
     let keep = peek(e.pits.contexts[k].keep_alive_ms)
     if body.get_path("pit.keep_alive") is .Some(given) {
         let .Some(text) = given.as_str() else { fail bad("[pit.keep_alive] must be a time value") }
-        keep = pit_keep_alive(text)?.to_u64()
-        put(e.pits.contexts[k].keep_alive_ms, keep)
+        let parsed: Result<i64, seeker_core.SeekerError> = try seeker_core.parse_interval_ms(text)
+        if parsed is .Err(_) {
+            fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[pit.keep_alive] must be a time value")
+        }
+        keep = raise(e.pits.contexts[k].keep_alive_ms, pit_keep_alive(text)?.to_u64())
     }
     put(e.pits.contexts[k].expires_ms, now.to_u64() + keep)
     let resp = seeker_core.SearchResponse.new(0)
