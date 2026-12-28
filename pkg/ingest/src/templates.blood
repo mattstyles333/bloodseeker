@@ -130,26 +130,73 @@ priv fn merge_aliases(mut base: Vec<seeker_core.AliasDef>, over: Vec<seeker_core
     }
 }
 
+priv fn outranks(priority: i64, name: str, best_priority: i64, best_name: str) -> bool {
+    priority > best_priority || (priority == best_priority && name < best_name)
+}
+
+priv fn template_matches(t: seeker_core.IndexTemplateDef, index_name: str) -> bool {
+    for p in t.index_patterns {
+        if glob(p, index_name) {
+            return true
+        }
+    }
+    false
+}
+
 /// Settings, mappings and aliases for a new index from the highest-priority matching template.
-/// Ties go to the lexicographically first template name.
+/// Ties go to the lexicographically first template name. Composable templates beat legacy ones
+/// before priorities are compared; when an unknown historical kind could change the winner the
+/// previous priority-only selection is kept.
 pub fn resolve_templates(index_name: str, templates: [seeker_core.IndexTemplateDef], components: [seeker_core.ComponentTemplateDef]) -> (seeker_core.IndexSettings, seeker_core.IndexMapping, Vec<seeker_core.AliasDef>) {
     let settings = seeker_core.IndexSettings.default()
     let mapping = seeker_core.IndexMapping.new()
     let aliases: Vec<seeker_core.AliasDef> = []
-    let best = templates.len()
+    let best_c = templates.len()
+    let best_l = templates.len()
+    let best_u = templates.len()
+    let old_best = templates.len()
+    let unknown_count: u64 = 0
     for i in 0..templates.len() {
-        let matched = false
-        for p in templates[i].index_patterns {
-            if glob(p, index_name) {
-                matched = true
-            }
-        }
-        if !matched {
+        if !template_matches(templates[i], index_name) {
             continue
         }
-        if best == templates.len() || templates[i].priority > templates[best].priority || (templates[i].priority == templates[best].priority && templates[i].name < templates[best].name) {
-            best = i
+        if old_best == templates.len() || outranks(templates[i].priority, templates[i].name, templates[old_best].priority, templates[old_best].name) {
+            old_best = i
         }
+        if templates[i].kind == .Composable {
+            if best_c == templates.len() || outranks(templates[i].priority, templates[i].name, templates[best_c].priority, templates[best_c].name) {
+                best_c = i
+            }
+        } else if templates[i].kind == .Legacy {
+            if best_l == templates.len() || outranks(templates[i].priority, templates[i].name, templates[best_l].priority, templates[best_l].name) {
+                best_l = i
+            }
+        } else {
+            unknown_count += 1
+            if best_u == templates.len() || outranks(templates[i].priority, templates[i].name, templates[best_u].priority, templates[best_u].name) {
+                best_u = i
+            }
+        }
+    }
+    let ambiguous = false
+    let best = templates.len()
+    if best_u == templates.len() {
+        best = if best_c != templates.len() { best_c } else { best_l }
+    } else if best_c != templates.len() {
+        if outranks(templates[best_u].priority, templates[best_u].name, templates[best_c].priority, templates[best_c].name) {
+            ambiguous = true
+        } else {
+            best = best_c
+        }
+    } else if unknown_count >= 2 {
+        ambiguous = true
+    } else if best_l != templates.len() && outranks(templates[best_l].priority, templates[best_l].name, templates[best_u].priority, templates[best_u].name) {
+        ambiguous = true
+    } else {
+        best = best_u
+    }
+    if ambiguous {
+        best = old_best
     }
     if best == templates.len() {
         return (settings, mapping, aliases)
@@ -169,25 +216,19 @@ pub fn resolve_templates(index_name: str, templates: [seeker_core.IndexTemplateD
         }
     }
     merge_settings(mut settings, templates[best].settings)
-    if templates[best].legacy_template && settings.window_origin == .Missing {
+    if templates[best].kind == .Legacy && settings.window_origin == .Missing {
         let pick = templates.len()
         for i in 0..templates.len() {
-            if i == best || !templates[i].legacy_template || templates[i].priority >= templates[best].priority {
+            if i == best || templates[i].kind != .Legacy || templates[i].priority >= templates[best].priority {
                 continue
             }
             if templates[i].settings.window_origin != .Explicit && templates[i].settings.window_origin != .Null {
                 continue
             }
-            let matched = false
-            for p in templates[i].index_patterns {
-                if glob(p, index_name) {
-                    matched = true
-                }
-            }
-            if !matched {
+            if !template_matches(templates[i], index_name) {
                 continue
             }
-            if pick == templates.len() || templates[i].priority > templates[pick].priority || (templates[i].priority == templates[pick].priority && templates[i].name < templates[pick].name) {
+            if pick == templates.len() || outranks(templates[i].priority, templates[i].name, templates[pick].priority, templates[pick].name) {
                 pick = i
             }
         }

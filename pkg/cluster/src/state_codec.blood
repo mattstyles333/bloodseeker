@@ -77,14 +77,29 @@ priv fn index_template_to_json(t: seeker_core.IndexTemplateDef, stored: bool) ->
     push_settings(mut out, t.settings, stored)
     out.push(("mappings", seeker_core.IndexMapping.to_json(t.mapping)))
     out.push(("aliases", aliases_to_json(t.aliases)))
-    if stored && t.legacy_template {
-        out.push(("legacy_template", seeker_core.json_bool(true)))
+    if stored {
+        match t.kind {
+            .Legacy => out.push(("legacy_template", seeker_core.json_bool(true))),
+            .Composable => out.push(("legacy_template", seeker_core.json_bool(false))),
+            .Unknown => {},
+        }
     }
     seeker_core.json_obj(move out)
 }
 
+priv fn template_kind_at(v: seeker_core.JsonVal) -> seeker_core.IndexTemplateKind {
+    match v.get("legacy_template") {
+        .Some(x) => match x.as_bool() {
+            .Some(true) => .Legacy,
+            .Some(false) => .Composable,
+            .None => .Unknown,
+        },
+        .None => .Unknown,
+    }
+}
+
 priv fn index_template_from_json(v: seeker_core.JsonVal) -> seeker_core.IndexTemplateDef fails { seeker_core.SeekerError } {
-    seeker_core.IndexTemplateDef { name: text_at(v, "name"), index_patterns: strings_at(v, "index_patterns"), priority: int_at(v, "priority", 0), composed_of: strings_at(v, "composed_of"), settings: seeker_core.IndexSettings.from_storage(v.get("settings") ?? seeker_core.json_obj([]), v.get("max_result_window_origin"))?, mapping: seeker_core.IndexMapping.from_json(v.get("mappings") ?? seeker_core.json_obj([]))?, aliases: aliases_at(v), legacy_template: flag_at(v, "legacy_template", false) }
+    seeker_core.IndexTemplateDef { name: text_at(v, "name"), index_patterns: strings_at(v, "index_patterns"), priority: int_at(v, "priority", 0), composed_of: strings_at(v, "composed_of"), settings: seeker_core.IndexSettings.from_storage(v.get("settings") ?? seeker_core.json_obj([]), v.get("max_result_window_origin"))?, mapping: seeker_core.IndexMapping.from_json(v.get("mappings") ?? seeker_core.json_obj([]))?, aliases: aliases_at(v), kind: template_kind_at(v) }
 }
 
 priv fn component_to_json(t: seeker_core.ComponentTemplateDef, stored: bool) -> seeker_core.JsonVal {
