@@ -1,5 +1,12 @@
 namespace seeker_core
 
+/// One `docvalue_fields` entry: the field name and the date format asked for, if any.
+/// `from_json` accepts only `epoch_millis` and `strict_date_optional_time`.
+pub struct DocValueField {
+    pub name: str,
+    pub format: Option<str>,
+}
+
 /// A parsed `_search` request. `track_total_hits` is the counting cap: `std.i64.MAX` for
 /// exact counts, -1 when disabled, default 10000.
 pub struct SearchRequest {
@@ -14,7 +21,7 @@ pub struct SearchRequest {
     pub source_filter: JsonVal,
     pub fields: Vec<str>,
     pub stored_fields: Vec<str>,
-    pub docvalue_fields: Vec<str>,
+    pub docvalue_fields: Vec<DocValueField>,
     pub script_fields: JsonVal,
     pub runtime_mappings: JsonVal,
     pub highlight: Option<JsonVal>,
@@ -150,6 +157,28 @@ priv fn field_names(v: JsonVal, key: str) -> Vec<str> {
     out
 }
 
+/// `docvalue_fields` names, each with its own format; other formats are refused.
+priv fn docvalue_fields_of(body: JsonVal) -> Vec<DocValueField> fails { SeekerError } {
+    let out: Vec<DocValueField> = []
+    let .Some(x) = body.get("docvalue_fields") else { return out }
+    let items = listed(x)
+    for item in items {
+        let name: str = if item.as_str() is .Some(s) { s.clone() } else { text_of(item, "field", "") }
+        let format: Option<str> = .None
+        if item.get("format") is .Some(given) {
+            let text = given.as_str() ?? ""
+            if text != "epoch_millis" && text != "strict_date_optional_time" {
+                fail SeekerError.bad_request("unsupported [docvalue_fields] format for field [$name]: use [epoch_millis] or [strict_date_optional_time]")
+            }
+            format = .Some(text.clone())
+        }
+        if !name.is_empty() {
+            out.push(DocValueField { name: name.clone(), format: move format })
+        }
+    }
+    out
+}
+
 priv fn count_of(v: JsonVal, key: str, fallback: u64) -> u64 fails { SeekerError } {
     let n = number_of(v, key, fallback.to_f64())?
     if n < 0.0 {
@@ -184,7 +213,7 @@ pub fn SearchRequest.from_json(move indices: Vec<str>, body: JsonVal) -> SearchR
     }
     r.fields = field_names(body, "fields")
     r.stored_fields = field_names(body, "stored_fields")
-    r.docvalue_fields = field_names(body, "docvalue_fields")
+    r.docvalue_fields = docvalue_fields_of(body)?
     r.script_fields = body.get("script_fields") ?? json_obj([])
     r.runtime_mappings = body.get("runtime_mappings") ?? json_obj([])
     r.highlight = body.get("highlight")

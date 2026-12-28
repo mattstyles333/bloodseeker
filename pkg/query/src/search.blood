@@ -609,6 +609,31 @@ priv fn rescore_rows<R: ?Discard + seeker_core.ShardReader>(r: R, rows: Vec<Row>
     top
 }
 
+/// A stored or source date as a UTC ISO string, or epoch milliseconds as a string.
+/// A value that is not a date is returned unchanged.
+priv fn date_docvalue(v: seeker_core.JsonVal, millis: bool) -> seeker_core.JsonVal {
+    let ms: Option<i64> = match v {
+        .Int { val } => .Some(val),
+        .Str { val } => try seeker_core.parse_epoch_ms(val),
+        _ => .None,
+    }
+    let .Some(n) = ms else { return v.clone() }
+    seeker_core.json_str(if millis { "$n" } else { seeker_core.format_iso_utc(n) })
+}
+
+/// Refuses a date format on a mapped field that is not a date, before any matching.
+priv fn check_docvalue_formats<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, mut ctx: Ctx) -> () fails { seeker_core.SeekerError } {
+    for f in req.docvalue_fields {
+        if f.format is .None {
+            continue
+        }
+        let target = real_field(r, f.name, mut ctx)
+        if field_type(r, target, mut ctx) is .Some(kind) && kind != .Date {
+            fail seeker_core.SeekerError.bad_request("field [${f.name}] of type [${seeker_core.FieldType.name(kind)}] does not support custom formats")
+        }
+    }
+}
+
 /// Adds the `fields`, `docvalue_fields`, `stored_fields` and `script_fields` of one hit.
 priv fn hit_fields<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, doc: ScoredDoc, source: seeker_core.JsonVal, mut ctx: Ctx) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
     let out = seeker_core.json_obj([])
@@ -638,17 +663,21 @@ priv fn hit_fields<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core
         }
     }
     for f in req.docvalue_fields {
-        let values = field_values(r, f, doc.doc_id)
+        let target = real_field(r, f.name, mut ctx)
+        let kind = field_type(r, target, mut ctx)
+        // A format never applies to an unmapped field, which has no values to format.
+        if f.format is .Some(_) && kind is .None {
+            continue
+        }
+        let values = field_values(r, target, doc.doc_id)
         if !values.is_empty() {
-            // Dates are stored as epoch milliseconds and returned as UTC ISO strings.
-            if field_type(r, f, mut ctx) is .Some(kind) && kind == .Date {
+            if kind is .Some(found) && found == .Date {
+                let millis = f.format is .Some(format) && format == "epoch_millis"
                 for i in 0..values.len() {
-                    if values[i] is .Int { val } {
-                        values[i] = seeker_core.json_str(seeker_core.format_iso_utc(val))
-                    }
+                    values[i] = date_docvalue(values[i], millis)
                 }
             }
-            out.set_field(f, seeker_core.json_arr(move values))
+            out.set_field(f.name, seeker_core.json_arr(move values))
             any = true
         }
     }
@@ -805,6 +834,7 @@ priv fn fill_hit<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.S
 
 pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, now_ms: i64) -> ShardSearchOutput fails { seeker_core.SeekerError } {
     let ctx = new_ctx(r, now_ms)
+    check_docvalue_formats(r, req, mut ctx)?
     let query = parse_query(req.query)?
     if req.hybrid is .Some(hybrid) {
         query = parse_query(seeker_core.json_obj([("hybrid", hybrid.clone())]))?
