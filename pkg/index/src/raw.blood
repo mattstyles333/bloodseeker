@@ -434,23 +434,9 @@ fn FieldRef.length_of(f: FieldRef, src: [u8], doc_id: u32) -> u32 {
     if find_raw(src, f.len_doc, doc_id) is .Some(i) { u32_at(src, f.len_val, i) } else { 0 }
 }
 
-/// Live documents holding the field. A field every document has needs no walk.
-fn FieldRef.field_doc_count(f: FieldRef, src: [u8], live: bitmap.Dense, untouched: bool, segment_docs: u64) -> u64 {
-    let all = u32_count(f.len_doc)
-    if untouched {
-        return all
-    }
-    if all == segment_docs {
-        return live.len()
-    }
-    let docs: u64 = 0
-    for j in 0..all {
-        if live.contains(u32_at(src, f.len_doc, j).to_u64()) {
-            docs += 1
-        }
-    }
-    docs
-}
+/// Documents holding the field, in constant time. Exact while nothing is deleted or every row
+/// has the field; otherwise deleted rows still count, as in Lucene before a merge.
+fn FieldRef.field_doc_count(f: FieldRef, live: bitmap.Dense) -> u64 { std.num.min(u32_count(f.len_doc), live.len()) }
 
 /// Total length and document count of the live documents.
 fn FieldRef.live_lengths(f: FieldRef, src: [u8], live: bitmap.Dense, untouched: bool) -> (u64, u64) {
