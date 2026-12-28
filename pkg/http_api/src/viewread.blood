@@ -499,9 +499,20 @@ priv fn view_vectors(v: View, ctx: ReadContext, target: str, body: seeker_core.J
 }
 
 priv fn view_mtermvectors(v: View, ctx: ReadContext, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    let specs = mtermvector_specs(body, q)?
+    let names: Vec<str> = []
+    for spec in specs {
+        // The engine answers a request with any refused item.
+        if default_index.is_empty() && spec.get("_index") is .None {
+            return .None
+        }
+        let target = vector_target(v.cluster, spec, default_index, { n => v.find(n).is_some() })?
+        let .Index(name) = target else { return .None }
+        names.push(name.clone())
+    }
     let docs: Vec<seeker_core.JsonVal> = []
-    for spec in mtermvector_specs(body, q)? {
-        let .Some(found) = view_vectors(v, ctx, meta_text(spec, "_index", default_index), spec, q)? else { return .None }
+    for k in 0..specs.len() {
+        let .Some(found) = view_vectors(v, ctx, names[k], specs[k], q)? else { return .None }
         docs.push(found.clone())
     }
     .Some(ok(jo([("docs", ja(move docs))])))
