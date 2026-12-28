@@ -55,6 +55,9 @@ pub struct FieldMapping {
     pub index: bool,
     pub store: bool,
     pub doc_values: bool,
+    /// Whether a text field may be sorted on. `None` when unknown: mappings written before
+    /// the flag was kept dropped an explicit `true`, so those are not refused.
+    pub fielddata: Option<bool>,
     pub ignore_above: u64,
     pub null_value: Option<JsonVal>,
     pub copy_to: Vec<str>,
@@ -94,6 +97,8 @@ pub struct IndexMapping {
     pub source_excludes: Vec<str>,
     pub properties: Vec<FieldMapping>,
     pub dynamic_templates: Vec<DynamicTemplate>,
+    /// Whether `merge` gives text fields that do not say `fielddata` the default, false.
+    pub fielddata_default: bool,
 }
 
 pub struct AnalyzerDef {
@@ -233,6 +238,7 @@ pub fn FieldMapping.new(name: str, field_type: FieldType) -> FieldMapping {
         index: true,
         store: false,
         doc_values: !is_text,
+        fielddata: if is_text { .Some(false) } else { .None },
         ignore_above: 0,
         null_value: .None,
         copy_to: [],
@@ -331,6 +337,7 @@ pub fn FieldMapping.from_json(name: str, v: JsonVal) -> FieldMapping fails { See
     f.index = bool_of(v, "index", true)
     f.store = bool_of(v, "store", false)
     f.doc_values = bool_of(v, "doc_values", f.doc_values)
+    f.fielddata = if field_type == .Text && v.get("fielddata") is .Some(_) { .Some(bool_of(v, "fielddata", false)) } else { .None }
     f.ignore_above = number_of(v, "ignore_above", 0.0)?.to_u64()
     f.null_value = v.get("null_value")
     f.copy_to = strings_of(v, "copy_to")
@@ -394,6 +401,10 @@ pub fn FieldMapping.to_json(f: FieldMapping) -> JsonVal {
     if f.doc_values == (f.field_type == .Text) {
         out.push(("doc_values", json_bool(f.doc_values)))
     }
+    // `false` is written too: its absence marks a mapping from before the flag was kept.
+    if f.fielddata is .Some(on) {
+        out.push(("fielddata", json_bool(on)))
+    }
     if f.ignore_above > 0 {
         out.push(("ignore_above", json_int(f.ignore_above.to_i64())))
     }
@@ -428,7 +439,7 @@ pub fn FieldMapping.to_json(f: FieldMapping) -> JsonVal {
 
 /// An empty dynamic mapping that keeps `_source`.
 pub fn IndexMapping.new() -> IndexMapping {
-    IndexMapping { dynamic: .True, dynamic_set: false, source_enabled: true, source_set: false, source_includes: [], source_excludes: [], properties: [], dynamic_templates: [] }
+    IndexMapping { dynamic: .True, dynamic_set: false, source_enabled: true, source_set: false, source_includes: [], source_excludes: [], properties: [], dynamic_templates: [], fielddata_default: true }
 }
 
 /// Parses the body of `mappings`.
@@ -450,6 +461,8 @@ pub fn IndexMapping.from_json(v: JsonVal) -> IndexMapping fails { SeekerError } 
     m.source_includes = strings_of(source, "includes")
     m.source_excludes = strings_of(source, "excludes")
     m.properties = fields_from(members(v, "properties"))?
+    // Only a mapping that already carries the flag is known to be from after it was kept.
+    m.fielddata_default = has_fielddata(m.properties)
     if v.get("dynamic_templates") is .Some(templates) {
         let list = templates.as_array() ?? []
         for entry in list {
@@ -505,6 +518,27 @@ pub fn IndexMapping.to_json(m: IndexMapping) -> JsonVal {
     json_obj(move out)
 }
 
+priv fn has_fielddata(fields: Vec<FieldMapping>) -> bool {
+    for f in fields {
+        if f.fielddata is .Some(_) || has_fielddata(f.properties) || has_fielddata(f.sub_fields) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn default_fielddata(mut f: FieldMapping) {
+    if f.field_type == .Text && f.fielddata is .None {
+        f.fielddata = .Some(false)
+    }
+    for i in 0..f.properties.len() {
+        default_fielddata(mut f.properties[i])
+    }
+    for i in 0..f.sub_fields.len() {
+        default_fielddata(mut f.sub_fields[i])
+    }
+}
+
 /// Resolves `a.b.c` through object properties and multi-fields.
 pub fn IndexMapping.lookup_field(m: IndexMapping, dotted: str) -> Option<FieldMapping> {
     find_field(m.properties, dotted)
@@ -530,7 +564,7 @@ priv fn find_field(fields: Vec<FieldMapping>, dotted: str) -> Option<FieldMappin
 
 /// Adds the fields and templates of `other`; changing a field's type is an error and leaves `m` unchanged.
 pub fn IndexMapping.merge(mut m: IndexMapping, other: IndexMapping) fails { SeekerError } {
-    let properties = merge_fields(m.properties, other.properties)?
+    let properties = merge_fields(m.properties, other.properties, m.fielddata_default)?
     m.properties = properties
     if other.dynamic_set || other.dynamic != .True {
         m.dynamic = other.dynamic
@@ -544,10 +578,15 @@ pub fn IndexMapping.merge(mut m: IndexMapping, other: IndexMapping) fails { Seek
     }
     if !other.dynamic_templates.is_empty() {
         m.dynamic_templates = other.dynamic_templates.clone()
+        if m.fielddata_default {
+            for i in 0..m.dynamic_templates.len() {
+                default_fielddata(mut m.dynamic_templates[i].mapping)
+            }
+        }
     }
 }
 
-priv fn merge_fields(base: Vec<FieldMapping>, patch: Vec<FieldMapping>) -> Vec<FieldMapping> fails { SeekerError } {
+priv fn merge_fields(base: Vec<FieldMapping>, patch: Vec<FieldMapping>, fill: bool) -> Vec<FieldMapping> fails { SeekerError } {
     let out = base.clone()
     for f in patch {
         let at = out.len()
@@ -557,15 +596,22 @@ priv fn merge_fields(base: Vec<FieldMapping>, patch: Vec<FieldMapping>) -> Vec<F
             }
         }
         if at == out.len() {
-            out.push(f.clone())
+            let added = f.clone()
+            if fill {
+                default_fielddata(mut added)
+            }
+            out.push(move added)
             continue
         }
         if out[at].field_type != f.field_type {
             fail SeekerError.bad_request("mapper [${f.name}] cannot be changed from type [${out[at].field_type.name()}] to [${f.field_type.name()}]")
         }
         let merged = f.clone()
-        merged.properties = merge_fields(out[at].properties, f.properties)?
-        merged.sub_fields = merge_fields(out[at].sub_fields, f.sub_fields)?
+        if merged.fielddata is .None {
+            merged.fielddata = out[at].fielddata
+        }
+        merged.properties = merge_fields(out[at].properties, f.properties, fill)?
+        merged.sub_fields = merge_fields(out[at].sub_fields, f.sub_fields, fill)?
         out[at] = merged
     }
     out

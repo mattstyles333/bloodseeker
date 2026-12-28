@@ -20,6 +20,7 @@ priv fn check_sort_field<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey
         return
     }
     if !never_present(r, name, mut ctx) {
+        check_fielddata(r, name)?
         return
     }
     let unmapped = opt_str(options, "unmapped_type", "")
@@ -28,6 +29,13 @@ priv fn check_sort_field<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey
     }
     if seeker_core.FieldType.from_name(unmapped) is .None {
         fail seeker_core.SeekerError.bad_request("No mapper found for type [$unmapped]")
+    }
+}
+
+/// Text is sortable only with `fielddata`; an unknown flag (an older mapping) is let through.
+priv fn check_fielddata<R: ?Discard + seeker_core.ShardReader>(r: R, name: str) -> () fails { seeker_core.SeekerError } {
+    if r.field_mapping(name) is .Some(f) && f.field_type == .Text && f.fielddata is .Some(on) && !on {
+        fail seeker_core.SeekerError.bad_request("Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [$name] in order to load field data by uninverting the inverted index. Note that this can use significant memory.")
     }
 }
 
