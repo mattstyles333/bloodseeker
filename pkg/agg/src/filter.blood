@@ -122,11 +122,20 @@ priv fn keep_bits(docs: [Doc], bits: [u64]) -> Vec<Doc> {
     out
 }
 
-/// `filter_docs` for a `filter` / `filters` aggregation, through the shard's bitset cache.
+/// `filter_docs` without the cache lookup `filter_docs` itself does for a `nested` clause.
+priv fn eval_filter<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, query: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
+    let entries = p_obj(query)
+    if entries.len() == 1 && entries[0].0 == "nested" {
+        return filter_nested(r, mut cache, entries[0].1, docs, now_ms)?
+    }
+    filter_docs(r, mut cache, query, docs, now_ms)?
+}
+
+/// `filter_docs` for a `filter` / `filters` aggregation or a `nested` clause, through the shard's bitset cache.
 /// A cached bitset always covers every live document, never only this query's.
 priv fn cached_filter<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, query: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
     if docs.is_empty() || !are_roots(docs) || !cacheable(query) {
-        return filter_docs(r, mut cache, query, docs, now_ms)?
+        return eval_filter(r, mut cache, query, docs, now_ms)?
     }
     let key = "agg_f:${canonical(query).to_json()}"
     if r.filter_cache_get(key) is .Some(bits) {
@@ -135,11 +144,11 @@ priv fn cached_filter<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Ca
     // A shard-wide pass is only worth it when this query already covers a fair share of the shard.
     let total = r.doc_count()
     if !(docs.len() * 4 >= total || (columnar_filter(query) && docs.len() >= 32 && docs.len() * 32 >= total)) {
-        return filter_docs(r, mut cache, query, docs, now_ms)?
+        return eval_filter(r, mut cache, query, docs, now_ms)?
     }
     let every = live_docs(r)
     let bits: Vec<u64> = Vec.filled((r.max_doc_id().to_u64() >> 6) + 1, 0)
-    for d in filter_docs(r, mut cache, query, every, now_ms)? {
+    for d in eval_filter(r, mut cache, query, every, now_ms)? {
         let w = d.id.to_u64() >> 6
         bits[w] = bits[w] | (1 << (d.id.to_u64() & 63))
     }
@@ -160,7 +169,7 @@ priv fn filter_docs<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cach
         "match_none" => [],
         "bool" => filter_bool(r, mut cache, body, docs, now_ms)?,
         "ids" => filter_ids(r, body, docs),
-        "nested" => filter_nested(r, mut cache, body, docs, now_ms)?,
+        "nested" => cached_filter(r, mut cache, query, docs, now_ms)?,
         "constant_score" => filter_docs(r, mut cache, get_or_null(body, "filter"), docs, now_ms)?,
         "exists" => filter_exists(r, mut cache, body, docs)?,
         "term" | "terms" | "range" | "match" => filter_field(r, mut cache, kind, body, docs, now_ms)?,
@@ -190,6 +199,9 @@ priv fn filter_nested<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Ca
     let .Some(query) = body.get("query") else { fail parse_fail("[nested] requires [path] and [query]") }
     if path.is_empty() {
         fail parse_fail("[nested] requires [path] and [query]")
+    }
+    if batch_filter_nested(r, mut cache, path, query, docs, now_ms)? is .Some(found) {
+        return found.clone()
     }
     let out: Vec<Doc> = []
     for d in docs {

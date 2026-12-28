@@ -390,14 +390,29 @@ fn echo_parent(f: seeker_core.FieldMapping) -> bool {
 
 /// `echoed` marks a multi-field of an `echo_parent`.
 fn text_value<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, slot: u64, f: seeker_core.FieldMapping, raw: str, echoed: bool) {
-    if !echoed || f.doc_values {
+    // Without doc values the copy is only read by an open nested element.
+    if f.doc_values || (!echoed && !doc.open.is_empty()) {
         doc.add_value(slot, f.doc_values, .Str { val: raw.clone() })
     }
     if !f.index {
         return
     }
     let name = if f.analyzer.is_empty() { "standard" } else { f.analyzer.clone() }
-    let tokens = analyzer.analyze(name, raw)
+    // Taken out while the document is written to, and put back below.
+    let key: (str, str) = (name.clone(), raw.clone())
+    let tokens: Vec<seeker_core.Token> = []
+    let keep = true
+    let seen = doc.memo.remove(key)
+    match move seen {
+        .Some(kept) => tokens = move kept,
+        .None => {
+            tokens = analyzer.analyze(name, raw)
+            keep = doc.memo_bytes + raw.len() <= MEMO_BYTES
+            if keep {
+                doc.memo_bytes += raw.len()
+            }
+        },
+    }
     let base = doc.fields[slot].next_position
     let shift = doc.fields[slot].next_offset
     let last: u32 = base
@@ -414,6 +429,9 @@ fn text_value<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, slot
         doc.fields[slot].next_position = last + 101
     }
     doc.fields[slot].next_offset = shift + raw.len() + 1
+    if keep {
+        doc.memo.insert(move key, move tokens)
+    }
 }
 
 fn index_scalar<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, path: str, f: seeker_core.FieldMapping, value: seeker_core.JsonVal, echoed: bool) fails { seeker_core.SeekerError } {

@@ -24,7 +24,7 @@
 1. A write is routed with Elasticsearch-compatible Murmur3 hashing to a shard.
 2. It is framed with CRC32C, appended to the shard WAL (`translog-*.wal`) and synced before it is acknowledged.
 3. Refresh turns buffered documents into an immutable segment file. Columns (doc values, nested tables, norms) are stored raw and read straight from `mmap`; postings and all but small term dictionaries are LZ4 blocks. Segments are synced when a commit first names them; until then the WAL covers them.
-4. Tiered merge and `_forcemerge` compact segments without changing results.
+4. Tiered merge and `_forcemerge` compact segments without changing results. A refresh merges inline past 10 segments per shard. One that itself adds more than 10 (a bulk load) allows up to 32 until the next dirty refresh.
 5. On restart the WAL is replayed; a truncated tail frame is ignored.
 6. Opening a data directory from an older version upgrades its segments. This is one-way (older binaries cannot read them) and needs spare disk while it runs.
 
