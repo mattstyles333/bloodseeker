@@ -1,7 +1,7 @@
 namespace seeker_http
 
 /// Refuses a negative integer `from` or `size`, at the root of a search body or in a
-/// `top_hits`, then in the URL. Only the `_search` and `_msearch` paths call this, before they
+/// `top_hits`, or a malformed nested `inner_hits`, in body order; then the URL's. Only the `_search` and `_msearch` paths call this, before they
 /// run anything; other values keep the errors their own parsers give.
 fn check_window(body: seeker_core.JsonVal, q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
     check_body_window(body)?
@@ -20,7 +20,7 @@ fn check_msearch_window(lines: Vec<view str>, q: Vec<(str, str)>) fails { seeker
         }
         let body: Option<seeker_core.JsonVal> = try seeker_core.JsonVal.parse(lines[at + 1])
         if body is .Some(parsed) {
-            check_body_window(parsed)?
+            check_body_window(drop_empty_inner_hits(parsed))?
         }
         check_url_window(q)?
         at += 2
@@ -36,6 +36,8 @@ priv fn check_body_window(body: seeker_core.JsonVal) fails { seeker_core.SeekerE
             if negative_int(f.1) is .Some(n) {
                 fail negative_window(f.0, n)
             }
+        } else if f.0 == "query" || f.0 == "post_filter" {
+            check_query_inner_hits(f.1)?
         }
     }
 }
@@ -84,9 +86,12 @@ priv fn negative_window(name: str, n: i64) -> seeker_core.SeekerError {
 }
 
 /// Why an index with these windows refuses the search, checked before any of its shards runs:
-/// nested `inner_hits`, then `top_hits`, then the request's own `from` and `size`. `req` is the
+/// two nested `inner_hits` of one name, then nested `inner_hits`, then `top_hits`, then the request's own `from` and `size`. `req` is the
 /// whole request, `local` the one the index's shards would run.
 fn index_window_refusal(req: seeker_core.SearchRequest, local: seeker_core.SearchRequest, specs: [seeker_agg.AggSpec], max_window: u64, inner_window: u64) -> Option<seeker_core.SeekerError> {
+    if duplicate_inner_hit(req) is .Some(name) {
+        return .Some(window_refusal("[inner_hits] already contains an entry for key [$name]"))
+    }
     for w in seeker_query.inner_hit_windows(local) {
         let n = w.1.saturating_add(w.2)
         if n > inner_window {
@@ -110,8 +115,19 @@ priv fn window_refusal(reason: str) -> seeker_core.SeekerError {
     seeker_core.SeekerError.new(400, "illegal_argument_exception", reason)
 }
 
+/// Why an index refuses a malformed string bound on a numeric field, going by any of
+/// `mappings`: its own and those its shards search with.
+fn bound_refusal(bounds: [(str, str)], mappings: [seeker_core.IndexMapping]) -> Option<seeker_core.SeekerError> {
+    for mapping in mappings {
+        if seeker_query.numeric_bound(bounds, mapping) is .Some(text) {
+            return .Some(seeker_core.SeekerError.new(400, "query_shard_exception", "failed to create query: For input string: \"$text\""))
+        }
+    }
+    .None
+}
+
 /// What a shard of a refused index contributes: its query failure, without reading the shard.
 fn refused_shard(local: seeker_core.SearchRequest, shard: u32, error: seeker_core.SeekerError) -> ShardOut {
     let index = local.indices.get_cloned(0) ?? ""
-    ShardOut { response: seeker_core.SearchResponse.new(1), aggs: [], suggest: .None, blocked: .Some(BlockedShard { index: move index, shard, query: .Some(error.clone()) }) }
+    ShardOut { response: seeker_core.SearchResponse.new(1), collapse_keys: [], aggs: [], suggest: .None, blocked: .Some(BlockedShard { index: move index, shard, query: .Some(error.clone()) }) }
 }

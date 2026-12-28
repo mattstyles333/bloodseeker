@@ -294,6 +294,7 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
     let locals: Vec<seeker_core.SearchRequest> = []
     let targets: Vec<(u64, u64, u64)> = []
     let refusals: Vec<Option<seeker_core.SeekerError>> = []
+    let windows: Vec<u64> = []
     for name in names {
         let i = v.need(name)?
         let shards: u64 = 0
@@ -314,9 +315,30 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
         let local = local_request(v.cluster.aliases, expr, name, req)
         for s in 0..shards {
             targets.push((locals.len(), i, s))
+            windows.push(max_window)
         }
-        refusals.push(if source_checked(req) { index_window_refusal(req, local, specs.view_of(), max_window, inner_window) } else { .None })
+        let refused: Option<seeker_core.SeekerError> = .None
+        if source_checked(req) {
+            refused = index_window_refusal(req, local, specs.view_of(), max_window, inner_window)
+            let bounds = seeker_query.malformed_range_bounds(local.query, local.post_filter)
+            if refused is .None && !bounds.is_empty() {
+                let mappings: Vec<seeker_core.IndexMapping> = []
+                std.sync.Shared.with(v.indices[i], { x =>
+                    for found in x.shard_mappings {
+                        mappings.push(found.clone())
+                    }
+                    std.sync.Shared.with(x.published, { p => mappings.push(p.mapping.clone()) })
+                })
+                refused = bound_refusal(bounds.view_of(), mappings.view_of())
+            }
+        }
+        refusals.push(move refused)
         locals.push(move local)
+    }
+    // Snapshots can change between the two passes of an expansion, so the engine serves those
+    // over several shards, and words the refusals.
+    if expands_groups(req) && (targets.len() > 1 || expansion_over(req, windows.view_of())) {
+        return .None
     }
     let outs: Vec<ShardOut> = []
     if targets.len() > 1 {
@@ -337,7 +359,7 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
             outs.push(view_shard(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0])?)
         }
     }
-    let merged = finish_search(req, names.len(), specs, has_aggs, v.cluster.master_node_id, move outs)?
+    let (merged, _) = finish_search(req, names.len(), specs, has_aggs, v.cluster.master_node_id, move outs)?
     merged.took_ms = (std.sys.Clock.now() - started) / 1_000_000
     std.sync.Shared.with_mutex(ctx.aux, { mut a => a.search_total += 1 })
     .Some(move merged)
@@ -415,7 +437,7 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
         })
         return .Some(json_reply(with_took(move found, ns / 1_000_000)))
     }
-    let parsed = parse_body(body)?
+    let parsed = drop_empty_inner_hits(parse_body(body)?)
     check_window(parsed, q)?
     check_search_flags(parsed, q)?
     let req = search_request(parsed, q)?
@@ -444,7 +466,7 @@ priv fn view_count_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Ve
 }
 
 priv fn view_one_search(v: View, ctx: ReadContext, index: str, text: str, q: Vec<(str, str)>) -> Option<seeker_core.JsonVal> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
-    let body = seeker_core.JsonVal.parse(text)?
+    let body = drop_empty_inner_hits(seeker_core.JsonVal.parse(text)?)
     let req = search_request(body, q)?
     let .Some(resp) = view_run(v, ctx, index, body, req)? else { return .None }
     .Some(search_json(resp, req.track_total_hits))

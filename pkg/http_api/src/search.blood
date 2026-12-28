@@ -105,11 +105,19 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
         for s in 0..e.indices[i].shards.len() {
             targets.push((locals.len(), i, s))
         }
-        refusals.push(if source_checked(req) {
-            index_window_refusal(req, local, specs, e.indices[i].settings.max_result_window, e.indices[i].settings.inner_window())
-        } else {
-            .None
-        })
+        let refused: Option<seeker_core.SeekerError> = .None
+        if source_checked(req) {
+            refused = index_window_refusal(req, local, specs, e.indices[i].settings.max_result_window, e.indices[i].settings.inner_window())
+            let bounds = seeker_query.malformed_range_bounds(local.query, local.post_filter)
+            if refused is .None && !bounds.is_empty() {
+                let mappings: Vec<seeker_core.IndexMapping> = [e.indices[i].mapping.clone()]
+                for s in 0..e.indices[i].shards.len() {
+                    mappings.push(e.indices[i].shards[s].shard.current_mapping())
+                }
+                refused = bound_refusal(bounds.view_of(), mappings.view_of())
+            }
+        }
+        refusals.push(move refused)
         locals.push(move local)
     }
     (move locals, move targets, move refusals)
@@ -131,6 +139,8 @@ fn local_request(aliases: Vec<seeker_core.AliasDef>, expr: str, name: str, req: 
 /// What one shard contributes to a search.
 struct ShardOut {
     pub response: seeker_core.SearchResponse,
+    /// The collapse key of each of `response`'s hits; empty without collapse.
+    pub collapse_keys: Vec<str>,
     pub aggs: Vec<seeker_agg.ShardAggState>,
     pub suggest: Option<seeker_core.JsonVal>,
     /// Set when this shard fails its query, or cannot show the source of its hits.
@@ -173,15 +183,22 @@ fn search_reader<R: ?Discard + seeker_core.ShardReader>(reader: R, shard: u32, l
     resp.total_relation = out.total_relation.clone()
     resp.max_score = out.max_score
     resp.hits = std.mem.replace(mut out.hits, [])
-    ShardOut { response: move resp, aggs: move aggs, suggest: out.suggest.clone(), blocked: move blocked }
+    ShardOut { response: move resp, collapse_keys: std.mem.replace(mut out.collapse_keys, []), aggs: move aggs, suggest: out.suggest.clone(), blocked: move blocked }
+}
+
+/// Whether shards' group heads must be deduplicated: an HTTP search that collapses.
+priv fn dedups_groups(req: seeker_core.SearchRequest) -> bool {
+    source_checked(req) && req.collapse is .Some(_)
 }
 
 /// Reduces the shards' hits and aggregations, in shard order.
-fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, node: str, move outs: Vec<ShardOut>) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
+fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, node: str, move outs: Vec<ShardOut>) -> (seeker_core.SearchResponse, Vec<str>) fails { seeker_core.SeekerError } {
     let states: Vec<seeker_agg.ShardAggState> = []
     let responses: Vec<seeker_core.SearchResponse> = []
     let suggest: Option<seeker_core.JsonVal> = .None
     let blocked: Vec<Option<BlockedShard>> = []
+    let groups: Vec<Vec<str>> = []
+    let dedup = dedups_groups(req)
     let any_blocked = false
     let refused: u32 = 0
     for k in 0..outs.len() {
@@ -190,6 +207,9 @@ fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<se
         if outs[k].blocked is .Some(part) && part.query is .Some(_) {
             refused += 1
             responses.push(seeker_core.SearchResponse.new(1))
+            if dedup {
+                groups.push([])
+            }
             blocked.push(std.mem.replace(mut outs[k].blocked, .None))
             continue
         }
@@ -197,6 +217,9 @@ fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<se
         states.append_move(std.mem.replace(mut outs[k].aggs, []))
         if suggest is .None {
             suggest = outs[k].suggest.clone()
+        }
+        if dedup {
+            groups.push(std.mem.replace(mut outs[k].collapse_keys, []))
         }
         responses.push(std.mem.replace(mut outs[k].response, seeker_core.SearchResponse.new(1)))
     }
@@ -207,7 +230,13 @@ fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<se
     // One shard of one index from the top is already merged, sorted and cut to size.
     let direct = index_count == 1 && responses.len() == 1 && req.from == 0
     let origins: Vec<u64> = []
-    let merged = if any_blocked {
+    let keys: Vec<str> = []
+    let merged = if dedup && !(direct && !any_blocked) {
+        let (found, from_shards, kept) = seeker_cluster.merge_collapsed_responses(responses, groups.view_of(), req.sort.view_of(), req.from, req.size, req.track_total_hits)
+        origins = move from_shards
+        keys = move kept
+        move found
+    } else if any_blocked {
         let (found, from_shards) = seeker_cluster.merge_shard_responses_with_origins(responses, req.sort.view_of(), req.from, req.size, req.track_total_hits)
         origins = move from_shards
         move found
@@ -219,12 +248,12 @@ fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<se
     merged.shards = seeker_core.ShardSummary.ok(shard_count)
     merged.suggest = move suggest
     if any_blocked {
-        drop_blocked(mut merged, origins, blocked, req.allow_partial, node)?
+        drop_blocked(mut merged, mut keys, origins, blocked, req.allow_partial, node)?
     }
     if has_aggs {
         merged.aggregations = .Some(seeker_agg.reduce_aggs(specs, states)?)
     }
-    merged
+    (move merged, move keys)
 }
 
 /// Runs one search over every shard behind `expr` and reduces hits and aggregations.
@@ -244,11 +273,33 @@ pub fn BloodseekerEngine.search(mut e: BloodseekerEngine, expr: str, req: seeker
         }
     }
     let (locals, targets, refusals) = e.search_targets(expr, req, names, specs.view_of())?
+    let expands = expands_groups(req)
+    if expands && targets.len() > 1 {
+        for i in 0..locals.len() {
+            defer_expansion(mut locals[i])
+        }
+    }
     let outs: Vec<ShardOut> = []
     for t in targets {
         outs.push(e.search_shard(t, locals[t.0], specs, has_aggs, now, refusals[t.0])?)
     }
-    let merged = finish_search(req, names.len(), specs, has_aggs, e.config.node_id, move outs)?
+    let (merged, keys) = finish_search(req, names.len(), specs, has_aggs, e.config.node_id, move outs)?
+    if expands && !merged.hits.is_empty() {
+        let windows: Vec<u64> = []
+        for t in targets {
+            windows.push(e.indices[t.1].settings.max_result_window)
+        }
+        let active = expansion_targets(req, windows.view_of())?
+        // A lone shard expanded its groups as it ran.
+        if targets.len() > 1 && req.collapse is .Some(collapse) {
+            let found: Vec<Vec<Vec<seeker_query.GroupHits>>> = []
+            for k in 0..targets.len() {
+                let t = targets[k]
+                found.push(seeker_query.expand_groups(e.indices[t.1].shards[t.2], locals[t.0], collapse, keys.view_of(), active[k].view_of(), now)?)
+            }
+            add_expansions(mut merged, collapse, found, active)
+        }
+    }
     merged.took_ms = (std.sys.Clock.now() - started) / 1_000_000
     e.search_total += 1
     merged

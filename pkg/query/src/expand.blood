@@ -1,0 +1,134 @@
+namespace seeker_query
+
+/// One `collapse.inner_hits` entry. `from` and `size` saturate, so never preallocate by them.
+pub struct Expansion {
+    pub name: str,
+    pub from: u64,
+    pub size: u64,
+    pub sort: Vec<seeker_core.JsonVal>,
+    options: seeker_core.JsonVal,
+}
+
+/// The expansions a `collapse` clause asks for.
+pub fn expansion_specs(collapse: seeker_core.JsonVal) -> Vec<Expansion> {
+    let out: Vec<Expansion> = []
+    for options in list_of(collapse.get("inner_hits")) {
+        out.push(Expansion { name: opt_str(options, "name", "collapsed"), from: window_count(options, "from", 0), size: window_count(options, "size", 3), sort: list_of(options.get("sort")), options: options.clone() })
+    }
+    move out
+}
+
+/// What one shard holds of one group under one expansion.
+pub struct GroupHits {
+    /// Every match of the group, before `from` and `size`.
+    pub total: u64,
+    pub max_score: Option<f64>,
+    /// The first `from + size` hits in the expansion's order.
+    pub hits: Vec<seeker_core.SearchHit>,
+}
+
+/// The sort keys of an expansion, and whether it reports a maximum score. As for the request's
+/// own order: a sole descending `_score` reports no `sort`, and any other sort reports a maximum
+/// score only with `track_scores`. The last result says whether hits report `_score`, which
+/// field-only sorts without `track_scores` leave null.
+priv fn expansion_order(expansion: Expansion) -> (Vec<SortKey>, bool, bool) fails { seeker_core.SeekerError } {
+    let keys: Vec<SortKey> = []
+    for s in expansion.sort {
+        keys.push(sort_key(s)?)
+    }
+    let by_relevance = keys.len() == 1 && keys[0].kind == "score" && keys[0].desc
+    let scored = keys.is_empty() || by_relevance || opt_bool(expansion.options, "track_scores", false)
+    let show_score = scored
+    for k in keys {
+        if k.kind == "score" || k.kind == "script" {
+            show_score = true
+        }
+    }
+    if by_relevance {
+        keys = []
+    }
+    (move keys, scored, show_score)
+}
+
+/// The shown hit of a row; its source follows the expansion's selector only.
+priv fn expansion_hit<R: ?Discard + seeker_core.ShardReader>(r: R, expansion: Expansion, row: Row, show_score: bool, read_view: bool, mut ctx: Ctx) -> Option<seeker_core.SearchHit> {
+    let .Some((record, view)) = output_record(r, row.doc.doc_id, read_view, mut ctx) else { return .None }
+    let hit = seeker_core.SearchHit.new(r.index_name(), record.id)
+    if show_score {
+        hit.score = .Some(row.doc.score)
+    }
+    hit.sort = row.values.clone()
+    hit.source = shown_source(record.source, view, expansion.options.get("_source") ?? seeker_core.json_bool(true))
+    .Some(move hit)
+}
+
+/// The `inner_hits` entry of one group under one expansion.
+pub fn expansion_block(total: u64, max: Option<f64>, hits: Vec<seeker_core.SearchHit>) -> seeker_core.JsonVal {
+    let out: Vec<seeker_core.JsonVal> = []
+    for h in hits {
+        let hit = seeker_core.json_obj([("_index", seeker_core.json_str(h.index)), ("_id", seeker_core.json_str(h.id)), ("_score", seeker_core.json_null())])
+        if h.score is .Some(score) {
+            hit.set_field("_score", seeker_core.json_float(score))
+        }
+        if !h.sort.is_empty() {
+            hit.set_field("sort", seeker_core.json_arr(h.sort.clone()))
+        }
+        if h.source is .Some(s) {
+            hit.set_field("_source", s.clone())
+        }
+        out.push(move hit)
+    }
+    hits_block(total, max, move out)
+}
+
+/// The groups of `wanted` collapse keys in one shard, per expansion and then per key. `req` is
+/// the request the shard's own search ran, `collapse` the clause naming the expansions, and
+/// `active` says which of them this shard answers.
+pub fn expand_groups<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, collapse: seeker_core.JsonVal, wanted: [str], active: [bool], now_ms: i64) -> Vec<Vec<GroupHits>> fails { seeker_core.SeekerError } {
+    let ctx = new_ctx(r, now_ms)
+    let (_, found, allowed) = select_docs(r, req, mut ctx)?
+    let field = opt_str(collapse, "field", "")
+    let slots: Map<str, u64> = Map.new()
+    for i in 0..wanted.len() {
+        slots.insert(wanted[i].clone(), i)
+    }
+    let docs: Vec<ScoredDoc> = []
+    let group_of: Map<u32, u64> = Map.new()
+    let totals: Vec<u64> = []
+    for _ in 0..wanted.len() {
+        totals.push(0)
+    }
+    for h in found {
+        if allowed is .Some(bits) && !bitset_contains(bits, h.doc) {
+            continue
+        }
+        let .Some(slot) = slots.lookup(collapse_key(r, field, h.doc)) else { continue }
+        totals[slot] += 1
+        group_of.insert(h.doc, slot)
+        docs.push(ScoredDoc { doc_id: h.doc, score: h.score, matched_queries: [] })
+    }
+    let expansions = expansion_specs(collapse)
+    let out: Vec<Vec<GroupHits>> = []
+    for at in 0..expansions.len() {
+        let groups: Vec<GroupHits> = []
+        for total in totals {
+            groups.push(GroupHits { total, max_score: .None, hits: [] })
+        }
+        if active[at] && !docs.is_empty() {
+            let (keys, scored, show_score) = expansion_order(expansions[at])?
+            let keep = expansions[at].from.saturating_add(expansions[at].size)
+            // One ordering for all the groups: each takes its rows from it in turn.
+            for row in rows_of(r, keys, docs, docs.len(), mut ctx)? {
+                let .Some(slot) = group_of.lookup(row.doc.doc_id) else { continue }
+                if scored {
+                    groups[slot].max_score = .Some(std.f64.max(groups[slot].max_score ?? row.doc.score, row.doc.score))
+                }
+                if groups[slot].hits.len() < keep && expansion_hit(r, expansions[at], row, show_score, req.read_view, mut ctx) is .Some(hit) {
+                    groups[slot].hits.push(hit.clone())
+                }
+            }
+        }
+        out.push(move groups)
+    }
+    move out
+}
