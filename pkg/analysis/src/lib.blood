@@ -316,12 +316,13 @@ fn tokens_json(tokens: Vec<seeker_core.Token>) -> seeker_core.JsonVal {
     seeker_core.json_arr(move out)
 }
 
-/// Appends one value's tokens after those of earlier values.
-fn append_shifted(mut into: Vec<seeker_core.Token>, tokens: Vec<seeker_core.Token>, offset: u64, position: u64) {
+/// Appends one value's tokens after those of earlier values. Their byte offsets into
+/// `text` become UTF-16 offsets, shifted by `offset` UTF-16 units.
+fn append_shifted(mut into: Vec<seeker_core.Token>, tokens: Vec<seeker_core.Token>, text: str, map: Utf16Map, offset: u64, position: u64) {
     for t in tokens {
         let moved = t.clone()
-        moved.start_offset += offset
-        moved.end_offset += offset
+        moved.start_offset = offset + map.offset(text, t.start_offset)
+        moved.end_offset = offset + map.offset(text, t.end_offset)
         moved.position += position
         into.push(move moved)
     }
@@ -352,7 +353,7 @@ fn text_values(body: seeker_core.JsonVal) -> Vec<str> fails { seeker_core.Seeker
     out
 }
 
-/// The body of `/_analyze`. Offsets are byte offsets.
+/// The body of `/_analyze`. Offsets are UTF-16 code units into the original text.
 pub fn AnalyzerRegistry.analyze_request(reg: AnalyzerRegistry, body: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let texts = text_values(body)?
     let explain = p_bool(body, "explain", false)
@@ -393,11 +394,12 @@ pub fn AnalyzerRegistry.analyze_request(reg: AnalyzerRegistry, body: seeker_core
                 last = t.position + t.position_length
             }
         }
+        let map = Utf16Map.new(text)
         for i in 0..trace.stages.len() {
             if i == stages.len() {
                 stages.push([])
             }
-            append_shifted(mut stages[i], trace.stages[i], offset, position)
+            append_shifted(mut stages[i], trace.stages[i], text, map, offset, position)
         }
         for i in 0..trace.filtered.len() {
             if i == filtered.len() {
@@ -405,8 +407,8 @@ pub fn AnalyzerRegistry.analyze_request(reg: AnalyzerRegistry, body: seeker_core
             }
             filtered[i].push(seeker_core.json_str(trace.filtered[i]))
         }
-        append_shifted(mut tokens, found, offset, position)
-        offset += text.len() + 1
+        append_shifted(mut tokens, found, text, map, offset, position)
+        offset += map.offset(text, text.len()) + 1
         position += last + VALUE_POSITION_GAP
     }
     if !explain {
