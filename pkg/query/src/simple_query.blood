@@ -131,10 +131,25 @@ priv fn simple_tilde(s: str, mut at: u64, to: u64) -> u64 {
         if c < '0' || c > '9' {
             return 0
         }
-        n = std.num.min(n * 10 + (c - '0').to_u64(), 1000)
+        n = n * 10 + (c - '0').to_u64()
+        // Past a Java int the number does not parse.
+        if n > 2147483647 {
+            return 0
+        }
         i += 1
     }
     n
+}
+
+/// True when `s` has a letter, a digit or any non-ASCII character.
+priv fn simple_has_word(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 128 || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+            return true
+        }
+    }
+    false
 }
 
 /// Spreads a leaf over the searched fields; `tie` 1 adds their scores, 0 takes the best.
@@ -211,6 +226,11 @@ priv fn simple_term(spec: SimpleSpec, mut at: u64, to: u64, mut tree: SimpleTree
         return
     }
     let word = simple_text(move raw)?
+    // Analyzers drop bare punctuation; negating it must not come to mean every document.
+    if tree.negations % 2 == 1 && !fuzzy && !simple_has_word(word) {
+        tree.pending = 0
+        return
+    }
     let branch: Query = if fuzzy {
         let edits = std.num.min(simple_tilde(spec.text, mut at, to), 2)
         if edits == 0 { simple_match(spec, word) } else { simple_fuzzy(spec, word, edits) }
@@ -230,7 +250,13 @@ priv fn simple_quoted(spec: SimpleSpec, mut at: u64, to: u64, mut tree: SimpleTr
         return
     }
     if end == at {
-        tree.pending = 0
+        if at + 1 < to && spec.text.byte(at + 1) == '~' {
+            // `""~n` is an empty phrase with a slop: read whole, adding nothing.
+            at += 1
+            let _ = simple_tilde(spec.text, mut at, to)
+        } else {
+            tree.pending = 0
+        }
         at += 1
         return
     }
@@ -327,7 +353,16 @@ priv fn parse_simple(v: seeker_core.JsonVal, text: str) -> Query fails { seeker_
     if op != "or" && op != "and" {
         fail bad("[simple_query_string] default_operator must be [and] or [or]")
     }
-    if text.trim() == "*" {
+    // Java's `trim`: everything up to and including the space character.
+    let from: u64 = 0
+    let to = text.len()
+    while from < to && text.byte(from) <= ' ' {
+        from += 1
+    }
+    while to > from && text.byte(to - 1) <= ' ' {
+        to -= 1
+    }
+    if to == from + 1 && text.byte(from) == '*' {
         return .MatchAll { boost: 1.0 }
     }
     let fields = boosted_fields(v.get("fields"))
