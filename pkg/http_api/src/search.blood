@@ -125,7 +125,7 @@ struct ShardOut {
     pub response: seeker_core.SearchResponse,
     pub aggs: Vec<seeker_agg.ShardAggState>,
     pub suggest: Option<seeker_core.JsonVal>,
-    /// Set when this shard cannot show the source of the hits it returned.
+    /// Set when this shard cannot show the source of its hits.
     pub blocked: Option<BlockedShard>,
 }
 
@@ -136,15 +136,24 @@ fn BloodseekerEngine.search_shard(e: BloodseekerEngine, t: (u64, u64, u64), loca
 fn search_reader<R: ?Discard + seeker_core.ShardReader>(reader: R, shard: u32, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> ShardOut fails { seeker_core.SeekerError } {
     let out = seeker_query.execute_search(reader, local, now)?
     let aggs: Vec<seeker_agg.ShardAggState> = []
+    let refused = false
     if has_aggs {
         let matched: Vec<(u32, f64)> = []
         for d in out.matched_docs {
             matched.push((d.doc_id, d.score))
         }
-        aggs.push(seeker_agg.accumulate_shard_view(reader, specs, matched.view_of(), now, local.read_view)?)
+        if source_checked(local) {
+            if seeker_agg.accumulate_search_shard(reader, specs, matched.view_of(), now, local.read_view)? is .Some(state) {
+                aggs.push(state.clone())
+            } else {
+                refused = true
+            }
+        } else {
+            aggs.push(seeker_agg.accumulate_shard_view(reader, specs, matched.view_of(), now, local.read_view)?)
+        }
     }
-    let blocked: Option<BlockedShard> = if !out.hits.is_empty() && source_blocked(reader, local) {
-        .Some(BlockedShard { index: reader.index_name(), shard })
+    let blocked: Option<BlockedShard> = if refused || (!out.hits.is_empty() && source_blocked(reader, local)) {
+        .Some(BlockedShard { index: reader.index_name(), shard, query: refused })
     } else {
         .None
     }
@@ -163,8 +172,16 @@ fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<se
     let suggest: Option<seeker_core.JsonVal> = .None
     let blocked: Vec<Option<BlockedShard>> = []
     let any_blocked = false
+    let refused: u32 = 0
     for k in 0..outs.len() {
         any_blocked = any_blocked || outs[k].blocked is .Some(_)
+        // A shard that failed its query contributes nothing, but keeps its position.
+        if outs[k].blocked is .Some(part) && part.query {
+            refused += 1
+            responses.push(seeker_core.SearchResponse.new(1))
+            blocked.push(std.mem.replace(mut outs[k].blocked, .None))
+            continue
+        }
         blocked.push(std.mem.replace(mut outs[k].blocked, .None))
         states.append_move(std.mem.replace(mut outs[k].aggs, []))
         if suggest is .None {
@@ -173,6 +190,9 @@ fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<se
         responses.push(std.mem.replace(mut outs[k].response, seeker_core.SearchResponse.new(1)))
     }
     let shard_count = responses.len().to_u32()
+    if refused > 0 && (refused == shard_count || !req.allow_partial) {
+        fail query_refusal(blocked, node)
+    }
     // One shard of one index from the top is already merged, sorted and cut to size.
     let direct = index_count == 1 && responses.len() == 1 && req.from == 0
     let origins: Vec<u64> = []
@@ -187,11 +207,11 @@ fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<se
     }
     merged.shards = seeker_core.ShardSummary.ok(shard_count)
     merged.suggest = move suggest
-    if has_aggs {
-        merged.aggregations = .Some(seeker_agg.reduce_aggs(specs, states)?)
-    }
     if any_blocked {
         drop_blocked(mut merged, origins, blocked, req.allow_partial, node)?
+    }
+    if has_aggs {
+        merged.aggregations = .Some(seeker_agg.reduce_aggs(specs, states)?)
     }
     merged
 }
