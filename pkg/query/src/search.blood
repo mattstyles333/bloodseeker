@@ -893,11 +893,18 @@ pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_c
             scoring = true
         }
     }
+    // A sole descending `_score` is relevance order. Under any other sort the maximum is
+    // reported only with `track_scores`.
+    let by_relevance = keys.len() == 1 && keys[0].kind == "score" && keys[0].desc
     let max_score: Option<f64> = .None
-    if scoring && req.size > 0 {
+    if (keys.is_empty() || by_relevance || req.track_scores) && req.size > 0 {
         for d in selected {
             max_score = .Some(std.f64.max(max_score ?? d.score, d.score))
         }
+    }
+    // Relevance order reports no `sort`; a `search_after` request still needs its values.
+    if by_relevance && after.is_empty() {
+        keys = []
     }
     // With no hits to return, only a rescore or a collapse still needs the order.
     let rows: Vec<Row> = []

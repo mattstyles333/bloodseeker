@@ -156,18 +156,41 @@ fn json_reply(move body: Vec<u8>) -> HttpResponseData {
     HttpResponseData { status: 200, content_type: "application/json", headers: [], body: move body }
 }
 
+/// A stored search reply with `took` replaced by this request's time.
+fn with_took(move reply: Vec<u8>, ms: u64) -> Vec<u8> {
+    let head = "{\"took\":"
+    if reply.len() < head.len() {
+        return move reply
+    }
+    for i in 0..head.len() {
+        if reply[i] != head.byte(i) {
+            return move reply
+        }
+    }
+    let end = head.len()
+    while end < reply.len() && reply[end] >= '0' && reply[end] <= '9' {
+        end += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(reply.len() + 20)
+    out.push_str(head)
+    out.push_u64(ms)
+    out.push_bytes(reply[end..reply.len()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
 /// `_search` through the request cache, timed.
 pub fn BloodseekerEngine.search_reply(mut e: BloodseekerEngine, expr: str, body: [u8], q: Vec<(str, str)>) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
     let key = e.cache_key("search", expr, body, q)
     if e.cached(key) is .Some(found) {
         e.search_total += 1
-        e.latency.record((std.sys.Clock.now() - started) / 1000)
-        return json_reply(move found)
+        let ns = std.sys.Clock.now() - started
+        e.latency.record(ns / 1000)
+        return json_reply(with_took(move found, ns / 1_000_000))
     }
-    let (bytes, size) = e.search_api_bytes(expr, parse_body(body)?, q)?
+    let (bytes, keep) = e.search_api_bytes(expr, parse_body(body)?, q)?
     let out = json_reply(move bytes)
-    if size <= 1000 {
+    if keep {
         e.remember(key, out.body)
     }
     e.latency.record((std.sys.Clock.now() - started) / 1000)
