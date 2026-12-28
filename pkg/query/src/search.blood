@@ -745,31 +745,142 @@ priv fn hits_block(total: u64, max: Option<f64>, move hits: Vec<seeker_core.Json
     seeker_core.json_obj([("hits", seeker_core.json_obj([("total", count), ("max_score", max_json), ("hits", seeker_core.json_arr(move hits))]))])
 }
 
-priv fn nested_inner_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, record: seeker_core.DocRecord, mut ctx: Ctx, mut out: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
+/// The outermost `inner_hits` clauses at or below `q` whose path lies under `parent`;
+/// a `nested` clause without them is transparent.
+priv fn child_inner(q: Query, parent: str, mut out: Vec<Query>) {
+    if q is .Nested { .. } {
+        let .Nested { path, query, inner_hits, .. } = q else { return }
+        if inner_hits is .None {
+            child_inner(query[0], parent, mut out)
+        } else if path.starts_with("$parent.") {
+            out.push(q.clone())
+        }
+        return
+    }
+    let children = sub_queries(q)
+    for c in children {
+        if c.0 != "must_not" {
+            child_inner(c.1, parent, mut out)
+        }
+    }
+}
+
+/// The `inner_hits` clauses shown on the hit itself: those with no `inner_hits` clause around
+/// them, and those whose path is not under the nearest one's (`anchor`).
+priv fn root_inner(q: Query, anchor: str, mut out: Vec<Query>) {
+    if q is .Nested { .. } {
+        let .Nested { path, query, inner_hits, .. } = q else { return }
+        if inner_hits is .None {
+            root_inner(query[0], anchor, mut out)
+            return
+        }
+        if anchor.is_empty() || !path.starts_with("$anchor.") {
+            out.push(q.clone())
+        }
+        root_inner(query[0], path, mut out)
+        return
+    }
+    let children = sub_queries(q)
+    for c in children {
+        if c.0 != "must_not" {
+            root_inner(c.1, anchor, mut out)
+        }
+    }
+}
+
+/// The `_nested` identity of an element: each level's field is relative to the level above.
+priv fn nested_identity(levels: Vec<(str, u64)>) -> seeker_core.JsonVal {
+    let out = seeker_core.json_null()
+    for i in 0..levels.len() {
+        let at = levels.len() - 1 - i
+        let level = seeker_core.json_obj([("field", seeker_core.json_str(levels[at].0)), ("offset", seeker_core.json_int(levels[at].1.to_i64()))])
+        if i > 0 {
+            level.set_field("_nested", out.clone())
+        }
+        out = move level
+    }
+    move out
+}
+
+/// The elements at `path` under `scope`, itself at the nested path `parent` (empty for the root),
+/// that satisfy `q`: identity levels, element and score, in document order.
+priv fn inner_matches<R: ?Discard + seeker_core.ShardReader>(r: R, scope: seeker_core.JsonVal, parent: str, above: Vec<(str, u64)>, path: str, q: Query, mut ctx: Ctx, mut out: Vec<(Vec<(str, u64)>, seeker_core.JsonVal, f64)>) -> () fails { seeker_core.SeekerError } {
+    // The next nested level on the way down to `path`.
+    let next = path.clone()
+    let parts = path.split(".")
+    let prefix: str = ""
+    for i in 0..parts.len() {
+        if i > 0 {
+            prefix.push(".")
+        }
+        prefix.push(parts[i])
+        if prefix.len() > parent.len() && prefix.len() < path.len() && field_type(r, prefix, mut ctx) is .Some(t) && t == .Nested {
+            next = prefix.clone()
+            break
+        }
+    }
+    let field: str = if parent.is_empty() { next.clone() } else { next[parent.len() + 1..next.len()].clone() }
+    let elements = nested_elements(scope, next)
+    for e in elements {
+        let levels = above.clone()
+        levels.push((field.clone(), e.0))
+        if next == path {
+            if object_match(r, q, e.2, mut ctx)? is .Some(score) {
+                out.push((move levels, e.1.clone(), score))
+            }
+        } else {
+            inner_matches(r, e.2, next, levels, path, q, mut ctx, mut out)?
+        }
+    }
+}
+
+/// Adds the `inner_hits` of `q` for the element `scope` (the whole document at the root).
+priv fn nested_inner_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, id: str, scope: seeker_core.JsonVal, parent: str, above: Vec<(str, u64)>, mut ctx: Ctx, mut out: seeker_core.JsonVal) -> () fails { seeker_core.SeekerError } {
     let .Nested { path, query, inner_hits, .. } = q else { return }
     let options = inner_hits ?? seeker_core.json_obj([])
-    let matches = nested_matches(r, record.source, path, query[0], mut ctx)?
-    matches.sort_by { a, b => if a.2 > b.2 { .Less } else if a.2 < b.2 { .Greater } else { a.0.cmp(b.0) } }
+    let matches: Vec<(Vec<(str, u64)>, seeker_core.JsonVal, f64)> = []
+    inner_matches(r, scope, parent, above, path, query[0], mut ctx, mut matches)?
+    let order: Vec<(u64, f64)> = []
+    for i in 0..matches.len() {
+        order.push((i, matches[i].2))
+    }
+    order.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.0.cmp(b.0) } }
     let from = opt_count(options, "from", 0)
     let size = opt_count(options, "size", 3)
     let filter = options.get("_source") ?? seeker_core.json_bool(true)
+    let children: Vec<Query> = []
+    child_inner(query[0], path, mut children)
     let hits: Vec<seeker_core.JsonVal> = []
+    // Unsorted pages only: a `size: 0` page from the start has no `max_score`, and a sized
+    // page past the last match counts nothing while keeping it.
+    let unsorted = options.get("sort") is .None
+    let past_end = unsorted && size > 0 && from > 0 && from >= order.len()
+    let total: u64 = if past_end { 0 } else { order.len() }
     let max: Option<f64> = .None
-    if !matches.is_empty() {
-        max = .Some(matches[0].2)
+    if !order.is_empty() && !(unsorted && size == 0 && from == 0) {
+        max = .Some(order[0].1)
     }
-    for i in from..matches.len() {
+    for i in from..order.len() {
         if hits.len() >= size {
             break
         }
-        let position = seeker_core.json_obj([("field", seeker_core.json_str(path)), ("offset", seeker_core.json_int(matches[i].0.to_i64()))])
-        let hit = seeker_core.json_obj([("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(record.id)), ("_nested", position), ("_score", seeker_core.json_float(matches[i].2))])
-        if filter_source(matches[i].1, filter) is .Some(s) {
+        let at = order[i].0
+        let hit = seeker_core.json_obj([("_index", seeker_core.json_str(r.index_name())), ("_id", seeker_core.json_str(id)), ("_nested", nested_identity(matches[at].0)), ("_score", seeker_core.json_float(matches[at].2))])
+        if filter_source(matches[at].1, filter) is .Some(s) {
             hit.set_field("_source", s.clone())
+        }
+        if !children.is_empty() {
+            let element = seeker_core.json_obj([])
+            element.set_path(path, matches[at].1.clone())
+            let below = seeker_core.json_obj([])
+            for child in children {
+                nested_inner_hits(r, child, id, element, path, matches[at].0, mut ctx, mut below)?
+            }
+            hit.set_field("inner_hits", move below)
         }
         hits.push(move hit)
     }
-    out.set_field(opt_str(options, "name", path), hits_block(matches.len(), max, move hits))
+    out.set_field(opt_str(options, "name", path), hits_block(total, max, move hits))
 }
 
 /// A hit's `_source` under the request selector `filter`; `.None` when it shows none.
@@ -984,9 +1095,9 @@ pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_c
         order = collapse_rows(r, rows, collapse_field, mut group_keys, mut members)
     }
     let inner: Vec<Query> = []
-    wants_inner(query, mut inner)
+    root_inner(query, "", mut inner)
     if req.post_filter is .Some(filter) {
-        wants_inner(parse_query(filter)?, mut inner)
+        root_inner(parse_query(filter)?, "", mut inner)
     }
     // Plain hits take the stored `_source` bytes and never parse them.
     let show_source = req.stored_fields.is_empty() || req.stored_fields.contains("_source")
@@ -1038,7 +1149,7 @@ pub fn execute_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_c
         }
         let extra = seeker_core.json_obj([])
         for q in inner {
-            nested_inner_hits(r, q, record, mut ctx, mut extra)?
+            nested_inner_hits(r, q, record.id, record.source, "", [], mut ctx, mut extra)?
         }
         if !collapse_field.is_empty() {
             let group = members.lookup(group_keys[position]) ?? []
