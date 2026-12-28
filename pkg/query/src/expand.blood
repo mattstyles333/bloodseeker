@@ -29,25 +29,34 @@ pub struct GroupHits {
 
 /// The sort keys of an expansion, and whether it reports a maximum score. As for the request's
 /// own order: a sole descending `_score` reports no `sort`, and any other sort reports a maximum
-/// score only with `track_scores`.
-priv fn expansion_order(expansion: Expansion) -> (Vec<SortKey>, bool) fails { seeker_core.SeekerError } {
+/// score only with `track_scores`. The last result says whether hits report `_score`, which
+/// field-only sorts without `track_scores` leave null.
+priv fn expansion_order(expansion: Expansion) -> (Vec<SortKey>, bool, bool) fails { seeker_core.SeekerError } {
     let keys: Vec<SortKey> = []
     for s in expansion.sort {
         keys.push(sort_key(s)?)
     }
     let by_relevance = keys.len() == 1 && keys[0].kind == "score" && keys[0].desc
     let scored = keys.is_empty() || by_relevance || opt_bool(expansion.options, "track_scores", false)
+    let show_score = scored
+    for k in keys {
+        if k.kind == "score" || k.kind == "script" {
+            show_score = true
+        }
+    }
     if by_relevance {
         keys = []
     }
-    (move keys, scored)
+    (move keys, scored, show_score)
 }
 
 /// The shown hit of a row; its source follows the expansion's selector only.
-priv fn expansion_hit<R: ?Discard + seeker_core.ShardReader>(r: R, expansion: Expansion, row: Row, read_view: bool, mut ctx: Ctx) -> Option<seeker_core.SearchHit> {
+priv fn expansion_hit<R: ?Discard + seeker_core.ShardReader>(r: R, expansion: Expansion, row: Row, show_score: bool, read_view: bool, mut ctx: Ctx) -> Option<seeker_core.SearchHit> {
     let .Some((record, view)) = output_record(r, row.doc.doc_id, read_view, mut ctx) else { return .None }
     let hit = seeker_core.SearchHit.new(r.index_name(), record.id)
-    hit.score = .Some(row.doc.score)
+    if show_score {
+        hit.score = .Some(row.doc.score)
+    }
     hit.sort = row.values.clone()
     hit.source = shown_source(record.source, view, expansion.options.get("_source") ?? seeker_core.json_bool(true))
     .Some(move hit)
@@ -57,7 +66,10 @@ priv fn expansion_hit<R: ?Discard + seeker_core.ShardReader>(r: R, expansion: Ex
 pub fn expansion_block(total: u64, max: Option<f64>, hits: Vec<seeker_core.SearchHit>) -> seeker_core.JsonVal {
     let out: Vec<seeker_core.JsonVal> = []
     for h in hits {
-        let hit = seeker_core.json_obj([("_index", seeker_core.json_str(h.index)), ("_id", seeker_core.json_str(h.id)), ("_score", seeker_core.json_float(h.score ?? 0.0))])
+        let hit = seeker_core.json_obj([("_index", seeker_core.json_str(h.index)), ("_id", seeker_core.json_str(h.id)), ("_score", seeker_core.json_null())])
+        if h.score is .Some(score) {
+            hit.set_field("_score", seeker_core.json_float(score))
+        }
         if !h.sort.is_empty() {
             hit.set_field("sort", seeker_core.json_arr(h.sort.clone()))
         }
@@ -103,7 +115,7 @@ pub fn expand_groups<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_co
             groups.push(GroupHits { total, max_score: .None, hits: [] })
         }
         if active[at] && !docs.is_empty() {
-            let (keys, scored) = expansion_order(expansions[at])?
+            let (keys, scored, show_score) = expansion_order(expansions[at])?
             let keep = expansions[at].from.saturating_add(expansions[at].size)
             // One ordering for all the groups: each takes its rows from it in turn.
             for row in rows_of(r, keys, docs, docs.len(), mut ctx)? {
@@ -111,7 +123,7 @@ pub fn expand_groups<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_co
                 if scored {
                     groups[slot].max_score = .Some(std.f64.max(groups[slot].max_score ?? row.doc.score, row.doc.score))
                 }
-                if groups[slot].hits.len() < keep && expansion_hit(r, expansions[at], row, req.read_view, mut ctx) is .Some(hit) {
+                if groups[slot].hits.len() < keep && expansion_hit(r, expansions[at], row, show_score, req.read_view, mut ctx) is .Some(hit) {
                     groups[slot].hits.push(hit.clone())
                 }
             }
