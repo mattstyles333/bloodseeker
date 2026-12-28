@@ -203,23 +203,37 @@ pub fn nested_count_path_sort(req: seeker_core.SearchRequest) -> Option<(str, Ve
     .Some((move path, move sort_fields))
 }
 
-/// Whether `expr` is exactly one unpadded literal concrete index name selecting only that index.
-/// Root/implicit, alias, data stream, glob, `_all`, comma-list, exclusion and whitespace-normalised
-/// expressions are ineligible.
+/// Whether `expr` is one or more explicit, unpadded comma-separated literal concrete index names
+/// resolving one-to-one in order. Root/implicit, alias, data stream, glob, `_all`, duplicate,
+/// empty, exclusion and whitespace-normalised expressions are ineligible.
 pub fn nested_count_concrete_target(defs: Vec<seeker_core.AliasDef>, expr: str, names: Vec<str>) -> bool {
-    if names.len() != 1 || expr.is_empty() {
+    if expr.is_empty() || expr.trim() != expr {
         return false
     }
-    let name = names[0].clone()
-    if expr != name || expr.trim() != expr || name.trim() != name {
+    if expr.starts_with(",") || expr.ends_with(",") || expr.contains(",,") {
         return false
     }
-    if expr == "_all" || expr == "*" || expr.starts_with("-") || expr.contains("*") || expr.contains(",") {
+    let parts = expr.split(",")
+    if parts.is_empty() || parts.len() != names.len() {
         return false
     }
-    for d in defs {
-        if d.alias == expr {
+    let seen: Set<str> = Set.new()
+    for k in 0..parts.len() {
+        let part = parts[k].clone()
+        let name = names[k].clone()
+        if part.is_empty() || name.is_empty() || part.trim() != part || name.trim() != name {
             return false
+        }
+        if part != name || !seen.insert(part.clone()) {
+            return false
+        }
+        if part == "_all" || part == "*" || part.starts_with("-") || part.contains("*") || part.contains("?") || part.starts_with(".ds-") || name.starts_with(".ds-") {
+            return false
+        }
+        for d in defs {
+            if d.alias == part || d.alias == name {
+                return false
+            }
         }
     }
     true
