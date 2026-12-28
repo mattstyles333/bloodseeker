@@ -1,0 +1,180 @@
+namespace seeker_http
+
+// Replies for `_doc`, `_source` and `_mget` reads. The writers take a `RealtimeDoc` from any
+// reader; only `realtime_get` and `mget_reply` touch the engine.
+
+/// The latest copy of a document, refreshed or not. Fails when the index is closed or the
+/// stored copy is damaged.
+fn BloodseekerEngine.realtime_get(e: BloodseekerEngine, i: u64, id: str, routing: str) -> Option<seeker_index.RealtimeDoc> fails { seeker_core.SeekerError } {
+    if e.indices[i].closed {
+        let name = e.indices[i].name.clone()
+        fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$name]")
+    }
+    let first = shard_of(e, i, id, routing)
+    let found = e.indices[i].shards[first].shard.get_realtime(id)?
+    if found is .None && routing.is_empty() {
+        for s in 0..e.indices[i].shards.len() {
+            if found is .None && s != first {
+                found = e.indices[i].shards[s].shard.get_realtime(id)?
+            }
+        }
+    }
+    move found
+}
+
+/// Whether `raw` is exactly one strictly valid UTF-8 JSON object, with no byte order mark,
+/// and so can be copied into a reply.
+priv fn spliceable(raw: [u8]) -> bool {
+    let at: u64 = 0
+    while at < raw.len() && (raw[at] == ' ' || raw[at] == '\t' || raw[at] == '\r' || raw[at] == '\n') {
+        at += 1
+    }
+    if at == raw.len() || raw[at] != '{' {
+        return false
+    }
+    let valid: Option<bool> = try {
+        let cur = std.json.Pull.new(raw)
+        cur.skip_value()?
+        cur.at_end()
+    }
+    valid ?? false
+}
+
+/// Stored bytes that cannot be copied as they are: parsed, or refused as damaged.
+priv fn parse_stored(raw: [u8]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let marked = raw.len() >= 3 && raw[0].to_u64() == 0xEF && raw[1].to_u64() == 0xBB && raw[2].to_u64() == 0xBF
+    let from: u64 = if marked { 3 } else { 0 }
+    let parsed: Option<seeker_core.JsonVal> = try {
+        try {
+            seeker_core.JsonVal.parse_bytes(raw[from..raw.len()])?
+        } catch {
+            _ => fail seeker_core.SeekerError.io_error("corrupt _source"),
+        }
+    }
+    let .Some(value) = move parsed else { fail seeker_core.SeekerError.io_error("corrupt _source") }
+    if value.as_object() is .None {
+        fail seeker_core.SeekerError.io_error("corrupt _source")
+    }
+    move value
+}
+
+/// Whether a selector asks for the source as it is.
+priv fn keeps_whole(spec: seeker_core.JsonVal) -> bool {
+    match spec {
+        .Bool { val } => val,
+        .Str { val } => val == "true",
+        _ => false,
+    }
+}
+
+/// Appends the source as `spec` selects it. False, with nothing appended, when the source is
+/// disabled or the selector drops it.
+priv fn write_source(mut out: std.bytes.Bytes, source: seeker_index.RealtimeSource, spec: seeker_core.JsonVal) -> bool fails { seeker_core.SeekerError } {
+    if spec is .Bool { val } && !val {
+        return false
+    }
+    match source {
+        .Disabled => false,
+        .Filtered(value) => write_selected(mut out, value, spec),
+        .Stored(raw) => {
+            if keeps_whole(spec) && spliceable(raw.view_of()) {
+                out.push_bytes(raw.view_of())
+                true
+            } else {
+                write_selected(mut out, parse_stored(raw.view_of())?, spec)
+            }
+        },
+    }
+}
+
+priv fn write_selected(mut out: std.bytes.Bytes, value: seeker_core.JsonVal, spec: seeker_core.JsonVal) -> bool {
+    if keeps_whole(spec) {
+        seeker_core.JsonVal.write_json(value, mut out)
+        return true
+    }
+    let .Some(kept) = seeker_query.filter_source(value, spec) else { return false }
+    seeker_core.JsonVal.write_json(kept, mut out)
+    true
+}
+
+/// Appends one `_doc` or `_mget` result object and returns its status. A failure leaves a
+/// partial object in `out`, so a caller that carries on must write each result apart.
+fn write_doc(mut out: std.bytes.Bytes, index: str, id: str, found: Option<seeker_index.RealtimeDoc>, spec: seeker_core.JsonVal) -> u16 fails { seeker_core.SeekerError } {
+    let .Some(d) = found else {
+        seeker_core.JsonVal.write_json(jo([("_index", js(index)), ("_id", js(id)), ("found", jb(false))]), mut out)
+        return 404
+    }
+    let head = jo([("_index", js(index)), ("_id", js(d.meta.id)), ("_version", ju(d.meta.version)), ("_seq_no", ju(d.meta.seq_no)), ("_primary_term", ju(d.meta.primary_term)), ("found", jb(true))])
+    if !d.meta.routing.is_empty() {
+        head.set_field("_routing", js(d.meta.routing))
+    }
+    let text = head.to_json()
+    // Reopen the metadata object to add `_source`.
+    out.push_str(text[0..text.len() - 1])
+    let source = std.bytes.Bytes.new()
+    if write_source(mut source, d.source, spec)? {
+        out.push_str(",\"_source\":")
+        out.push_bytes(source.view_of())
+    }
+    out.push_byte('}')
+    200
+}
+
+/// The `_doc` GET or HEAD reply.
+fn doc_get_reply(index: str, id: str, found: Option<seeker_index.RealtimeDoc>, spec: seeker_core.JsonVal, head: bool) -> HttpResponseData fails { seeker_core.SeekerError } {
+    if head {
+        return exists(found is .Some(_))
+    }
+    let out = std.bytes.Bytes.new()
+    let status = write_doc(mut out, index, id, found, spec)?
+    HttpResponseData { status, content_type: "application/json", headers: [], body: std.bytes.Bytes.into_vec(move out) }
+}
+
+/// The `_source` endpoint's GET or HEAD reply. `spec` comes from `endpoint_source`.
+fn source_get_reply(index: str, id: str, found: Option<seeker_index.RealtimeDoc>, spec: seeker_core.JsonVal, head: bool) -> HttpResponseData fails { seeker_core.SeekerError } {
+    if head {
+        return exists(found is .Some(_))
+    }
+    let .Some(d) = found else { fail seeker_core.SeekerError.not_found("Source not found [$index]/[$id]") }
+    if d.source is .Disabled {
+        fail seeker_core.SeekerError.not_found("Source not found [$index]/[$id]")
+    }
+    let out = std.bytes.Bytes.new()
+    if !write_source(mut out, d.source, spec)? {
+        out.push_str("{}")
+    }
+    json_reply(std.bytes.Bytes.into_vec(move out))
+}
+
+/// One `_mget` result: a document, or the error its index or stored copy raised.
+priv fn BloodseekerEngine.mget_item(e: BloodseekerEngine, index: str, w: seeker_core.JsonVal, base: seeker_core.JsonVal) -> std.bytes.Bytes fails { seeker_core.SeekerError } {
+    let i = e.single(index)?
+    let id = sget(w, "_id")
+    let found = e.realtime_get(i, id, sget(w, "routing"))?
+    let item = std.bytes.Bytes.new()
+    let _ = write_doc(mut item, e.indices[i].name, id, found, w.get("_source") ?? base)?
+    move item
+}
+
+/// The `_mget` reply, stored sources copied unparsed.
+fn BloodseekerEngine.mget_reply(e: BloodseekerEngine, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> HttpResponseData fails { seeker_core.SeekerError } {
+    let wanted = mget_specs(body)?
+    let base = read_source(q)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"docs\":[")
+    let first = true
+    for w in wanted {
+        let index = meta_text(w, "_index", default_index)
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        let item: Result<std.bytes.Bytes, seeker_core.SeekerError> = try e.mget_item(index, w, base)
+        match item {
+            .Ok(written) => out.push_bytes(written.view_of()),
+            .Err(err) => seeker_core.JsonVal.write_json(mget_error(index, sget(w, "_id"), err), mut out),
+        }
+    }
+    out.push_str("]}")
+    json_reply(std.bytes.Bytes.into_vec(move out))
+}
