@@ -902,13 +902,15 @@ priv fn nested_inner_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query,
     let children: Vec<Query> = []
     child_inner(query[0], path, mut children)
     let hits: Vec<seeker_core.JsonVal> = []
-    // Unsorted pages only: a `size: 0` page from the start has no `max_score`, and a sized
-    // page past the last match counts nothing while keeping it.
-    let unsorted = options.get("sort") is .None
-    let past_end = unsorted && size > 0 && from > 0 && from >= order.len()
+    // Score order, unsorted or exactly `["_score"]`: a sized page past the last match counts
+    // nothing but keeps `max_score`. A `size: 0` page has none under that sort, at any `from`,
+    // and none when unsorted from the start.
+    let sort = options.get("sort")
+    let by_score = sort is .Some(s) && s.to_json() == "[\"_score\"]"
+    let past_end = (sort is .None || by_score) && size > 0 && from > 0 && from >= order.len()
     let total: u64 = if past_end { 0 } else { order.len() }
     let max: Option<f64> = .None
-    if keys.is_empty() && !order.is_empty() && !(unsorted && size == 0 && from == 0) {
+    if keys.is_empty() && !order.is_empty() && !(size == 0 && (by_score || (sort is .None && from == 0))) {
         max = .Some(order[0].1)
     }
     for i in from..order.len() {
