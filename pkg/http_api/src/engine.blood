@@ -6,6 +6,13 @@ pub struct ShardSlot {
     /// The index's analyzer, kept here so the slot is a `ShardReader` by itself.
     pub analyzer: seeker_analysis.AnalyzerRegistry,
     pub dirty: bool,
+    /// Process-unique, renewed before anything that may change what a snapshot would hold.
+    pub stamp: u64,
+}
+
+/// Call before any mutating call on the slot, so that one failing halfway is covered too.
+fn ShardSlot.restamp(mut s: ShardSlot) {
+    s.stamp = std.sync.next_unique_id()
 }
 
 pub struct IndexState {
@@ -32,7 +39,7 @@ pub struct IndexState {
 }
 
 pub fn ShardSlot.close(move s: ShardSlot) {
-    let ShardSlot { shard, graphs: _, analyzer: _, dirty: _ } = move s
+    let ShardSlot { shard, graphs: _, analyzer: _, dirty: _, stamp: _ } = move s
     seeker_index.Shard.close(move shard)
 }
 
@@ -312,6 +319,7 @@ pub fn BloodseekerEngine.rebuild_graphs(mut e: BloodseekerEngine, i: u64, reuse:
     for s in 0..e.indices[i].shards.len() {
         let committed = reuse && !fields.is_empty() && e.indices[i].shards[s].shard.stats().translog_ops == 0
         let analyzer = e.indices[i].analyzer.clone()
+        e.indices[i].shards[s].restamp()
         e.indices[i].shards[s].shard.refresh(analyzer)?
         let dir = std.path.join(index_root(e.config.data_dir, e.indices[i].name), "shard-$s")
         let graphs: Vec<(str, seeker_vector.HnswIndex)> = []
@@ -355,7 +363,7 @@ priv fn open_shards(data_dir: str, name: str, count: u32, mapping: seeker_core.I
         let shard = seeker_index.Shard.open(dir, name, id, mapping, settings)?
         errdefer seeker_index.Shard.close(move shard)
         shard.replay_wal_with_analyzer(analyzer)?
-        out.push_linear(ShardSlot { shard: move shard, graphs: [], analyzer: analyzer.clone(), dirty: true })
+        out.push_linear(ShardSlot { shard: move shard, graphs: [], analyzer: analyzer.clone(), dirty: true, stamp: std.sync.next_unique_id() })
     }
     out
 }
@@ -521,6 +529,7 @@ pub fn BloodseekerEngine.prepare(mut e: BloodseekerEngine, i: u64) needs { std.s
         if e.indices[i].shards[s].dirty {
             // It refreshes itself, and must see how many segments that adds.
             let analyzer = e.indices[i].analyzer.clone()
+            e.indices[i].shards[s].restamp()
             e.indices[i].shards[s].shard.maybe_tiered_merge(analyzer)?
             e.indices[i].shards[s].dirty = false
         }
@@ -531,6 +540,7 @@ pub fn BloodseekerEngine.flush_index(mut e: BloodseekerEngine, i: u64) needs { s
     e.indices[i].gen += 1
     for s in 0..e.indices[i].shards.len() {
         let analyzer = e.indices[i].analyzer.clone()
+        e.indices[i].shards[s].restamp()
         e.indices[i].shards[s].shard.flush(analyzer)?
         let dir = std.path.join(index_root(e.config.data_dir, e.indices[i].name), "shard-$s")
         for g in 0..e.indices[i].shards[s].graphs.len() {
@@ -674,6 +684,7 @@ priv fn BloodseekerEngine.store_document(mut e: BloodseekerEngine, i: u64, a: Wr
         old = e.indices[i].shards[s].shard.live_doc_id(id)
     }
     let analyzer = e.indices[i].analyzer.clone()
+    e.indices[i].shards[s].restamp()
     e.indices[i].shards[s].shard.set_bulk_mode(e.batching)
     let outcome = e.indices[i].shards[s].shard.index_doc(analyzer, id, a.routing, doc, op, a.if_seq_no, a.if_primary_term, a.version, a.version_type)?
     e.indices[i].shards[s].dirty = true
@@ -708,6 +719,7 @@ pub fn BloodseekerEngine.delete_document(mut e: BloodseekerEngine, a: WriteArgs)
     if !e.indices[i].shards[s].graphs.is_empty() {
         old = e.indices[i].shards[s].shard.live_doc_id(a.id)
     }
+    e.indices[i].shards[s].restamp()
     e.indices[i].shards[s].shard.set_bulk_mode(e.batching)
     let outcome = e.indices[i].shards[s].shard.delete_versioned(a.id, a.if_seq_no, a.if_primary_term, a.version, a.version_type)?
     e.indices[i].shards[s].dirty = true

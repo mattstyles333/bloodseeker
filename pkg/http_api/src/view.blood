@@ -7,6 +7,8 @@ struct PublishedShard {
     /// The index's one analyzer.
     pub analyzer: std.sync.Shared<seeker_analysis.AnalyzerRegistry>,
     pub filter_cache: std.sync.Shared<std.sync.Mutex<FilterBitsetCache>>,
+    /// The `ShardSlot.stamp` it was taken at.
+    pub stamp: u64,
 }
 
 /// An index's searchable state.
@@ -69,7 +71,7 @@ struct Hub {
 }
 
 priv fn PublishedShard.close(move s: PublishedShard) {
-    let PublishedShard { snap, graphs: _, analyzer, filter_cache } = move s
+    let PublishedShard { snap, graphs: _, analyzer, filter_cache, stamp: _ } = move s
     seeker_index.ShardSnapshot.close(move snap)
     std.sync.Shared.release(move analyzer)
     std.sync.Shared.release_mutex(move filter_cache)
@@ -171,16 +173,51 @@ priv fn index_dirty(e: BloodseekerEngine, i: u64) -> bool {
     false
 }
 
-fn published_of(e: BloodseekerEngine, i: u64, move analyzer: std.sync.Shared<seeker_analysis.AnalyzerRegistry>, move settings: std.sync.Shared<seeker_core.IndexSettings>, clean: bool) -> PublishedIndex {
+/// Whether every shard of `p` was taken from the slot now at its position.
+priv fn stamps_match(e: BloodseekerEngine, i: u64, p: PublishedIndex) -> bool {
+    if p.shards.len() != e.indices[i].shards.len() {
+        return false
+    }
+    for s in 0..p.shards.len() {
+        let same = false
+        std.sync.Shared.with(p.shards[s], { h => same = h.stamp == e.indices[i].shards[s].stamp })
+        if !same {
+            return false
+        }
+    }
+    true
+}
+
+/// A new snapshot of index `i`. A clean, open one shares with `prior` the shards unchanged since.
+fn published_of(e: BloodseekerEngine, i: u64, move analyzer: std.sync.Shared<seeker_analysis.AnalyzerRegistry>, move settings: std.sync.Shared<seeker_core.IndexSettings>, clean: bool, move prior: Option<std.sync.Shared<PublishedIndex>>) -> PublishedIndex {
     let shards: Vec<std.sync.Shared<PublishedShard>> = Vec.new_linear()
     for s in 0..e.indices[i].shards.len() {
+        let stamp = e.indices[i].shards[s].stamp
+        let reused = false
+        if clean && !e.indices[i].closed && prior is .Some(h) {
+            std.sync.Shared.with(h, { p =>
+                if p.clean && !p.closed && p.uuid == e.indices[i].uuid && p.schema == e.indices[i].schema && s < p.shards.len() {
+                    let same = false
+                    std.sync.Shared.with(p.shards[s], { x => same = x.stamp == stamp })
+                    if same {
+                        shards.push_linear(std.sync.Shared.share(p.shards[s]))
+                        reused = true
+                    }
+                }
+            })
+        }
+        if reused {
+            continue
+        }
         shards.push_linear(std.sync.Shared.new(PublishedShard {
             snap: e.indices[i].shards[s].shard.snapshot(),
             graphs: e.indices[i].shards[s].graphs.clone(),
             analyzer: std.sync.Shared.share(analyzer),
             filter_cache: std.sync.Shared.new_mutex(FilterBitsetCache.new()),
+            stamp,
         }))
     }
+    unused_published(move prior)
     PublishedIndex {
         uuid: e.indices[i].uuid.clone(),
         gen: e.indices[i].gen,
@@ -246,13 +283,18 @@ priv fn entry_of(e: BloodseekerEngine, i: u64, v: View, move cell: Option<std.sy
     let totals = e.totals(i)
     let kept: Option<std.sync.Shared<ViewIndex>> = .None
     let published: Option<std.sync.Shared<PublishedIndex>> = .None
+    let prior: Option<std.sync.Shared<PublishedIndex>> = .None
     let analyzer: Option<std.sync.Shared<seeker_analysis.AnalyzerRegistry>> = .None
     let wanted: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
     let settings: Option<std.sync.Shared<seeker_core.IndexSettings>> = .None
     if v.find(e.indices[i].name) is .Some(at) {
         std.sync.Shared.with(v.indices[at], { x =>
             if x.uuid == uuid {
-                if x.gen == gen && x.dirty == dirty && x.closed == closed && x.schema == schema && x.health == health && x.totals.0 == totals.0 && x.totals.1 == totals.1 && x.totals.2 == totals.2 && x.totals.3 == totals.3 {
+                let fresh = dirty
+                if !dirty {
+                    std.sync.Shared.with(x.published, { p => fresh = stamps_match(e, i, p) })
+                }
+                if fresh && x.gen == gen && x.dirty == dirty && x.closed == closed && x.schema == schema && x.health == health && x.totals.0 == totals.0 && x.totals.1 == totals.1 && x.totals.2 == totals.2 && x.totals.3 == totals.3 {
                     unused_view(std.mem.replace(mut kept, .Some(std.sync.Shared.share(v.indices[at]))))
                 } else {
                     unused_flag(std.mem.replace(mut wanted, .Some(std.sync.Shared.share(x.wanted))))
@@ -261,9 +303,10 @@ priv fn entry_of(e: BloodseekerEngine, i: u64, v: View, move cell: Option<std.sy
                     }
                     std.sync.Shared.with(x.published, { p =>
                         // A dirty index keeps serving its last snapshot.
-                        if dirty || (p.clean && p.gen == gen && p.closed == closed) {
+                        if dirty || (p.clean && p.gen == gen && p.closed == closed && stamps_match(e, i, p)) {
                             unused_published(std.mem.replace(mut published, .Some(std.sync.Shared.share(x.published))))
                         } else if p.schema == schema {
+                            unused_published(std.mem.replace(mut prior, .Some(std.sync.Shared.share(x.published))))
                             unused_analyzer(std.mem.replace(mut analyzer, .Some(std.sync.Shared.share(p.analyzer))))
                         }
                     })
@@ -274,6 +317,7 @@ priv fn entry_of(e: BloodseekerEngine, i: u64, v: View, move cell: Option<std.sy
     match move kept {
         .Some(same) => {
             unused_published(move published)
+            unused_published(move prior)
             unused_analyzer(move analyzer)
             unused_flag(move wanted)
             unused_settings(move settings)
@@ -288,6 +332,7 @@ priv fn entry_of(e: BloodseekerEngine, i: u64, v: View, move cell: Option<std.sy
     }
     let snapshot = match move published {
         .Some(p) => {
+            unused_published(move prior)
             unused_analyzer(move analyzer)
             move p
         },
@@ -296,7 +341,7 @@ priv fn entry_of(e: BloodseekerEngine, i: u64, v: View, move cell: Option<std.sy
                 .Some(a) => move a,
                 .None => std.sync.Shared.new(e.indices[i].analyzer.clone()),
             }
-            std.sync.Shared.new(published_of(e, i, move shared, std.sync.Shared.share(current), !dirty))
+            std.sync.Shared.new(published_of(e, i, move shared, std.sync.Shared.share(current), !dirty, move prior))
         },
     }
     let flag = match move wanted {
