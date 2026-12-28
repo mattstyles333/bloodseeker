@@ -1,0 +1,36 @@
+namespace seeker_agg
+
+/// `filter_nested` over one `nested_batch`: the inner query narrows the elements, so all of it
+/// holds on one same element. `.None` takes the per-element path.
+priv fn batch_filter_nested<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, path: str, query: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Option<Vec<Doc>> fails { seeker_core.SeekerError } {
+    if docs.is_empty() || !are_roots(docs) || !r.has_nested_columns(path) {
+        return .None
+    }
+    let fields: Vec<str> = []
+    let field_map: Map<str, u64> = Map.new()
+    if !plan_filter(path, query, mut fields, mut field_map) {
+        return .None
+    }
+    let ids = root_ids(docs)
+    let batch = r.nested_batch(path, fields.view_of(), ids.view_of())
+    let elem_to_root: Vec<u32> = []
+    for d in 0..docs.len() {
+        for _ in batch.doc_elem_off[d]..batch.doc_elem_off[d + 1] {
+            elem_to_root.push(d.to_u32())
+        }
+    }
+    let items = index_items(elem_to_root.len())
+    let nest = Nest { path: path.clone(), batch: move batch, field_map: move field_map, elem_to_root: move elem_to_root }
+    let kept = elem_filter(r, mut cache, nest, query, items.view_of(), now_ms)?
+    // Elements stay in parent order, so one parent's matches are adjacent.
+    let out: Vec<Doc> = []
+    let last = std.u64.MAX
+    for e in kept {
+        let at = nest.elem_to_root[e.to_u64()].to_u64()
+        if at != last {
+            last = at
+            out.push(docs[at].clone())
+        }
+    }
+    .Some(move out)
+}
