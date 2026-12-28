@@ -27,6 +27,8 @@ pub struct IndexState {
     /// The index's writer in a split server, which holds the rest of this state while the
     /// global engine does not.
     cell: Option<std.sync.Shared<std.sync.Mutex<Cell>>>,
+    /// A published snapshot this state owns a handle on. Nothing sets or reads it yet.
+    pin: Option<std.sync.Shared<PublishedIndex>>,
 }
 
 pub fn ShardSlot.close(move s: ShardSlot) {
@@ -39,8 +41,12 @@ priv fn close_slots(move slots: Vec<ShardSlot>) {
 }
 
 pub fn IndexState.close(move i: IndexState) {
-    let IndexState { name: _, uuid: _, created_ms: _, settings: _, mapping: _, analyzer: _, shards, closed: _, vec_fields: _, gen: _, schema: _, cell } = move i
+    let IndexState { name: _, uuid: _, created_ms: _, settings: _, mapping: _, analyzer: _, shards, closed: _, vec_fields: _, gen: _, schema: _, cell, pin } = move i
     close_slots(move shards)
+    match move pin {
+        .Some(p) => published_release(move p),
+        .None => {},
+    }
     // Only a deleted index, or the node closing, drops the state that carries a cell.
     match move cell {
         .Some(c) => cell_kill(move c),
@@ -380,6 +386,7 @@ pub fn BloodseekerEngine.load_index(mut e: BloodseekerEngine, name: str) -> bool
         gen: 0,
         schema: 0,
         cell: .None,
+        pin: .None,
     })
     e.alias_gen += 1
     e.rebuild_graphs(e.indices.len() - 1, true)?
@@ -459,7 +466,7 @@ pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body:
     let replicas = settings.number_of_replicas
     let vec_fields: Vec<(str, seeker_core.FieldMapping)> = []
     vector_fields(mapping.properties, "", mut vec_fields)
-    e.indices.push_linear(IndexState { name: name.clone(), uuid, created_ms: now, settings: move settings, mapping: move mapping, analyzer: move analyzer, shards: move shards, closed: false, vec_fields: move vec_fields, gen: 0, schema: 0, cell: .None })
+    e.indices.push_linear(IndexState { name: name.clone(), uuid, created_ms: now, settings: move settings, mapping: move mapping, analyzer: move analyzer, shards: move shards, closed: false, vec_fields: move vec_fields, gen: 0, schema: 0, cell: .None, pin: .None })
     e.alias_gen += 1
     e.cm.allocate_index_shards(name, num_shards, replicas)
     let aliases = fields_of(body.get("aliases") ?? jobj0())
