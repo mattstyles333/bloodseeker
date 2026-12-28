@@ -89,15 +89,71 @@ priv fn source_fetch_body(body: seeker_core.JsonVal) -> seeker_core.JsonVal {
     out
 }
 
-/// Builds a request from the body and the URI search parameters; a URL source
-/// selector replaces the body's `_source`. The request is a display read
-/// (`read_view`): its hits are never written back.
-pub fn search_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
+/// Whether a body's own `stored_fields` is invalid or combines `_none_` with another
+/// selector, which the separate body validation keeps.
+priv fn body_stored_conflict(body: seeker_core.JsonVal) -> bool {
+    let .Some(stored) = body.get("stored_fields") else { return false }
+    let .Some(items) = stored_field_items(stored) else { return true }
+    let names: Vec<str> = []
+    for item in items {
+        if field_name_of(item) is .Some(name) {
+            names.push(name.clone())
+        }
+    }
+    names.contains("_none_") && names.len() > 1
+}
+
+/// A valid URL `stored_fields` override as selector items, or `.None` when absent or
+/// conflicting. An empty URL value is an empty list; a repeated parameter keeps its
+/// last value. Mixed `_none_` selectors and `_none_` with an explicit `_source` request
+/// are left unapplied for the separate validation.
+priv fn url_stored_fields(q: Vec<(str, str)>, body: seeker_core.JsonVal) -> Option<Vec<seeker_core.JsonVal>> {
+    let .Some(spec) = last_param(q, "stored_fields") else { return .None }
+    if body_stored_conflict(body) {
+        return .None
+    }
+    let items: Vec<seeker_core.JsonVal> = []
+    if spec.is_empty() {
+        return .Some(move items)
+    }
+    let names: Vec<str> = []
+    for name in spec.split(",") {
+        if name.is_empty() {
+            return .None
+        }
+        names.push(name.clone())
+        items.push(js(name))
+    }
+    if names.contains("_none_") {
+        if names.len() != 1 {
+            return .None
+        }
+        if body.get("_source") is .Some(v) && !source_is_off(v) {
+            return .None
+        }
+    }
+    .Some(move items)
+}
+
+priv fn source_overridden_body(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let selected = body.clone()
     if url_source(q)? is .Some(spec) {
         selected = if body is .Object { .. } { body.clone() } else { jobj0() }
         selected.set_field("_source", spec.clone())
     }
+    selected
+}
+
+priv fn apply_url_stored_fields(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal {
+    let selected = body.clone()
+    if url_stored_fields(q, selected) is .Some(items) {
+        selected = if selected is .Object { .. } { selected.clone() } else { jobj0() }
+        selected.set_field("stored_fields", ja(move items))
+    }
+    selected
+}
+
+priv fn finish_search_request(selected: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
     let req = uri_request(source_fetch_body(selected), q)?
     req.read_view = true
     if last_param(q, "allow_partial_search_results") is .Some(v) {
@@ -107,6 +163,21 @@ pub fn search_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_c
         req.allow_partial = v != "false"
     }
     req
+}
+
+/// Builds a request from the body and the URI search parameters; a URL source
+/// selector replaces the body's `_source`. The request is a display read
+/// (`read_view`): its hits are never written back.
+pub fn search_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
+    finish_search_request(source_overridden_body(body, q)?, q)?
+}
+
+/// `search_request` for a single GET/POST `_search`, also applying a valid URL
+/// `stored_fields` override before display normalisation. Contexts that forward
+/// URL parameters (`_msearch`) keep `search_request`.
+pub fn single_search_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
+    let selected = source_overridden_body(body, q)?
+    finish_search_request(apply_url_stored_fields(selected, q), q)?
 }
 
 /// `search_request` without the source selector, for callers that never return hits.
@@ -428,12 +499,22 @@ pub fn BloodseekerEngine.search_api(mut e: BloodseekerEngine, expr: str, body: s
     search_json(e.run_search(expr, body, req, q)?, req.track_total_hits)
 }
 
-/// The `_search` endpoint as wire bytes, with whether the request cache may keep them; stored `_source` is copied, not parsed.
-pub fn BloodseekerEngine.search_api_bytes(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let req = search_request(body, q)?
+priv fn BloodseekerEngine.search_api_bytes_reply(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, q: Vec<(str, str)>) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let resp = e.run_search(expr, body, req, q)?
     let keep = resp.failures.is_empty() && !req.profile && req.size <= 1000
     (seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0), keep)
+}
+
+/// The `_search` endpoint as wire bytes, with whether the request cache may keep them; stored `_source` is copied, not parsed.
+pub fn BloodseekerEngine.search_api_bytes(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let req = search_request(body, q)?
+    e.search_api_bytes_reply(expr, body, req, q)?
+}
+
+/// Single GET/POST `_search` as wire bytes, applying a valid URL `stored_fields` override.
+pub fn BloodseekerEngine.search_api_bytes_single(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let req = single_search_request(body, q)?
+    e.search_api_bytes_reply(expr, body, req, q)?
 }
 
 /// One `_search`, including hybrid RRF, scroll and PIT.
@@ -442,7 +523,7 @@ priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: 
         if num_or_scroll(q) is .Some(_) {
             fail bad("using [point in time] is not allowed in a scroll context")
         }
-        let frozen = e.pit_search(expr, body, req)?
+        let frozen = e.pit_search(expr, body, req, q)?
         e.search_total += 1
         return move frozen
     }

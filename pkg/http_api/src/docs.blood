@@ -433,9 +433,7 @@ fn mget_error(index: str, id: str, err: seeker_core.SeekerError) -> seeker_core.
 pub fn BloodseekerEngine.msearch(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let body_text = std.text.from_utf8_lossy(body)
     let lines = lines_of(body_text)
-    check_msearch_headers(lines)?
-    let params = msearch_params(default_index, q)?
-    check_msearch_window(lines, params)?
+    let params = msearch_request_params(default_index, body, lines, q)?
     let responses: Vec<seeker_core.JsonVal> = []
     let at: u64 = 0
     while at + 1 < lines.len() {
@@ -465,12 +463,49 @@ fn msearch_index(header: seeker_core.JsonVal, default_index: str) -> str {
     v.as_str() ?? ""
 }
 
+/// `_msearch` framing shared by every path: a nonempty body must end with LF (CRLF is fine),
+/// a lone valid header with no partner is the reference action validation error, and a final
+/// lone header after complete pairs leaves those pairs' responses intact.
+fn check_msearch_frame(body: [u8], lines: Vec<view str>) fails { seeker_core.SeekerError } {
+    if body.len() > 0 && body[body.len() - 1] != '\n' {
+        fail bad("The msearch request must be terminated by a newline [\n]")
+    }
+    if lines.len() != 1 {
+        return
+    }
+    let breaks: u64 = 0
+    for i in 0..body.len() {
+        if body[i] == '\n' {
+            breaks += 1
+        }
+    }
+    if breaks != 1 {
+        return
+    }
+    let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse(lines[0])
+    if parsed is .Ok(header) {
+        if header is .Object { .. } {
+            fail seeker_core.SeekerError.new(400, "action_request_validation_exception", "Validation Failed: 1: no requests added;")
+        }
+    }
+}
+
+/// The whole-request `_msearch` preflight, in one order on every path: framing, then header keys,
+/// then every pair's body selector and window checks and the URL window (which ignores
+/// `filter_path` and `scroll`), then the URL parameters.
+fn msearch_request_params(default_index: str, body: [u8], lines: Vec<view str>, q: Vec<(str, str)>) -> Vec<(str, str)> fails { seeker_core.SeekerError } {
+    check_msearch_frame(body, lines)?
+    check_msearch_headers(lines)?
+    check_msearch_window(lines, q)?
+    msearch_params(default_index, q)?
+}
+
 /// The URL parameters each `_msearch` line inherits. Every `_msearch` path calls this before its
-/// first line, so a URL source selector or `allow_partial_search_results` refuses the whole
-/// request; line bodies keep their own.
+/// first line, so a URL source selector, `allow_partial_search_results` or `preference` refuses
+/// the whole request; line bodies keep their own.
 fn msearch_params(default_index: str, q: Vec<(str, str)>) -> Vec<(str, str)> fails { seeker_core.SeekerError } {
     let unknown: Vec<str> = []
-    for name in ["_source", "_source_excludes", "_source_includes", "allow_partial_search_results"] {
+    for name in ["_source", "_source_excludes", "_source_includes", "allow_partial_search_results", "fields", "include_unmapped", "preference", "stored_fields"] {
         if param(q, name) is .Some(_) {
             unknown.push("[$name]")
         }

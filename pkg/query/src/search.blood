@@ -638,43 +638,51 @@ priv fn check_docvalue_formats<R: ?Discard + seeker_core.ShardReader>(r: R, req:
 priv fn hit_fields<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, doc: ScoredDoc, source: seeker_core.JsonVal, stored_source: seeker_core.JsonVal, mut ctx: Ctx) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
     let out = seeker_core.json_obj([])
     let any = false
-    let requested: Vec<str> = []
-    let explicit_fields: Vec<str> = []
-    for f in req.fields {
-        requested.push(f.clone())
-        if !f.contains("*") {
-            explicit_fields.push(f.clone())
+    let projected_fields: Vec<str> = []
+    for pattern in req.fields {
+        if pattern.contains("*") {
+            for n in expand_fields(r, pattern, mut ctx) {
+                let values = source_values(source, n)
+                if !values.is_empty() {
+                    out.set_field(n, seeker_core.json_arr(move values))
+                    any = true
+                }
+            }
+        } else {
+            let include_unmapped = req.fields_include_unmapped.contains(pattern)
+            let values = explicit_field_values(r, source, pattern, include_unmapped, mut ctx)
+            let present = !values.is_empty()
+            let target = real_field(r, pattern, mut ctx)
+            // An explicit alias counts only when its target has visible source values.
+            let visible = present || (target != pattern && !source_values(stored_source, target).is_empty())
+            if visible {
+                projected_fields.push(pattern.clone())
+            }
+            if present {
+                out.set_field(pattern, seeker_core.json_arr(move values))
+                any = true
+            }
         }
     }
     if !req.read_view {
         for f in req.stored_fields {
-            if f != "_source" && f != "_none_" {
-                requested.push(f.clone())
+            if f == "_source" || f == "_none_" {
+                continue
             }
-        }
-    }
-    let projected_fields: Vec<str> = []
-    for pattern in requested {
-        let names: Vec<str> = []
-        if pattern.contains("*") {
-            names = expand_fields(r, pattern, mut ctx)
-        } else {
-            names.push(pattern.clone())
-        }
-        for n in names {
-            let values = source_values(source, n)
-            let present = !values.is_empty()
-            if explicit_fields.contains(n.clone()) {
-                let target = real_field(r, n, mut ctx)
-                // An explicit alias counts only when its target has visible source values.
-                let visible = present || (target != n && !source_values(stored_source, target).is_empty())
-                if visible {
-                    projected_fields.push(n.clone())
+            if f.contains("*") {
+                for n in expand_fields(r, f, mut ctx) {
+                    let values = source_values(source, n)
+                    if !values.is_empty() {
+                        out.set_field(n, seeker_core.json_arr(move values))
+                        any = true
+                    }
                 }
-            }
-            if present {
-                out.set_field(n, seeker_core.json_arr(move values))
-                any = true
+            } else {
+                let values = source_values(source, f)
+                if !values.is_empty() {
+                    out.set_field(f, seeker_core.json_arr(move values))
+                    any = true
+                }
             }
         }
     }

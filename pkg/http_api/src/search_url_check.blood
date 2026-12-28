@@ -1,0 +1,37 @@
+namespace seeker_http
+
+/// The request path a single `_search` URL refusal names.
+priv fn search_url_path(expr: str) -> str {
+    if expr.is_empty() { "/_search" } else { "/$expr/_search" }
+}
+
+/// Refuses unrecognised URL selector parameters and a mixed nonempty `_none_` selector in the
+/// last URL `stored_fields` on a genuine single `_search`, after body stored/include validation
+/// and before the request cache.
+fn check_search_url(expr: str, q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
+    let unknown: Vec<str> = []
+    for name in ["fields", "include_unmapped"] {
+        if param(q, name) is .Some(_) {
+            unknown.push("[$name]")
+        }
+    }
+    if !unknown.is_empty() {
+        let path = search_url_path(expr)
+        let noun = if unknown.len() == 1 { "parameter" } else { "parameters" }
+        let list = std.text.join(unknown, ", ")
+        fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "request [$path] contains unrecognized $noun: $list")
+    }
+    let .Some(spec) = last_param(q, "stored_fields") else { return }
+    let has_none = false
+    let has_other = false
+    for name in spec.split(",") {
+        if name == "_none_" {
+            has_none = true
+        } else if !name.is_empty() {
+            has_other = true
+        }
+    }
+    if has_none && has_other {
+        fail seeker_core.SeekerError.bad_request("cannot combine _none_ with other fields")
+    }
+}

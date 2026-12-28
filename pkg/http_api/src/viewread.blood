@@ -53,11 +53,12 @@ fn is_point_read(c: Call) -> bool {
     (n == 1 && c.segs[0] == "_stats") || (n == 2 && index && c.segs[1] == "_stats")
 }
 
-/// The concrete name and latest copy of `_id`, as `BloodseekerEngine.realtime_get` finds it.
-/// `None` when the snapshot has writes or a mapping change to catch up with, or the index is
-/// closed, so only the engine can tell.
-priv fn view_realtime(v: View, i: u64, id: str, routing: str) -> Option<(str, Option<seeker_index.RealtimeDoc>)> fails { seeker_core.SeekerError } {
+/// The concrete name, published mapping and latest copy of `_id`, as
+/// `BloodseekerEngine.realtime_get` finds it. `None` when the snapshot has writes or a
+/// mapping change to catch up with, or the index is closed, so only the engine can tell.
+priv fn view_realtime_mapped(v: View, i: u64, id: str, routing: str, want_mapping: bool) -> Option<(str, Option<seeker_core.IndexMapping>, Option<seeker_index.RealtimeDoc>)> fails { seeker_core.SeekerError } {
     let name = ""
+    let mapping: Option<seeker_core.IndexMapping> = .None
     let out: Option<Result<Option<seeker_index.RealtimeDoc>, seeker_core.SeekerError>> = .None
     std.sync.Shared.with(v.indices[i], { x =>
         if !x.dirty && !x.closed {
@@ -65,6 +66,9 @@ priv fn view_realtime(v: View, i: u64, id: str, routing: str) -> Option<(str, Op
                 if p.schema == x.schema && !p.closed {
                     name = x.name.clone()
                     let done: Result<Option<seeker_index.RealtimeDoc>, seeker_core.SeekerError> = try published_get(p, id, routing)
+                    if want_mapping {
+                        mapping = .Some(p.mapping.clone())
+                    }
                     out = .Some(move done)
                 }
             })
@@ -72,9 +76,15 @@ priv fn view_realtime(v: View, i: u64, id: str, routing: str) -> Option<(str, Op
     })
     let .Some(done) = std.mem.replace(mut out, .None) else { return .None }
     match move done {
-        .Ok(found) => .Some((move name, move found)),
+        .Ok(found) => .Some((move name, move mapping, move found)),
         .Err(err) => fail err.clone(),
     }
+}
+
+priv fn view_realtime(v: View, i: u64, id: str, routing: str) -> Option<(str, Option<seeker_index.RealtimeDoc>)> fails { seeker_core.SeekerError } {
+    let .Some(read) = view_realtime_mapped(v, i, id, routing, false)? else { return .None }
+    let (name, _, found) = move read
+    .Some((move name, move found))
 }
 
 priv fn shard_realtime(shard: std.sync.Shared<PublishedShard>, id: str) -> Option<seeker_index.RealtimeDoc> fails { seeker_core.SeekerError } {
@@ -105,14 +115,29 @@ priv fn published_get(p: PublishedIndex, id: str, routing: str) -> Option<seeker
 priv fn view_doc(v: View, c: Call) -> Option<HttpResponseData> fails { seeker_core.SeekerError } {
     let target = c.segs[0].clone()
     let id = c.segs[2].clone()
-    let i = v.single(target)?
-    let spec = if c.segs[1] == "_source" { endpoint_source(c.q)? } else { read_source(c.q)? }
-    let .Some(read) = view_realtime(v, i, id, param(c.q, "routing") ?? "")? else { return .None }
-    let (name, found) = move read
+    if c.segs[1] == "_doc" {
+        if c.method == "GET" || c.method == "HEAD" {
+            check_doc_get_fields(c.q)?
+        }
+        if c.method == "GET" {
+            check_doc_get_include_unmapped(c.q, c.path)?
+        }
+    }
     if c.segs[1] == "_source" {
+        check_source_fields(c.q, c.path)?
+    }
+    let i = v.single(target)?
+    if c.segs[1] == "_source" {
+        let spec = endpoint_source(c.q)?
+        let .Some(read) = view_realtime(v, i, id, param(c.q, "routing") ?? "")? else { return .None }
+        let (_, found) = move read
         return .Some(source_get_reply(target, id, found, spec, c.method == "HEAD")?)
     }
-    .Some(doc_get_reply(name, id, found, spec, c.method == "HEAD")?)
+    let options = doc_read_options(c.q)?
+    let want_mapping = c.method == "GET" && options.needs_mapping
+    let .Some(read) = view_realtime_mapped(v, i, id, param(c.q, "routing") ?? "", want_mapping)? else { return .None }
+    let (name, mapping, found) = move read
+    .Some(doc_get_reply(name, id, found, move options, move mapping, c.method == "HEAD")?)
 }
 
 /// One `_mget` result from the view. `None` when the engine is needed.
@@ -125,6 +150,7 @@ priv fn view_mget_item(v: View, index: str, w: seeker_core.JsonVal, base: seeker
 }
 
 priv fn view_mget(v: View, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> Option<HttpResponseData> fails { seeker_core.SeekerError } {
+    check_mget_fields(q)?
     let wanted = mget_specs(body)?
     let base = read_source(q)?
     let out = mget_open()
@@ -429,6 +455,8 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
     let started = std.sys.Clock.now()
     let raw = parse_body(body)?
     check_stored_fields(raw)?
+    check_include_unmapped(raw)?
+    check_search_url(expr, q)?
     let key = view_cache_key(v, "search", expr, body, q)
     if cached_read(ctx.aux, key) is .Some(found) {
         // A cached reply still respects a pending refresh.
@@ -445,7 +473,7 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
     let parsed = drop_empty_inner_hits(raw)
     check_window(parsed, q)?
     check_search_flags(parsed, q)?
-    let req = search_request(parsed, q)?
+    let req = single_search_request(parsed, q)?
     let .Some(resp) = view_run(v, ctx, expr, parsed, req)? else { return .None }
     let complete = resp.failures.is_empty()
     let out = json_reply(seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0))
@@ -480,9 +508,7 @@ priv fn view_one_search(v: View, ctx: ReadContext, index: str, text: str, q: Vec
 priv fn view_msearch(v: View, ctx: ReadContext, default_index: str, body: [u8], q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let body_text = std.text.from_utf8_lossy(body)
     let lines = lines_of(body_text)
-    check_msearch_headers(lines)?
-    let params = msearch_params(default_index, q)?
-    check_msearch_window(lines, params)?
+    let params = msearch_request_params(default_index, body, lines, q)?
     let responses: Vec<seeker_core.JsonVal> = []
     let at: u64 = 0
     while at + 1 < lines.len() {

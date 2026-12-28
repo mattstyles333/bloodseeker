@@ -1,11 +1,54 @@
 namespace seeker_http
 
-/// Refuses an explicit top-level `stored_fields: null` on a `_search` body, before caching or
-/// execution. Absent, array and scalar selectors keep their existing parser behaviour.
+/// Whether a body `stored_fields` selector is a multi-element all-string array containing
+/// `_none_`, in any position and including empty strings or duplicate `_none_` entries.
+priv fn multi_none_stored_fields(v: seeker_core.JsonVal) -> bool {
+    let .Array { items } = v else { return false }
+    if items.len() <= 1 {
+        return false
+    }
+    let has_none = false
+    for item in items {
+        let .Str { val } = item else { return false }
+        if val == "_none_" {
+            has_none = true
+        }
+    }
+    has_none
+}
+
+/// Refuses an explicit top-level `stored_fields: null` or a multi-element all-string selector
+/// array containing `_none_` on a `_search` body, before caching or execution. Absent, singleton,
+/// scalar and non-string selectors keep their existing parser behaviour.
 fn check_stored_fields(body: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
     if body.get("stored_fields") is .Some(v) {
         if v is .Null {
             fail seeker_core.SeekerError.parse_error("stored_fields doesn't support values of type: VALUE_NULL")
         }
+        if multi_none_stored_fields(v) {
+            fail seeker_core.SeekerError.bad_request("cannot combine _none_ with other fields")
+        }
+    }
+}
+
+/// The parser token name for a JSON value, as OpenSearch names it in an unknown-key error.
+priv fn json_value_token(v: seeker_core.JsonVal) -> str {
+    match v {
+        .Null => "VALUE_NULL",
+        .Bool { .. } => "VALUE_BOOLEAN",
+        .Str { .. } => "VALUE_STRING",
+        .Array { .. } => "START_ARRAY",
+        .Object { .. } => "START_OBJECT",
+        _ => "VALUE_NUMBER",
+    }
+}
+
+/// Refuses a top-level `include_unmapped` of any JSON type on a `_search` body, before caching
+/// or execution. A `fields` entry may carry its own `include_unmapped`, so only the root key is
+/// refused.
+fn check_include_unmapped(body: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    if body.get("include_unmapped") is .Some(v) {
+        let kind = json_value_token(v)
+        fail seeker_core.SeekerError.parse_error("Unknown key for a $kind in [include_unmapped].")
     }
 }

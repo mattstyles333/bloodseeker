@@ -22,6 +22,8 @@ pub struct SearchRequest {
     /// Whether `_source` was given (body or URL), rather than left absent.
     pub source_explicit: bool,
     pub fields: Vec<str>,
+    /// Names from `fields` entries that set `include_unmapped: true`.
+    pub fields_include_unmapped: Vec<str>,
     pub stored_fields: Vec<str>,
     pub docvalue_fields: Vec<DocValueField>,
     pub script_fields: JsonVal,
@@ -119,6 +121,7 @@ pub fn SearchRequest.new(move indices: Vec<str>) -> SearchRequest {
         source_filter: json_bool(true),
         source_explicit: false,
         fields: [],
+        fields_include_unmapped: [],
         stored_fields: [],
         docvalue_fields: [],
         script_fields: json_obj([]),
@@ -167,6 +170,41 @@ priv fn field_names(v: JsonVal, key: str) -> Vec<str> {
             let name = text_of(item, "field", "")
             if !name.is_empty() {
                 out.push(name)
+            }
+        }
+    }
+    out
+}
+
+/// Whether a `fields` object entry asks to include an unmapped name.
+/// Accepts boolean `true` and the literal lowercase string `"true"` (ES).
+priv fn entry_includes_unmapped(item: JsonVal) -> bool {
+    if item.get("include_unmapped") is .Some(flag) {
+        if flag is .Bool { val } {
+            return val
+        }
+        if flag is .Str { val } {
+            return val == "true"
+        }
+    }
+    false
+}
+
+/// `fields` names, recording object entries with `include_unmapped: true`.
+priv fn field_entries(v: JsonVal, mut include_unmapped: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(x) = v.get("fields") else { return out }
+    let items = listed(x)
+    for item in items {
+        if item.as_str() is .Some(s) {
+            out.push(s.clone())
+        } else {
+            let name = text_of(item, "field", "")
+            if !name.is_empty() {
+                out.push(name.clone())
+                if entry_includes_unmapped(item) {
+                    include_unmapped.push(name.clone())
+                }
             }
         }
     }
@@ -228,7 +266,9 @@ pub fn SearchRequest.from_json(move indices: Vec<str>, body: JsonVal) -> SearchR
         r.source_filter = source.clone()
         r.source_explicit = true
     }
-    r.fields = field_names(body, "fields")
+    let include_unmapped: Vec<str> = []
+    r.fields = field_entries(body, mut include_unmapped)
+    r.fields_include_unmapped = move include_unmapped
     r.stored_fields = field_names(body, "stored_fields")
     r.docvalue_fields = docvalue_fields_of(body)?
     r.script_fields = body.get("script_fields") ?? json_obj([])
