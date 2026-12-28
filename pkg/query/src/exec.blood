@@ -489,9 +489,10 @@ priv fn graph_paths(tokens: Vec<seeker_core.Token>, at: u64, end: u64, mut path:
     }
 }
 
-/// Cuts a token graph where no token spans across; each stretch lists its alternative paths.
-priv fn graph_segments(tokens: Vec<seeker_core.Token>) -> Vec<Vec<Vec<(u64, Vec<str>)>>> {
-    let out: Vec<Vec<Vec<(u64, Vec<str>)>>> = []
+/// Cuts a token graph where no token spans across; each stretch lists its alternative paths
+/// and whether it is wider than one position, which makes it paths rather than synonyms.
+priv fn graph_segments(tokens: Vec<seeker_core.Token>) -> Vec<(bool, Vec<Vec<(u64, Vec<str>)>>)> {
+    let out: Vec<(bool, Vec<Vec<(u64, Vec<str>)>>)> = []
     let from: u64 = 0
     loop {
         let start: Option<u64> = .None
@@ -516,7 +517,7 @@ priv fn graph_segments(tokens: Vec<seeker_core.Token>) -> Vec<Vec<Vec<(u64, Vec<
         let paths: Vec<Vec<(u64, Vec<str>)>> = []
         let path: Vec<(u64, str)> = []
         graph_paths(tokens, first, end, mut path, mut paths)
-        out.push(move paths)
+        out.push((end > first + 1, move paths))
         from = end
     }
     out
@@ -654,12 +655,21 @@ priv fn match_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ct
             graph = graph || t.position_length > 1
         }
         if graph {
-            // Each stretch is one clause; a path of several tokens must match them as a phrase.
+            // Each stretch is one clause. As in Lucene, the scores of its side paths add up
+            // (a path of several tokens is a phrase); synonyms at one position score as one term.
             let segments = graph_segments(analyzed)
             let clauses: Vec<Vec<Hit>> = []
-            for paths in segments {
+            for segment in segments {
+                if !segment.0 && fuzziness.is_empty() {
+                    let terms: Vec<str> = []
+                    for path in segment.1 {
+                        terms.push(path[0].1[0].clone())
+                    }
+                    clauses.push(synonym_hits(r, name, terms, mut ctx))
+                    continue
+                }
                 let alternatives: Vec<Vec<Hit>> = []
-                for path in paths {
+                for path in segment.1 {
                     if path.len() != 1 {
                         alternatives.push(phrase_hits(r, name, path, 0, 1.0, mut ctx))
                     } else if fuzziness.is_empty() {
@@ -668,7 +678,7 @@ priv fn match_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ct
                         alternatives.push(fuzzy_hits(r, name, path[0].1[0], fuzziness, prefix_length, max_expansions, 1.0, mut ctx))
                     }
                 }
-                clauses.push(combine(alternatives, 1, true, 0.0, 1.0))
+                clauses.push(combine(alternatives, 1, !segment.0, 0.0, 1.0))
             }
             return combine(clauses, msm_need(require_all, msm, segments.len()), false, 0.0, boost)
         }
