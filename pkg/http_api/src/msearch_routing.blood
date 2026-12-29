@@ -1,0 +1,79 @@
+namespace seeker_http
+
+/// The reference's treatment of a non-absent `_msearch` header `routing` value.
+enum HeaderRouting {
+    /// No string conversion is evidenced, so the header is left unapplied.
+    Unsupported,
+    /// JSON null clears the URL routing override.
+    Clear,
+    /// Replace the URL routing with this text.
+    Set(str),
+}
+
+/// Largest nesting depth and node count stringified from one `routing` header value. Parsed
+/// JSON is already depth-limited; this bounds the extra work and output a header can request.
+const MAX_HEADER_ROUTING_DEPTH: u64 = 32
+const MAX_HEADER_ROUTING_NODES: u64 = 256
+
+/// The routing override of a `_msearch` header value as the references observe it: null
+/// clears, strings stay themselves, booleans and numbers use their JSON spelling, arrays use
+/// Java list text including nested values and null, and empty or single-key maps use Java map
+/// text. Maps with more than one key have no evidenced ordering and stay unsupported.
+fn msearch_routing_override(v: seeker_core.JsonVal) -> HeaderRouting {
+    if v is .Null {
+        return .Clear
+    }
+    if v.as_str() is .Some(text) {
+        return .Set(text.clone())
+    }
+    let budget: u64 = MAX_HEADER_ROUTING_NODES
+    let text = msearch_routing_text(v, 0, mut budget)
+    if text is .Some(found) {
+        return .Set(found.clone())
+    }
+    .Unsupported
+}
+
+/// Java `String.valueOf` text of one routing header value or nested element, until the depth
+/// or node budget is spent or a multikey map is met.
+priv fn msearch_routing_text(v: seeker_core.JsonVal, depth: u64, mut budget: u64) -> Option<str> {
+    if depth > MAX_HEADER_ROUTING_DEPTH || budget == 0 {
+        return .None
+    }
+    budget -= 1
+    if v is .Int { .. } || v is .Float { .. } {
+        return .Some(v.to_json())
+    }
+    match v {
+        .Null => .Some("null"),
+        .Bool { val } => .Some(if val { "true" } else { "false" }),
+        .Str { val } => .Some(val.clone()),
+        .Array { items } => {
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                let .Some(part) = msearch_routing_text(items[i].clone(), depth + 1, mut budget) else { return .None }
+                out.push(part)
+            }
+            out.push("]")
+            .Some(move out)
+        },
+        .Object { fields } => {
+            if fields.len() > 1 {
+                return .None
+            }
+            let out: str = "{"
+            if fields.len() == 1 {
+                let .Some(part) = msearch_routing_text(fields[0].1.clone(), depth + 1, mut budget) else { return .None }
+                out.push(fields[0].0.clone())
+                out.push("=")
+                out.push(part)
+            }
+            out.push("}")
+            .Some(move out)
+        },
+        .Int { .. } | .Float { .. } => .Some(v.to_json()),
+    }
+}

@@ -442,7 +442,8 @@ pub fn BloodseekerEngine.msearch(mut e: BloodseekerEngine, default_index: str, b
         at += 2
         let index = msearch_index(header, default_index)
         let allow_nested = param(q, "scroll") is .None && param(q, "scroll_id") is .None && param(q, "pit") is .None
-        let result: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.one_search(index, text, msearch_line_params(header, params), allow_nested)
+        let (line_params, header_nested) = msearch_line_params(header, params)
+        let result: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.one_search(index, text, line_params, allow_nested && header_nested)
         match result {
             .Ok(v) => responses.push(msearch_item(.Ok(v.clone()))),
             .Err(err) => responses.push(msearch_item(.Err(err.clone()))),
@@ -553,20 +554,29 @@ fn msearch_params(default_index: str, q: Vec<(str, str)>) -> Vec<(str, str)> fai
 }
 
 /// The URL parameters of one line pair, plus its header's `allow_partial_search_results`,
-/// which `check_msearch_headers` has already checked, and string `preference`/`routing`.
-fn msearch_line_params(header: seeker_core.JsonVal, params: Vec<(str, str)>) -> Vec<(str, str)> {
+/// which `check_msearch_headers` has already checked, string `preference`, and the observed
+/// `routing` override. The second value is false for a non-string routing or preference header
+/// so no `_msearch` path arms a nested count read for that pair.
+fn msearch_line_params(header: seeker_core.JsonVal, params: Vec<(str, str)>) -> (Vec<(str, str)>, bool) {
     let name = "allow_partial_search_results"
     let line = params.clone()
     if header.get(name) is .Some(v) {
         line.push((name.clone(), v.as_str() ?? v.to_json()))
     }
+    let nested_ok = true
     if header.get("preference") is .Some(v) {
         if v.as_str() is .Some(text) {
             line.push(("preference", text.clone()))
+        } else {
+            nested_ok = false
         }
     }
     if header.get("routing") is .Some(v) {
-        if v.as_str() is .Some(text) {
+        let routing = msearch_routing_override(v)
+        if !(v is .Str { .. }) {
+            nested_ok = false
+        }
+        if !(routing is .Unsupported) {
             let kept: Vec<(str, str)> = []
             for p in line {
                 if p.0 != "routing" {
@@ -574,10 +584,12 @@ fn msearch_line_params(header: seeker_core.JsonVal, params: Vec<(str, str)>) -> 
                 }
             }
             line = kept
+        }
+        if routing is .Set(text) {
             line.push(("routing", text.clone()))
         }
     }
-    line
+    (move line, nested_ok)
 }
 
 /// One `_msearch` response item with its status.
