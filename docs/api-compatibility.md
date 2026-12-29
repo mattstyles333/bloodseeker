@@ -225,9 +225,9 @@ Non-replay direct `POST /{index}/_update/{id}` requests (`!replay_doc`, after pa
 
 Exact validation order:
 
-1. **URL write-argument and guard checks (`a.check("update")`).** Invalid, half, negative, zero, or repeated URL `if_seq_no`/`if_primary_term`, `op_type`, external `version_type`, or bad `require_alias` parameters fail with HTTP 400 (`action_request_validation_exception` or `illegal_argument_exception`).
+1. **URL write-argument and guard checks (`a.check("update")`).** Invalid, half-paired, negative `if_seq_no`, non-positive `if_primary_term`, out-of-range, or repeated URL `if_seq_no`/`if_primary_term` (where `if_seq_no >= 0` is valid and `if_primary_term >= 1` is required), `op_type`, external `version_type`, or bad `require_alias` parameters fail with HTTP 400 (`action_request_validation_exception` or `illegal_argument_exception`).
 2. **Long `_id`.** An `_id` longer than 512 bytes fails with HTTP 400 `action_request_validation_exception` (`_id is too long, must be no longer than 512 bytes`).
-3. **Retried compare-and-write guards.** A URL `retry_on_conflict > 0` combined with a complete URL `if_seq_no`/`if_primary_term` pair fails with HTTP 400 `action_request_validation_exception` (`compare and write operations can not be retried`). `retry_on_conflict=0`, a non-integer value, or an absent parameter proceeds.
+3. **Retried compare-and-write guards.** Every `retry_on_conflict` query occurrence is checked alongside a complete URL `if_seq_no`/`if_primary_term` pair: if any occurrence parses as a positive `i64` (`> 0`), the request fails with HTTP 400 `action_request_validation_exception` (`compare and write operations can not be retried`). `0`, negative, non-integer, overflowing-`i64`, or absent values proceed.
 4. **Direct body scan (`check_direct_update_body`).**
    - Strict UTF-8 (`400 illegal_argument_exception`).
    - Non-blank JSON object (`400 x_content_parse_exception`: `[1:0] [UpdateRequest] Expected START_OBJECT but was: null` when blank, or `Expected START_OBJECT but was: <token>` when non-object).
