@@ -272,12 +272,27 @@ fn BloodseekerEngine.search_names(e: BloodseekerEngine, expr: str, req: seeker_c
     (move names, selection, nested_ok)
 }
 
+/// Independent read flags for `search_targets`.
+@derive(Copy)
+struct SearchTargetFlags {
+    pub nested_ok: bool,
+    pub mapped: bool,
+}
+
 /// One request per open index with selected shards, every `(request, index, shard)` it has to
-/// search, and for each request why its index refuses the window.
-fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest, names: Vec<str>, nested_ok: bool, specs: [seeker_agg.AggSpec], selection: ShardSelection) -> (Vec<seeker_core.SearchRequest>, Vec<(u64, u64, u64)>, Vec<Option<seeker_core.SeekerError>>) fails { seeker_core.SeekerError } {
+/// search, for each request why its index refuses the window, and the preflighted sort fields
+/// when `flags.mapped`. The last result is false when any index declines the simple cohort: the
+/// whole request then runs strict, with its original refusals and no preflighted fields.
+fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest, names: Vec<str>, specs: [seeker_agg.AggSpec], selection: ShardSelection, flags: SearchTargetFlags) -> (Vec<seeker_core.SearchRequest>, Vec<(u64, u64, u64)>, Vec<Option<seeker_core.SeekerError>>, Vec<Option<seeker_query.SearchFields>>, bool) fails { seeker_core.SeekerError } {
+    let nested_ok = flags.nested_ok
+    let mapped = flags.mapped
     let locals: Vec<seeker_core.SearchRequest> = []
     let targets: Vec<(u64, u64, u64)> = []
     let refusals: Vec<Option<seeker_core.SeekerError>> = []
+    let pre_refusals: Vec<Option<seeker_core.SeekerError>> = []
+    let all_fields: Vec<Option<seeker_query.SearchFields>> = []
+    let declined = false
+    let fatal: Option<seeker_core.SeekerError> = .None
     for name in names {
         let i = e.need(name)?
         if e.indices[i].closed {
@@ -307,7 +322,28 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
                 refused = index_root_refusal(req, e.indices[i].settings.max_result_window)
             }
         }
+        let checked: Option<seeker_query.SearchFields> = .None
+        let pre: Option<seeker_core.SeekerError> = .None
+        if mapped && !match_all_query(local.query) {
+            // A filtered index alias rewrote this index's query; it leaves the cohort.
+            declined = true
+        } else if mapped && !local.sort.is_empty() {
+            let (found, rejection, eligible, deferred) = engine_index_sort_preflight(e, i, local)
+            if deferred is .Some(error) && fatal is .None {
+                fatal = .Some(move error)
+            }
+            if eligible {
+                pre = rejection
+                checked = .Some(move found)
+            } else {
+                declined = true
+            }
+        }
         refusals.push(move refused)
+        pre_refusals.push(move pre)
+        if mapped {
+            all_fields.push(move checked)
+        }
         locals.push(move local)
     }
     if req.nested_count_read {
@@ -333,7 +369,18 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
             }
         }
     }
-    (move locals, move targets, move refusals)
+    if !declined && fatal is .Some(error) {
+        fail error.clone()
+    }
+    let effective = mapped && !declined
+    if effective {
+        for k in 0..refusals.len() {
+            if refusals[k] is .None && pre_refusals[k] is .Some(error) {
+                refusals[k] = .Some(error.clone())
+            }
+        }
+    }
+    (move locals, move targets, move refusals, if effective { move all_fields } else { [] }, effective)
 }
 
 /// Makes only the selected dirty shards of index `i` searchable.
@@ -378,19 +425,170 @@ struct ShardOut {
     pub collapse_keys: Vec<str>,
     pub aggs: Vec<seeker_agg.ShardAggState>,
     pub suggest: Option<seeker_core.JsonVal>,
+    /// `seeker_query.sort_types` of this shard; empty when it returned no hits.
+    pub sort_types: Vec<Option<str>>,
     /// Set when this shard fails its query, or cannot show the source of its hits.
     pub blocked: Option<BlockedShard>,
 }
 
-fn BloodseekerEngine.search_shard(e: BloodseekerEngine, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>) -> ShardOut fails { seeker_core.SeekerError } {
+fn BloodseekerEngine.search_shard(e: BloodseekerEngine, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>, fields: Option<seeker_query.SearchFields>) -> ShardOut fails { seeker_core.SeekerError } {
     if refused is .Some(error) {
         return refused_shard(local, t.2.to_u32(), error)
     }
-    search_reader(e.indices[t.1].shards[t.2], t.2.to_u32(), local, specs, has_aggs, now)?
+    let mapping = e.merged_mapping(t.1)
+    search_reader_optional(e.indices[t.1].shards[t.2], t.2.to_u32(), local, specs, has_aggs, now, mapping, fields)?
 }
 
-fn search_reader<R: ?Discard + seeker_core.ShardReader>(reader: R, shard: u32, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> ShardOut fails { seeker_core.SeekerError } {
-    let out = seeker_query.execute_search(reader, local, now)?
+/// A field sort's name and options; `.None` for special keys and non-field sorts.
+priv fn field_sort_of(spec: seeker_core.JsonVal) -> Option<(str, seeker_core.JsonVal)> {
+    let field: str = ""
+    let options = seeker_core.json_null()
+    if spec is .Str { .. } {
+        field = sort_scalar(spec)
+    } else {
+        let entries = spec.as_object() ?? []
+        if entries.len() != 1 {
+            return .None
+        }
+        field = entries[0].0.clone()
+        options = entries[0].1.clone()
+    }
+    if field == "_score" || field == "_doc" || field == "_shard_doc" || field == "_id" || field == "_geo_distance" || field == "_script" {
+        return .None
+    }
+    .Some((move field, move options))
+}
+
+priv fn sort_scalar(v: seeker_core.JsonVal) -> str {
+    if v is .Str { val } {
+        return val.clone()
+    }
+    v.to_json()
+}
+
+/// The field name after following a field alias once, as query field lookup does.
+priv fn reader_field_name<R: ?Discard + seeker_core.ShardReader>(reader: R, field: str) -> str {
+    if reader.field_mapping(field) is .Some(found) && found.field_type == .Alias && !found.alias_path.is_empty() {
+        return found.alias_path.clone()
+    }
+    field.clone()
+}
+
+priv fn reader_under_flattened<R: ?Discard + seeker_core.ShardReader>(reader: R, name: str) -> bool {
+    let parts = name.split(".")
+    let prefix: str = ""
+    for part in parts {
+        if !prefix.is_empty() && reader.field_mapping(prefix) is .Some(found) && found.field_type == .Flattened {
+            return true
+        }
+        if !prefix.is_empty() {
+            prefix.push(".")
+        }
+        prefix.push(part)
+    }
+    false
+}
+
+priv fn mapped_field_name(m: seeker_core.IndexMapping, field: str) -> str {
+    if m.lookup_field(field) is .Some(found) && found.field_type == .Alias && !found.alias_path.is_empty() {
+        return found.alias_path.clone()
+    }
+    field.clone()
+}
+
+priv fn mapped_under_flattened(m: seeker_core.IndexMapping, name: str) -> bool {
+    let parts = name.split(".")
+    let prefix: str = ""
+    for part in parts {
+        if !prefix.is_empty() && m.lookup_field(prefix) is .Some(found) && found.field_type == .Flattened {
+            return true
+        }
+        if !prefix.is_empty() {
+            prefix.push(".")
+        }
+        prefix.push(part)
+    }
+    false
+}
+
+priv fn sort_type_name(ftype: Option<seeker_core.FieldType>) -> Option<str> {
+    let .Some(t) = ftype else { return .None }
+    if t == .Text || t == .Keyword {
+        .Some("STRING")
+    } else if t == .Double {
+        .Some("DOUBLE")
+    } else if t == .Float {
+        .Some("FLOAT")
+    } else if t == .Date || t == .Long || t == .Integer || t == .Short || t == .Byte || t == .RankFeature {
+        .Some("LONG")
+    } else {
+        .None
+    }
+}
+
+priv fn unmapped_type_of(options: seeker_core.JsonVal) -> str {
+    if options.get("unmapped_type") is .Some(v) {
+        return sort_scalar(v)
+    }
+    ""
+}
+
+/// The type the whole index's merged mapping gives a field sort; `.None` for an
+/// unsupported type, and `unmapped_type` only when the index does not map the field.
+priv fn index_sort_type(m: seeker_core.IndexMapping, field: str, options: seeker_core.JsonVal) -> Option<str> {
+    let name = mapped_field_name(m, field)
+    let ftype: Option<seeker_core.FieldType> = .None
+    if m.lookup_field(name) is .Some(found) {
+        ftype = .Some(found.field_type)
+    }
+    if ftype is .None && !name.starts_with("_") && !mapped_under_flattened(m, name) {
+        ftype = seeker_core.FieldType.from_name(unmapped_type_of(options))
+    }
+    sort_type_name(ftype)
+}
+
+/// A shard's sort types, taking fields the shard did not map from the index-level
+/// merged mapping when that snapshot maps them; only a field unmapped for the whole
+/// index falls back to `unmapped_type`.
+priv fn shard_sort_types<R: ?Discard + seeker_core.ShardReader>(reader: R, mapping: seeker_core.IndexMapping, sort: Vec<seeker_core.JsonVal>, now: i64) -> Vec<Option<str>> fails { seeker_core.SeekerError } {
+    let out = seeker_query.sort_types(reader, sort, now)?
+    for i in 0..sort.len() {
+        let found = field_sort_of(sort[i])
+        if found is .None {
+            continue
+        }
+        let (field, options) = found.unwrap_or(("", seeker_core.json_null()))
+        let name = reader_field_name(reader, field)
+        if reader.field_mapping(name) is .Some(_) {
+            continue
+        }
+        if name.starts_with("_") || reader_under_flattened(reader, name) {
+            continue
+        }
+        out[i] = index_sort_type(mapping, field, options)
+    }
+    out
+}
+
+fn search_reader<R: ?Discard + seeker_core.ShardReader>(reader: R, shard: u32, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, mapping: seeker_core.IndexMapping) -> ShardOut fails { seeker_core.SeekerError } {
+    let out = seeker_query.execute_search_with_mapping(reader, local, now, mapping)?
+    finish_reader(reader, shard, local, specs, has_aggs, now, mapping, [], move out)?
+}
+
+fn search_reader_mapped<R: ?Discard + seeker_core.ShardReader>(reader: R, shard: u32, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, mapping: seeker_core.IndexMapping, fields: seeker_query.SearchFields) -> ShardOut fails { seeker_core.SeekerError } {
+    let mapped_types = seeker_query.mapped_sort_types(fields, local.sort)?
+    let out = seeker_query.execute_search_mapped(reader, local, now, mapping, fields)?
+    finish_reader(reader, shard, local, specs, has_aggs, now, mapping, mapped_types, move out)?
+}
+
+fn search_reader_optional<R: ?Discard + seeker_core.ShardReader>(reader: R, shard: u32, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, mapping: seeker_core.IndexMapping, fields: Option<seeker_query.SearchFields>) -> ShardOut fails { seeker_core.SeekerError } {
+    if fields is .Some(f) {
+        return search_reader_mapped(reader, shard, local, specs, has_aggs, now, mapping, f)?
+    }
+    search_reader(reader, shard, local, specs, has_aggs, now, mapping)?
+}
+
+priv fn finish_reader<R: ?Discard + seeker_core.ShardReader>(reader: R, shard: u32, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, mapping: seeker_core.IndexMapping, mapped_types: Vec<Option<str>>, move out: seeker_query.ShardSearchOutput) -> ShardOut fails { seeker_core.SeekerError } {
     let aggs: Vec<seeker_agg.ShardAggState> = []
     let failure: Option<seeker_core.SeekerError> = .None
     if has_aggs {
@@ -418,7 +616,38 @@ fn search_reader<R: ?Discard + seeker_core.ShardReader>(reader: R, shard: u32, l
     resp.total_relation = out.total_relation.clone()
     resp.max_score = out.max_score
     resp.hits = std.mem.replace(mut out.hits, [])
-    ShardOut { response: move resp, collapse_keys: std.mem.replace(mut out.collapse_keys, []), aggs: move aggs, suggest: out.suggest.clone(), blocked: move blocked }
+    let types = if resp.hits.is_empty() {
+        []
+    } else if !mapped_types.is_empty() {
+        mapped_types
+    } else {
+        shard_sort_types(reader, mapping, local.sort, now)?
+    }
+    ShardOut { response: move resp, collapse_keys: std.mem.replace(mut out.collapse_keys, []), aggs: move aggs, suggest: out.suggest.clone(), sort_types: move types, blocked: move blocked }
+}
+
+/// Refuses a merge that would order strings against numbers or dates at any sort
+/// position, as Elasticsearch does even where an earlier key never ties. OpenSearch only
+/// fails once such values are compared; this is deliberately independent of the data.
+priv fn check_sort_types(sort: Vec<seeker_core.JsonVal>, outs: Vec<ShardOut>) -> () fails { seeker_core.SeekerError } {
+    for i in 0..sort.len() {
+        let first: Option<str> = .None
+        for out in outs {
+            let .Some(found) = out.sort_types.get_cloned(i) else { continue }
+            let .Some(kind) = found else { continue }
+            let .Some(seen) = first else {
+                first = .Some(kind.clone())
+                continue
+            }
+            if (seen == "STRING") != (kind == "STRING") {
+                let name: str = sort[i].as_str() ?? ""
+                for entry in sort[i].as_object() ?? [] {
+                    name = entry.0.clone()
+                }
+                fail bad("Can't sort on field [$name]; the field has incompatible sort types: [$seen] and [$kind] across shards!")
+            }
+        }
+    }
 }
 
 /// Whether shards' group heads must be deduplicated: an HTTP search that collapses.
@@ -428,6 +657,7 @@ priv fn dedups_groups(req: seeker_core.SearchRequest) -> bool {
 
 /// Reduces the shards' hits and aggregations, in shard order.
 fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, node: str, move outs: Vec<ShardOut>) -> (seeker_core.SearchResponse, Vec<str>) fails { seeker_core.SeekerError } {
+    check_sort_types(req.sort, outs)?
     let states: Vec<seeker_agg.ShardAggState> = []
     let responses: Vec<seeker_core.SearchResponse> = []
     let suggest: Option<seeker_core.JsonVal> = .None
@@ -493,12 +723,13 @@ fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<se
 
 /// Runs one search over every shard behind `expr` and reduces hits and aggregations.
 pub fn BloodseekerEngine.search(mut e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    e.search_with_batch(expr, req, .None)?
+    e.search_with_batch(expr, req, .None, false)?
 }
 
 /// `search` for a scroll opening with its original effective batch size, refused per index
-/// after the per-index requests are built.
-priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest, scroll_batch: Option<u64>) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+/// after the per-index requests are built. `mapped` allows an ordinary HTTP read to use
+/// per-index simple sort preflight and execution.
+priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest, scroll_batch: Option<u64>, mapped: bool) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     if req.pit_id is .Some(_) {
         fail bad("point in time is only supported by _search")
     }
@@ -513,7 +744,9 @@ priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str,
             e.prepare_search_shards(i, selection)?
         }
     }
-    let (locals, targets, base_refusals) = e.search_targets(expr, req, names, nested_ok, specs.view_of(), selection)?
+    let use_mapped = mapped && sort_mapped_read(req)
+    let (locals, targets, base_refusals, fields, effective_mapped) = e.search_targets(expr, req, names, specs.view_of(), selection, SearchTargetFlags { nested_ok, mapped: use_mapped })?
+    let use_mapped = use_mapped && effective_mapped
     let refusals: Vec<Option<seeker_core.SeekerError>> = []
     for k in 0..base_refusals.len() {
         let refused = base_refusals[k].clone()
@@ -527,6 +760,19 @@ priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str,
     if targets.is_empty() {
         check_search_dsl(req)?
     }
+    if use_mapped && refusal_before_run(req, targets.view_of(), refusals.view_of()) {
+        let early_outs = preflight_outs(locals.view_of(), targets.view_of(), refusals.view_of())
+        let early: Result<(seeker_core.SearchResponse, Vec<str>), seeker_core.SeekerError> = try finish_search(req, names.len(), specs, has_aggs, e.config.node_id, move early_outs)
+        match move early {
+            .Err(err) => fail err.clone(),
+            .Ok(found) => {
+                let (merged, _) = move found
+                merged.took_ms = (std.sys.Clock.now() - started) / 1_000_000
+                e.search_total += 1
+                return merged.clone()
+            },
+        }
+    }
     let expands = expands_groups(req)
     if expands && targets.len() > 1 {
         for i in 0..locals.len() {
@@ -535,7 +781,12 @@ priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str,
     }
     let outs: Vec<ShardOut> = []
     for t in targets {
-        outs.push(e.search_shard(t, locals[t.0], specs, has_aggs, now, refusals[t.0])?)
+        let done: Result<ShardOut, seeker_core.SeekerError> = if use_mapped {
+            try e.search_shard(t, locals[t.0], specs, has_aggs, now, refusals[t.0], fields[t.0])
+        } else {
+            try e.search_shard(t, locals[t.0], specs, has_aggs, now, refusals[t.0], .None)
+        }
+        outs.push(done?)
     }
     let (merged, keys) = finish_search(req, names.len(), specs, has_aggs, e.config.node_id, move outs)?
     if expands && !merged.hits.is_empty() {
@@ -549,7 +800,7 @@ priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str,
             let found: Vec<Vec<Vec<seeker_query.GroupHits>>> = []
             for k in 0..targets.len() {
                 let t = targets[k]
-                found.push(seeker_query.expand_groups(e.indices[t.1].shards[t.2], locals[t.0], collapse, keys.view_of(), active[k].view_of(), now)?)
+                found.push(seeker_query.expand_groups(e.indices[t.1].shards[t.2], locals[t.0], collapse, keys.view_of(), active[k].view_of(), now, e.merged_mapping(t.1))?)
             }
             add_expansions(mut merged, collapse, found, active)
         }
@@ -584,25 +835,34 @@ pub fn hit_source(h: seeker_core.SearchHit) -> Option<seeker_core.JsonVal> {
     parsed
 }
 
-/// The `_search` endpoint as a JSON tree.
+/// The `_search` endpoint as a JSON tree, strict for internal callers.
 pub fn BloodseekerEngine.search_api(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let parsed = search_request(body, q)?
-    let req = if param(q, "scroll") is .Some(_) { scroll_open_request(body, q, parsed)? } else { parsed }
-    let req = select_shards_from_query(move req, q)
-    search_json(e.run_search(expr, body, req, q)?, req.track_total_hits)
+    e.search_api_doc(expr, body, q, false, false)?
 }
 
-priv fn BloodseekerEngine.search_api_bytes_reply(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, q: Vec<(str, str)>) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let resp = e.run_search(expr, body, req, q)?
+/// The ordinary HTTP `_msearch` item search, eligible for simple sort preflight.
+pub fn BloodseekerEngine.search_http_api(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, allow_nested: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    e.search_api_doc(expr, body, q, allow_nested, true)?
+}
+
+priv fn BloodseekerEngine.search_api_doc(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, allow_nested: bool, mapped: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let parsed = if allow_nested { arm_nested_count_read(move search_request(body, q)?, body, q) } else { search_request(body, q)? }
+    let parsed = select_shards_from_query(move parsed, q)
+    let req = if param(q, "scroll") is .Some(_) { scroll_open_request(body, q, parsed)? } else { parsed }
+    search_json(e.run_search(expr, body, req, q, mapped)?, req.track_total_hits)
+}
+
+priv fn BloodseekerEngine.search_api_bytes_reply(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, q: Vec<(str, str)>, mapped: bool) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let resp = e.run_search(expr, body, req, q, mapped)?
     let keep = resp.failures.is_empty() && !req.profile && req.size <= 1000
     (seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0), keep)
 }
 
-/// The `_search` endpoint as wire bytes, with whether the request cache may keep them; stored `_source` is copied, not parsed.
+/// The `_search` endpoint as wire bytes, strict for internal callers; stored `_source` is copied, not parsed.
 pub fn BloodseekerEngine.search_api_bytes(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let parsed = search_request(body, q)?
     let req = if param(q, "scroll") is .Some(_) { scroll_open_request(body, q, parsed)? } else { parsed }
-    e.search_api_bytes_reply(expr, body, req, q)?
+    e.search_api_bytes_reply(expr, body, req, q, false)?
 }
 
 /// Single GET/POST `_search` as wire bytes, applying a valid URL `stored_fields` override
@@ -610,18 +870,12 @@ pub fn BloodseekerEngine.search_api_bytes(mut e: BloodseekerEngine, expr: str, b
 pub fn BloodseekerEngine.search_api_bytes_single(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let parsed = arm_nested_count_read(move single_search_request(body, q)?, body, q)
     let req = if param(q, "scroll") is .Some(_) { scroll_open_request(body, q, parsed)? } else { parsed }
-    e.search_api_bytes_reply(expr, body, req, q)?
+    e.search_api_bytes_reply(expr, body, req, q, true)?
 }
 
-/// `_search` and `_msearch` items: an isolated read that may use nested count rows.
-pub fn BloodseekerEngine.search_api_read(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let req = arm_nested_count_read(move search_request(body, q)?, body, q)
-    let req = select_shards_from_query(move req, q)
-    search_json(e.run_search(expr, body, req, q)?, req.track_total_hits)
-}
-
-/// One `_search`, including hybrid RRF, scroll and PIT.
-priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, q: Vec<(str, str)>) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+/// One `_search`, including hybrid RRF, scroll and PIT. Only the ordinary branch honours
+/// `mapped`; PIT, scroll and rank subrequests always run strict.
+priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, q: Vec<(str, str)>, mapped: bool) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     if req.pit_id is .Some(_) {
         if num_or_scroll(q) is .Some(_) {
             fail bad("using [point in time] is not allowed in a scroll context")
@@ -650,7 +904,7 @@ priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: 
         full.from = 0
         full.size = 100000
         full.scroll_ttl_ms = .Some(keep)
-        let all = e.search_with_batch(target, full, .Some(req.size))?
+        let all = e.search_with_batch(target, full, .Some(req.size), false)?
         if all.shards.total == 0 {
             // OpenSearch opens no context and returns no cursor when no shard is selected.
             resp = all.clone()
@@ -658,7 +912,7 @@ priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: 
             resp = e.cm.scroll_open(move all, req.size, keep, now_ms())?
         }
     } else {
-        resp = e.search(target, req)?
+        resp = e.search_with_batch(target, req, .None, mapped)?
     }
     resp
 }

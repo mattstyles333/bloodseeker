@@ -1,0 +1,313 @@
+namespace seeker_query
+
+/// The top-level field sort mappings of one index's request, gathered before its shards run.
+/// Make one per index from the request its shards run, `add` its declared or snapshot
+/// mapping, `observe` every shard, then `check` the request. Nested, geo, script and special
+/// sort keys are left to their shards.
+pub struct SearchFields {
+    priv names: Vec<str>
+    /// Field sort keys and their alias targets, the only names `fielddata` matters for.
+    priv sorted: Vec<str>
+    priv found: Map<str, seeker_core.FieldMapping>
+}
+
+priv fn empty_fields() -> SearchFields {
+    SearchFields { names: [], sorted: [], found: Map.new() }
+}
+
+/// The top-level field sort names `req` uses. A request that does not parse a sort element,
+/// or uses `knn` or `hybrid`, adds nothing for it and stays strict; `check` reports a
+/// malformed sort as fatal.
+pub fn SearchFields.new(req: seeker_core.SearchRequest) -> SearchFields {
+    let f = empty_fields()
+    if req.knn is .Some(_) || req.hybrid is .Some(_) {
+        return f
+    }
+    for spec in req.sort {
+        let parsed: Result<SortKey, seeker_core.SeekerError> = try sort_key(spec)
+        if parsed is .Ok(k) && k.kind == "field" && k.scopes.is_empty() {
+            f.want(k.field)
+            f.sorted.push(k.field.clone())
+            // A `flattened` parent makes an unmapped name present.
+            for i in 0..k.field.len() {
+                if k.field.byte(i) == '.' {
+                    f.want(k.field[0..i].clone())
+                }
+            }
+        }
+    }
+    f
+}
+
+priv fn SearchFields.want(mut f: SearchFields, name: str) {
+    if !f.names.contains(name) {
+        f.names.push(name.clone())
+    }
+}
+
+priv fn SearchFields.want_target(mut f: SearchFields, alias: str, target: str) {
+    f.want(target)
+    if f.sorted.contains(alias) && !f.sorted.contains(target) {
+        f.sorted.push(target.clone())
+    }
+}
+
+/// Takes the referenced fields of a configured mapping. Fails when a name resolves to
+/// two different definitions, here or against one already taken.
+pub fn SearchFields.add(mut f: SearchFields, mapping: seeker_core.IndexMapping) -> () fails { seeker_core.SeekerError } {
+    let names = f.names.clone()
+    for name in names {
+        let found: Vec<seeker_core.FieldMapping> = []
+        definitions(mapping.properties, name, mut found)
+        for def in found {
+            f.take_definition(name, def)?
+            if def.field_type == .Alias && !def.alias_path.is_empty() {
+                let targets: Vec<seeker_core.FieldMapping> = []
+                definitions(mapping.properties, def.alias_path, mut targets)
+                f.want_target(name, def.alias_path)
+                for target in targets {
+                    f.take_definition(def.alias_path, target)?
+                }
+            }
+        }
+    }
+}
+
+/// Takes the referenced fields one shard has mapped; call it for every shard of the index.
+pub fn SearchFields.observe<R: ?Discard + seeker_core.ShardReader>(mut f: SearchFields, r: R) -> () fails { seeker_core.SeekerError } {
+    let names = f.names.clone()
+    for name in names {
+        if r.field_mapping(name) is .Some(def) {
+            f.take_definition(name, def)?
+        }
+        // The alias may be known from an earlier source while only this one has its target.
+        if f.found.lookup(name) is .Some(known) && known.field_type == .Alias && !known.alias_path.is_empty() {
+            f.want_target(name, known.alias_path)
+            if r.field_mapping(known.alias_path) is .Some(target) {
+                f.take_definition(known.alias_path, target)?
+            }
+        }
+    }
+}
+
+priv fn SearchFields.take_definition(mut f: SearchFields, name: str, def: seeker_core.FieldMapping) -> () fails { seeker_core.SeekerError } {
+    if f.found.lookup(name) is .Some(old) {
+        if !same_definition(f, name, old, def) {
+            fail conflicting(name)
+        }
+        return
+    }
+    f.found.insert(name.clone(), def.clone())
+}
+
+/// Whether two definitions validate and execute alike on a shard that lacks the field.
+priv fn same_definition(f: SearchFields, name: str, a: seeker_core.FieldMapping, b: seeker_core.FieldMapping) -> bool {
+    a.field_type == b.field_type && a.alias_path == b.alias_path && (a.fielddata == b.fielddata || !f.sorted.contains(name))
+}
+
+priv fn conflicting(name: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.bad_request("field [$name] has conflicting mappings in one index")
+}
+
+/// Every definition a dotted name can stand for, through properties and multi-fields.
+priv fn definitions(fields: Vec<seeker_core.FieldMapping>, dotted: str, mut out: Vec<seeker_core.FieldMapping>) {
+    for f in fields {
+        if f.name == dotted {
+            out.push(f.clone())
+        } else if dotted.len() > f.name.len() && dotted.starts_with(f.name) && dotted.byte(f.name.len()) == '.' {
+            let rest = dotted[f.name.len() + 1..dotted.len()]
+            definitions(f.properties, rest, mut out)
+            definitions(f.sub_fields, rest, mut out)
+        }
+    }
+}
+
+/// The name and definition a mapped field sort stands for, following one field alias.
+priv fn effective_field(f: SearchFields, field: str) -> Option<(str, seeker_core.FieldMapping)> {
+    let .Some(found) = f.found.lookup(field) else { return .None }
+    if found.field_type == .Alias {
+        if found.alias_path.is_empty() {
+            return .None
+        }
+        let .Some(target) = f.found.lookup(found.alias_path) else { return .None }
+        if target.field_type == .Alias {
+            return .None
+        }
+        return .Some((found.alias_path.clone(), target.clone()))
+    }
+    .Some((field.clone(), found.clone()))
+}
+
+/// The name and definition a referenced field stands for, following one field alias.
+priv fn SearchFields.resolve(f: SearchFields, field: str) -> (str, Option<seeker_core.FieldMapping>) fails { seeker_core.SeekerError } {
+    let def = f.found.lookup(field)
+    if def is .Some(alias) && alias.field_type == .Alias {
+        if f.found.lookup(alias.alias_path) is .Some(target) && target.field_type != .Alias {
+            return (alias.alias_path.clone(), .Some(target.clone()))
+        }
+        fail seeker_core.SeekerError.bad_request("field alias [$field] does not resolve to a mapped field")
+    }
+    (field.clone(), def)
+}
+
+/// Fails when a shard maps a preflighted field differently from the index's effective mapping.
+priv fn verify_fields<R: ?Discard + seeker_core.ShardReader>(f: SearchFields, r: R) -> () fails { seeker_core.SeekerError } {
+    for name in f.names {
+        let .Some(def) = f.found.lookup(name) else { continue }
+        if r.field_mapping(name) is .Some(local) {
+            if !same_definition(f, name, local, def) {
+                fail conflicting(name)
+            }
+        }
+    }
+}
+
+/// The field name and option keys of one sort element, or `.None` when the element is not a
+/// single named field (`{"field": "asc"}` counts as the `order` option only). Shape only:
+/// nothing is parsed or rejected here.
+priv fn sort_option_keys(spec: seeker_core.JsonVal) -> Option<(str, Vec<str>)> {
+    if spec is .Str { val } {
+        return .Some((val.clone(), []))
+    }
+    let entries = spec.as_object() ?? []
+    if entries.len() != 1 {
+        return .None
+    }
+    let options = entries[0].1.clone()
+    if options is .Str { .. } {
+        return .Some((entries[0].0.clone(), ["order"]))
+    }
+    let named = options.as_object() ?? []
+    let keys: Vec<str> = []
+    for e in named {
+        keys.push(e.0.clone())
+    }
+    .Some((entries[0].0.clone(), move keys))
+}
+
+/// Whether `key` is among `allowed`.
+priv fn key_allowed(key: str, allowed: [str]) -> bool {
+    for a in allowed {
+        if a == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether one sort element asks for `numeric_type: date_nanos`, in any case.
+priv fn asks_date_nanos(spec: seeker_core.JsonVal) -> bool {
+    let entries = spec.as_object() ?? []
+    if entries.len() != 1 {
+        return false
+    }
+    std.text.lower(opt_str(entries[0].1, "numeric_type", "")) == "date_nanos"
+}
+
+/// The narrow simple-sort cohort of `req`, checked against this index's effective mapping.
+/// `.None` declines the whole request to the strict path: any key that is not a plain,
+/// unscoped, undotted, non-special field, a first key without a recognised `unmapped_type`,
+/// hint options (`numeric_type`, `missing`, `mode`, `unmapped_type`) on a later key, an
+/// aliased, flattened, geo, nested or object field, a `fielddata`-rejected field, or a later
+/// key this index does not map. The shape of every key is decided before any hint is read.
+/// Otherwise `.Some(rejection)` carries this index's sort option refusal, if any, exactly as
+/// `check` words it for the first and primary keys. Call after `add` and every `observe`;
+/// gathered mapping conflicts still fail.
+/// Whether every sort key of `req` has the plain shape the simple cohort allows, before
+/// any mapping is gathered: direct undotted non-special fields only, a
+/// recognised `unmapped_type` on the first key, no option but `order` on later keys, and
+/// no key asking for `numeric_type: date_nanos` (see `asks_date_nanos`).
+pub fn simple_sort_shape(req: seeker_core.SearchRequest) -> bool {
+    if req.knn is .Some(_) || req.hybrid is .Some(_) || req.sort.is_empty() {
+        return false
+    }
+    let at: u64 = 0
+    for spec in req.sort {
+        if asks_date_nanos(spec) {
+            return false
+        }
+        let .Some((field, keys)) = sort_option_keys(spec) else { return false }
+        if field.is_empty() || field.contains(".") || field.contains("*") || field.starts_with("_") {
+            return false
+        }
+        if at == 0 {
+            for key in keys {
+                if !key_allowed(key, ["order", "missing", "mode", "numeric_type", "unmapped_type"]) {
+                    return false
+                }
+            }
+            if unmapped_as(spec) is .None {
+                return false
+            }
+        } else {
+            for key in keys {
+                if key != "order" {
+                    return false
+                }
+            }
+        }
+        at += 1
+    }
+    true
+}
+
+/// Whether one definition alone declines its sort field from the simple cohort: an alias,
+/// flattened, geo, nested or object field, or text whose `fielddata` is off. Used to settle
+/// a decline from a single shard's or the declared mapping's definition.
+pub fn decline_trait(def: seeker_core.FieldMapping, field: str) -> bool {
+    def.field_type == .Alias || def.field_type == .Flattened || def.field_type == .GeoPoint || def.field_type == .GeoShape || def.field_type == .Nested || def.field_type == .Object || fielddata_rejection(def, field) is .Some(_)
+}
+
+pub fn SearchFields.check_simple(f: SearchFields, req: seeker_core.SearchRequest) -> Option<Option<seeker_core.SeekerError>> {
+    if !simple_sort_shape(req) {
+        return .None
+    }
+    let rejection: Option<seeker_core.SeekerError> = .None
+    let at: u64 = 0
+    for spec in req.sort {
+        let .Some((field, _keys)) = sort_option_keys(spec) else { return .None }
+        let def = f.found.lookup(field)
+        if def is .Some(m) {
+            if m.field_type == .Alias || m.field_type == .Flattened || m.field_type == .GeoPoint || m.field_type == .GeoShape || m.field_type == .Nested || m.field_type == .Object {
+                return .None
+            }
+            if fielddata_rejection(m, field) is .Some(_) {
+                return .None
+            }
+            if rejection is .None {
+                rejection = option_rejection(.Some(m.field_type), spec)
+            }
+        } else if at == 0 {
+            if rejection is .None {
+                rejection = option_rejection(unmapped_as(spec), spec)
+            }
+        } else {
+            return .None
+        }
+        at += 1
+    }
+    .Some(move rejection)
+}
+
+/// The index's sort option refusal of `req`, if any: a top-level mapped field key whose
+/// options its effective mapping rejects. Call after `add` and every `observe`. A malformed
+/// sort or unresolved alias fails; every other error is fatal and takes precedence.
+pub fn SearchFields.check(f: SearchFields, req: seeker_core.SearchRequest) -> Option<seeker_core.SeekerError> fails { seeker_core.SeekerError } {
+    if req.knn is .Some(_) || req.hybrid is .Some(_) {
+        return .None
+    }
+    let rejection: Option<seeker_core.SeekerError> = .None
+    for spec in req.sort {
+        let k = sort_key(spec)?
+        if k.kind != "field" || !k.scopes.is_empty() {
+            continue
+        }
+        let (name, def) = f.resolve(k.field)?
+        // A shard checks fielddata before options; leave that refusal to execution.
+        if def is .Some(m) && rejection is .None && fielddata_rejection(m, name) is .None {
+            rejection = option_rejection(.Some(m.field_type), spec)
+        }
+    }
+    rejection
+}
+

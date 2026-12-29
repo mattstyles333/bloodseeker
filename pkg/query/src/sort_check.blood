@@ -1,8 +1,9 @@
 namespace seeker_query
 
 /// Rejects a key on a field with no mapping, unless `unmapped_type` (or, for a geo
-/// distance, `ignore_unmapped`) says to treat it as missing.
-priv fn check_sort_field<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey, spec: seeker_core.JsonVal, mut ctx: Ctx) -> () fails { seeker_core.SeekerError } {
+/// distance, `ignore_unmapped`) says to treat it as missing. A top-level field the index's
+/// preflight maps takes the effective mapping on a shard that lacks it.
+priv fn check_sort_field<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey, spec: seeker_core.JsonVal, mut ctx: Ctx, fields: SearchFields) -> () fails { seeker_core.SeekerError } {
     if k.kind != "field" && k.kind != "geo" {
         return
     }
@@ -21,7 +22,21 @@ priv fn check_sort_field<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey
     }
     if !never_present(r, name, mut ctx) {
         check_fielddata(r, name)?
+        if option_rejection(field_type(r, name, mut ctx), spec) is .Some(e) {
+            fail e.clone()
+        }
         return
+    }
+    if k.scopes.is_empty() {
+        if effective_field(fields, k.field) is .Some((effective_name, effective)) {
+            if fielddata_rejection(effective, effective_name) is .Some(e) {
+                fail e.clone()
+            }
+            if option_rejection(.Some(effective.field_type), spec) is .Some(e) {
+                fail e.clone()
+            }
+            return
+        }
     }
     let unmapped = opt_str(options, "unmapped_type", "")
     if unmapped.is_empty() {
@@ -30,17 +45,166 @@ priv fn check_sort_field<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey
     if seeker_core.FieldType.from_name(unmapped) is .None {
         fail seeker_core.SeekerError.bad_request("No mapper found for type [$unmapped]")
     }
+    if option_rejection(unmapped_as(spec), spec) is .Some(e) {
+        fail e.clone()
+    }
+}
+
+/// The type the whole index's mapping gives a field, following a field alias once.
+priv fn index_field_type(mapping: seeker_core.IndexMapping, field: str) -> Option<seeker_core.FieldType> {
+    let name = field.clone()
+    if mapping.lookup_field(field) is .Some(found) {
+        if found.field_type == .Alias && !found.alias_path.is_empty() {
+            name = found.alias_path.clone()
+        }
+    }
+    if mapping.lookup_field(name) is .Some(found) {
+        return .Some(found.field_type)
+    }
+    .None
+}
+
+/// The type a field key's values are read as on this shard: the mapped one, or
+/// `unmapped_type` where the field is absent. A top-level field the shard does not map
+/// takes the index mapping's type when the index maps it; only a field unmapped for the
+/// whole index falls back to `unmapped_type`.
+priv fn sort_field_type<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey, mapping: seeker_core.IndexMapping, fields: SearchFields, mut ctx: Ctx) -> Option<seeker_core.FieldType> {
+    let name = real_field(r, k.field, mut ctx)
+    let ftype = field_type(r, name, mut ctx)
+    if ftype is .None && never_present(r, name, mut ctx) {
+        if k.scopes.is_empty() {
+            if effective_field(fields, k.field) is .Some((_, effective)) {
+                return .Some(effective.field_type)
+            }
+            if index_field_type(mapping, k.field) is .Some(t) {
+                return .Some(t)
+            }
+        }
+        return k.unmapped_type
+    }
+    ftype
+}
+
+/// `_first` and `_last` on an integer, long, date, float or double key, or on any number or
+/// date key with `numeric_type`, rank and report as the far end of the sort type, as
+/// OpenSearch does: i32 for integer, i64 for long and date, infinity for float and double.
+/// Missing values then tie with real values at that bound.
+priv fn default_missing<R: ?Discard + seeker_core.ShardReader>(r: R, mut k: SortKey, mapping: seeker_core.IndexMapping, fields: SearchFields, mut ctx: Ctx) {
+    let .Some(t) = sort_field_type(r, k, mapping, fields, mut ctx) else { return }
+    if !is_number_type(t) && t != .Date {
+        return
+    }
+    let requested = k.numeric_type.clone()
+    let upper = k.missing_first == k.desc
+    let long = seeker_core.json_int(if upper { std.i64.MAX } else { std.i64.MIN })
+    let double = seeker_core.json_float(if upper { std.f64.INFINITY } else { 0.0 - std.f64.INFINITY })
+    k.missing = if requested == "double" {
+        double
+    } else if requested == "long" || requested == "date" {
+        long
+    } else if !requested.is_empty() {
+        return
+    } else if t == .Integer {
+        seeker_core.json_int(if upper { 2147483647 } else { -2147483648 })
+    } else if t == .Long || t == .Date {
+        long
+    } else if t == .Float || t == .Double {
+        double
+    } else {
+        return
+    }
+    k.defaulted = true
+}
+
+/// A numeric string `missing` on a number field becomes that number, so it ranks, pages and
+/// merges as one. Integer types keep integers exact and take any other number, infinities
+/// included, as a float so that shards of mixed types still compare. NaN has no order and
+/// stays a string, as does text that is not a number.
+priv fn type_missing<R: ?Discard + seeker_core.ShardReader>(r: R, mut k: SortKey, mapping: seeker_core.IndexMapping, fields: SearchFields, mut ctx: Ctx) {
+    if k.kind != "field" {
+        return
+    }
+    if k.missing is .Float { val } {
+        if !k.numeric_double && val == 0.0 && seeker_core.compare_sort_floats(val, 0.0) < 0 {
+            if sort_field_type(r, k, mapping, fields, mut ctx) is .Some(t) {
+                if is_integer_type(t) {
+                    k.missing = seeker_core.json_int(0)
+                }
+            }
+        }
+        return
+    }
+    if !(k.missing is .Str { .. }) {
+        return
+    }
+    let text = scalar_text(k.missing)
+    if text == "_first" || text == "_last" {
+        default_missing(r, mut k, mapping, fields, mut ctx)
+        return
+    }
+    let .Some(t) = sort_field_type(r, k, mapping, fields, mut ctx) else { return }
+    if !is_number_type(t) {
+        return
+    }
+    if t != .Float && t != .Double {
+        let whole: Option<i64> = try std.num.parse_i64(text)
+        if whole is .Some(n) {
+            k.missing = seeker_core.json_int(n)
+            return
+        }
+    }
+    let .Some(n) = num_of(k.missing) else { return }
+    // A finite spelling out of range reads as infinity; only a literal one is taken.
+    if is_integer_type(t) && !k.numeric_double && n == 0.0 && seeker_core.compare_sort_floats(n, 0.0) < 0 {
+        k.missing = seeker_core.json_int(0)
+    } else if std.f64.is_finite(n) || text == "Infinity" || text == "+Infinity" || text == "-Infinity" {
+        k.missing = seeker_core.json_float(n)
+    }
+}
+
+/// Whether a key asks for `numeric_type: double` on a number field, or on an unmapped
+/// field read as one.
+priv fn sorts_as_double<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey, mapping: seeker_core.IndexMapping, fields: SearchFields, mut ctx: Ctx) -> bool {
+    if k.kind != "field" || !k.numeric_double {
+        return false
+    }
+    let ftype = sort_field_type(r, k, mapping, fields, mut ctx)
+    if ftype is .Some(t) { is_number_type(t) } else { false }
+}
+
+/// Whether a `min` or `max` key asks for `numeric_type: long` or `date` on a float or double
+/// field, or on an unmapped field read as one. Casting keeps order, so casting the chosen
+/// value is casting each one; `avg`, `sum` and `median` are left as they are.
+priv fn sorts_as_long<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey, mapping: seeker_core.IndexMapping, fields: SearchFields, mut ctx: Ctx) -> bool {
+    if k.kind != "field" || (k.mode != "min" && k.mode != "max") {
+        return false
+    }
+    if k.numeric_type != "long" && k.numeric_type != "date" {
+        return false
+    }
+    let ftype = sort_field_type(r, k, mapping, fields, mut ctx)
+    if ftype is .Some(t) { t == .Float || t == .Double } else { false }
 }
 
 /// Text is sortable only with `fielddata`; an unknown flag (an older mapping) is let through.
 priv fn check_fielddata<R: ?Discard + seeker_core.ShardReader>(r: R, name: str) -> () fails { seeker_core.SeekerError } {
-    if r.field_mapping(name) is .Some(f) && f.field_type == .Text && f.fielddata is .Some(on) && !on {
-        fail seeker_core.SeekerError.bad_request("Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [$name] in order to load field data by uninverting the inverted index. Note that this can use significant memory.")
+    if r.field_mapping(name) is .Some(f) {
+        if fielddata_rejection(f, name) is .Some(e) {
+            fail e.clone()
+        }
     }
 }
 
+/// The `fielddata` rejection for a known definition.
+priv fn fielddata_rejection(f: seeker_core.FieldMapping, name: str) -> Option<seeker_core.SeekerError> {
+    if f.field_type == .Text && f.fielddata is .Some(on) && !on {
+        return .Some(seeker_core.SeekerError.bad_request("Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [$name] in order to load field data by uninverting the inverted index. Note that this can use significant memory."))
+    }
+    .None
+}
+
 /// Checks `search_after` against the sort and returns it in the types the keys compare.
-priv fn after_values<R: ?Discard + seeker_core.ShardReader>(r: R, keys: Vec<SortKey>, req: seeker_core.SearchRequest, mut ctx: Ctx) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+priv fn after_values<R: ?Discard + seeker_core.ShardReader>(r: R, keys: Vec<SortKey>, req: seeker_core.SearchRequest, mapping: seeker_core.IndexMapping, fields: SearchFields, mut ctx: Ctx) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
     let out: Vec<seeker_core.JsonVal> = []
     if req.search_after.is_empty() {
         return out
@@ -60,7 +224,35 @@ priv fn after_values<R: ?Discard + seeker_core.ShardReader>(r: R, keys: Vec<Sort
             fail seeker_core.SeekerError.bad_request("search_after values must be scalars")
         }
         let kind = keys[i].kind.clone()
-        let ftype: Option<seeker_core.FieldType> = if kind == "field" { field_type(r, real_field(r, keys[i].field, mut ctx), mut ctx) } else { .None }
+        // A null cursor value still means the missing documents.
+        if value.is_null() && keys[i].defaulted {
+            value = keys[i].missing.clone()
+        }
+        let ftype: Option<seeker_core.FieldType> = .None
+        if kind == "field" {
+            let name = real_field(r, keys[i].field, mut ctx)
+            ftype = field_type(r, name, mut ctx)
+            // An unmapped key still reads its value as the index type, else `unmapped_type`.
+            if never_present(r, name, mut ctx) && i < req.sort.len() {
+                let typed: Option<seeker_core.FieldType> = .None
+                if keys[i].scopes.is_empty() {
+                    if effective_field(fields, keys[i].field) is .Some((_, effective)) {
+                        typed = .Some(effective.field_type)
+                    } else {
+                        typed = index_field_type(mapping, keys[i].field)
+                    }
+                }
+                let declared = if typed is .Some(_) { typed } else { unmapped_as(req.sort[i]) }
+                if after_rejection(keys[i].field, declared, value, ctx.now_ms) is .Some(e) {
+                    fail e.clone()
+                }
+                // A numeric `missing` ranks as a number here, so the cursor must too: an
+                // unmapped date reads it as a mapped one does, infinities included.
+                if declared is .Some(t) && (is_number_type(t) || (t == .Date && keys[i].defaulted)) {
+                    ftype = .Some(t)
+                }
+            }
+        }
         let numeric = kind == "score" || kind == "doc" || kind == "geo" || (ftype is .Some(t) && is_number_type(t))
         if value.is_null() {
             if kind == "score" {
@@ -69,13 +261,20 @@ priv fn after_values<R: ?Discard + seeker_core.ShardReader>(r: R, keys: Vec<Sort
         } else if ftype is .Some(t) && t == .Date {
             if date_ms(value, ctx.now_ms, false) is .Some(ms) {
                 value = seeker_core.json_int(ms)
-            } else if num_of(value) is .None {
+            } else if num_of(value) is .Some(n) {
+                // `numeric_type: double` reports a missing date as an infinity.
+                if !std.f64.is_finite(n) {
+                    value = seeker_core.json_float(n)
+                }
+            } else {
                 fail seeker_core.SeekerError.bad_request("failed to parse date field [${scalar_text(value)}] in search_after")
             }
         } else if numeric && value is .Str { .. } {
             let text = scalar_text(value)
             let whole: Option<i64> = try std.num.parse_i64(text)
-            if whole is .Some(n) {
+            // An integer has no negative zero, so an ordinary float key reads "-0" as a float.
+            let signed = kind == "field" && text.starts_with("-") && ftype is .Some(t) && (t == .Float || t == .Double) && keys[i].numeric_type.is_empty()
+            if whole is .Some(n) && (n != 0 || !signed) {
                 value = seeker_core.json_int(n)
             } else if num_of(value) is .Some(n) {
                 value = seeker_core.json_float(n)
@@ -85,7 +284,73 @@ priv fn after_values<R: ?Discard + seeker_core.ShardReader>(r: R, keys: Vec<Sort
         } else if kind == "score" && num_of(value) is .None {
             fail seeker_core.SeekerError.bad_request("search_after on a score sort needs a number")
         }
+        if keys[i].as_double {
+            value = double_value(value)
+        } else if keys[i].as_long {
+            value = long_value(value)
+        }
         out.push(move value)
     }
     out
+}
+
+/// The type each sort position orders one shard's hits by: `STRING`, or `LONG`, `FLOAT`
+/// and `DOUBLE`, which merge with one another. `.None` for every other key or type.
+pub fn sort_types<R: ?Discard + seeker_core.ShardReader>(r: R, sort: Vec<seeker_core.JsonVal>, now_ms: i64) -> Vec<Option<str>> fails { seeker_core.SeekerError } {
+    types_of(r, sort, new_ctx(r, now_ms))?
+}
+
+priv fn types_of<R: ?Discard + seeker_core.ShardReader>(r: R, sort: Vec<seeker_core.JsonVal>, move ctx: Ctx) -> Vec<Option<str>> fails { seeker_core.SeekerError } {
+    let out: Vec<Option<str>> = []
+    for spec in sort {
+        let k = sort_key(spec)?
+        let ftype: Option<seeker_core.FieldType> = .None
+        if k.kind == "field" {
+            let name = real_field(r, k.field, mut ctx)
+            ftype = field_type(r, name, mut ctx)
+            if ftype is .None && !name.starts_with("_") && !under_flattened(r, name, mut ctx) {
+                let entries = spec.as_object() ?? []
+                let options = if entries.len() == 1 { entries[0].1.clone() } else { seeker_core.json_null() }
+                ftype = seeker_core.FieldType.from_name(opt_str(options, "unmapped_type", ""))
+            }
+        }
+        out.push(merge_type(ftype))
+    }
+    out
+}
+
+/// The merge type each sort position of a preflighted request orders by, from the index's
+/// effective definition or the key's `unmapped_type`: the same words `sort_types` reports,
+/// but one answer per index, from every shard's gathered mapping. Reduction uses these so
+/// an unrelated mapping conflict in a merged mapping cannot reword a preflighted sort.
+pub fn mapped_sort_types(f: SearchFields, sort: Vec<seeker_core.JsonVal>) -> Vec<Option<str>> fails { seeker_core.SeekerError } {
+    let out: Vec<Option<str>> = []
+    for spec in sort {
+        let k = sort_key(spec)?
+        let ftype: Option<seeker_core.FieldType> = .None
+        if k.kind == "field" && k.scopes.is_empty() {
+            if effective_field(f, k.field) is .Some(found) {
+                ftype = .Some(found.1.field_type)
+            } else {
+                ftype = unmapped_as(spec)
+            }
+        }
+        out.push(merge_type(ftype))
+    }
+    out
+}
+
+priv fn merge_type(ftype: Option<seeker_core.FieldType>) -> Option<str> {
+    let .Some(t) = ftype else { return .None }
+    if t == .Text || t == .Keyword {
+        .Some("STRING")
+    } else if t == .Double {
+        .Some("DOUBLE")
+    } else if t == .Float {
+        .Some("FLOAT")
+    } else if t == .Date || is_number_type(t) {
+        .Some("LONG")
+    } else {
+        .None
+    }
 }
