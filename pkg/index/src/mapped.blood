@@ -1,8 +1,9 @@
 namespace seeker_index
 
 /// Read-only mappings of one segment file. They share the page cache, so each costs only its
-/// address range; a reader claims a free one, so up to this many never wait on each other.
-const STRIPES: u64 = 32
+/// address range; a reader claims a free one in ascending order, so single-threaded and
+/// low-concurrency callers touch only slot 0 while burst readers never wait on each other.
+const STRIPES: u64 = 8
 
 /// `doc_id u32, id_len u32, routing_len u32, src_len u32, version u64, seq_no u64,
 /// primary_term u64, data_off u64, crc32c u32`.
@@ -27,7 +28,6 @@ struct Segment {
     pub tables: Vec<TableRef>,
     pub table_at: Map<str, u64>,
     pub maps: Vec<std.sync.Shared<std.sync.Mutex<std.ReadMap>>>,
-    pub rr: std.sync.Shared<std.sync.Atomic<u64>>,
     /// Bit `i` is set while a reader holds `maps[i]`.
     pub busy: std.sync.Shared<std.sync.Atomic<u64>>,
 }
@@ -43,9 +43,8 @@ fn release_maps(move maps: Vec<std.sync.Shared<std.sync.Mutex<std.ReadMap>>>) {
 }
 
 fn Segment.close(move g: Segment) {
-    let Segment { seg_id: _, size_bytes: _, doc_ids: _, bloom: _, records_off: _, sorted_off: _, fields: _, field_at: _, tables: _, table_at: _, maps, rr, busy } = move g
+    let Segment { seg_id: _, size_bytes: _, doc_ids: _, bloom: _, records_off: _, sorted_off: _, fields: _, field_at: _, tables: _, table_at: _, maps, busy } = move g
     release_maps(move maps)
-    std.sync.Shared.release_atomic(move rr)
     std.sync.Shared.release_atomic(move busy)
 }
 
@@ -53,12 +52,9 @@ fn release_segment(move h: std.sync.Shared<Segment>) {
     std.sync.Shared.release_with(move h, { move g => Segment.close(move g) })
 }
 
-/// Claims a free mapping, starting round robin. `false`: all are taken, so the caller queues
-/// on the starting one.
+/// Claims the lowest free mapping. `false`: all are taken, so the caller queues on slot 0.
 fn Segment.claim_stripe(g: Segment) -> (u64, bool) {
-    let base = std.sync.Shared.with(g.rr, { a => a.fetch_add(1, .Relaxed) }) % STRIPES
-    for k in 0..STRIPES {
-        let slot = (base + k) % STRIPES
+    for slot in 0..STRIPES {
         let bit = 1u64 << slot
         if (std.sync.Shared.with(g.busy, { a => a.load(.Relaxed) }) & bit) != 0 {
             continue
@@ -67,7 +63,7 @@ fn Segment.claim_stripe(g: Segment) -> (u64, bool) {
             return (slot, true)
         }
     }
-    (base, false)
+    (0, false)
 }
 
 /// Runs `f` on a mapping. `f` cannot fail, so the claim is always released.
@@ -407,7 +403,6 @@ fn mapped_segment(path: str) -> std.sync.Shared<Segment> needs { std.sys.Fs } fa
         tables: std.mem.take(mut toc.tables),
         table_at,
         maps,
-        rr: std.sync.Shared.new_atomic(0u64),
         busy: std.sync.Shared.new_atomic(0u64),
     })
 }

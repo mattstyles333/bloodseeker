@@ -75,20 +75,29 @@ fn encode_payload(mut out: Vec<u8>, term_len: u64, tf: u32, positions: Vec<u32>,
     }
 }
 
+/// Moves `pos` past `n` varints: each ends at its first byte below `0x80`.
+fn skip_varints(src: [u8], mut pos: u64, n: u64) {
+    let left = n
+    while left > 0 && pos < src.len() {
+        if src[pos] < 0x80 {
+            left -= 1
+        }
+        pos += 1
+    }
+}
+
 /// Moves `pos` past one payload and returns its `tf`.
 fn skip_payload(src: [u8], mut pos: u64) -> u32 {
     let head = read_n(src, mut pos)
     let tf = head >> 2
     let kind = head & 3
-    if kind == PER_TOKEN || kind == COUNTED {
-        let positions = if kind == PER_TOKEN { tf } else { read_n(src, mut pos) }
-        for _ in 0..positions {
-            let _ = read_n(src, mut pos)
-        }
-        let offsets = if kind == PER_TOKEN { tf } else { read_n(src, mut pos) }
-        for _ in 0..offsets * 2 {
-            let _ = read_n(src, mut pos)
-        }
+    if kind == PER_TOKEN {
+        skip_varints(src, mut pos, tf * 3)
+    } else if kind == COUNTED {
+        let positions = read_n(src, mut pos)
+        skip_varints(src, mut pos, positions)
+        let offsets = read_n(src, mut pos)
+        skip_varints(src, mut pos, offsets * 2)
     }
     tf.to_u32()
 }

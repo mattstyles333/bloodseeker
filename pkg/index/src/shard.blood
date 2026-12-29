@@ -70,7 +70,9 @@ pub fn prepare_bulk_doc<A: seeker_core.TextAnalyzer>(mapping: seeker_core.IndexM
     // `parse_bytes` validated the UTF-8, so nothing is lost here.
     let source_json = std.text.from_utf8_lossy(raw_json)
     let source_lz4 = lz4.compress_frame(raw_json)
-    (source, PreparedBulkDoc { parsed, needs_dynamic: !added.is_empty(), source_json, source_lz4 })
+    let needs_dynamic = !added.is_empty()
+    let kept = if needs_dynamic { move source } else { seeker_core.json_null() }
+    (move kept, PreparedBulkDoc { parsed, needs_dynamic, source_json, source_lz4 })
 }
 
 /// One shard: immutable segments, an in-memory write buffer and its translog.
@@ -760,7 +762,8 @@ pub fn Shard.replay_wal_with_analyzer<A: seeker_core.TextAnalyzer>(mut s: Shard,
 /// Seals the live buffered documents into a pending segment file and empties the buffer. On
 /// failure the buffer keeps every document, to be analyzed again.
 fn Shard.seal_buffer(mut s: Shard) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
-    if s.buffer_at.len() > 0 {
+    let sealed = s.buffer_at.len() > 0
+    if sealed {
         let segment = MemSegment.empty(s.next_seg_id, s.buffer_at.len())?
         let live = std.BitSet.new()
         for i in 0..s.buffer.len() {
@@ -791,6 +794,9 @@ fn Shard.seal_buffer(mut s: Shard) needs { std.sys.Fs } fails { seeker_core.Seek
     }
     s.buffer = []
     s.buffer_at = Map.new()
+    if sealed {
+        let _ = std.mem.trim_heap()
+    }
 }
 
 /// Bounds the write buffer. The write is already logged and applied, so a failure to seal
@@ -1074,6 +1080,7 @@ pub fn Shard.force_merge<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A,
     }
     let _ = s.expunge(0)?
     s.commit()?
+    let _ = std.mem.trim_heap()
 }
 
 /// Refreshes, then merges when there are too many segments or one is mostly deleted. Commits after a merge,
@@ -1094,6 +1101,9 @@ pub fn Shard.maybe_tiered_merge<A: seeker_core.TextAnalyzer>(mut s: Shard, analy
     }
     if changed || s.uncommitted() > MERGE_FACTOR {
         s.commit()?
+    }
+    if changed {
+        let _ = std.mem.trim_heap()
     }
 }
 

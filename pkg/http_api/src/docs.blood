@@ -570,6 +570,9 @@ struct Todo {
     pub source: Vec<u8>,
 }
 
+/// Maximum number of bulk documents prepared in a single parallel wave.
+const PREPARE_BATCH: u64 = 64
+
 /// Parses, analyzes and compresses the documents on every core. A rejected one gets no slot, so
 /// that it takes the one-by-one path for its exact error.
 fn prepare_all<A: seeker_core.TextAnalyzer>(mappings: Vec<seeker_core.IndexMapping>, analyzer: A, uuid: str, schema: u64, todo: Vec<Todo>, mut slots: Vec<Option<Ready>>) needs { std.tasks.Tasks } {
@@ -587,8 +590,6 @@ fn prepare_all<A: seeker_core.TextAnalyzer>(mappings: Vec<seeker_core.IndexMappi
         match move one {
             .Ok(pair) => {
                 let (doc, prepared) = move pair
-                // An unused tree is freed here, on the workers, not by the one writer.
-                let doc = if prepared.needs_dynamic { move doc } else { seeker_core.json_null() }
                 slots[todo[n].op] = .Some(Ready { uuid: uuid.clone(), schema, id: todo[n].id.clone(), doc: move doc, prepared: move prepared })
             },
             .Err(_) => {},
@@ -606,27 +607,36 @@ priv fn BloodseekerEngine.usable(e: BloodseekerEngine, i: u64, slot: Option<Read
     !r.prepared.needs_dynamic && r.uuid == e.indices[i].uuid && r.schema == e.indices[i].schema
 }
 
-/// Prepares every later document of the same target that has no usable slot yet.
-priv fn BloodseekerEngine.prepare_rest(mut e: BloodseekerEngine, i: u64, ops: Vec<BulkOp>, after: u64, lines: Vec<view str>, mut slots: Vec<Option<Ready>>) needs { std.sys.Clock, std.tasks.Tasks } {
+/// Prepares the next bounded wave of documents targeting `target_name`, starting at `from`.
+/// Returns the exclusive op index covered by this wave.
+priv fn BloodseekerEngine.prepare_wave(mut e: BloodseekerEngine, i: u64, ops: Vec<BulkOp>, from: u64, target_name: str, lines: Vec<view str>, mut slots: Vec<Option<Ready>>) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
     let todo: Vec<Todo> = []
-    for j in after + 1..ops.len() {
-        if !is_document(ops[j]) || ops[j].args.index != ops[after].args.index || e.usable(i, slots[j]) {
+    let next_from = ops.len()
+    for j in from..ops.len() {
+        if !is_document(ops[j]) || ops[j].args.index != target_name || e.usable(i, slots[j]) {
             continue
         }
-        let .Some(_) = e.bulk_target(ops[j]) else { continue }
+        let .Some(t) = e.bulk_target(ops[j]) else { continue }
+        if t != i {
+            continue
+        }
         slots[j] = .None
         let id = if ops[j].args.id.is_empty() { e.new_id() } else { ops[j].args.id.clone() }
         todo.push(Todo { op: j, shard: shard_of(e, i, id, ops[j].args.routing), id: move id, source: std.bytes.of_str(lines[ops[j].source_at]) })
+        if todo.len() >= PREPARE_BATCH {
+            next_from = j + 1
+            break
+        }
     }
-    if todo.is_empty() {
-        return
+    if todo.len() >= 4 {
+        let mappings: Vec<seeker_core.IndexMapping> = []
+        for s in 0..e.indices[i].shards.len() {
+            mappings.push(e.indices[i].shards[s].shard.current_mapping())
+        }
+        let analyzer = e.indices[i].analyzer.clone()
+        prepare_all(mappings, analyzer, e.indices[i].uuid, e.indices[i].schema, todo, mut slots)
     }
-    let mappings: Vec<seeker_core.IndexMapping> = []
-    for s in 0..e.indices[i].shards.len() {
-        mappings.push(e.indices[i].shards[s].shard.current_mapping())
-    }
-    let analyzer = e.indices[i].analyzer.clone()
-    prepare_all(mappings, analyzer, e.indices[i].uuid, e.indices[i].schema, todo, mut slots)
+    next_from
 }
 
 /// Writes a prepared document; one that brings new fields is indexed the ordinary way.
@@ -681,13 +691,27 @@ priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, checked: CheckedB
         }
     }
     let warmed: Set<str> = Set.new()
+    let prepared_until: Map<str, u64> = Map.new()
+    for k in 0..checked.ops.len() {
+        if slots[k] is .Some(_) {
+            prepared_until.insert(checked.ops[k].args.index.clone(), k + 1)
+        }
+    }
     for k in 0..checked.ops.len() {
         // A handful of documents is not worth handing to other threads.
-        let many = is_document(checked.ops[k]) && (documents.lookup(checked.ops[k].args.index) ?? 0) >= 4
+        let idx_key = checked.ops[k].args.index.clone()
+        let many = is_document(checked.ops[k]) && (documents.lookup(idx_key) ?? 0) >= 4
         let done = false
         if many {
             if e.bulk_target(checked.ops[k]) is .Some(i) {
-                if e.usable(i, slots[k]) || warmed.contains(checked.ops[k].args.index) {
+                if e.usable(i, slots[k]) {
+                    let _ = warmed.insert(idx_key.clone())
+                }
+                if slots[k] is .None && warmed.contains(idx_key) && k >= (prepared_until.lookup(idx_key) ?? 0) {
+                    let next_from = e.prepare_wave(i, checked.ops, k, idx_key, lines, mut slots)
+                    prepared_until.insert(idx_key.clone(), next_from)
+                }
+                if e.usable(i, slots[k]) || warmed.contains(idx_key) {
                     if std.mem.replace(mut slots[k], .None) is .Some(r) {
                         if r.uuid == e.indices[i].uuid && r.schema == e.indices[i].schema && r.id.len() <= 512 && checked.ops[k].args.id.len() <= 512 {
                             e.apply_ready(i, checked.ops[k], move r, lines[checked.ops[k].source_at], mut out)
@@ -700,10 +724,11 @@ priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, checked: CheckedB
         if !done {
             e.bulk_one(checked.ops[k], lines, mut out, allow_missing_tombstone)
         }
-        if many && !warmed.contains(checked.ops[k].args.index) {
+        if many && !warmed.contains(idx_key) {
             if e.bulk_target(checked.ops[k]) is .Some(i) {
-                let _ = warmed.insert(checked.ops[k].args.index.clone())
-                e.prepare_rest(i, checked.ops, k, lines, mut slots)
+                let _ = warmed.insert(idx_key.clone())
+                let next_from = e.prepare_wave(i, checked.ops, k + 1, idx_key, lines, mut slots)
+                prepared_until.insert(idx_key.clone(), next_from)
             }
         }
     }
