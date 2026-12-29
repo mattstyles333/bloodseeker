@@ -3,7 +3,7 @@ namespace seeker_index
 /// Merges the live documents of `sources` into a new segment file without re-analysis;
 /// global doc ids are kept. `live[i]` belongs to `sources[i]`. Documents are streamed, and
 /// fields and nested tables are merged and written one at a time.
-fn merge_segments_to_disk(dir: str, sources: Vec<std.sync.Shared<Segment>>, live: Vec<bitmap.Dense>, seg_id: u64, durable: bool) -> std.sync.Shared<Segment> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn merge_segments_to_disk(dir: str, sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, seg_id: u64, durable: bool) -> std.sync.Shared<Segment> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let order: Vec<(u32, u64, u64)> = []
     let names: Vec<str> = []
     let seen: Set<str> = Set.new()
@@ -22,7 +22,7 @@ fn merge_segments_to_disk(dir: str, sources: Vec<std.sync.Shared<Segment>>, live
             (g.doc_ids.clone(), fields, tables)
         })
         for j in 0..found.0.len() {
-            if live[i].contains(found.0[j].to_u64()) {
+            if live[i].get(found.0[j].to_u64()) {
                 order.push((found.0[j], i, j))
             }
         }
@@ -49,7 +49,7 @@ fn merge_segments_to_disk(dir: str, sources: Vec<std.sync.Shared<Segment>>, live
     mapped_segment(path)?
 }
 
-fn fill_merged(mut w: SegWriter, sources: Vec<std.sync.Shared<Segment>>, live: Vec<bitmap.Dense>, order: Vec<(u32, u64, u64)>, names: Vec<str>, paths: Vec<str>, seg_id: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn fill_merged(mut w: SegWriter, sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, order: Vec<(u32, u64, u64)>, names: Vec<str>, paths: Vec<str>, seg_id: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let bloom = MemSegment.empty(seg_id, order.len())?
     let table = DocTable.new()
     for o in order {
@@ -100,9 +100,9 @@ fn Segment.load_table(g: Segment, path: str) -> Option<NestedTable> fails { seek
 }
 
 /// A field with no live document left is dropped.
-fn merge_field(sources: Vec<std.sync.Shared<Segment>>, live: Vec<bitmap.Dense>, name: str) -> Option<FieldIndex> fails { seeker_core.SeekerError } {
+fn merge_field(sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, name: str) -> Option<FieldIndex> fails { seeker_core.SeekerError } {
     let fields: Vec<FieldIndex> = []
-    let lives: Vec<bitmap.Dense> = []
+    let lives: Vec<std.BitSet> = []
     let docs: Vec<(u32, u64)> = []
     for i in 0..sources.len() {
         let read: Result<Option<FieldIndex>, seeker_core.SeekerError> = std.sync.Shared.with(sources[i], { g => try { g.load_field(name)? } })
@@ -112,7 +112,7 @@ fn merge_field(sources: Vec<std.sync.Shared<Segment>>, live: Vec<bitmap.Dense>, 
         }
         let .Some(field) = found else { continue }
         for doc_id in field.exists {
-            if live[i].contains(doc_id.to_u64()) {
+            if live[i].get(doc_id.to_u64()) {
                 docs.push((doc_id, fields.len()))
             }
         }
@@ -139,17 +139,17 @@ fn merge_field(sources: Vec<std.sync.Shared<Segment>>, live: Vec<bitmap.Dense>, 
     }
     for p in 0..fields.len() {
         for v in fields[p].ints {
-            if lives[p].contains(v.1.to_u64()) {
+            if lives[p].get(v.1.to_u64()) {
                 out.ints.push(v)
             }
         }
         for v in fields[p].floats {
-            if lives[p].contains(v.1.to_u64()) {
+            if lives[p].get(v.1.to_u64()) {
                 out.floats.push(v)
             }
         }
         for i in 0..fields[p].vector_docs.len() {
-            if lives[p].contains(fields[p].vector_docs[i].to_u64()) {
+            if lives[p].get(fields[p].vector_docs[i].to_u64()) {
                 out.vector_docs.push(fields[p].vector_docs[i])
                 out.vectors.push(fields[p].vectors[i].clone())
             }
@@ -162,7 +162,7 @@ fn merge_field(sources: Vec<std.sync.Shared<Segment>>, live: Vec<bitmap.Dense>, 
 }
 
 /// Copies the nested elements of the live documents, ascending by document.
-fn merge_table(sources: Vec<std.sync.Shared<Segment>>, live: Vec<bitmap.Dense>, path: str) -> Option<NestedTable> fails { seeker_core.SeekerError } {
+fn merge_table(sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, path: str) -> Option<NestedTable> fails { seeker_core.SeekerError } {
     let tables: Vec<NestedTable> = []
     let order: Vec<(u32, u64, u64)> = []
     for i in 0..sources.len() {
@@ -173,7 +173,7 @@ fn merge_table(sources: Vec<std.sync.Shared<Segment>>, live: Vec<bitmap.Dense>, 
         }
         let .Some(table) = found else { continue }
         for slot in 0..table.doc_ids.len() {
-            if live[i].contains(table.doc_ids[slot].to_u64()) {
+            if live[i].get(table.doc_ids[slot].to_u64()) {
                 order.push((table.doc_ids[slot], tables.len(), slot))
             }
         }
@@ -211,7 +211,7 @@ fn merge_table(sources: Vec<std.sync.Shared<Segment>>, live: Vec<bitmap.Dense>, 
 }
 
 /// Walks the sorted dictionaries together and copies live postings without decoding them.
-fn merge_terms(mut out: FieldIndex, fields: Vec<FieldIndex>, lives: Vec<bitmap.Dense>) {
+fn merge_terms(mut out: FieldIndex, fields: Vec<FieldIndex>, lives: Vec<std.BitSet>) {
     let next: Vec<u64> = []
     for _ in fields {
         next.push(0)
@@ -244,7 +244,7 @@ fn merge_terms(mut out: FieldIndex, fields: Vec<FieldIndex>, lives: Vec<bitmap.D
                 continue
             }
             for d in fields[k].term_docs(next[k]) {
-                if lives[k].contains(d.0.to_u64()) {
+                if lives[k].get(d.0.to_u64()) {
                     let end = d.1
                     let _ = skip_payload(fields[k].posts.view_of(), mut end)
                     hits.push((d.0, k, d.1, end))

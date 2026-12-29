@@ -112,6 +112,16 @@ fn remove(mut s: seeker_index.Shard, k: u64, if_seq: Option<u64>, if_term: Optio
     }
 }
 
+/// The opt-in missing-delete operation: a durable tombstone, not `delete_doc`'s no-op.
+fn remove_missing(mut s: seeker_index.Shard, k: u64) -> Result<seeker_index.WriteOutcome, u16> needs { std.sys.Fs } {
+    try {
+        let out = s.delete_missing_tombstone(key_id(k))?
+        .Ok(out)
+    } catch {
+        seeker_core.SeekerError { status, .. } => .Err(status),
+    }
+}
+
 fn refresh_shard(mut s: seeker_index.Shard) needs { std.sys.Fs } fails { Violation } {
     try {
         s.refresh(seeker_analysis.AnalyzerRegistry.new())?
@@ -253,6 +263,9 @@ pub struct Store {
     live: Map<u64, Doc>
     versions: Map<u64, u64>
     next_seq: u64
+    /// Expected next `_seq_no` per partition shard; partitions consume sequences
+    /// independently of the main shard and of each other, so these diverge.
+    part_seqs: Vec<u64>
     next_doc: u32
     /// Writes the searchable view has not seen yet.
     dirty: bool
@@ -264,7 +277,7 @@ priv fn close_parts(move parts: Vec<seeker_index.Shard>) {
 }
 
 pub fn Store.close(move s: Store) {
-    let Store { dir: _, main, parts, vectors: _, live: _, versions: _, next_seq: _, next_doc: _, dirty: _, bug: _ } = move s
+    let Store { dir: _, main, parts, vectors: _, live: _, versions: _, next_seq: _, part_seqs: _, next_doc: _, dirty: _, bug: _ } = move s
     seeker_index.Shard.close(move main)
     close_parts(move parts)
 }
@@ -275,7 +288,8 @@ pub fn Store.open(dir: str, bug: str) -> Store needs { std.sys.Fs } fails { Viol
     for i in 0..PARTS {
         parts.push_linear(open_shard("$dir/part-$i", i.to_u32())?)
     }
-    Store { dir: dir.clone(), main: open_shard("$dir/main", 0)?, parts, vectors: new_vectors(), live: Map.new(), versions: Map.new(), next_seq: 0, next_doc: 0, dirty: false, bug: bug.clone() }
+    let part_seqs: Vec<u64> = Vec.filled(PARTS, 0)
+    Store { dir: dir.clone(), main: open_shard("$dir/main", 0)?, parts, vectors: new_vectors(), live: Map.new(), versions: Map.new(), next_seq: 0, part_seqs, next_doc: 0, dirty: false, bug: bug.clone() }
 }
 
 /// Records an acknowledged write and checks what the engine said about it.
@@ -300,6 +314,26 @@ fn Store.acked(mut s: Store, k: u64, v: u64, out: seeker_index.WriteOutcome) fai
     }
 }
 
+/// The expected next `_seq_no` on partition `p` (`p` is always a key modulo `PARTS`).
+fn Store.part_next_seq(s: Store, p: u64) -> u64 {
+    s.part_seqs[p]
+}
+
+/// Records one acknowledged partition write or delete: its `_seq_no` must be exactly
+/// the partition's expected next sequence (its own counter, never the main shard's),
+/// then the expectation advances by one. The state lives in the model, so `crash`
+/// (which reopens only the main shard) and `flush` preserve it untouched.
+fn Store.part_acked(mut s: Store, p: u64, k: u64, want_version: u64, out: seeker_index.WriteOutcome) fails { Violation } {
+    let want_seq = s.part_seqs[p]
+    if out.seq_no != want_seq || out.version != want_version {
+        let seq = out.seq_no
+        let got = out.version
+        let id = key_id(k)
+        fail broken("agg-doc-count-exact", "partition $p operation on $id got _seq_no $seq _version $got, expected $want_seq and $want_version")
+    }
+    s.part_seqs[p] = out.seq_no + 1
+}
+
 /// `mode`: 0 index, 1 create, 2 matching `if_seq_no`, 3 stale `if_seq_no`, 4 stale term.
 pub fn Store.write(mut s: Store, k: u64, v: u64, mode: u64) needs { std.sys.Fs } fails { Violation } {
     let current = s.live.lookup(k)
@@ -319,10 +353,14 @@ pub fn Store.write(mut s: Store, k: u64, v: u64, mode: u64) needs { std.sys.Fs }
                 let id = key_id(k)
                 fail broken("occ-version-monotonic", "write $mode on $id must be refused with 409 but was accepted")
             }
+            let want_version = out.version
             s.acked(k, v, out)?
             s.dirty = true
-            if put(mut s.parts[k % PARTS], k, v, "index", .None, .None) is .Err(status) {
-                fail broken("agg-doc-count-exact", "partition write refused with $status")
+            match put(mut s.parts[k % PARTS], k, v, "index", .None, .None) {
+                .Ok(pout) => {
+                    s.part_acked(k % PARTS, k, want_version, pout)?
+                }
+                .Err(status) => fail broken("agg-doc-count-exact", "partition write refused with $status"),
             }
         }
         .Err(status) => {
@@ -371,8 +409,63 @@ pub fn Store.delete(mut s: Store, k: u64, stale: bool) needs { std.sys.Fs } fail
         }
         .Err(status) => fail broken("delete-no-ghosts", "delete refused with $status"),
     }
-    if remove(mut s.parts[k % PARTS], k, .None, .None) is .Err(status) {
-        fail broken("agg-doc-count-exact", "partition delete refused with $status")
+    let id = key_id(k)
+    match remove(mut s.parts[k % PARTS], k, .None, .None) {
+        .Ok(pout) => {
+            if pout.result != "deleted" {
+                fail broken("agg-doc-count-exact", "partition delete of $id reported ${pout.result}")
+            }
+            s.part_acked(k % PARTS, k, old.version + 1, pout)?
+        }
+        .Err(status) => fail broken("agg-doc-count-exact", "partition delete refused with $status"),
+    }
+}
+
+/// Unconditional internal delete opting into durable tombstones for missing ids. A live
+/// document takes the ordinary `delete` path; a missing one consumes the exact next
+/// sequence number and version on the main shard and, independently, its partition's
+/// exact next sequence (partitions count only their own keys, so the two numbers
+/// generally differ), and its tombstone sequence must not satisfy a stale OCC delete.
+pub fn Store.delete_missing(mut s: Store, k: u64) needs { std.sys.Fs } fails { Violation } {
+    if s.live.lookup(k) is .Some(_) {
+        s.delete(k, false)?
+        return
+    }
+    let id = key_id(k)
+    let want_version = (s.versions.lookup(k) ?? 0) + 1
+    let want_seq = s.next_seq
+    match remove_missing(mut s.main, k) {
+        .Ok(out) => {
+            if out.result != "not_found" || out.created || out.doc_id != 0 {
+                fail broken("delete-no-ghosts", "missing delete of $id reported ${out.result} with doc_id ${out.doc_id}")
+            }
+            if out.version != want_version || out.seq_no != want_seq {
+                fail broken("occ-version-monotonic", "missing delete of $id got _seq_no ${out.seq_no} _version ${out.version}, expected $want_seq and $want_version")
+            }
+            s.versions.insert(k, want_version)
+            s.next_seq = out.seq_no + 1
+            s.dirty = true
+        }
+        .Err(status) => fail broken("delete-no-ghosts", "missing delete refused with $status"),
+    }
+    match remove(mut s.main, k, .Some(want_seq), .Some(1)) {
+        .Err(status) => {
+            if status != 409 {
+                fail broken("occ-version-monotonic", "OCC delete after missing tombstone refused with $status, expected 409")
+            }
+        }
+        .Ok(_) => fail broken("occ-version-monotonic", "OCC delete with the tombstone _seq_no was accepted"),
+    }
+    let part = k % PARTS
+    let want_part_seq = s.part_next_seq(part)
+    match remove_missing(mut s.parts[part], k) {
+        .Ok(out) => {
+            if out.result != "not_found" || out.created || out.doc_id != 0 || out.version != want_version || out.seq_no != want_part_seq {
+                fail broken("agg-doc-count-exact", "partition missing delete of $id got _seq_no ${out.seq_no} _version ${out.version} result ${out.result}, expected $want_part_seq and $want_version")
+            }
+            s.part_acked(part, k, want_version, out)?
+        }
+        .Err(status) => fail broken("agg-doc-count-exact", "partition missing delete refused with $status"),
     }
 }
 
@@ -513,6 +606,13 @@ fn Store.check_docs(s: Store, name: str) fails { Violation } {
     let max = s.main.stats().max_seq_no
     if s.next_seq > 0 && max != s.next_seq - 1 {
         fail broken(name, "max _seq_no is $max, expected ${s.next_seq - 1}")
+    }
+    for i in 0..PARTS {
+        let want = s.part_next_seq(i)
+        let pmax = s.parts[i].stats().max_seq_no
+        if want > 0 && pmax != want - 1 {
+            fail broken(name, "partition $i max _seq_no is $pmax, expected ${want - 1}")
+        }
     }
 }
 

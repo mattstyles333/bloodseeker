@@ -50,7 +50,7 @@ pub fn HnswIndex.encode(h: HnswIndex) -> Vec<u8> {
         put_f32s(mut b, h.sq8.steps)
         b.push_bytes(h.sq8.codes.view_of())
     }
-    seeker_core.put_bytes(mut b, h.tombstones.encode().view_of())
+    seeker_core.put_bytes(mut b, seeker_core.encode_bitset(h.tombstones).view_of())
     let crc = seeker_core.crc32c(b.view_of())
     seeker_core.put_u32_le(mut b, crc)
     std.bytes.Bytes.into_vec(move b)
@@ -161,20 +161,20 @@ pub fn HnswIndex.decode(bytes: [u8]) -> HnswIndex fails { seeker_core.SeekerErro
     }
     let dead = seeker_core.get_bytes(body, mut pos)?
     h.tombstones = try {
-        bitmap.Dense.decode(dead.view_of())?
+        seeker_core.decode_bitset(dead.view_of())?
     } catch {
         _ => fail corrupt("bad tombstones"),
     }
     if pos != body.len() {
         fail corrupt("trailing bytes")
     }
-    if h.tombstones.max() is .Some(last) {
+    if h.tombstones.last_set() is .Some(last) {
         if last >= n {
             fail corrupt("tombstone out of range")
         }
     }
     for i in 0..n {
-        if h.tombstones.contains(i) {
+        if h.tombstones.get(i) {
             continue
         }
         let doc_id = h.nodes[i].doc_id

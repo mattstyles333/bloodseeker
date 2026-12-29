@@ -1,6 +1,6 @@
 # Bloodseeker
 
-A distributed search, analytics and vector engine with an Elasticsearch 8.x / OpenSearch 2.x style REST API, written from scratch in [Blood](https://github.com/anomalyco/blood) `0.0.25`.
+A distributed search, analytics and vector engine with an Elasticsearch 8.x / OpenSearch 2.x style REST API, written from scratch in [Blood](https://github.com/anomalyco/blood) `0.0.26`.
 
 **Benchmark:** On a Magento 2.4.9 catalogue workload, median search latency was **1.19 ms** — **84% lower than OpenSearch 2.19.2** and **79% lower than Elasticsearch 8.17.4** ([method and limits](docs/benchmarks.md)).
 
@@ -52,7 +52,7 @@ The REST API follows the OpenSearch 2.x / Elasticsearch 8.x shapes for documents
 
 ## Quickstart: single node
 
-Needs Linux (x86-64 or ARM64), Blood `0.0.25`, `clang` and `lld`. x86-64 builds target `x86-64-v3` by default; set `BLOOD_CPU=native` to tune for the build machine, or a Clang CPU name such as `neoverse-v2` (Graviton4) when building on Arm. The binary may then not run on older CPUs.
+Needs Linux (x86-64 or ARM64), Blood `0.0.26`, `clang` and `lld`. x86-64 builds target `x86-64-v3` by default; set `BLOOD_CPU=native` to tune for the build machine, or a Clang CPU name such as `neoverse-v2` (Graviton4) when building on Arm. The binary may then not run on older CPUs.
 
 ```sh
 git clone https://github.com/mattstyles333/bloodseeker && cd bloodseeker
