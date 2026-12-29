@@ -472,10 +472,12 @@ priv fn pattern_matches_stream(state: seeker_core.ClusterState, pattern: str) ->
 }
 
 /// Resolves one destructive action's index operands against the original
-/// state to concrete indices only: an exact alias or stream is refused, a
+/// state to concrete indices only: an exact alias or stream is refused
+/// (checking the original alias namespace before concrete indices), a
 /// wildcard rejects stream names and stream write backings (also via alias),
-/// and never widens alias names into deletion targets.
-priv fn plan_indices(state: seeker_core.ClusterState, op: str, cfg: seeker_core.JsonVal) -> Vec<str> fails { seeker_core.SeekerError } {
+/// exact operands reject stream write backings across every action in the
+/// batch, and alias names are never widened into deletion targets.
+priv fn plan_indices(state: seeker_core.ClusterState, cfg: seeker_core.JsonVal) -> Vec<str> fails { seeker_core.SeekerError } {
     let out: Vec<str> = []
     for expr in both(cfg, "index", "indices")? {
         let found: Vec<str> = []
@@ -502,24 +504,20 @@ priv fn plan_indices(state: seeker_core.ClusterState, op: str, cfg: seeker_core.
             }
         } else if stream_at(state, expr).is_some() {
             fail bad("data stream [$expr] cannot be modified by destructive alias action")
-        } else if state.indices.contains(expr) {
-            if op == "remove_index" {
+        } else {
+            for a in state.aliases {
+                if a.alias == expr {
+                    fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "The provided expression [$expr] matches an alias, specify the corresponding concrete indices instead.")
+                }
+            }
+            if state.indices.contains(expr) {
                 if stream_write_owner(state, expr) is .Some(sname) {
                     fail bad("index [$expr] is the write index for data stream [$sname] and cannot be removed")
                 }
+                found.push(expr.clone())
+            } else {
+                fail seeker_core.SeekerError.index_not_found(expr)
             }
-            found.push(expr.clone())
-        } else {
-            let is_alias = false
-            for a in state.aliases {
-                if a.alias == expr {
-                    is_alias = true
-                }
-            }
-            if is_alias {
-                fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "The provided expression [$expr] matches an alias, specify the corresponding concrete indices instead.")
-            }
-            fail seeker_core.SeekerError.index_not_found(expr)
         }
         if found.is_empty() {
             fail seeker_core.SeekerError.index_not_found(expr)
@@ -549,7 +547,7 @@ priv fn destructive_targets(state: seeker_core.ClusterState, actions: Vec<seeker
         let op = entry[0].0.clone()
         let cfg = entry[0].1.clone()
         if op == "add" || op == "remove" || op == "remove_index" {
-            let targets = plan_indices(state, op, cfg)?
+            let targets = plan_indices(state, cfg)?
             for name in targets {
                 if removed.contains(name) {
                     fail seeker_core.SeekerError.index_not_found(name)
