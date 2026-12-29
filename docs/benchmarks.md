@@ -1,8 +1,8 @@
 # Benchmarks
 
-> **Read first:** Bloodseeker is not yet a full drop-in replacement for OpenSearch or Elasticsearch. Before writing or migrating, read [the destructive gaps](api-compatibility.md#destructive-gaps-read-before-writing), [the limits](api-compatibility.md#known-limits) and [upgrading Bloodseeker](api-compatibility.md#upgrading-bloodseeker). A missed or misspelt `_delete_by_query` can delete every document in the target (up to 1,000,000), URL `?max_docs=` is ignored, and different binary generations must never share data after writes. Keep your source cluster and data until you have checked your own workload.
+> **Read first:** Bloodseeker is not yet a full drop-in replacement for OpenSearch or Elasticsearch. Before writing or migrating, read [the destructive gaps](api-compatibility.md#destructive-gaps-read-before-writing), [the limits](api-compatibility.md#known-limits) and [upgrading Bloodseeker](api-compatibility.md#upgrading-bloodseeker). A missing or misspelt query in `_delete_by_query` can delete every document in the target (up to 1,000,000), URL `?max_docs=` is ignored, and different binary generations must never share data after writes. Keep your source cluster and data until you have checked your own workload.
 
-These are measured results for one Magento 2.4.9 catalogue workload, single runs on shared x86-64 hardware. They are not a general claim for every query, dataset or deployment.
+These are measured results from 28 December 2026 for one Magento 2.4.9 catalogue workload with patched ElasticSuite 2.12.3.1, covering 72,090 store-product records across nine views. They are single runs on shared x86-64 hardware and not a general claim for every query, dataset or deployment.
 
 ## Summary
 
@@ -18,7 +18,7 @@ Search figures are over all 992 `POST /_search` requests per engine. p95 is near
 
 ## Request breakdown
 
-Timing starts at the HTTP proxy before the request body is read and ends when the full upstream response arrives. It excludes returning data to PHP and page rendering. All 992 `POST /_search` requests per engine returned HTTP 200 with the same sequence of query, filter, sort, offset and size fingerprints. Excluded from timing: 17 `HEAD` requests and the readiness `GET`.
+The workload covers 72,090 store-product records across nine views. Timing starts at the HTTP proxy before the request body is read and ends when the full upstream response arrives. It excludes returning data to PHP and page rendering. All 992 `POST /_search` requests per engine returned HTTP 200 with the same sequence of query, filter, sort, offset and size fingerprints. Excluded from timing: 17 `HEAD` requests and the readiness `GET`.
 
 The 992 searches were:
 
@@ -41,13 +41,14 @@ The full reindex runs the complete Magento CLI command:
 bin/magento indexer:reindex catalogsearch_fulltext
 ```
 
-Wall time runs from the start of the command through the final merge and includes Magento, PHP, database and engine work: 168.0 s for Bloodseeker `222dab4`, 445.8 s for OpenSearch 2.19.2 and 248.4 s for Elasticsearch 8.17.4. All nine stores finished with identical ID and source fingerprints across the three engines, and all bulk requests completed without item errors.
+The reindex ran with 3 Magento workers × 2 handles, bulk batches of 1,000 and 145 bulk requests per engine; all bulk requests completed without item errors. Wall time runs from the start of the command through the final merge and includes Magento, PHP, database and engine work: 168.0 s for Bloodseeker `222dab4`, 445.8 s for OpenSearch 2.19.2 and 248.4 s for Elasticsearch 8.17.4. All nine views finished with identical ID and source fingerprints across the three engines.
 
 ## Result checks
 
 - **154 category listing pages**: identical result order, SQL-loaded IDs, facets and filter groups on all three engines.
-- **108-search check**: all three engines agreed on ordered IDs, totals and facets; 31 queries had score differences above `1e-5`.
-- **Full reindex**: identical nine-store ID and source fingerprints on all three engines.
+- **108-search check**: all three engines agreed on ordered IDs, totals and facets; 31 queries had score differences above a relative `1e-5`.
+- **Full reindex**: identical nine-view ID and source fingerprints on all three engines.
+- **Content, not write metadata**: equal IDs and sources do not imply identical write semantics. The Java engines increment versions on the initial missing deletes, leaving documents at version 2 on OpenSearch and Elasticsearch versus version 1 on Bloodseeker.
 
 ## Method and limits
 
