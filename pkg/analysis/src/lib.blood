@@ -14,6 +14,10 @@ pub struct AnalyzerRegistry {
     priv tokenizers: Vec<(str, seeker_core.JsonVal)>,
     priv char_filters: Vec<(str, seeker_core.JsonVal)>,
     priv token_filters: Vec<(str, seeker_core.JsonVal)>,
+    priv builtin_standard: Chain,
+    priv builtin_keyword: Chain,
+    priv custom_default: bool,
+    priv custom_default_search: bool,
 }
 
 /// Every intermediate result of one chain run.
@@ -213,7 +217,19 @@ fn normalizer_filter(kind: str) -> bool {
 
 /// The built-in analyzers and the `lowercase` normalizer.
 pub fn AnalyzerRegistry.new() -> AnalyzerRegistry {
-    let reg = AnalyzerRegistry { analyzers: Map.new(), normalizers: Map.new(), tokenizers: [], char_filters: [], token_filters: [] }
+    let builtin_standard = Chain { chars: [], tokenizer: .Standard { max_len: 255 }, filters: [TokenFilter.Lowercase] }
+    let builtin_keyword = Chain { chars: [], tokenizer: .Keyword, filters: [] }
+    let reg = AnalyzerRegistry {
+        analyzers: Map.new(),
+        normalizers: Map.new(),
+        tokenizers: [],
+        char_filters: [],
+        token_filters: [],
+        builtin_standard: builtin_standard.clone(),
+        builtin_keyword,
+        custom_default: false,
+        custom_default_search: false,
+    }
     for name in ["standard", "simple", "whitespace", "stop", "keyword", "pattern", "english", "fingerprint", "snowball"] {
         let made = try builtin(name, seeker_core.json_obj([]))
         if made is .Ok(found) {
@@ -222,6 +238,7 @@ pub fn AnalyzerRegistry.new() -> AnalyzerRegistry {
             }
         }
     }
+    reg.analyzers.insert("default", builtin_standard)
     reg.normalizers.insert("lowercase", Chain { chars: [], tokenizer: .Keyword, filters: [TokenFilter.Lowercase] })
     reg
 }
@@ -247,6 +264,11 @@ pub fn AnalyzerRegistry.from_settings(s: seeker_core.AnalysisSettings) -> Analyz
             }
             reg.analyzers.insert(d.name.clone(), chain.clone())
         }
+        if d.name == "default" {
+            reg.custom_default = true
+        } else if d.name == "default_search" {
+            reg.custom_default_search = true
+        }
     }
     for d in s.normalizers {
         if !d.tokenizer.is_empty() {
@@ -265,17 +287,40 @@ pub fn AnalyzerRegistry.from_settings(s: seeker_core.AnalysisSettings) -> Analyz
     reg
 }
 
+pub fn AnalyzerRegistry.has_analyzer(reg: AnalyzerRegistry, name: str) -> bool {
+    reg.analyzers.contains(name)
+}
+
+pub fn AnalyzerRegistry.has_normalizer(reg: AnalyzerRegistry, name: str) -> bool {
+    reg.normalizers.contains(name)
+}
+
+pub fn AnalyzerRegistry.has_custom_default(reg: AnalyzerRegistry) -> bool {
+    reg.custom_default
+}
+
 impl seeker_core.TextAnalyzer for AnalyzerRegistry {
-    /// Unknown analyzer names fall back to `standard`.
+    /// Unknown analyzer names fall back to built-in `standard`.
     fn analyze(a: Self, analyzer_name: str, text: str) -> Vec<seeker_core.Token> {
         if a.analyzers.get_view(analyzer_name) is .Some(chain) {
             return chain.analyze(text)
         }
-        if a.analyzers.get_view("standard") is .Some(standard) {
-            return standard.analyze(text)
-        }
-        []
+        a.builtin_standard.analyze(text)
     }
+
+    /// Runs custom `default` when configured, otherwise built-in `standard`.
+    fn analyze_default(a: Self, text: str) -> Vec<seeker_core.Token> {
+        if a.custom_default {
+            if a.analyzers.get_view("default") is .Some(chain) {
+                return chain.analyze(text)
+            }
+        }
+        a.builtin_standard.analyze(text)
+    }
+
+    fn has_default(a: Self) -> bool { a.custom_default }
+
+    fn has_default_search(a: Self) -> bool { a.custom_default_search }
 
     /// Unknown normalizer names leave the text unchanged.
     fn normalize(a: Self, normalizer_name: str, text: str) -> str {
@@ -355,27 +400,84 @@ fn text_values(body: seeker_core.JsonVal) -> Vec<str> fails { seeker_core.Seeker
 
 /// The body of `/_analyze`. Offsets are UTF-16 code units into the original text.
 pub fn AnalyzerRegistry.analyze_request(reg: AnalyzerRegistry, body: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    run_analyze(reg, .None, body)?
+}
+
+/// The body of `/<index>/_analyze`, resolving `field` against `mapping`.
+pub fn AnalyzerRegistry.analyze_for_mapping(reg: AnalyzerRegistry, mapping: seeker_core.IndexMapping, body: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    run_analyze(reg, .Some(mapping.clone()), body)?
+}
+
+priv fn default_chain(reg: AnalyzerRegistry) -> (Chain, str) {
+    if reg.custom_default {
+        return (reg.analyzers.lookup("default") ?? reg.builtin_standard.clone(), "default")
+    }
+    (reg.builtin_standard.clone(), "standard")
+}
+
+priv fn run_analyze(reg: AnalyzerRegistry, mapping: Option<seeker_core.IndexMapping>, body: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let texts = text_values(body)?
     let explain = p_bool(body, "explain", false)
     let custom = body.get("tokenizer") is .Some(_) || body.get("filter") is .Some(_) || body.get("char_filter") is .Some(_)
+    let field = p_str(body, "field", "")
     let name = p_str(body, "analyzer", "")
     let normalizer = p_str(body, "normalizer", "")
+    if !field.is_empty() && (!name.is_empty() || !normalizer.is_empty() || custom) {
+        fail seeker_core.SeekerError.bad_request("cannot combine [field] with [analyzer], [normalizer], tokenizer or filters")
+    }
+    if !name.is_empty() && !normalizer.is_empty() {
+        fail seeker_core.SeekerError.bad_request("cannot combine [analyzer] and [normalizer]")
+    }
     if custom && (!name.is_empty() || !normalizer.is_empty()) {
         fail seeker_core.SeekerError.bad_request("cannot combine [analyzer] or [normalizer] with tokenizer or filters")
     }
-    let used: str = if !normalizer.is_empty() { normalizer.clone() } else if name.is_empty() { "standard" } else { name.clone() }
     let labels: Vec<str> = []
+    let used: str = "standard"
     let chain: Chain = if custom {
         let tokenizer_spec = body.get("tokenizer") ?? seeker_core.json_str("keyword")
         reg.chain(spec_list(body, "char_filter"), tokenizer_spec, spec_list(body, "filter"), mut labels)?
     } else if !normalizer.is_empty() {
+        used = normalizer.clone()
         let found = reg.normalizers.lookup(used)
         let .Some(c) = found else { fail seeker_core.SeekerError.bad_request("failed to find normalizer under [$used]") }
         c.clone()
-    } else {
+    } else if !name.is_empty() {
+        used = name.clone()
         let found = reg.analyzers.lookup(used)
         let .Some(c) = found else { fail seeker_core.SeekerError.bad_request("failed to find global analyzer [$used]") }
         c.clone()
+    } else if !field.is_empty() {
+        let mapped: Option<seeker_core.FieldMapping> = if mapping is .Some(m) { m.lookup_field(field) } else { .None }
+        match mapped {
+            .Some(f) if f.field_type == .Keyword => {
+                if !f.normalizer.is_empty() {
+                    used = f.normalizer.clone()
+                    reg.normalizers.lookup(f.normalizer) ?? reg.builtin_keyword.clone()
+                } else {
+                    used = "keyword"
+                    reg.builtin_keyword.clone()
+                }
+            },
+            .Some(f) if f.field_type == .Text => {
+                if !f.analyzer.is_empty() {
+                    used = f.analyzer.clone()
+                    reg.analyzers.lookup(f.analyzer) ?? reg.builtin_standard.clone()
+                } else {
+                    let (c, u) = default_chain(reg)
+                    used = u
+                    move c
+                }
+            },
+            _ => {
+                let (c, u) = default_chain(reg)
+                used = u
+                move c
+            },
+        }
+    } else {
+        let (c, u) = default_chain(reg)
+        used = u
+        move c
     }
     let tokens: Vec<seeker_core.Token> = []
     let stages: Vec<Vec<seeker_core.Token>> = []

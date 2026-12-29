@@ -248,7 +248,7 @@ pub fn FieldMapping.new(name: str, field_type: FieldType) -> FieldMapping {
     FieldMapping {
         name: name.clone(),
         field_type,
-        analyzer: if is_text { "standard" } else { "" },
+        analyzer: "",
         search_analyzer: "",
         normalizer: "",
         index: true,
@@ -407,7 +407,7 @@ pub fn FieldMapping.to_json(f: FieldMapping) -> JsonVal {
     if f.field_type != .Object || f.properties.is_empty() {
         out.push(("type", json_str(f.field_type.name())))
     }
-    if !f.analyzer.is_empty() && f.analyzer != "standard" {
+    if !f.analyzer.is_empty() {
         out.push(("analyzer", json_str(f.analyzer)))
     }
     if !f.search_analyzer.is_empty() {
@@ -566,6 +566,51 @@ priv fn default_fielddata(mut f: FieldMapping) {
     }
 }
 
+/// Stamps `"default"` onto a text field whose analyzer is omitted, recursively.
+pub fn FieldMapping.stamp_default_analyzer(mut f: FieldMapping) {
+    if f.field_type == .Text && f.analyzer.is_empty() {
+        f.analyzer = "default"
+    }
+    for i in 0..f.properties.len() {
+        FieldMapping.stamp_default_analyzer(mut f.properties[i])
+    }
+    for i in 0..f.sub_fields.len() {
+        FieldMapping.stamp_default_analyzer(mut f.sub_fields[i])
+    }
+}
+
+/// Stamps `"default"` onto every implicit text field in `m.properties`.
+pub fn IndexMapping.stamp_default_analyzer(mut m: IndexMapping) {
+    for i in 0..m.properties.len() {
+        FieldMapping.stamp_default_analyzer(mut m.properties[i])
+    }
+}
+
+/// Stamps `"default"` only onto newly introduced implicit text fields absent from `existing`,
+/// leaving existing fields' omitted analyzers untouched so `merge` preserves them.
+pub fn IndexMapping.stamp_new_defaults(existing: IndexMapping, mut patch: IndexMapping) {
+    stamp_new_field_defaults(existing.properties, mut patch.properties)
+}
+
+priv fn stamp_new_field_defaults(existing: Vec<FieldMapping>, mut patch: Vec<FieldMapping>) {
+    for i in 0..patch.len() {
+        let found: Option<u64> = .None
+        for j in 0..existing.len() {
+            if existing[j].name == patch[i].name {
+                found = .Some(j)
+                break
+            }
+        }
+        match found {
+            .Some(j) => {
+                stamp_new_field_defaults(existing[j].properties, mut patch[i].properties)
+                stamp_new_field_defaults(existing[j].sub_fields, mut patch[i].sub_fields)
+            },
+            .None => FieldMapping.stamp_default_analyzer(mut patch[i]),
+        }
+    }
+}
+
 /// Resolves `a.b.c` through object properties and multi-fields.
 pub fn IndexMapping.lookup_field(m: IndexMapping, dotted: str) -> Option<FieldMapping> {
     find_field(m.properties, dotted)
@@ -642,10 +687,21 @@ priv fn merge_fields(base: Vec<FieldMapping>, patch: Vec<FieldMapping>, fill: bo
         // one and a mapping without one may gain it (recovery); updates are held to more by
         // `check_term_vectors`.
         if overlay {
-        } else if merged.term_vector.is_empty() {
-            merged.term_vector = out[at].term_vector.clone()
-        } else if !out[at].term_vector.is_empty() && out[at].term_vector != merged.term_vector {
-            fail SeekerError.bad_request("Mapper for [${f.name}] conflicts with existing mapper: cannot update parameter [term_vector] from [${out[at].term_vector}] to [${merged.term_vector}]")
+        } else {
+            if merged.analyzer.is_empty() {
+                merged.analyzer = out[at].analyzer.clone()
+            }
+            if merged.search_analyzer.is_empty() {
+                merged.search_analyzer = out[at].search_analyzer.clone()
+            }
+            if merged.normalizer.is_empty() {
+                merged.normalizer = out[at].normalizer.clone()
+            }
+            if merged.term_vector.is_empty() {
+                merged.term_vector = out[at].term_vector.clone()
+            } else if !out[at].term_vector.is_empty() && out[at].term_vector != merged.term_vector {
+                fail SeekerError.bad_request("Mapper for [${f.name}] conflicts with existing mapper: cannot update parameter [term_vector] from [${out[at].term_vector}] to [${merged.term_vector}]")
+            }
         }
         merged.properties = merge_fields(out[at].properties, f.properties, fill, overlay)?
         merged.sub_fields = merge_fields(out[at].sub_fields, f.sub_fields, fill, overlay)?

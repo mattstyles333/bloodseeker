@@ -111,6 +111,9 @@ fn walk_member<A: seeker_core.TextAnalyzer>(base: seeker_core.IndexMapping, tabl
         fail seeker_core.SeekerError.new(400, "strict_dynamic_mapping_exception", "mapping set to strict, dynamic introduction of [$path] is not allowed")
     }
     let f = infer_field(base, leaf_name(path), sample)
+    if analyzer.has_default() {
+        seeker_core.FieldMapping.stamp_default_analyzer(mut f)
+    }
     if added.is_empty() {
         added.push(base.clone())
     }
@@ -397,16 +400,15 @@ fn text_value<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, slot
     if !f.index {
         return
     }
-    let name = if f.analyzer.is_empty() { "standard" } else { f.analyzer.clone() }
     // Taken out while the document is written to, and put back below.
-    let key: (str, str) = (name.clone(), raw.clone())
+    let key: (str, str) = (f.analyzer.clone(), raw.clone())
     let tokens: Vec<seeker_core.Token> = []
     let keep = true
     let seen = doc.memo.remove(key)
     match move seen {
         .Some(kept) => tokens = move kept,
         .None => {
-            tokens = analyzer.analyze(name, raw)
+            tokens = if f.analyzer.is_empty() { analyzer.analyze_default(raw) } else { analyzer.analyze(f.analyzer, raw) }
             keep = doc.memo_bytes + raw.len() <= MEMO_BYTES
             if keep {
                 doc.memo_bytes += raw.len()

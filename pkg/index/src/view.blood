@@ -667,19 +667,28 @@ pub fn Shard.r_knn_search(s: Shard, field: str, query_vec: [f32], k: u64, ef: u6
 }
 
 pub fn Shard.r_analyze_field<A: seeker_core.TextAnalyzer>(s: Shard, analyzer: A, field: str, text: str, for_search: bool) -> Vec<seeker_core.Token> {
-    let name = "standard"
     if s.r_field_mapping(field) is .Some(f) {
         if f.field_type != .Text {
             let term = if f.normalizer.is_empty() { text.clone() } else { analyzer.normalize(f.normalizer, text) }
             return [seeker_core.Token { term, start_offset: 0, end_offset: text.len(), position: 0, position_length: 1, token_type: "word" }]
         }
-        if for_search && !f.search_analyzer.is_empty() {
-            name = f.search_analyzer.clone()
-        } else if !f.analyzer.is_empty() {
-            name = f.analyzer.clone()
+        if for_search {
+            if !f.search_analyzer.is_empty() {
+                return analyzer.analyze(f.search_analyzer, text)
+            }
+            if analyzer.has_default_search() {
+                return analyzer.analyze("default_search", text)
+            }
         }
+        if !f.analyzer.is_empty() {
+            return analyzer.analyze(f.analyzer, text)
+        }
+        return analyzer.analyze_default(text)
     }
-    analyzer.analyze(name, text)
+    if for_search && analyzer.has_default_search() {
+        return analyzer.analyze("default_search", text)
+    }
+    analyzer.analyze_default(text)
 }
 
 impl<A: seeker_core.TextAnalyzer> seeker_core.ShardReader for ShardView<A> {
