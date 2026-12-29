@@ -184,9 +184,11 @@ printf '%s\n' \
 # terminal-newline rule refuses the request the same way.
 ```
 
-Item failures, by contrast, leave valid siblings running:
+Execution-time failures leave valid siblings running. One `update` source check runs earlier, in preflight:
 
-- A bad source line, a 409 conflict, a missing document on an `update`, or a mapping error fails only its item. An action line that is not a valid action, or has unusable versioning parameters, still rejects the whole request.
+- **Blank, incomplete or malformed immediate `update` source refuses the whole batch.** Before any item runs, the physical line immediately after each `update` action line must be a complete JSON object with no repeated key at any nesting level. A blank line (only spaces, tabs or a CR), a non-object or incomplete first value, malformed JSON inside that first object, or a duplicate key anywhere inside it returns a whole-request 400 with no `items` array; earlier valid items in that request do not run. Keys are compared after decoding, so `"doc"` and `"\u0064oc"` are the same key. Known limit: an isolated-surrogate escape such as `"\ud800"` decodes lossily to U+FFFD, so it collides with a literal `�` key in the same object and counts as a duplicate.
+- **Trailing content is not covered by that check.** Anything after the first complete object on the immediate source line — a second value or other trailing garbage — is left to the execution parser, which may fail only that item where the references accept the first object alone. Do not rely on trailing content being ignored, or on it refusing the whole batch.
+- Other execution failures — a bad source line found at execution time, a 409 conflict, a missing document on an `update`, or a mapping error — fail only their item. An action line that is not a valid action, or has unusable versioning parameters, still rejects the whole request.
 - `create` on an existing id fails that item with a 409; `index` replaces the document.
 - `index` or `create` without an `_id` generates one; `update` and `delete` require it.
 
