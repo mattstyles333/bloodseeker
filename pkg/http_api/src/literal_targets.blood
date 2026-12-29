@@ -1,0 +1,347 @@
+namespace seeker_http
+
+/// Classification of one ordinary read target expression against the exact engine or view
+/// state, for the literal `_search` and `_count` options `ignore_unavailable` and
+/// `allow_no_indices`. (The `_msearch` items are wired separately.)
+///
+/// The ordinary `_search`/`_count` entries call this ahead of any cache or shard work,
+/// after their body and URL validation, and only for plain concrete/missing literal
+/// lists; anything else defers to the existing resolution unchanged.
+///
+/// Measured on both references (synthetic literal targets only):
+/// - defaults: a missing literal is 404 `index_not_found_exception`, a closed one is 400
+///   `index_closed_exception`, and a missing literal outranks a closed one in either
+///   order (`closed,missing` answers the missing error too);
+/// - `ignore_unavailable=true`: missing and closed literals are filtered out, an open
+///   member keeps the request at 200, and with no open member the answer is an explicit
+///   empty result;
+/// - `ignore_unavailable=true&allow_no_indices=false`: with no open member the request is
+///   404 `index_not_found_exception` — naming the first missing literal when the list has
+///   missing literals only, and naming no index when a closed literal is present in
+///   either order;
+/// - `allow_no_indices` alone never excuses a literal missing or closed target.
+pub enum LiteralTargets {
+    /// The expression is not a plain concrete/missing literal list, or the caller
+    /// deferred the cohort. The whole request is skipped: no part of it is handled here,
+    /// so no new error is introduced for aliases, data streams, wildcards, exclusions or
+    /// unsupported expressions.
+    Defer,
+    /// The filtered open concrete names, in expression order without duplicates.
+    Open(Vec<str>),
+    /// `ignore_unavailable=true` filtered every literal away and `allow_no_indices` is
+    /// not false: the references answer an explicit empty result.
+    Empty,
+    /// 404 `index_not_found_exception` naming this first missing literal.
+    Missing(str),
+    /// 400 `index_closed_exception` naming this first closed literal.
+    Closed(str),
+    /// 404 `index_not_found_exception` naming no index, as measured for
+    /// `ignore_unavailable=true&allow_no_indices=false` when a closed literal is present
+    /// and no open member remains. How the absence is rendered is the caller's choice.
+    NoIndices,
+}
+
+/// The two literal-read options, grouped so a call site cannot transpose them.
+@derive(Copy)
+pub struct LiteralTargetOptions {
+    pub ignore_unavailable: bool,
+    pub allow_no_indices: bool,
+}
+
+/// Classifies `expr` against the engine's exact index, alias and stream state. Any part
+/// naming an alias or a data stream defers the whole expression, even when a concrete
+/// index shares the name; a data stream's backing indices are concrete names of their
+/// own and stay classified as indices.
+pub fn literal_targets_engine(e: BloodseekerEngine, expr: str, options: LiteralTargetOptions) -> LiteralTargets {
+    let concrete: Vec<(str, bool)> = []
+    for i in 0..e.indices.len() {
+        concrete.push((e.indices[i].name.clone(), e.indices[i].closed))
+    }
+    let nonconcrete: Vec<str> = []
+    for a in e.cm.cluster.aliases {
+        nonconcrete.push(a.alias.clone())
+    }
+    for d in e.cm.cluster.data_streams {
+        nonconcrete.push(d.name.clone())
+    }
+    classify_literal_targets(expr, options, concrete, nonconcrete)
+}
+
+/// Classifies `expr` against the published view's exact index, alias and stream state,
+/// for the split-server read paths that resolve through the view instead of the engine.
+pub fn literal_targets_view(v: View, expr: str, options: LiteralTargetOptions) -> LiteralTargets {
+    let concrete: Vec<(str, bool)> = []
+    for i in 0..v.indices.len() {
+        let name = ""
+        let closed = false
+        std.sync.Shared.with(v.indices[i], { x =>
+            name = x.name.clone()
+            closed = x.closed
+        })
+        concrete.push((name.clone(), closed))
+    }
+    let nonconcrete: Vec<str> = []
+    for a in v.cluster.aliases {
+        nonconcrete.push(a.alias.clone())
+    }
+    for d in v.cluster.data_streams {
+        nonconcrete.push(d.name.clone())
+    }
+    classify_literal_targets(expr, options, concrete, nonconcrete)
+}
+
+/// The core classification over a snapshot: `concrete` holds each index name and whether
+/// it is closed, `nonconcrete` the alias and data-stream names. Any part that is not a
+/// plain literal, or that names an alias or a data stream, defers the entire expression
+/// before any error below is produced.
+priv fn classify_literal_targets(expr: str, options: LiteralTargetOptions, concrete: Vec<(str, bool)>, nonconcrete: Vec<str>) -> LiteralTargets {
+    let open: Vec<str> = []
+    let first_missing: Option<str> = .None
+    let first_closed: Option<str> = .None
+    for raw in expr.split(",") {
+        let part = raw.trim().clone()
+        if !plain_literal(part, raw) {
+            return .Defer
+        }
+        if nonconcrete.contains(part.clone()) {
+            return .Defer
+        }
+        let found: Option<u64> = .None
+        for i in 0..concrete.len() {
+            if concrete[i].0 == part {
+                found = .Some(i)
+            }
+        }
+        match found {
+            .Some(i) => {
+                if concrete[i].1 {
+                    if first_closed is .None {
+                        first_closed = .Some(part.clone())
+                    }
+                } else if !open.contains(part.clone()) {
+                    open.push(part.clone())
+                }
+            },
+            .None => {
+                if first_missing is .None {
+                    first_missing = .Some(part.clone())
+                }
+            },
+        }
+    }
+    literal_decision(options, move open, first_missing, first_closed)
+}
+
+/// The measured outcome for one plain literal list: missing outranks closed in either
+/// order, and `ignore_unavailable` filters both away.
+priv fn literal_decision(options: LiteralTargetOptions, move open: Vec<str>, first_missing: Option<str>, first_closed: Option<str>) -> LiteralTargets {
+    let LiteralTargetOptions { ignore_unavailable, allow_no_indices } = options
+    if ignore_unavailable {
+        if !open.is_empty() {
+            return .Open(move open)
+        }
+        if allow_no_indices {
+            return .Empty
+        }
+        if first_closed is .Some(_) {
+            return .NoIndices
+        }
+        let .Some(name) = first_missing else { return .Defer }
+        return .Missing(name.clone())
+    }
+    if first_missing is .Some(name) {
+        return .Missing(name.clone())
+    }
+    if first_closed is .Some(name) {
+        return .Closed(name.clone())
+    }
+    .Open(move open)
+}
+
+/// Whether one comma part is a plain literal index name: exactly as written, with none
+/// of the expression features (wildcards, exclusions, prefixes, date maths, routing or
+/// shard syntax) that resolution would expand or interpret.
+priv fn plain_literal(part: str, raw: str) -> bool {
+    if part.is_empty() || part != raw || part.len() > 255 || part == "." || part == ".." {
+        return false
+    }
+    if part.starts_with("-") || part.starts_with("+") || part.starts_with("_") || part.starts_with("<") {
+        return false
+    }
+    for c in ["*", "?", ":", "<", ">", "[", "]", "{", "}", "/", "\\", " ", "\"", "#", "|"] {
+        if part.contains(c) {
+            return false
+        }
+    }
+    lower(part) == part
+}
+
+/// The two literal-read options from the URL, as the references read them: the last
+/// occurrence wins, a bare or empty value keeps the default (`ignore_unavailable`
+/// false, `allow_no_indices` true), `"true"` and `"false"` are exact, and anything
+/// else refuses the request.
+pub fn literal_options(q: Vec<(str, str)>) -> LiteralTargetOptions fails { seeker_core.SeekerError } {
+    LiteralTargetOptions {
+        ignore_unavailable: literal_bool(q, "ignore_unavailable", false)?,
+        allow_no_indices: literal_bool(q, "allow_no_indices", true)?,
+    }
+}
+
+priv fn literal_bool(q: Vec<(str, str)>, key: str, default: bool) -> bool fails { seeker_core.SeekerError } {
+    let .Some(v) = last_param(q, key) else { return default }
+    if v.is_empty() {
+        return default
+    }
+    if v == "true" {
+        return true
+    }
+    if v == "false" {
+        return false
+    }
+    fail bad_boolean(v)
+}
+
+/// Whether the caller deferred this cohort (scroll, point in time or an
+/// `expand_wildcards` parameter): the whole request keeps its existing behaviour.
+priv fn literal_deferred(q: Vec<(str, str)>, deferred: bool) -> bool {
+    deferred || param(q, "expand_wildcards") is .Some(_)
+}
+
+/// Classifies `expr` against the engine without copying its index, alias or stream
+/// inventory: each part is looked up where it stands. Eligibility is decided before
+/// the URL options are parsed, so a deferred expression keeps its existing behaviour
+/// even for a malformed boolean; on an eligible expression a malformed boolean comes
+/// back as the second element, for the caller to refuse after its own validation.
+pub fn literal_targets_engine_direct(e: BloodseekerEngine, expr: str, q: Vec<(str, str)>, deferred: bool) -> (LiteralTargets, Option<seeker_core.SeekerError>) {
+    if literal_deferred(q, deferred) {
+        return (.Defer, .None)
+    }
+    let open: Vec<str> = []
+    let first_missing: Option<str> = .None
+    let first_closed: Option<str> = .None
+    for raw in expr.split(",") {
+        let part = raw.trim().clone()
+        if !plain_literal(part, raw) {
+            return (.Defer, .None)
+        }
+        for a in e.cm.cluster.aliases {
+            if a.alias == part {
+                return (.Defer, .None)
+            }
+        }
+        for d in e.cm.cluster.data_streams {
+            if d.name == part {
+                return (.Defer, .None)
+            }
+        }
+        match e.find(part) {
+            .Some(i) => {
+                if e.indices[i].closed {
+                    if first_closed is .None {
+                        first_closed = .Some(part.clone())
+                    }
+                } else if !open.contains(part.clone()) {
+                    open.push(part.clone())
+                }
+            },
+            .None => {
+                if first_missing is .None {
+                    first_missing = .Some(part.clone())
+                }
+            },
+        }
+    }
+    let parsed: Result<LiteralTargetOptions, seeker_core.SeekerError> = try literal_options(q)
+    match move parsed {
+        .Ok(options) => (literal_decision(options, move open, first_missing, first_closed), .None),
+        .Err(err) => (.Defer, .Some(err)),
+    }
+}
+
+/// Classifies `expr` against the published view without copying its inventory, with
+/// the same eligibility-before-options rule as the engine classifier.
+pub fn literal_targets_view_direct(v: View, expr: str, q: Vec<(str, str)>, deferred: bool) -> (LiteralTargets, Option<seeker_core.SeekerError>) {
+    if literal_deferred(q, deferred) {
+        return (.Defer, .None)
+    }
+    let open: Vec<str> = []
+    let first_missing: Option<str> = .None
+    let first_closed: Option<str> = .None
+    for raw in expr.split(",") {
+        let part = raw.trim().clone()
+        if !plain_literal(part, raw) {
+            return (.Defer, .None)
+        }
+        for a in v.cluster.aliases {
+            if a.alias == part {
+                return (.Defer, .None)
+            }
+        }
+        for d in v.cluster.data_streams {
+            if d.name == part {
+                return (.Defer, .None)
+            }
+        }
+        match v.find(part) {
+            .Some(i) => {
+                let closed = false
+                std.sync.Shared.with(v.indices[i], { x => closed = x.closed })
+                if closed {
+                    if first_closed is .None {
+                        first_closed = .Some(part.clone())
+                    }
+                } else if !open.contains(part.clone()) {
+                    open.push(part.clone())
+                }
+            },
+            .None => {
+                if first_missing is .None {
+                    first_missing = .Some(part.clone())
+                }
+            },
+        }
+    }
+    let parsed: Result<LiteralTargetOptions, seeker_core.SeekerError> = try literal_options(q)
+    match move parsed {
+        .Ok(options) => (literal_decision(options, move open, first_missing, first_closed), .None),
+        .Err(err) => (.Defer, .Some(err)),
+    }
+}
+
+/// The expression a non-terminal classification proceeds with: `expr` itself unless
+/// unavailable literals were filtered away, in which case the open names in their
+/// original order. A wholly open list keeps its raw form, duplicates included, so
+/// nested-count eligibility and the cache key see the expression as sent.
+priv fn literal_expr(move targets: LiteralTargets, expr: str) -> str {
+    match move targets {
+        .Open(names) => {
+            let filtered = false
+            for raw in expr.split(",") {
+                if !names.contains(raw.trim().clone()) {
+                    filtered = true
+                }
+            }
+            if filtered { std.text.join(names, ",") } else { expr.clone() }
+        },
+        _ => expr.clone(),
+    }
+}
+
+/// The refusal of a terminal classification, or `None` for the explicit empty result.
+priv fn literal_error(move targets: LiteralTargets) -> Option<seeker_core.SeekerError> {
+    match move targets {
+        .Missing(name) => .Some(seeker_core.SeekerError.index_not_found(name)),
+        .Closed(name) => .Some(seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$name]")),
+        .NoIndices => .Some(seeker_core.SeekerError.new(404, "index_not_found_exception", "no such index")),
+        _ => .None,
+    }
+}
+
+/// The explicit empty search: no shard ran, but aggregations still reduce over zero
+/// shards, as an empty resolution renders today.
+priv fn literal_empty_search(req: seeker_core.SearchRequest, node: str) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
+    let specs = seeker_agg.parse_aggs(req.aggs)?
+    let has_aggs = !fields_of(req.aggs).is_empty()
+    let (merged, _) = finish_search(req, 0, specs, has_aggs, node, [])?
+    merged
+}
