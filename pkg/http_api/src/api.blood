@@ -187,6 +187,7 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
             if !writes(c.method) {
                 return e.alias_reply(c, "", "")?
             }
+            check_alias_wire(body)?
             e.alias_actions(parse_body(body)?)?
             ok(ack())
         },
@@ -535,14 +536,18 @@ priv fn BloodseekerEngine.internal_planned(mut e: BloodseekerEngine, c: Call, bo
             ok(ack())
         },
         "shard/write" => {
+            // Before any field is coerced or replication is toggled: an alias replay must carry
+            // the canonical envelope and a wire-valid inner body. Other replays are unchanged.
+            let request = checked_peer_alias(body, request)?
             let inner = Call { method: sget(request, "method"), path: sget(request, "path"), segs: path_segments(sget(request, "path")), q: parse_query_pairs(sget(request, "query")), headers: [] }
             if seg(inner, 0) == "_internal" {
                 fail bad("nested internal write")
             }
+            let was_replicating = e.replicate
             e.replicate = false
             let data = std.bytes.of_str(sget(request, "body"))
             let result: Result<HttpResponseData, seeker_core.SeekerError> = try e.index_or_cluster_planned(inner, data.view_of(), checked)
-            e.replicate = true
+            e.replicate = was_replicating
             match result {
                 .Ok(r) => ok(jo([("status", ju(r.status.to_u64()))])),
                 .Err(err) => fail err.clone(),
@@ -570,6 +575,7 @@ priv fn BloodseekerEngine.index_or_cluster_planned(mut e: BloodseekerEngine, c: 
         return e.index_route_planned(c, body, checked)?
     }
     if first == "_aliases" {
+        check_alias_wire(body)?
         e.alias_actions(parse_body(body)?)?
         return ok(ack())
     }

@@ -257,3 +257,30 @@ priv fn scan_peer_keys(body: [u8]) -> Option<str> fails { std.json.Bad } {
 priv fn peer_refusal(reason: str) -> seeker_core.SeekerError {
     seeker_core.SeekerError.new(400, "x_content_parse_exception", reason)
 }
+
+/// Whether this is the root alias-write route whose body carries actions.
+fn is_alias_write_call(c: Call) -> bool {
+    (c.method == "PUT" || c.method == "POST") && c.segs.len() == 1 && c.segs[0] == "_aliases"
+}
+
+/// The pure pre-effect check for one destructive-capable alias request: raw duplicate keys first,
+/// then the parsed structural guard. Malformed JSON keeps the shared parser's error.
+fn check_alias_request(body: [u8]) fails { seeker_core.SeekerError } {
+    check_alias_wire(body)?
+    let parsed = parse_body(body)?
+    seeker_ingest.validate_destructive_aliases(parsed)?
+}
+
+/// Whether an already parsed peer envelope routes to alias execution.
+fn peer_body_is_alias(request: seeker_core.JsonVal) -> bool {
+    peer_alias_route(sget(request, "path"))
+}
+
+/// Validates a peer envelope that routes to alias execution before any coercion or replication
+/// toggle; a non-alias replay is returned unchanged.
+fn checked_peer_alias(body: [u8], request: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if peer_body_is_alias(request) {
+        return checked_peer_operation(body)?
+    }
+    request.clone()
+}

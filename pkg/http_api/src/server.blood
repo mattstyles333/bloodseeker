@@ -339,6 +339,7 @@ priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.S
     let ahead: Vec<Option<Ready>> = []
     let checked: CheckedBulk = CheckedBulk.none()
     let replay: ReplayPlan = ReplayPlan.none()
+    let alias_done = false
     let split = false
     let has_peers = false
     let tries: u64 = 0
@@ -366,6 +367,22 @@ priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.S
                         return error_reply(refusal.error)
                     },
                 }
+            } else if is_alias_write_call(request.call) && !alias_done {
+                // After decode and shape, before any cell or writer: a destructive alias batch
+                // refused here publishes nothing and queues nothing. The attempt counts once.
+                let refusal: Result<(), seeker_core.SeekerError> = if request.unpacked is .Some(bytes) {
+                    try check_alias_request(bytes.view_of())
+                } else {
+                    try check_alias_request(body)
+                }
+                match refusal {
+                    .Ok(_) => alias_done = true,
+                    .Err(err) => {
+                        release_view(move view)
+                        std.sync.Shared.with_mutex(aux, { mut a => a.request_total += 1 })
+                        return error_reply(err.clone())
+                    },
+                }
             } else if has_peers && is_peer_write_call(request.call) {
                 let outcome: Result<ReplayPlan, BulkPreflightRefusal> = if request.unpacked is .Some(bytes) {
                     replay_bulk_plan(bytes.view_of())
@@ -373,7 +390,28 @@ priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.S
                     replay_bulk_plan(body)
                 }
                 match outcome {
-                    .Ok(plan) => replay = move plan,
+                    .Ok(plan) => {
+                        // An alias replay is refused here, before the writer, on its raw envelope.
+                        let inner_req: Option<seeker_core.JsonVal> = match plan.parsed.clone() {
+                            .Some(req) => .Some(req),
+                            .None => .None,
+                        }
+                        if inner_req is .Some(req) {
+                            if peer_body_is_alias(req) {
+                                let refusal: Result<seeker_core.JsonVal, seeker_core.SeekerError> = if request.unpacked is .Some(bytes) {
+                                    try checked_peer_operation(bytes.view_of())
+                                } else {
+                                    try checked_peer_operation(body)
+                                }
+                                if refusal is .Err(err) {
+                                    release_view(move view)
+                                    std.sync.Shared.with_mutex(aux, { mut a => a.request_total += 1 })
+                                    return error_reply(err.clone())
+                                }
+                            }
+                        }
+                        replay = move plan
+                    },
                     .Err(refusal) => {
                         release_view(move view)
                         std.sync.Shared.with_mutex(aux, { mut a => a.request_total += 1 })
