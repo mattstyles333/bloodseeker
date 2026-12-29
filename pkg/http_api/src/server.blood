@@ -337,12 +337,32 @@ priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.S
         }
     }
     let ahead: Vec<Option<Ready>> = []
+    let checked: CheckedBulk = CheckedBulk.none()
     let split = false
     let tries: u64 = 0
     while tries < 8 {
         tries += 1
         let .Some(view) = hub_view(hub) else { break }
         std.sync.Shared.with(view, { v => split = v.split })
+        // After decode and shape, before any cell, preparation or writer. A view-backed server
+        // refuses an invalid bulk here, counting the attempt once like the engine would.
+        if request.early is .None && !checked.present {
+            if bulk_default_index(request.call) is .Some(default_index) {
+                let outcome: Result<CheckedBulk, BulkPreflightRefusal> = if request.unpacked is .Some(bytes) {
+                    try check_bulk(default_index, bytes.view_of(), request.call.q)
+                } else {
+                    try check_bulk(default_index, body, request.call.q)
+                }
+                match outcome {
+                    .Ok(plan) => checked = move plan,
+                    .Err(refusal) => {
+                        release_view(move view)
+                        std.sync.Shared.with_mutex(aux, { mut a => a.request_total += 1 })
+                        return error_reply(refusal.error)
+                    },
+                }
+            }
+        }
         let ctx = ReadContext { busy: gate_busy(gate), aux: std.sync.Shared.share(aux) }
         let found = answer_from_view(view, ctx, request, body)
         let ReadContext { busy: _, aux: held } = move ctx
@@ -358,19 +378,14 @@ priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.S
             }
             break
         }
-        let cell: Option<std.sync.Shared<std.sync.Mutex<Cell>>> = if split { fast_cell(view, request, body) } else { Option.None }
-        if request.early is .None && request.call.segs.len() > 0 && request.call.segs.len() <= 2 && request.call.segs[request.call.segs.len() - 1] == "_bulk" {
-            let target: str = if request.call.segs.len() == 2 { request.call.segs[0].clone() } else { "" }
-            if request.unpacked is .Some(bytes) {
-                ahead = prepare_ahead(view, target, bytes.view_of(), request.call.q)
-            } else {
-                ahead = prepare_ahead(view, target, body, request.call.q)
-            }
+        let cell: Option<std.sync.Shared<std.sync.Mutex<Cell>>> = if split { fast_cell(view, request, body, checked) } else { Option.None }
+        if request.early is .None && checked.present {
+            ahead = prepare_ahead(view, checked)
         }
         // Released before a writer is waited for, so that old snapshots are not pinned.
         release_view(move view)
         if move cell is .Some(mine) {
-            if fast_write(move mine, aux, hub, request, body, mut ahead) is .Some(out) {
+            if fast_write(move mine, aux, hub, request, body, mut ahead, checked) is .Some(out) {
                 return out.clone()
             }
         }
@@ -389,7 +404,7 @@ priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.S
     engine.attach()
     std.sync.Shared.with_mutex(aux, { mut a => a.swap(mut engine) })
     engine.ahead = move ahead
-    let out = engine.execute(request, body)
+    let out = engine.execute(request, body, checked)
     engine.ahead = []
     std.sync.Shared.with_mutex(aux, { mut a => a.give_back(mut engine) })
     // Before the cells and the gate open, so that a reply never precedes what it acknowledges.
