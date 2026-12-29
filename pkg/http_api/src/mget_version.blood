@@ -1,0 +1,698 @@
+namespace seeker_http
+
+/// The highest and lowest long a requested version may use.
+const MGET_VERSION_MAX_POS: u64 = 9223372036854775807
+const MGET_VERSION_MAX_NEG: u64 = 9223372036854775808
+
+/// One `_mget` item's read-only version selector: the requested version, when one is present,
+/// and the validated version type. Every accepted version type compares by equality only.
+pub struct MgetVersion {
+    /// `.None` when omitted, null or an empty traversal, so no version check runs.
+    pub version: Option<i64>,
+    /// `internal`, `external`, `external_gt` or `external_gte`.
+    pub version_type: str,
+}
+
+/// A live document hit as the version-conflict item needs it: the concrete resolved index name
+/// (never the request alias), the stored version, the item id, the index UUID and the owning
+/// shard of the actual hit.
+pub struct MgetVersionHit {
+    pub version: u64,
+    pub index: str,
+    pub id: str,
+    pub uuid: str,
+    pub shard: u32,
+}
+
+priv fn mget_version_parse_error(text: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "illegal_argument_exception", "For input string: \"$text\"")
+}
+
+priv fn mget_version_range_error(text: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "illegal_argument_exception", "Value [$text] is out of range for a long")
+}
+
+priv fn mget_version_numeric_range_error(shown: str) -> seeker_core.SeekerError {
+    // Elasticsearch's measured 400 contract for an unquoted out-of-range version number.
+    seeker_core.SeekerError.new(400, "x_content_parse_exception", "Numeric value ($shown) out of range of long (-9223372036854775808 - 9223372036854775807)")
+}
+
+priv fn mget_version_range_fail(text: str, numeric: bool) fails { seeker_core.SeekerError } {
+    if numeric {
+        fail mget_version_numeric_range_error(text)
+    }
+    fail mget_version_range_error(text)
+}
+
+/// Converts a decimal or exponent version number exactly, truncating toward zero. `numeric`
+/// selects the unquoted JSON-number range error instead of the string parse errors.
+priv fn mget_version_decimal(text: str, numeric: bool) -> i64 fails { seeker_core.SeekerError } {
+    let n = text.len()
+    if n == 0 {
+        fail mget_version_parse_error(text)
+    }
+    let at: u64 = 0
+    let negative = text.byte(0) == '-'
+    if text.byte(0) == '+' || text.byte(0) == '-' {
+        at = 1
+        if at == n {
+            fail mget_version_parse_error(text)
+        }
+    }
+    let digits: Vec<u8> = []
+    let frac_len: u64 = 0
+    let seen_digit = false
+    let seen_dot = false
+    while at < n {
+        let c = text.byte(at)
+        if c >= '0' && c <= '9' {
+            digits.push(c - '0')
+            seen_digit = true
+            if seen_dot {
+                frac_len += 1
+            }
+            at += 1
+        } else if c == '.' && !seen_dot {
+            seen_dot = true
+            at += 1
+        } else {
+            break
+        }
+    }
+    if !seen_digit {
+        fail mget_version_parse_error(text)
+    }
+    let exp_neg = false
+    let exp_mag: u64 = 0
+    let exp_sat: u64 = 1000000000000000000
+    if at < n && (text.byte(at) == 'e' || text.byte(at) == 'E') {
+        at += 1
+        if at < n && (text.byte(at) == '+' || text.byte(at) == '-') {
+            exp_neg = text.byte(at) == '-'
+            at += 1
+        }
+        let exp_digits: u64 = 0
+        while at < n {
+            let c = text.byte(at)
+            if c < '0' || c > '9' {
+                fail mget_version_parse_error(text)
+            }
+            let d = (c - '0').to_u64()
+            if exp_mag < exp_sat {
+                if exp_mag > (exp_sat - d) / 10 {
+                    exp_mag = exp_sat
+                } else {
+                    exp_mag = exp_mag * 10 + d
+                }
+            }
+            exp_digits += 1
+            at += 1
+        }
+        if exp_digits == 0 {
+            fail mget_version_parse_error(text)
+        }
+    }
+    if at != n {
+        fail mget_version_parse_error(text)
+    }
+    let start: u64 = 0
+    while start < digits.len() && digits[start] == 0 {
+        start += 1
+    }
+    let sig_len = digits.len() - start
+    if sig_len == 0 {
+        return 0
+    }
+    let exponent: i64 = if exp_neg { 0 - exp_mag.to_i64() } else { exp_mag.to_i64() }
+    let shift = exponent - frac_len.to_i64()
+    let limit: u64 = if negative { MGET_VERSION_MAX_NEG } else { MGET_VERSION_MAX_POS }
+    let mag: u64 = 0
+    if shift >= 0 {
+        let sh = shift.to_u64()
+        if sig_len > 19 || sh > 19 || sig_len + sh > 19 {
+            mget_version_range_fail(text, numeric)?
+        }
+        for j in 0..sig_len {
+            let d = digits[start + j].to_u64()
+            if mag > (limit - d) / 10 {
+                mget_version_range_fail(text, numeric)?
+            }
+            mag = mag * 10 + d
+        }
+        for _ in 0..sh {
+            if mag > limit / 10 {
+                mget_version_range_fail(text, numeric)?
+            }
+            mag = mag * 10
+        }
+    } else {
+        let drop = (0 - shift).to_u64()
+        if drop >= sig_len {
+            return 0
+        }
+        let keep = sig_len - drop
+        for j in 0..keep {
+            let d = digits[start + j].to_u64()
+            if mag > (limit - d) / 10 {
+                mget_version_range_fail(text, numeric)?
+            }
+            mag = mag * 10 + d
+        }
+    }
+    if negative {
+        if mag == MGET_VERSION_MAX_NEG {
+            return std.i64.MIN
+        }
+        return 0 - mag.to_i64()
+    }
+    mag.to_i64()
+}
+
+/// A JSON float version truncates toward zero, refusing values outside i64.
+priv fn mget_version_float(val: f64) -> i64 fails { seeker_core.SeekerError } {
+    if !std.f64.is_finite(val) {
+        fail mget_version_numeric_range_error("NaN")
+    }
+    let whole = std.f64.trunc(val)
+    // A parsed Float at either boundary may have rounded in from an out-of-range JSON integer,
+    // or from a valid extreme fraction; the raw-body selector keeps the exact token.
+    if whole >= 9223372036854775808.0 || whole <= -9223372036854775808.0 {
+        let shown = ""
+        std.text.push_f64_shortest(mut shown, val)
+        fail mget_version_numeric_range_error(shown)
+    }
+    whole.to_i64()
+}
+
+priv fn mget_version_walk_number(mut out: Option<i64>, name: str, v: seeker_core.JsonVal, defer_float: bool) fails { seeker_core.SeekerError } {
+    match v {
+        .Null => {},
+        .Array { items } => {
+            for item in items {
+                mget_version_walk_number(mut out, name, item, defer_float)?
+            }
+        },
+        .Object { fields } => {
+            // An object nested in an array is transparent to the entry parser: its keys
+            // become the effective field names for the scalars inside.
+            for f in fields {
+                if f.0 == "version" {
+                    mget_version_walk_number(mut out, f.0, f.1, defer_float)?
+                } else if f.0 == "version_type" {
+                    let discarded: Option<str> = .None
+                    mget_version_walk_type(mut discarded, f.0, f.1, defer_float)?
+                }
+            }
+        },
+        .Int { val } => out = .Some(val),
+        .Float { val } => {
+            if !defer_float {
+                out = .Some(mget_version_float(val)?)
+            }
+        },
+        .Str { val } => out = .Some(mget_version_decimal(val, false)?),
+        .Bool { val } => {
+            let token: str = if val { "VALUE_TRUE" } else { "VALUE_FALSE" }
+            fail seeker_core.SeekerError.new(400, "json_parse_exception", "Current token ($token) not numeric, can not use numeric value accessors")
+        },
+    }
+}
+
+/// Converts one parsed `version` value from the tree: null and empty traversals are absent,
+/// arrays keep the last scalar, floats truncate, and numeric strings parse exactly (including
+/// decimal and exponent forms) before truncating toward zero.
+pub fn mget_version_number(v: seeker_core.JsonVal) -> Option<i64> fails { seeker_core.SeekerError } {
+    let out: Option<i64> = .None
+    mget_version_walk_number(mut out, "version", v, false)?
+    move out
+}
+
+/// Refuses every `version` scalar the raw selector scan refuses, except a float's range:
+/// the parsed tree has lost the exact numeric token a range error must quote, so the raw
+/// scan refuses those (in wire order, in the non-duplicate path). Used while parsing an
+/// entry so an invalid version keeps its place ahead of later fields and duplicates.
+pub fn mget_version_check_number(v: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let out: Option<i64> = .None
+    mget_version_walk_number(mut out, "version", v, true)?
+}
+
+priv fn mget_version_type_error(text: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "illegal_argument_exception", "No version type match [$text]")
+}
+
+priv fn mget_version_walk_type(mut out: Option<str>, name: str, v: seeker_core.JsonVal, defer_float: bool) fails { seeker_core.SeekerError } {
+    match v {
+        .Null => {},
+        .Array { items } => {
+            for item in items {
+                mget_version_walk_type(mut out, name, item, defer_float)?
+            }
+        },
+        .Object { fields } => {
+            for f in fields {
+                if f.0 == "version_type" {
+                    mget_version_walk_type(mut out, f.0, f.1, defer_float)?
+                } else if f.0 == "version" {
+                    let discarded: Option<i64> = .None
+                    mget_version_walk_number(mut discarded, f.0, f.1, defer_float)?
+                }
+            }
+        },
+        .Str { val } => {
+            if val != "internal" && val != "external" && val != "external_gt" && val != "external_gte" {
+                fail mget_version_type_error(val)
+            }
+            out = .Some(val.clone())
+        },
+        .Int { .. } | .Float { .. } => {
+            if !defer_float {
+                let text: str = v.to_json()
+                fail mget_version_type_error(text)
+            }
+        },
+        .Bool { .. } => {
+            let text: str = v.to_json()
+            fail mget_version_type_error(text)
+        },
+    }
+}
+
+/// Validates one parsed `version_type` value: null and empty traversals are absent, arrays keep
+/// the last scalar, and only the four lowercase reference selectors are accepted.
+pub fn mget_version_type(v: seeker_core.JsonVal) -> Option<str> fails { seeker_core.SeekerError } {
+    let out: Option<str> = .None
+    mget_version_walk_type(mut out, "version_type", v, false)?
+    move out
+}
+
+/// Refuses every `version_type` scalar the raw selector scan refuses, except a float's:
+/// the parsed tree has lost the exact numeric token the error must quote, so the raw scan
+/// refuses those. Used while parsing an entry to keep its wire-order error priority.
+pub fn mget_version_check_type(v: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let out: Option<str> = .None
+    mget_version_walk_type(mut out, "version_type", v, true)?
+}
+
+/// Unified tree walker mirroring `scan_mget_entry_walk` and `mget_entry_walk`/`mget_object_walk`.
+priv fn walk_mget_entry_tree(current: str, v: seeker_core.JsonVal, assign: bool, mut version: Option<i64>, mut version_type: str) -> str fails { seeker_core.SeekerError } {
+    match v {
+        .Null => current.clone(),
+        .Array { items } => {
+            if !assign && (current == "_source" || current == "stored_fields") {
+                return current.clone()
+            }
+            let next = current.clone()
+            for item in items {
+                if assign {
+                    next = walk_mget_entry_tree(next, item, true, mut version, mut version_type)?
+                } else {
+                    let _ = walk_mget_entry_tree(current, item, false, mut version, mut version_type)?
+                }
+            }
+            next
+        },
+        .Object { fields } => {
+            if !assign {
+                if current == "_source" {
+                    return current.clone()
+                }
+                for f in fields {
+                    let _ = walk_mget_entry_tree(f.0, f.1, false, mut version, mut version_type)?
+                }
+                return current.clone()
+            }
+            let next = current.clone()
+            for f in fields {
+                next = walk_mget_entry_tree(f.0, f.1, true, mut version, mut version_type)?
+            }
+            next
+        },
+        .Int { val } => {
+            if current == "version" {
+                if assign {
+                    version = .Some(val)
+                }
+            } else if current == "version_type" {
+                let text: str = v.to_json()
+                fail mget_version_type_error(text)
+            }
+            current.clone()
+        },
+        .Float { val } => {
+            if current == "version" {
+                let parsed = mget_version_float(val)?
+                if assign {
+                    version = .Some(parsed)
+                }
+            } else if current == "version_type" {
+                let text: str = v.to_json()
+                fail mget_version_type_error(text)
+            }
+            current.clone()
+        },
+        .Str { val } => {
+            if current == "version" {
+                let parsed = mget_version_decimal(val, false)?
+                if assign {
+                    version = .Some(parsed)
+                }
+            } else if current == "version_type" {
+                if val != "internal" && val != "external" && val != "external_gt" && val != "external_gte" {
+                    fail mget_version_type_error(val)
+                }
+                if assign {
+                    version_type = val.clone()
+                }
+            }
+            current.clone()
+        },
+        .Bool { val } => {
+            if current == "version" {
+                let token: str = if val { "VALUE_TRUE" } else { "VALUE_FALSE" }
+                fail seeker_core.SeekerError.new(400, "json_parse_exception", "Current token ($token) not numeric, can not use numeric value accessors")
+            } else if current == "version_type" {
+                let text: str = v.to_json()
+                fail mget_version_type_error(text)
+            }
+            current.clone()
+        },
+    }
+}
+
+/// The read-only selector of one parsed `_mget` item. Fields are read in wire order so invalid
+/// `version` and `version_type` keep the entry parser's error priority. Prefer the raw-body
+/// `mget_version_selectors` when the request bytes are available; this tree path refuses
+/// boundary floats whose original numeric token is no longer present.
+pub fn mget_version_selector(item: seeker_core.JsonVal) -> MgetVersion fails { seeker_core.SeekerError } {
+    let version: Option<i64> = .None
+    let version_type = "internal"
+    for field in fields_of(item) {
+        let name: str = field.0.clone()
+        let val = field.1.clone()
+        if val is .Null {
+            continue
+        }
+        if name == "_source" {
+            continue
+        }
+        if val is .Object { .. } {
+            let _ = walk_mget_entry_tree(name, val, false, mut version, mut version_type)?
+            continue
+        }
+        if name == "stored_fields" {
+            continue
+        }
+        let _ = walk_mget_entry_tree(name, val, true, mut version, mut version_type)?
+    }
+    MgetVersion { version, version_type }
+}
+
+/// Unified raw JSON entry walker mirroring `mget_entry_walk` and `mget_object_walk`:
+/// preserves exact numeric tokens, handles cross-field extraction, propagates effective field
+/// names across array siblings when `assign == true`, and skips `_source`/`stored_fields`
+/// containers properly when `assign == false`.
+/// `ord` counts the version-effective scalars read, before each is validated.
+priv fn scan_mget_entry_walk(mut cur: std.json.Pull, current: str, assign: bool, mut version: Option<i64>, mut version_type: str, mut ord: u64) -> str fails { std.json.Bad, seeker_core.SeekerError } {
+    match cur.peek_kind()? {
+        .Null => {
+            cur.read_null()?
+            current.clone()
+        },
+        .Bool => {
+            if current == "version" {
+                ord += 1
+                let val = cur.read_bool()?
+                let token: str = if val { "VALUE_TRUE" } else { "VALUE_FALSE" }
+                fail seeker_core.SeekerError.new(400, "json_parse_exception", "Current token ($token) not numeric, can not use numeric value accessors")
+            } else if current == "version_type" {
+                ord += 1
+                let val = cur.read_bool()?
+                let text: str = if val { "true" } else { "false" }
+                fail mget_version_type_error(text)
+            } else {
+                cur.skip_value()?
+            }
+            current.clone()
+        },
+        .Number => {
+            if current == "version" {
+                ord += 1
+                let raw = cur.read_raw()?
+                let text = std.text.from_utf8_lossy(raw)
+                let parsed = mget_version_decimal(text, true)?
+                if assign {
+                    version = .Some(parsed)
+                }
+            } else if current == "version_type" {
+                ord += 1
+                let raw = cur.read_raw()?
+                let text = std.text.from_utf8_lossy(raw)
+                fail mget_version_type_error(text)
+            } else {
+                cur.skip_value()?
+            }
+            current.clone()
+        },
+        .Str => {
+            if current == "version" {
+                ord += 1
+                let text = cur.read_str()?
+                let parsed = mget_version_decimal(text, false)?
+                if assign {
+                    version = .Some(parsed)
+                }
+            } else if current == "version_type" {
+                ord += 1
+                let text = cur.read_str()?
+                if text != "internal" && text != "external" && text != "external_gt" && text != "external_gte" {
+                    fail mget_version_type_error(text)
+                }
+                if assign {
+                    version_type = move text
+                }
+            } else {
+                cur.skip_value()?
+            }
+            current.clone()
+        },
+        .Array => {
+            if !assign && (current == "_source" || current == "stored_fields") {
+                cur.skip_value()?
+                return current.clone()
+            }
+            cur.enter_array()?
+            let next = current.clone()
+            while cur.next_elem_kind()? is .Some(_) {
+                if assign {
+                    next = scan_mget_entry_walk(mut cur, next, true, mut version, mut version_type, mut ord)?
+                } else {
+                    let _ = scan_mget_entry_walk(mut cur, current, false, mut version, mut version_type, mut ord)?
+                }
+            }
+            next
+        },
+        .Object => {
+            if !assign {
+                if current == "_source" {
+                    cur.skip_value()?
+                    return current.clone()
+                }
+                cur.enter_object()?
+                while cur.next_field_key()? is .Some(raw_key) {
+                    let k = std.json.key_str(raw_key)?
+                    let _ = scan_mget_entry_walk(mut cur, k, false, mut version, mut version_type, mut ord)?
+                }
+                return current.clone()
+            }
+            cur.enter_object()?
+            let next = current.clone()
+            while cur.next_field_key()? is .Some(raw_key) {
+                let k = std.json.key_str(raw_key)?
+                next = scan_mget_entry_walk(mut cur, k, true, mut version, mut version_type, mut ord)?
+            }
+            next
+        },
+    }
+}
+
+/// One raw `docs` entry's selector, honouring wire order across its fields and arrays.
+priv fn scan_mget_version_entry(mut cur: std.json.Pull, mut ord: u64) -> MgetVersion fails { std.json.Bad, seeker_core.SeekerError } {
+    let version: Option<i64> = .None
+    let version_type = "internal"
+    cur.enter_object()?
+    while cur.next_field_key()? is .Some(raw_key) {
+        let name = std.json.key_str(raw_key)?
+        if cur.peek_kind()? is .Null {
+            cur.read_null()?
+            continue
+        }
+        if name == "_source" {
+            cur.skip_value()?
+            continue
+        }
+        if cur.peek_kind()? is .Object {
+            let _ = scan_mget_entry_walk(mut cur, name, false, mut version, mut version_type, mut ord)?
+            continue
+        }
+        if name == "stored_fields" {
+            cur.skip_value()?
+            continue
+        }
+        let _ = scan_mget_entry_walk(mut cur, name, true, mut version, mut version_type, mut ord)?
+    }
+    MgetVersion { version, version_type }
+}
+
+/// The raw body in the same item order as `parse_mget_specs`: each `docs` entry's selector and
+/// a default selector for each `ids` entry. Stops cleanly on structural errors so deferred
+/// adjudication never replaces a captured validator error with a generic parser error.
+priv fn scan_mget_version_body(mut cur: std.json.Pull, mut ord: u64) -> Vec<MgetVersion> fails { std.json.Bad, seeker_core.SeekerError } {
+    let out: Vec<MgetVersion> = []
+    if !(cur.peek_kind()? is .Object) {
+        return move out
+    }
+    cur.enter_object()?
+    while cur.next_field_key()? is .Some(raw_key) {
+        let name = std.json.key_str(raw_key)?
+        if !(cur.peek_kind()? is .Array) {
+            return move out
+        }
+        if name == "docs" {
+            cur.enter_array()?
+            while cur.next_elem_kind()? is .Some(_) {
+                if !(cur.peek_kind()? is .Object) {
+                    return move out
+                }
+                out.push(scan_mget_version_entry(mut cur, mut ord)?)
+            }
+        } else if name == "ids" {
+            cur.enter_array()?
+            while cur.next_elem_kind()? is .Some(_) {
+                let kind = cur.peek_kind()?
+                if kind is .Object || kind is .Array || kind is .Null {
+                    return move out
+                }
+                cur.skip_value()?
+                out.push(MgetVersion { version: .None, version_type: "internal" })
+            }
+        } else {
+            return move out
+        }
+    }
+    move out
+}
+
+/// Parses every item's selector from the raw request body, preserving exact numeric tokens for
+/// range validation and failing the whole request on the first bad value in wire order. Call
+/// immediately after `parse_mget_specs` and before URL checks or `validate_mget_specs`.
+pub fn mget_version_selectors_counted(body: [u8], mut ord: u64) -> Vec<MgetVersion> fails { seeker_core.SeekerError } {
+    try {
+        let cur = std.json.Pull.new(body)
+        let out = scan_mget_version_body(mut cur, mut ord)?
+        move out
+    } catch {
+        std.json.Bad { .. } => fail seeker_core.SeekerError.parse_error("failed to parse multi get request"),
+        _ => ?,
+    }
+}
+
+pub fn mget_version_selectors(body: [u8]) -> Vec<MgetVersion> fails { seeker_core.SeekerError } {
+    let ord: u64 = 0
+    mget_version_selectors_counted(body, mut ord)?
+}
+
+/// Adjudicates a deferred version float carried on the parsed specs against the raw bytes.
+/// The tree validator defers every version float to this raw scan, which quotes exact tokens,
+/// so a float that overflows or is mistyped must win over a later tree error the entry parser
+/// captured on a `__mget_deferred` marker. `ord` counts version-effective scalars the same way
+/// in both scans, so the raw error wins exactly when its scalar is no later than the captured
+/// error's. Returns whether a marker was present, the error to fail with, and the raw selectors.
+pub fn mget_deferred_adjudicate(specs: Vec<seeker_core.JsonVal>, raw: [u8]) -> (bool, Option<seeker_core.SeekerError>, Vec<MgetVersion>) {
+    let seen = false
+    let captured: Option<seeker_core.SeekerError> = .None
+    let captured_at: u64 = 0
+    for spec in specs {
+        let .Some(mark) = spec.get("__mget_deferred") else { continue }
+        seen = true
+        if captured is .None && mark.get("reason") is .Some(_) {
+            let status: u16 = match mark.get("status") {
+                .Some(.Int { val }) => val.to_u16(),
+                _ => 400,
+            }
+            captured = .Some(seeker_core.SeekerError.new(status, sget(mark, "type"), sget(mark, "reason")))
+            captured_at = match mark.get("at") {
+                .Some(.Int { val }) => val.to_u64(),
+                _ => 0,
+            }
+        }
+    }
+    if !seen {
+        return (false, .None, [])
+    }
+    let ord: u64 = 0
+    let scanned: Result<Vec<MgetVersion>, seeker_core.SeekerError> = try mget_version_selectors_counted(raw, mut ord)
+    match move scanned {
+        .Err(raw_err) => {
+            let chosen: Option<seeker_core.SeekerError> = .Some(raw_err)
+            match move captured {
+                .Some(held) => {
+                    if ord > captured_at {
+                        chosen = .Some(move held)
+                    }
+                },
+                .None => {},
+            }
+            (true, move chosen, [])
+        },
+        .Ok(list) => (true, move captured, move list),
+    }
+}
+
+priv fn mget_version_equal(wanted: i64, current: u64) -> bool {
+    if wanted < 0 {
+        return false
+    }
+    wanted.to_u64() == current
+}
+
+/// Whether the selector accepts a live hit. A missing selector or no live hit (missing or
+/// deleted document) never conflicts; every accepted version type compares equal only.
+pub fn mget_version_matches(selector: MgetVersion, live_version: Option<u64>) -> bool {
+    let _ = selector.version_type
+    let .Some(wanted) = selector.version else { return true }
+    let .Some(current) = live_version else { return true }
+    mget_version_equal(wanted, current)
+}
+
+/// The ordered item error object when a selector conflicts with a live hit, or `.None` when no
+/// check runs, the document is missing/deleted, or the versions equal. `hit` must carry the
+/// concrete resolved index name, UUID and shard of the actual live document, never the alias.
+pub fn mget_version_conflict(selector: MgetVersion, hit: Option<MgetVersionHit>) -> Option<seeker_core.JsonVal> {
+    let .Some(h) = hit else { return .None }
+    let .Some(wanted) = selector.version else { return .None }
+    if mget_version_equal(wanted, h.version) {
+        return .None
+    }
+    let reason = "[${h.id}]: version conflict, current version [${h.version}] is different than the one provided [$wanted]"
+    let root = jo([
+        ("type", js("version_conflict_engine_exception")),
+        ("reason", js(reason)),
+        ("index", js(h.index)),
+        ("shard", js("${h.shard}")),
+        ("index_uuid", js(h.uuid)),
+    ])
+    let error = jo([
+        ("root_cause", ja([root])),
+        ("type", js("version_conflict_engine_exception")),
+        ("reason", js(reason)),
+        ("index", js(h.index)),
+        ("shard", js("${h.shard}")),
+        ("index_uuid", js(h.uuid)),
+    ])
+    let item = jo([
+        ("_index", js(h.index)),
+        ("_id", js(h.id)),
+        ("error", error),
+    ])
+    return .Some(item)
+}

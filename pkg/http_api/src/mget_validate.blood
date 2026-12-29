@@ -1,0 +1,466 @@
+namespace seeker_http
+
+/// The JSON token name the reference parser uses in its parse errors.
+priv fn mget_token(v: seeker_core.JsonVal) -> str {
+    match v {
+        .Null => "VALUE_NULL",
+        .Bool { .. } => "VALUE_BOOLEAN",
+        .Int { .. } | .Float { .. } => "VALUE_NUMBER",
+        .Str { .. } => "VALUE_STRING",
+        .Array { .. } => "START_ARRAY",
+        .Object { .. } => "START_OBJECT",
+    }
+}
+
+priv fn mget_parse(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "parse_exception", reason)
+}
+
+priv fn mget_unexpected(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.parse_error(reason)
+}
+
+priv fn mget_illegal(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "illegal_argument_exception", reason)
+}
+
+/// The first version float the tree validator deferred to the raw selector scan, and the
+/// count of version-effective scalars read so far in wire order. The raw scan counts the
+/// same scalars, so an overflowing or mistyped float keeps its place ahead of a later
+/// entry-parser error, which `parse_mget_specs_open` captures on a marker instead of
+/// raising while a deferred float is outstanding.
+@derive(Copy)
+priv struct MgetDeferred {
+    pub seen: bool,
+    pub candidate_at: u64,
+    pub ord: u64,
+    pub attached: bool,
+}
+
+priv fn mget_deferred_note(mut state: MgetDeferred, name: str, v: seeker_core.JsonVal) {
+    if name == "version" || name == "version_type" {
+        state.ord += 1
+        let defer = (name == "version" && v is .Float { .. }) || (name == "version_type" && (v is .Int { .. } || v is .Float { .. }))
+        if defer && !state.seen {
+            state.seen = true
+            state.candidate_at = state.ord
+        }
+    }
+}
+
+priv fn mget_seen_marker(state: MgetDeferred) -> seeker_core.JsonVal {
+    jo([("candidate_at", ju(state.candidate_at))])
+}
+
+priv fn mget_captured_spec(e: seeker_core.SeekerError, at: u64) -> seeker_core.JsonVal {
+    let spec = jobj0()
+    spec.set_field("__mget_deferred", jo([("status", ju(e.status.to_u64())), ("type", js(e.err_type)), ("reason", js(e.reason)), ("at", ju(at))]))
+    move spec
+}
+
+/// One scalar as the string the reference reads: strings stay, numbers and booleans use their
+/// JSON spelling.
+priv fn mget_typed_scalar(v: seeker_core.JsonVal) -> Option<str> {
+    match v {
+        .Str { val } => .Some(val.clone()),
+        .Int { .. } | .Float { .. } | .Bool { .. } => .Some(v.to_json()),
+        _ => .None,
+    }
+}
+
+/// One scalar seen while walking the tokens of a direct object value. Recognised inner names
+/// are accepted by the reference parser but never applied to the item.
+priv fn mget_object_scalar(name: str, v: seeker_core.JsonVal, mut state: MgetDeferred) fails { seeker_core.SeekerError } {
+    mget_deferred_note(mut state, name, v)
+    if name == "_index" || name == "_id" || name == "routing" {
+        return
+    }
+    if name == "_source" {
+        if v is .Int { .. } || v is .Float { .. } {
+            fail mget_parse("illegal type for _source: [VALUE_NUMBER]")
+        }
+        return
+    }
+    if name == "fields" {
+        fail mget_unexpected("Unsupported field [fields] used, expected [stored_fields] instead")
+    }
+    if name == "version" {
+        mget_version_check_number(v)?
+        return
+    }
+    if name == "version_type" {
+        mget_version_check_type(v)?
+        return
+    }
+    if name == "stored_fields" {
+        return
+    }
+    fail mget_parse("failed to parse multi get request. unknown field [$name]")
+}
+
+/// Whether one child step continues the still-open container chain.
+priv fn mget_step_matches(step: MgetStep, want: MgetStep) -> bool {
+    match step {
+        .Key { name } => match want {
+            .Key { name: other } => name == other,
+            .Index { .. } => false,
+        },
+        .Index { at } => match want {
+            .Index { at: other } => at == other,
+            .Key { .. } => false,
+        },
+    }
+}
+
+/// The open-chain state of a child of the current container: only the one path leading to the
+/// duplicate stays open, and once that path is passed no descendant is open.
+priv fn mget_child_state(open: Vec<MgetStep>, at: u64, on_chain: bool, step: MgetStep) -> (u64, bool) {
+    if !on_chain || at >= open.len() {
+        return (0, false)
+    }
+    if mget_step_matches(open[at].clone(), step) {
+        return (at + 1, true)
+    }
+    (0, false)
+}
+
+/// Walk the tokens a direct object value outside `_source` exposes to the reference entry
+/// parser. A nested object finishes the reference item loop early, so any completed object
+/// ends as the docs-element refusal except one still open at a duplicate key; the first inner
+/// scalar refusal wins in wire order.
+priv fn mget_object_walk(name: str, v: seeker_core.JsonVal, open: Vec<MgetStep>, at: u64, on_chain: bool, mut state: MgetDeferred) fails { seeker_core.SeekerError } {
+    match v {
+        .Null => {},
+        .Str { .. } | .Int { .. } | .Float { .. } | .Bool { .. } => {
+            mget_object_scalar(name, v, mut state)?
+        },
+        .Array { items } => {
+            if name == "fields" {
+                fail mget_unexpected("Unsupported field [fields] used, expected [stored_fields] instead")
+            }
+            if name != "stored_fields" && name != "_source" {
+                let idx: u64 = 0
+                for item in items {
+                    let (child_at, child_chain) = mget_child_state(open, at, on_chain, .Index { at: idx })
+                    mget_object_walk(name, item, open, child_at, child_chain, mut state)?
+                    idx += 1
+                }
+            }
+        },
+        .Object { fields } => {
+            if name != "_source" {
+                for f in fields {
+                    let (child_at, child_chain) = mget_child_state(open, at, on_chain, .Key { name: f.0.clone() })
+                    mget_object_walk(f.0, f.1, open, child_at, child_chain, mut state)?
+                }
+                if !on_chain {
+                    fail mget_illegal("docs array element should include an object")
+                }
+            }
+        },
+    }
+}
+
+/// Apply one non-null scalar under the field name the reference parser currently holds.
+priv fn mget_entry_apply(mut norm: seeker_core.JsonVal, name: str, v: seeker_core.JsonVal, mut state: MgetDeferred) fails { seeker_core.SeekerError } {
+    mget_deferred_note(mut state, name, v)
+    if name == "_index" || name == "_id" || name == "routing" {
+        let text: str = mget_typed_scalar(v) ?? v.to_json()
+        norm.set_field(name, js(text))
+        return
+    }
+    if name == "_source" {
+        if v is .Int { .. } || v is .Float { .. } {
+            fail mget_parse("illegal type for _source: [VALUE_NUMBER]")
+        }
+        norm.set_field("_source", v.clone())
+        return
+    }
+    if name == "fields" {
+        fail mget_unexpected("Unsupported field [fields] used, expected [stored_fields] instead")
+    }
+    if name == "version" {
+        mget_version_check_number(v)?
+        norm.set_field(name, v.clone())
+        return
+    }
+    if name == "version_type" {
+        mget_version_check_type(v)?
+        norm.set_field(name, v.clone())
+        return
+    }
+    if name == "stored_fields" {
+        norm.set_field(name, v.clone())
+        return
+    }
+    fail mget_parse("failed to parse multi get request. unknown field [$name]")
+}
+
+/// Walk one entry value as the reference parser's token stream: arrays keep the current field
+/// name, nested object keys replace it, and only non-null scalars assign. Returns the current
+/// field name for later siblings in the same container.
+priv fn mget_entry_walk(mut norm: seeker_core.JsonVal, current: str, v: seeker_core.JsonVal, mut state: MgetDeferred) -> str fails { seeker_core.SeekerError } {
+    match v {
+        .Null => current.clone(),
+        .Array { items } => {
+            let cur = current.clone()
+            for item in items {
+                cur = mget_entry_walk(mut norm, cur, item, mut state)?
+            }
+            cur
+        },
+        .Object { fields } => {
+            let cur = current.clone()
+            for f in fields {
+                cur = mget_entry_walk(mut norm, f.0, f.1, mut state)?
+            }
+            cur
+        },
+        .Str { .. } | .Int { .. } | .Float { .. } | .Bool { .. } => {
+            mget_entry_apply(mut norm, current, v, mut state)?
+            current.clone()
+        },
+    }
+}
+
+/// One parsed document entry with its recognised keys, normalised ids and absent or null
+/// `_index` left unset so the path default applies. Values the references declare unknown fail
+/// during parsing, before request validation.
+priv fn mget_entry_parse(entry: seeker_core.JsonVal, open: Vec<MgetStep>, at: u64, on_chain: bool, mut state: MgetDeferred) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let norm = jobj0()
+    for f in fields_of(entry) {
+        let name: str = f.0.clone()
+        let val = f.1.clone()
+        // Null values are ignored by the reference entry parser, including `_id` and `_index`.
+        if val is .Null {
+            continue
+        }
+        if name == "_source" {
+            if val is .Int { .. } || val is .Float { .. } {
+                fail mget_parse("illegal type for _source: [VALUE_NUMBER]")
+            }
+            norm.set_field("_source", val.clone())
+            continue
+        }
+        if val is .Object { .. } {
+            let (child_at, child_chain) = mget_child_state(open, at, on_chain, .Key { name: name.clone() })
+            mget_object_walk(name, val, open, child_at, child_chain, mut state)?
+            continue
+        }
+        if name == "fields" {
+            fail mget_unexpected("Unsupported field [fields] used, expected [stored_fields] instead")
+        }
+        // `version` and `version_type` fall through to the entry walk below: scalars set
+        // the normalised field as before, and an object nested in an array is transparent,
+        // its keys becoming the effective names, exactly as the reference token stream.
+        if name == "stored_fields" {
+            norm.set_field(name, val.clone())
+            continue
+        }
+        let _ = mget_entry_walk(mut norm, name, val, mut state)?
+    }
+    norm
+}
+
+/// Parse the `_mget` request body only: top-level shape and keys, then every item's shape and
+/// keys in wire order. Missing indexes and IDs are validation, not parsing.
+fn parse_mget_specs(body: seeker_core.JsonVal) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let open: Vec<MgetStep> = []
+    parse_mget_specs_open(body, open, 0, false)?
+}
+
+/// Parse a request body with the still-open container chain from a duplicate-prefix pull walk,
+/// so synthetic closes on that chain are not treated as completed direct objects.
+fn parse_mget_specs_open(body: seeker_core.JsonVal, open: Vec<MgetStep>, at: u64, on_chain: bool) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    if !(body is .Object { .. }) {
+        let kind = mget_token(body)
+        fail mget_unexpected("unexpected token [$kind], expected [START_OBJECT]")
+    }
+    let wanted: Vec<seeker_core.JsonVal> = []
+    let state = MgetDeferred { seen: false, candidate_at: 0, ord: 0, attached: false }
+    for part in fields_of(body) {
+        let name: str = part.0.clone()
+        let val = part.1.clone()
+        if !(val is .Array { .. }) {
+            let kind = mget_token(val)
+            let err = mget_unexpected("unexpected token [$kind], expected [FIELD_NAME] or [START_ARRAY]")
+            if state.seen {
+                wanted.push(mget_captured_spec(err, state.ord))
+                return move wanted
+            }
+            fail err
+        }
+        if name == "docs" {
+            let (array_at, array_chain) = mget_child_state(open, at, on_chain, .Key { name: name.clone() })
+            let idx: u64 = 0
+            for item in val.as_array() ?? [] {
+                if !(item is .Object { .. }) {
+                    let err = mget_illegal("docs array element should include an object")
+                    if state.seen {
+                        wanted.push(mget_captured_spec(err, state.ord))
+                        return move wanted
+                    }
+                    fail err
+                }
+                let (item_at, item_chain) = mget_child_state(open, array_at, array_chain, .Index { at: idx })
+                let parsed_item: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try mget_entry_parse(item, open, item_at, item_chain, mut state)
+                match move parsed_item {
+                    .Ok(norm) => {
+                        if state.seen && !state.attached {
+                            norm.set_field("__mget_deferred", mget_seen_marker(state))
+                            state.attached = true
+                        }
+                        wanted.push(move norm)
+                    },
+                    .Err(err) => {
+                        if state.seen {
+                            wanted.push(mget_captured_spec(err, state.ord))
+                            return move wanted
+                        }
+                        fail err
+                    },
+                }
+                idx += 1
+            }
+        } else if name == "ids" {
+            for item in val.as_array() ?? [] {
+                match mget_typed_scalar(item) {
+                    .Some(id) => {
+                        let spec = jobj0()
+                        spec.set_field("_id", js(id))
+                        wanted.push(spec)
+                    },
+                    .None => {
+                        let err = mget_illegal("ids array element should only contain ids")
+                        if state.seen {
+                            wanted.push(mget_captured_spec(err, state.ord))
+                            return move wanted
+                        }
+                        fail err
+                    },
+                }
+            }
+        } else {
+            let err = mget_unexpected("unknown key [$name] for a START_ARRAY, expected [docs] or [ids]")
+            if state.seen {
+                wanted.push(mget_captured_spec(err, state.ord))
+                return move wanted
+            }
+            fail err
+        }
+    }
+    move wanted
+}
+
+/// The default-aware index of one parsed item: an explicit non-null `_index` wins, including
+/// an explicitly empty one, while an absent or null one inherits the path default.
+fn mget_index(w: seeker_core.JsonVal, default_index: str) -> str {
+    if w.get("_index") is .Some(_) {
+        return sget(w, "_index")
+    }
+    default_index.clone()
+}
+
+/// The whole-request validation after parsing and URL checks: at least one item, and for every
+/// item in wire order a missing index (only when no path default exists) then a missing ID.
+/// Explicitly empty index or ID values are present here and fail later as item errors.
+fn validate_mget_specs(default_index: str, specs: Vec<seeker_core.JsonVal>) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    if specs.is_empty() {
+        fail seeker_core.SeekerError.new(400, "action_request_validation_exception", "Validation Failed: 1: no documents to get;")
+    }
+    let errors: Vec<str> = []
+    for k in 0..specs.len() {
+        let w = specs[k].clone()
+        if w.get("_index") is .None && default_index.is_empty() {
+            errors.push("index is missing for doc $k;")
+        }
+        if w.get("_id") is .None {
+            errors.push("id is missing for doc $k;")
+        }
+    }
+    if !errors.is_empty() {
+        let reason: str = "Validation Failed: "
+        let n: u64 = 1
+        for msg in errors {
+            reason.push("$n: $msg")
+            n += 1
+        }
+        fail seeker_core.SeekerError.new(400, "action_request_validation_exception", reason)
+    }
+    specs.clone()
+}
+
+/// Parse and validate one `_mget` body for paths that do not need separate URL checks.
+fn mget_specs(default_index: str, body: seeker_core.JsonVal) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let parsed = parse_mget_specs(body)?
+    validate_mget_specs(default_index, parsed)?
+}
+
+/// Refuse an empty index before resolution treats it as `_all`, and names with surrounding
+/// whitespace that `resolve` would trim to an existing index.
+fn mget_check_index(index: str) fails { seeker_core.SeekerError } {
+    if index.is_empty() || index != index.trim() {
+        fail seeker_core.SeekerError.index_not_found(index)
+    }
+}
+
+/// Resolve one `_mget` target name as a literal: a concrete index, a single-index alias, or an
+/// unambiguous exact data stream. Lists, exclusions, wildcard patterns, empty names and `_all`
+/// name nothing; multi-index aliases and streams refuse instead of widening.
+fn mget_resolve_target(state: seeker_core.ClusterState, expr: str) -> str fails { seeker_core.SeekerError } {
+    mget_check_index(expr)?
+    if expr == "_all" || expr.contains("*") || expr.contains(",") || expr.starts_with("-") {
+        fail seeker_core.SeekerError.index_not_found(expr)
+    }
+    if state.indices.contains(expr) {
+        return expr.clone()
+    }
+    let alias_targets: Vec<str> = []
+    for a in state.aliases {
+        if a.alias == expr && state.indices.contains(a.index) && !alias_targets.contains(a.index) {
+            alias_targets.push(a.index.clone())
+        }
+    }
+    if alias_targets.len() > 1 {
+        let joined = std.text.join(alias_targets, ", ")
+        fail mget_illegal("alias [$expr] has more than one index associated with it [$joined], can't execute a single index op")
+    }
+    let stream_targets: Vec<str> = []
+    for s in state.data_streams {
+        if s.name == expr {
+            for index in s.indices {
+                if state.indices.contains(index) && !stream_targets.contains(index) {
+                    stream_targets.push(index.clone())
+                }
+            }
+        }
+    }
+    if stream_targets.len() > 1 {
+        fail mget_illegal("[$expr] must resolve to exactly one index")
+    }
+    let targets: Vec<str> = []
+    for name in alias_targets {
+        if !targets.contains(name) {
+            targets.push(name.clone())
+        }
+    }
+    for name in stream_targets {
+        if !targets.contains(name) {
+            targets.push(name.clone())
+        }
+    }
+    if targets.len() > 1 {
+        fail mget_illegal("[$expr] must resolve to exactly one index")
+    }
+    if targets.len() == 1 {
+        return targets[0].clone()
+    }
+    fail seeker_core.SeekerError.index_not_found(expr)
+}
+
+/// Explicitly empty IDs are item errors, not request validation failures.
+fn mget_check_id(id: str) fails { seeker_core.SeekerError } {
+    if id.is_empty() {
+        fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "Ids can't be empty")
+    }
+}

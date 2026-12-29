@@ -1,0 +1,121 @@
+namespace seeker_http
+
+/// One step from a container to the child being scanned.
+priv enum MgetStep {
+    Key { name: str },
+    Index { at: u64 },
+}
+
+/// The first repeated decoded object key in wire order, the byte offset just before it, the
+/// closing delimiters that finish the prefix parsed up to that key, and the containers still open
+/// there from the root down to the object holding that key.
+priv struct MgetDup {
+    name: str,
+    at: u64,
+    closes: Vec<u8>,
+    open: Vec<MgetStep>,
+}
+
+/// Parses one `_mget` body exactly as `parse_body`, then refuses repeated decoded object keys
+/// before the parsed tree has collapsed them. A duplicate key stops the pull parse at that key,
+/// before its value or any later syntax or unknown field is read; earlier malformed JSON wins and
+/// any earlier spec or inner error is raised from the completed prefix. Synthetic closes of still
+/// open containers do not count as completed direct objects. Ordinary bodies leave spec parsing
+/// to the caller.
+fn parse_mget_body(body: [u8]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let scanned: Result<Option<MgetDup>, std.json.Bad> = try scan_mget_keys(body)
+    if scanned is .Ok(.Some(hit)) {
+        let prefix: Vec<u8> = []
+        let i: u64 = 0
+        while i < hit.at {
+            prefix.push(body[i])
+            i += 1
+        }
+        for c in hit.closes {
+            prefix.push(c)
+        }
+        let value = parse_body(prefix.view_of())?
+        let prefix_specs = parse_mget_specs_open(value, hit.open, 0, true)?
+        let (_, deferred, _) = mget_deferred_adjudicate(prefix_specs, prefix.view_of())
+        match move deferred {
+            .Some(err) => fail err,
+            .None => {},
+        }
+        fail seeker_core.SeekerError.new(400, "json_parse_exception", "Duplicate field '${hit.name}'")
+    }
+    parse_body(body)?
+}
+
+/// The first decoded key, in wire order, that an object anywhere in the body repeats.
+fn duplicate_mget_key(body: [u8]) -> Option<str> {
+    let found: Result<Option<MgetDup>, std.json.Bad> = try scan_mget_keys(body)
+    match found {
+        .Ok(.Some(hit)) => .Some(hit.name.clone()),
+        _ => .None,
+    }
+}
+
+priv fn scan_mget_keys(body: [u8]) -> Option<MgetDup> fails { std.json.Bad } {
+    let cur = std.json.Pull.new(body)
+    scan_mget_value(mut cur)?
+}
+
+/// Walks one value with the shared JSON pull parser. Each object keeps its own decoded keys and
+/// checks a key as soon as it is read, before its value is parsed, so malformed values and later
+/// keys cannot pre-empt a duplicate. Closed ancestors append their delimiters to the prefix suffix
+/// and open ancestors record the child step that reached the duplicate.
+priv fn scan_mget_value(mut cur: std.json.Pull) -> Option<MgetDup> fails { std.json.Bad } {
+    match cur.peek_kind()? {
+        .Object => {
+            cur.enter_object()?
+            let keys: Set<str> = Set.new()
+            loop {
+                let key_at = cur.offset()
+                let .Some(raw) = cur.next_field_key()? else { break }
+                let name = std.json.key_str(raw)?
+                if !keys.insert(name.clone()) {
+                    let closes: Vec<u8> = []
+                    closes.push('}')
+                    let open: Vec<MgetStep> = []
+                    return .Some(MgetDup { name, at: key_at, closes, open })
+                }
+                if scan_mget_value(mut cur)? is .Some(hit) {
+                    let closes = hit.closes.clone()
+                    closes.push('}')
+                    let open: Vec<MgetStep> = []
+                    open.push(.Key { name: name.clone() })
+                    for step in hit.open {
+                        open.push(step.clone())
+                    }
+                    return .Some(MgetDup { name: hit.name.clone(), at: hit.at, closes, open })
+                }
+            }
+            .None
+        },
+        .Array => {
+            cur.enter_array()?
+            let idx: u64 = 0
+            loop {
+                if cur.next_elem_kind()? is .None {
+                    break
+                }
+                if scan_mget_value(mut cur)? is .Some(hit) {
+                    let closes = hit.closes.clone()
+                    closes.push(']')
+                    let open: Vec<MgetStep> = []
+                    open.push(.Index { at: idx })
+                    for step in hit.open {
+                        open.push(step.clone())
+                    }
+                    return .Some(MgetDup { name: hit.name.clone(), at: hit.at, closes, open })
+                }
+                idx += 1
+            }
+            .None
+        },
+        _ => {
+            cur.skip_value()?
+            .None
+        },
+    }
+}

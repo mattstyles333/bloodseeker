@@ -631,22 +631,46 @@ priv fn BloodseekerEngine.bulk_item_mode(mut e: BloodseekerEngine, verb: str, a:
     e.index_document(a, doc)?
 }
 
-fn mget_specs(body: seeker_core.JsonVal) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
-    let wanted: Vec<seeker_core.JsonVal> = []
-    if body.get("docs") is .Some(docs) {
-        wanted = docs.as_array() ?? []
-    } else if body.get("ids") is .Some(ids) {
-        for id in ids.as_array() ?? [] {
-            wanted.push(jo([("_id", id.clone())]))
-        }
-    } else {
-        fail bad("_mget requires [docs] or [ids]")
-    }
-    move wanted
-}
-
 fn mget_error(index: str, id: str, err: seeker_core.SeekerError) -> seeker_core.JsonVal {
-    jo([("_index", js(index)), ("_id", js(id)), ("error", seeker_core.SeekerError.to_es_json(err))])
+    let wrapped = seeker_core.SeekerError.to_es_json(err)
+    let error = match wrapped.get("error") {
+        .Some(v) => v.clone(),
+        .None => jobj0(),
+    }
+    let not_found = match error.get("type") {
+        .Some(kind) => (kind.as_str() ?? "") == "index_not_found_exception",
+        .None => false,
+    }
+    if not_found {
+        let missing = sget(error, "index")
+        error.set_field("index_uuid", js("_na_"))
+        error.set_field("resource.id", js(missing))
+        error.set_field("resource.type", js("index_expression"))
+        let roots: Vec<seeker_core.JsonVal> = match error.get("root_cause") {
+            .Some(v) => v.as_array() ?? [],
+            .None => [],
+        }
+        let out_roots: Vec<seeker_core.JsonVal> = []
+        for entry in roots {
+            let root = entry.clone()
+            let root_not_found = match root.get("type") {
+                .Some(kind) => (kind.as_str() ?? "") == "index_not_found_exception",
+                .None => false,
+            }
+            if root_not_found {
+                root.set_field("index_uuid", js("_na_"))
+                root.set_field("resource.id", js(missing))
+                root.set_field("resource.type", js("index_expression"))
+            }
+            out_roots.push(move root)
+        }
+        error.set_field("root_cause", ja(move out_roots))
+    }
+    let out = jobj0()
+    out.set_field("_index", js(index))
+    out.set_field("_id", js(id))
+    out.set_field("error", move error)
+    out
 }
 
 pub fn BloodseekerEngine.msearch(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {

@@ -104,34 +104,128 @@ struct DocReadOptions {
     pub needs_mapping: bool,
 }
 
-/// A document GET's stored-field projection: the index mapping and the deduped names.
-struct StoredProjection {
-    pub mapping: seeker_core.IndexMapping,
-    pub names: Vec<str>,
+/// A document read's URL selectors before any per-document overrides.
+struct UrlReadOptions {
+    /// The explicit `_source` selector, when the URL names one.
+    pub source: Option<seeker_core.JsonVal>,
+    /// The last `stored_fields` URL value split on commas and deduped, when present.
+    pub stored: Option<Vec<str>>,
+    /// The last `routing` URL value, or empty when omitted.
+    pub routing: str,
 }
 
-/// The last `stored_fields` URL value split on commas and deduped, with presence and its
-/// literal `_source` selector kept apart so empty and wildcard values still hide the source.
-priv fn doc_read_options(q: Vec<(str, str)>) -> DocReadOptions fails { seeker_core.SeekerError } {
+/// The URL read selectors: the explicit source selector and the last `stored_fields` URL
+/// value split on commas and deduped, with presence kept apart so empty and wildcard values
+/// still hide the source.
+priv fn url_read_options(q: Vec<(str, str)>) -> UrlReadOptions fails { seeker_core.SeekerError } {
     let explicit = url_source(q)?
     let raw = last_param(q, "stored_fields")
-    let present = raw is .Some(_)
-    let names: Vec<str> = []
+    let stored: Option<Vec<str>> = .None
     if raw is .Some(text) {
+        let names: Vec<str> = []
         for name in text.split(",") {
             if !name.is_empty() && !names.contains(name.clone()) {
                 names.push(name.clone())
             }
         }
+        stored = .Some(move names)
     }
-    let magic = names.contains("_source")
-    let needs_mapping = names_need_mapping(names.view_of())
+    UrlReadOptions { source: explicit, stored: move stored, routing: last_param(q, "routing") ?? "" }
+}
+
+/// Resolves explicit source and stored-field selectors into a read's options.
+priv fn read_options(move explicit: Option<seeker_core.JsonVal>, move stored: Option<Vec<str>>) -> DocReadOptions {
+    let magic = false
+    let needs_mapping = false
+    match stored {
+        .Some(names) => {
+            magic = names.contains("_source")
+            needs_mapping = names_need_mapping(names.view_of())
+        },
+        .None => {},
+    }
     let source: seeker_core.JsonVal = match move explicit {
         .Some(spec) => spec,
-        .None => if present && !magic { jb(false) } else { jb(true) },
+        .None => if stored is .Some(_) && !magic { jb(false) } else { jb(true) },
     }
-    let stored: Option<Vec<str>> = if present { .Some(move names) } else { .None }
     DocReadOptions { source, stored: move stored, needs_mapping }
+}
+
+/// The parsed document GET options: the source selector and requested stored fields.
+priv fn doc_read_options(q: Vec<(str, str)>) -> DocReadOptions fails { seeker_core.SeekerError } {
+    let url = url_read_options(q)?
+    let UrlReadOptions { source, stored, routing: _ } = url
+    read_options(move source, move stored)
+}
+
+/// One `_mget` document's stored-field names: `.None` when absent or null so the URL's list
+/// applies; a present scalar or array replaces it with literal names, including comma strings.
+priv fn mget_stored_fields(w: seeker_core.JsonVal) -> Option<Vec<str>> {
+    let .Some(v) = w.get("stored_fields") else { return .None }
+    match v {
+        .Null => .None,
+        .Str { val } => {
+            let names: Vec<str> = []
+            if !val.is_empty() {
+                names.push(val)
+            }
+            .Some(move names)
+        },
+        .Array { items } => {
+            let names: Vec<str> = []
+            for item in items {
+                let .Str { val } = item else { continue }
+                if !val.is_empty() && !names.contains(val.clone()) {
+                    names.push(val.clone())
+                }
+            }
+            .Some(move names)
+        },
+        _ => .Some(Vec.new()),
+    }
+}
+
+/// One `_mget` document's options: its selectors replace the URL's, then implicit source rules.
+priv fn mget_read_options(w: seeker_core.JsonVal, base: UrlReadOptions) -> DocReadOptions {
+    let explicit: Option<seeker_core.JsonVal> = .None
+    if w.get("_source") is .Some(v) {
+        if !(v is .Null) {
+            explicit = .Some(v.clone())
+        }
+    }
+    if explicit is .None && base.source is .Some(s) {
+        explicit = .Some(s.clone())
+    }
+    let stored: Option<Vec<str>> = mget_stored_fields(w)
+    if stored is .None && base.stored is .Some(names) {
+        stored = .Some(names.clone())
+    }
+    read_options(move explicit, move stored)
+}
+
+/// Projects one found document's stored fields with a borrowed index mapping.
+priv fn stored_fields_for(found: Option<seeker_index.RealtimeDoc>, names: Vec<str>, mapping: seeker_core.IndexMapping) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    match found {
+        .Some(d) => {
+            check_stored_containers(mapping, names)?
+            let .Some(source) = visible_source(d.source)? else { return .None }
+            seeker_query.document_stored_fields(mapping, source, names)
+        },
+        .None => .None,
+    }
+}
+
+/// Projects stored fields for a single document GET from its optional mapping.
+priv fn doc_fields(found: Option<seeker_index.RealtimeDoc>, stored: Option<Vec<str>>, mapping: Option<seeker_core.IndexMapping>) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    match stored {
+        .Some(names) => {
+            match mapping {
+                .Some(index_mapping) => stored_fields_for(found, names, index_mapping)?,
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
 }
 
 priv fn names_need_mapping(names: [str]) -> bool {
@@ -178,22 +272,13 @@ priv fn visible_source(source: seeker_index.RealtimeSource) -> Option<seeker_cor
     }
 }
 
-/// Projects requested stored fields from the document's visible source before URL filtering.
-priv fn doc_stored_projection(d: seeker_index.RealtimeDoc, projection: Option<StoredProjection>) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
-    let .Some(req) = projection else { return .None }
-    check_stored_containers(req.mapping, req.names)?
-    let .Some(source) = visible_source(d.source)? else { return .None }
-    seeker_query.document_stored_fields(req.mapping, source, req.names)
-}
-
 /// Appends one `_doc` or `_mget` result object and returns its status. A failure leaves a
 /// partial object in `out`, so a caller that carries on must write each result apart.
-fn write_doc(mut out: std.bytes.Bytes, index: str, id: str, found: Option<seeker_index.RealtimeDoc>, spec: seeker_core.JsonVal, projection: Option<StoredProjection>) -> u16 fails { seeker_core.SeekerError } {
+fn write_doc(mut out: std.bytes.Bytes, index: str, id: str, found: Option<seeker_index.RealtimeDoc>, spec: seeker_core.JsonVal, fields: Option<seeker_core.JsonVal>) -> u16 fails { seeker_core.SeekerError } {
     let .Some(d) = found else {
         seeker_core.JsonVal.write_json(jo([("_index", js(index)), ("_id", js(id)), ("found", jb(false))]), mut out)
         return 404
     }
-    let fields = doc_stored_projection(d, projection)?
     let head = jo([("_index", js(index)), ("_id", js(d.meta.id)), ("_version", ju(d.meta.version)), ("_seq_no", ju(d.meta.seq_no)), ("_primary_term", ju(d.meta.primary_term)), ("found", jb(true))])
     if !d.meta.routing.is_empty() {
         head.set_field("_routing", js(d.meta.routing))
@@ -214,22 +299,24 @@ fn write_doc(mut out: std.bytes.Bytes, index: str, id: str, found: Option<seeker
     200
 }
 
+/// Writes a `_doc` GET or HEAD reply from stored fields already projected.
+priv fn doc_fields_reply(index: str, id: str, found: Option<seeker_index.RealtimeDoc>, spec: seeker_core.JsonVal, fields: Option<seeker_core.JsonVal>, head: bool) -> HttpResponseData fails { seeker_core.SeekerError } {
+    if head {
+        return exists(found is .Some(_))
+    }
+    let out = std.bytes.Bytes.new()
+    let status = write_doc(mut out, index, id, found, spec, fields)?
+    HttpResponseData { status, content_type: "application/json", headers: [], body: std.bytes.Bytes.into_vec(move out) }
+}
+
 /// The `_doc` GET or HEAD reply.
 fn doc_get_reply(index: str, id: str, found: Option<seeker_index.RealtimeDoc>, move options: DocReadOptions, move mapping: Option<seeker_core.IndexMapping>, head: bool) -> HttpResponseData fails { seeker_core.SeekerError } {
     if head {
         return exists(found is .Some(_))
     }
     let DocReadOptions { source, stored, needs_mapping: _ } = options
-    let projection: Option<StoredProjection> = match move stored {
-        .Some(names) => match mapping {
-            .Some(index_mapping) => .Some(StoredProjection { mapping: index_mapping, names }),
-            .None => .None,
-        },
-        .None => .None,
-    }
-    let out = std.bytes.Bytes.new()
-    let status = write_doc(mut out, index, id, found, source, projection)?
-    HttpResponseData { status, content_type: "application/json", headers: [], body: std.bytes.Bytes.into_vec(move out) }
+    let fields = doc_fields(found, stored, mapping)?
+    doc_fields_reply(index, id, found, source, fields, false)?
 }
 
 /// The `_source` endpoint's GET or HEAD reply. `spec` comes from `endpoint_source`.
@@ -253,9 +340,9 @@ fn source_get_reply(index: str, id: str, found: Option<seeker_index.RealtimeDoc>
 }
 
 /// One `_mget` result object, written apart so that a failure leaves nothing in the reply.
-fn mget_entry(name: str, id: str, found: Option<seeker_index.RealtimeDoc>, spec: seeker_core.JsonVal) -> std.bytes.Bytes fails { seeker_core.SeekerError } {
+fn mget_entry(name: str, id: str, found: Option<seeker_index.RealtimeDoc>, source: seeker_core.JsonVal, fields: Option<seeker_core.JsonVal>) -> std.bytes.Bytes fails { seeker_core.SeekerError } {
     let item = std.bytes.Bytes.new()
-    let _ = write_doc(mut item, name, id, found, spec, .None)?
+    let _ = write_doc(mut item, name, id, found, source, fields)?
     move item
 }
 
@@ -281,12 +368,132 @@ fn mget_close(move out: std.bytes.Bytes) -> HttpResponseData {
     json_reply(std.bytes.Bytes.into_vec(move out))
 }
 
-/// One `_mget` result: a document, or the error its index or stored copy raised.
-priv fn BloodseekerEngine.mget_item(e: BloodseekerEngine, index: str, w: seeker_core.JsonVal, base: seeker_core.JsonVal) -> std.bytes.Bytes fails { seeker_core.SeekerError } {
-    let i = e.single(index)?
+/// The live version of a realtime hit, when one is present.
+priv fn mget_live_version(found: Option<seeker_index.RealtimeDoc>) -> Option<u64> {
+    match found {
+        .Some(d) => .Some(d.meta.version),
+        .None => .None,
+    }
+}
+
+/// The conflict item bytes for a live hit whose version differs from the selector, or `.None`
+/// when no check runs, the document is missing, or the versions equal.
+priv fn mget_version_item(selector: MgetVersion, name: str, id: str, uuid: str, shard: Option<u32>, found: Option<seeker_index.RealtimeDoc>) -> Option<std.bytes.Bytes> {
+    let .Some(live) = mget_live_version(found) else { return .None }
+    let hit = MgetVersionHit { version: live, index: name.clone(), id: id.clone(), uuid: uuid.clone(), shard: shard ?? 0 }
+    let .Some(item) = mget_version_conflict(selector, .Some(move hit)) else { return .None }
+    let out = std.bytes.Bytes.new()
+    seeker_core.JsonVal.write_json(item, mut out)
+    .Some(move out)
+}
+
+/// The raw version selectors for parsed specs, in request order. Ordinary versionless requests
+/// keep the parsed tree free of a raw walk: a scan runs only when a spec carries `version` or
+/// `version_type`. Call after `parse_mget_specs` and before URL or request validation.
+priv fn mget_selectors(specs: Vec<seeker_core.JsonVal>, raw: [u8]) -> Vec<MgetVersion> fails { seeker_core.SeekerError } {
+    let (deferred_seen, deferred, scanned) = mget_deferred_adjudicate(specs, raw)
+    match move deferred {
+        .Some(err) => fail err,
+        .None => {},
+    }
+    if deferred_seen {
+        if scanned.len() != specs.len() {
+            fail seeker_core.SeekerError.parse_error("failed to parse multi get request")
+        }
+        return move scanned
+    }
+    let present = false
+    for k in 0..specs.len() {
+        if specs[k].get("version") is .Some(_) || specs[k].get("version_type") is .Some(_) {
+            present = true
+        }
+    }
+    if !present {
+        return []
+    }
+    let scanned = mget_version_selectors(raw)?
+    if scanned.len() != specs.len() {
+        fail seeker_core.SeekerError.parse_error("failed to parse multi get request")
+    }
+    move scanned
+}
+
+/// The selector of request item `k`, or no selector when an ordinary request was not scanned.
+priv fn mget_selector_at(selectors: Vec<MgetVersion>, k: u64) -> MgetVersion {
+    if k >= selectors.len() {
+        return MgetVersion { version: .None, version_type: "internal" }
+    }
+    MgetVersion { version: selectors[k].version, version_type: selectors[k].version_type.clone() }
+}
+
+/// The latest copy of a document, refreshed or not, with the shard holding it. Mirrors
+/// `realtime_get` for `_mget` so the version conflict names the actual owning shard.
+priv fn BloodseekerEngine.mget_realtime(e: BloodseekerEngine, i: u64, id: str, routing: str) -> (Option<u32>, Option<seeker_index.RealtimeDoc>) fails { seeker_core.SeekerError } {
+    if e.indices[i].closed {
+        let name = e.indices[i].name.clone()
+        fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$name]")
+    }
+    let first = shard_of(e, i, id, routing)
+    let found = e.indices[i].shards[first].shard.get_realtime(id)?
+    let shard: Option<u32> = if found is .Some(_) { .Some(first.to_u32()) } else { .None }
+    if found is .None && routing.is_empty() {
+        for s in 0..e.indices[i].shards.len() {
+            if found is .None && s != first {
+                found = e.indices[i].shards[s].shard.get_realtime(id)?
+                if found is .Some(_) {
+                    shard = .Some(s.to_u32())
+                }
+            }
+        }
+    }
+    (shard, found)
+}
+
+priv fn mget_item_routing(w: seeker_core.JsonVal, base: UrlReadOptions) -> str {
+    match w.get("routing") {
+        .Some(_) => sget(w, "routing"),
+        .None => base.routing.clone(),
+    }
+}
+
+/// One `_mget` result: a document, or the error its index or stored copy raised. The merged
+/// mapping is reused for every result of the same concrete index in the request.
+priv fn BloodseekerEngine.mget_item(e: BloodseekerEngine, index: str, w: seeker_core.JsonVal, base: UrlReadOptions, selector: MgetVersion, mut mappings: Vec<(u64, seeker_core.IndexMapping)>) -> std.bytes.Bytes fails { seeker_core.SeekerError } {
+    let options = mget_read_options(w, base)
+    mget_check_index(index)?
+    let target = mget_resolve_target(e.cm.cluster, index)?
+    let i = e.need(target)?
     let id = sget(w, "_id")
-    let found = e.realtime_get(i, id, sget(w, "routing"))?
-    mget_entry(e.indices[i].name, id, found, w.get("_source") ?? base)?
+    mget_check_id(id)?
+    let routing = mget_item_routing(w, base)
+    let (shard, found) = e.mget_realtime(i, id, routing)?
+    if selector.version is .Some(_) {
+        match mget_version_item(selector, e.indices[i].name, id, e.indices[i].uuid, shard, found) {
+            .Some(written) => return move written,
+            .None => {},
+        }
+    }
+    let fields: Option<seeker_core.JsonVal> = .None
+    if options.needs_mapping && found is .Some(_) {
+        let at: Option<u64> = .None
+        for m in 0..mappings.len() {
+            if mappings[m].0 == i {
+                at = .Some(m)
+            }
+        }
+        let slot: u64 = if at is .Some(found_at) {
+            found_at
+        } else {
+            let merged = e.merged_mapping(i)
+            mappings.push((i, move merged))
+            mappings.len() - 1
+        }
+        match options.stored {
+            .Some(names) => fields = stored_fields_for(found, names, mappings[slot].1)?,
+            .None => {},
+        }
+    }
+    mget_entry(e.indices[i].name, id, found, options.source, fields)?
 }
 
 /// Refuses the removed `fields` URL parameter on `_mget`.
@@ -296,15 +503,18 @@ fn check_mget_fields(q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
     }
 }
 
-/// The `_mget` reply, stored sources copied unparsed.
-fn BloodseekerEngine.mget_reply(e: BloodseekerEngine, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> HttpResponseData fails { seeker_core.SeekerError } {
-    check_mget_fields(q)?
-    let wanted = mget_specs(body)?
-    let base = read_source(q)?
+/// The `_mget` reply; plain stored sources stay copied unparsed.
+fn BloodseekerEngine.mget_reply(e: BloodseekerEngine, default_index: str, body: seeker_core.JsonVal, raw: [u8], q: Vec<(str, str)>, from_source: bool) -> HttpResponseData fails { seeker_core.SeekerError } {
+    let parsed = parse_mget_specs(body)?
+    let selectors = mget_selectors(parsed, raw)?
+    let effective = mget_params(default_index, q, from_source)?
+    let base = url_read_options(effective)?
+    let wanted = validate_mget_specs(default_index, parsed)?
     let out = mget_open()
+    let mappings: Vec<(u64, seeker_core.IndexMapping)> = []
     for k in 0..wanted.len() {
-        let index = meta_text(wanted[k], "_index", default_index)
-        let item: Result<std.bytes.Bytes, seeker_core.SeekerError> = try e.mget_item(index, wanted[k], base)
+        let index = mget_index(wanted[k], default_index)
+        let item: Result<std.bytes.Bytes, seeker_core.SeekerError> = try e.mget_item(index, wanted[k], base, mget_selector_at(selectors, k), mut mappings)
         mget_push(mut out, k, index, sget(wanted[k], "_id"), item)
     }
     mget_close(move out)

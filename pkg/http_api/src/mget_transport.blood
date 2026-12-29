@@ -1,0 +1,234 @@
+namespace seeker_http
+
+/// The body of an `_mget` request after transport checks, or a flat 406 media refusal.
+/// `raw` is the exact effective request bytes (the body, or the URL `source` value) the
+/// parsed body came from, so version selectors keep their raw numeric tokens.
+enum MgetPrepared {
+    Ready { body: seeker_core.JsonVal, from_source: bool, raw: Vec<u8> },
+    Reply { out: HttpResponseData },
+}
+
+/// Whether every byte is JSON whitespace. Unlike `parse_body`, an empty `_mget` body is not
+/// an empty object and a whitespace-only body reaches the reference parser's null token.
+priv fn mget_blank(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a byte is an RFC 9110 §5.6.2 `tchar` token character.
+priv fn is_media_tchar(c: u8) -> bool {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+        return true
+    }
+    match c {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
+        _ => false,
+    }
+}
+
+/// A syntactically valid `type/subtype` media type (RFC 9110 §5.6.2 `tchar` tokens).
+priv fn mget_media_valid(base: str) -> bool {
+    if base.is_empty() {
+        return false
+    }
+    let slash: Option<u64> = .None
+    for i in 0..base.len() {
+        let c = base.byte(i)
+        if c == '/' {
+            if slash is .Some(_) {
+                return false
+            }
+            slash = .Some(i)
+        } else if !is_media_tchar(c) {
+            return false
+        }
+    }
+    let .Some(at) = slash else { return false }
+    at > 0 && at + 1 < base.len()
+}
+
+/// The JSON media types `_mget` reads without reinterpretation.
+priv fn mget_media_supported(base: str) -> bool {
+    base == "application/json" || base == "application/x-ndjson" || base == "application/vnd.opensearch+json"
+}
+
+fn mget_unsupported_media(raw: str) -> HttpResponseData {
+    coded(406, jo([("error", js("Content-Type header [$raw] is not supported")), ("status", ju(406))]))
+}
+
+fn mget_content_type_error(raw: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "content_type_header_exception", "java.lang.IllegalArgumentException: invalid Content-Type header [$raw]")
+}
+
+fn mget_source_type_error(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "illegal_argument_exception", reason)
+}
+
+fn mget_source_unknown(raw: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(500, "illegal_state_exception", "Unknown value for source_content_type [$raw]")
+}
+
+fn mget_source_required() -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(500, "illegal_state_exception", "source and source_content_type parameters are required")
+}
+
+fn mget_body_required() -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "parse_exception", "request body or source parameter is required")
+}
+
+fn mget_whitespace_body() -> seeker_core.SeekerError {
+    seeker_core.SeekerError.parse_error("unexpected token [null], expected [START_OBJECT]")
+}
+
+/// The last value of a URL key.
+priv fn mget_last_query(q: Vec<(str, str)>, key: str) -> Option<str> {
+    let out: Option<str> = .None
+    for p in q {
+        if p.0 == key {
+            out = .Some(p.1.clone())
+        }
+    }
+    out
+}
+
+/// Parses a `Content-Type` header for `_mget` via `bulk_media.blood`'s quote-aware parser.
+priv fn mget_parse_content_type(raw: str) -> MediaHeader fails { seeker_core.SeekerError } {
+    let parsed: Result<MediaHeader, seeker_core.SeekerError> = try parse_media_header(raw)
+    let .Ok(ct) = move parsed else {
+        fail mget_content_type_error(raw)
+    }
+    if !mget_media_valid(ct.media) {
+        fail mget_content_type_error(raw)
+    }
+    move ct
+}
+
+/// Validates `compatible-with` on an Elasticsearch vendor `Content-Type` header.
+/// Malformed parameter syntax fails 400; absent or unsupported versions return `.None`.
+priv fn mget_es_compat(params: Vec<str>, raw: str) -> Option<str> fails { seeker_core.SeekerError } {
+    let parsed: Result<Option<str>, seeker_core.SeekerError> = try parse_es_compat(params)
+    match move parsed {
+        .Ok(compat) => {
+            match move compat {
+                .Some(ver) => .Some(move ver),
+                .None => .None,
+            }
+        },
+        .Err(err) => {
+            if err.reason.contains("compatible-with value") {
+                return .None
+            }
+            fail mget_content_type_error(raw)
+        },
+    }
+}
+
+/// Whether the request carries exactly one valid `Accept` header matching ES vendor JSON
+/// and the same `compatible-with` version as `Content-Type`.
+priv fn mget_es_accept_matches(headers: Vec<(str, str)>, compat: str) -> bool {
+    let accept_headers: Vec<str> = []
+    for h in headers {
+        if lower(h.0) == "accept" {
+            accept_headers.push(h.1.clone())
+        }
+    }
+    if accept_headers.len() != 1 {
+        return false
+    }
+    let parsed: Result<MediaHeader, seeker_core.SeekerError> = try parse_media_header(accept_headers[0])
+    let .Ok(acc) = move parsed else { return false }
+    if acc.media != "application/vnd.elasticsearch+json" {
+        return false
+    }
+    let ver: Result<Option<str>, seeker_core.SeekerError> = try parse_es_compat(acc.params)
+    match move ver {
+        .Ok(.Some(v)) => v == compat,
+        _ => false,
+    }
+}
+
+/// The shared `_mget` transport: media check for nonempty bodies, then URL `source`
+/// substitution for empty bodies, then the existing duplicate-aware body parse.
+/// When `external_http` is false, a missing `Content-Type` header is allowed so
+/// headerless embedded/internal replay calls continue to work.
+fn mget_prepared(c: Call, body: [u8], external_http: bool) -> MgetPrepared fails { seeker_core.SeekerError } {
+    let ct_headers: Vec<str> = []
+    for h in c.headers {
+        if lower(h.0) == "content-type" {
+            ct_headers.push(h.1.clone())
+        }
+    }
+    if ct_headers.len() > 1 {
+        fail mget_content_type_error(ct_headers[0])
+    }
+    let content_type: Option<str> = if ct_headers.len() == 1 { .Some(ct_headers[0].clone()) } else { .None }
+    let parsed_ct: Option<MediaHeader> = .None
+    if content_type is .Some(raw) {
+        parsed_ct = .Some(mget_parse_content_type(raw)?)
+    }
+    if body.len() > 0 {
+        if parsed_ct is .Some(ct) {
+            let raw = content_type ?? ""
+            if ct.media == "application/vnd.elasticsearch+json" {
+                let compat = mget_es_compat(ct.params, raw)?
+                let .Some(ver) = move compat else {
+                    return .Reply { out: mget_unsupported_media(raw) }
+                }
+                if external_http && !mget_es_accept_matches(c.headers, ver) {
+                    return .Reply { out: mget_unsupported_media(raw) }
+                }
+            } else if !mget_media_supported(ct.media) {
+                return .Reply { out: mget_unsupported_media(raw) }
+            }
+        } else if external_http {
+            return .Reply { out: mget_unsupported_media("") }
+        }
+        if mget_blank(body) {
+            fail mget_whitespace_body()
+        }
+        let buf = std.bytes.Bytes.new()
+        buf.push_bytes(body)
+        let bytes = std.bytes.Bytes.into_vec(move buf)
+        let parsed = parse_mget_body(bytes.view_of())?
+        return .Ready { body: parsed, from_source: false, raw: move bytes }
+    }
+    let .Some(source) = mget_last_query(c.q, "source") else {
+        fail mget_body_required()
+    }
+    let .Some(source_type) = mget_last_query(c.q, "source_content_type") else {
+        fail mget_source_required()
+    }
+    let src_parsed: Result<MediaHeader, seeker_core.SeekerError> = try parse_media_header(source_type)
+    let .Ok(src_ct) = move src_parsed else {
+        fail mget_source_type_error("invalid Content-Type header [$source_type]")
+    }
+    if !mget_media_valid(src_ct.media) {
+        fail mget_source_type_error("invalid Content-Type header [$source_type]")
+    }
+    if src_ct.media == "application/vnd.elasticsearch+json" {
+        let src_ver: Result<Option<str>, seeker_core.SeekerError> = try parse_es_compat(src_ct.params)
+        match move src_ver {
+            .Ok(.Some(_)) => {},
+            .Ok(.None) => fail mget_source_unknown(source_type),
+            .Err(err) => {
+                if err.reason.contains("compatible-with value") {
+                    fail mget_source_unknown(source_type)
+                }
+                fail mget_source_type_error("invalid Content-Type header [$source_type]")
+            },
+        }
+    } else if !mget_media_supported(src_ct.media) {
+        fail mget_source_unknown(source_type)
+    }
+    let bytes = std.bytes.of_str(source)
+    if mget_blank(bytes.view_of()) {
+        fail mget_whitespace_body()
+    }
+    let parsed = parse_mget_body(bytes.view_of())?
+    .Ready { body: parsed, from_source: true, raw: move bytes }
+}
