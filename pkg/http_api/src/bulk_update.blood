@@ -15,13 +15,12 @@ priv fn update_source_bad(depth: u64, at: u64, expected: str, found: std.json.To
     seeker_core.SeekerError.new(400, kind, "invalid JSON at byte $at: expected $expected")
 }
 
-/// Top-level facts of a bulk update source, for refusal only: never a write guard.
-/// `seq_ok` and `term_ok` hold only for plain integer tokens (`-` and digits alone),
-/// nonnegative for the sequence and positive for the term.
+/// Top-level facts gathered while scanning an update body. Parsed `body_seq` and
+/// `body_term` overlay URL/bulk-meta guards before validation and execution.
 @derive(Copy)
 struct UpdateBodyFacts {
-    pub seq_ok: bool,
-    pub term_ok: bool,
+    pub body_seq: Option<u64>,
+    pub body_term: Option<u64>,
     pub dau_true: bool,
     pub upsert_obj: bool,
     pub has_doc: bool,
@@ -43,32 +42,6 @@ priv fn record_type_err(mut type_err: Option<seeker_core.SeekerError>, msg: str)
     if type_err.is_none() {
         type_err = .Some(seeker_core.SeekerError.new(400, "x_content_parse_exception", msg))
     }
-}
-
-/// Whether the number token `raw` is a plain integer token: nonnegative, or positive
-/// when `want_positive`. Fractions, exponents, strings and other spellings are not.
-priv fn guard_int_token(raw: [u8], want_positive: bool) -> bool {
-    let at: u64 = if raw.len() > 0 && raw[0] == '-' { 1 } else { 0 }
-    if at >= raw.len() {
-        return false
-    }
-    let nonzero = false
-    for i in at..raw.len() {
-        let c = raw[i]
-        if c < '0' || c > '9' {
-            return false
-        }
-        if c != '0' {
-            nonzero = true
-        }
-    }
-    if at == 1 {
-        return !want_positive && !nonzero
-    }
-    if want_positive {
-        return nonzero
-    }
-    true
 }
 
 /// Refuses an update whose first source value is not a complete object free of repeated
@@ -125,13 +98,38 @@ fn check_bulk_update_source(text: str, spans: [(u64, u64)], source_at: u64) -> U
         let token = json_token_name(kind)
         fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[1:1] [UpdateRequest] Expected START_OBJECT but was: $token")
     }
-    let facts = UpdateBodyFacts { seq_ok: false, term_ok: false, dau_true: false, upsert_obj: false, has_doc: false, has_script: false }
+    let facts = UpdateBodyFacts { body_seq: .None, body_term: .None, dau_true: false, upsert_obj: false, has_doc: false, has_script: false }
     let type_err: Option<seeker_core.SeekerError> = .None
     scan_update_object(mut cur, 0, false, mut facts, mut type_err)?
     if type_err is .Some(err) {
         fail err.clone()
     }
     facts
+}
+
+/// Overlays parsed body `if_seq_no` / `if_primary_term` onto `a` (body wins per field),
+/// then validates the effective guard pair and appends update refusals in reference order.
+fn apply_update_body_guards(mut a: WriteArgs, retry_positive: bool, facts: UpdateBodyFacts, mut refusals: Vec<str>) {
+    if facts.body_seq is .Some(n) {
+        a.if_seq_no = .Some(n)
+    }
+    if facts.body_term is .Some(t) {
+        a.if_primary_term = .Some(t)
+    }
+    let has_seq = a.if_seq_no.is_some()
+    let has_term = a.if_primary_term.is_some()
+    let zero_term = (a.if_primary_term ?? 1) == 0
+    if has_seq != has_term || zero_term {
+        refusals.push("if_seq_no and if_primary_term must be set together, with a positive primary term")
+    }
+    let guarded = has_seq && has_term
+    if guarded && retry_positive {
+        refusals.push("compare and write operations can not be retried")
+    }
+    if guarded && a.id.is_empty() {
+        refusals.push("an id must be provided for compare and write operations")
+    }
+    collect_update_refusals(guarded, facts, mut refusals)
 }
 
 /// Appends update request validation refusals in reference order.
@@ -191,7 +189,7 @@ fn check_direct_update_body(body: [u8]) -> UpdateBodyFacts fails { seeker_core.S
         let token = json_token_name(kind)
         fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[1:1] [UpdateRequest] Expected START_OBJECT but was: $token")
     }
-    let facts = UpdateBodyFacts { seq_ok: false, term_ok: false, dau_true: false, upsert_obj: false, has_doc: false, has_script: false }
+    let facts = UpdateBodyFacts { body_seq: .None, body_term: .None, dau_true: false, upsert_obj: false, has_doc: false, has_script: false }
     let type_err: Option<seeker_core.SeekerError> = .None
     scan_update_object(mut cur, 0, false, mut facts, mut type_err)?
     if !cur.at_end() {
@@ -236,15 +234,45 @@ priv fn scan_update_object(mut cur: std.json.Pull, depth: u64, in_script: bool, 
             }
             let handled = false
             if depth == 0 {
-                if name == "if_seq_no" {
-                    if cur.peek_kind()? is .Number {
-                        facts.seq_ok = guard_int_token(cur.read_raw()?, false)
+                if name == "if_seq_no" || name == "if_primary_term" {
+                    let kind = cur.peek_kind()?
+                    if kind is .Number {
+                        let raw = cur.read_raw()?
                         handled = true
-                    }
-                } else if name == "if_primary_term" {
-                    if cur.peek_kind()? is .Number {
-                        facts.term_ok = guard_int_token(cur.read_raw()?, true)
+                        match parse_json_guard_i64(raw) {
+                            .Some(n) => {
+                                if n >= 0 {
+                                    if name == "if_seq_no" {
+                                        facts.body_seq = .Some(n.to_u64())
+                                    } else {
+                                        facts.body_term = .Some(n.to_u64())
+                                    }
+                                } else {
+                                    record_type_err(mut type_err, "[UpdateRequest] failed to parse field [$name]")
+                                }
+                            },
+                            .None => record_type_err(mut type_err, "[UpdateRequest] failed to parse field [$name]"),
+                        }
+                    } else if kind is .Str {
+                        let s = cur.read_str()?
                         handled = true
+                        match parse_guard_str_i64(s) {
+                            .Some(n) => {
+                                if n >= 0 {
+                                    if name == "if_seq_no" {
+                                        facts.body_seq = .Some(n.to_u64())
+                                    } else {
+                                        facts.body_term = .Some(n.to_u64())
+                                    }
+                                } else {
+                                    record_type_err(mut type_err, "[UpdateRequest] failed to parse field [$name]")
+                                }
+                            },
+                            .None => record_type_err(mut type_err, "[UpdateRequest] failed to parse field [$name]"),
+                        }
+                    } else {
+                        let token = json_token_name(kind)
+                        record_type_err(mut type_err, "[UpdateRequest] $name doesn't support values of type: $token")
                     }
                 } else if name == "doc" {
                     let kind = cur.peek_kind()?
@@ -310,7 +338,22 @@ priv fn scan_update_object(mut cur: std.json.Pull, depth: u64, in_script: bool, 
                         let token = json_token_name(kind)
                         record_type_err(mut type_err, "[UpdateRequest] script doesn't support values of type: $token")
                     }
-                } else if name != "scripted_upsert" && name != "_source" {
+                } else if name == "scripted_upsert" {
+                    let kind = cur.peek_kind()?
+                    if kind is .Bool {
+                        let _ = cur.read_bool()?
+                        handled = true
+                    } else if kind is .Str {
+                        let s = cur.read_str()?
+                        if s != "true" && s != "false" {
+                            record_type_err(mut type_err, "[UpdateRequest] failed to parse field [scripted_upsert]")
+                        }
+                        handled = true
+                    } else {
+                        let token = json_token_name(kind)
+                        record_type_err(mut type_err, "[UpdateRequest] scripted_upsert doesn't support values of type: $token")
+                    }
+                } else if name != "_source" {
                     record_type_err(mut type_err, "[UpdateRequest] unknown field [$name]")
                 }
             } else if in_script && name == "params" {
