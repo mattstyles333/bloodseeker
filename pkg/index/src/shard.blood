@@ -87,12 +87,12 @@ pub struct Shard {
     next_seg_id: u64,
     segments: Vec<std.sync.Shared<Segment>>,
     /// The live documents of each segment, aligned with `segments`.
-    seg_live: Vec<bitmap.Dense>,
+    seg_live: Vec<std.BitSet>,
     /// Segments the last commit point names.
     committed: Set<u64>,
     /// Sealed from the write buffer but not searchable until the next refresh.
     pending_segments: Vec<std.sync.Shared<Segment>>,
-    pending_live: Vec<bitmap.Dense>,
+    pending_live: Vec<std.BitSet>,
     /// Set while the buffer may hold documents recovered but not yet analyzed.
     buffer_unparsed: bool,
     buffer: Vec<BufferedDoc>,
@@ -233,7 +233,7 @@ fn Shard.load_commit(mut s: Shard, incoming: seeker_core.IndexMapping) needs { s
         let seg_id = get_n(src, mut pos)?
         let bits = seeker_core.get_bytes(src, mut pos)?
         let live = try {
-            bitmap.Dense.decode(bits.view_of())?
+            seeker_core.decode_bitset(bits.view_of())?
         } catch {
             _ => fail corrupt("live docs"),
         }
@@ -273,7 +273,7 @@ fn Shard.clear_live(mut s: Shard, id: str) {
             if g.find_live(s.pending_live[i], id) is .Some(at) { Option.Some(g.doc_ids[at]) } else { Option.None }
         })
         if found is .Some(doc_id) {
-            let _ = s.pending_live[i].remove(doc_id.to_u64())
+            let _ = s.pending_live[i].clear(doc_id.to_u64())
         }
     }
     for i in 0..s.segments.len_linear() {
@@ -281,7 +281,7 @@ fn Shard.clear_live(mut s: Shard, id: str) {
             if g.find_live(s.seg_live[i], id) is .Some(at) { Option.Some(g.doc_ids[at]) } else { Option.None }
         })
         if found is .Some(doc_id) {
-            let _ = s.seg_live[i].remove(doc_id.to_u64())
+            let _ = s.seg_live[i].clear(doc_id.to_u64())
         }
     }
 }
@@ -761,13 +761,13 @@ pub fn Shard.replay_wal_with_analyzer<A: seeker_core.TextAnalyzer>(mut s: Shard,
 fn Shard.seal_buffer(mut s: Shard) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     if s.buffer_at.len() > 0 {
         let segment = MemSegment.empty(s.next_seg_id, s.buffer_at.len())?
-        let live = bitmap.Dense.new()
+        let live = std.BitSet.new()
         for i in 0..s.buffer.len() {
             if !s.buffer[i].live {
                 continue
             }
             let doc_id = s.buffer[i].doc.doc_id
-            let _ = live.insert(doc_id.to_u64())
+            let _ = live.set(doc_id.to_u64())
             segment.add_doc(s.buffer[i].doc.clone())
             // Taken, so each analyzed document is freed as soon as it is in the segment.
             if std.mem.replace(mut s.buffer[i].parsed, .None) is .Some(p) {
@@ -823,7 +823,7 @@ pub fn Shard.refresh<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A) nee
             // the rewrite fail, the live bitmap still hides them.
             let one: Vec<std.sync.Shared<Segment>> = Vec.new_linear()
             one.push_linear(move h)
-            let merged: Result<(std.sync.Shared<Segment>, bitmap.Dense), seeker_core.SeekerError> = try s.merged(one, [live[i].clone()])
+            let merged: Result<(std.sync.Shared<Segment>, std.BitSet), seeker_core.SeekerError> = try s.merged(one, [live[i].clone()])
             match move merged {
                 .Ok(m) => {
                     release_all(move one)
@@ -862,18 +862,18 @@ fn reversed(move v: Vec<std.sync.Shared<Segment>>) -> Vec<std.sync.Shared<Segmen
     out
 }
 
-fn Shard.push_segment(mut s: Shard, move h: std.sync.Shared<Segment>, move live: bitmap.Dense) {
+fn Shard.push_segment(mut s: Shard, move h: std.sync.Shared<Segment>, move live: std.BitSet) {
     s.segments.push_linear(move h)
     s.seg_live.push(live)
 }
 
 /// Merges `sources` into a new segment file.
-fn Shard.merged(mut s: Shard, sources: Vec<std.sync.Shared<Segment>>, live: Vec<bitmap.Dense>) -> (std.sync.Shared<Segment>, bitmap.Dense) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn Shard.merged(mut s: Shard, sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>) -> (std.sync.Shared<Segment>, std.BitSet) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let made = merge_segments_to_disk(s.dir, sources, live, s.next_seg_id, false)?
     s.next_seg_id += 1
-    let all = bitmap.Dense.new()
+    let all = std.BitSet.new()
     for d in std.sync.Shared.with(made, { g => g.doc_ids.clone() }) {
-        let _ = all.insert(d.to_u64())
+        let _ = all.set(d.to_u64())
     }
     (made, all)
 }
@@ -914,7 +914,7 @@ fn Shard.commit(mut s: Shard) needs { std.sys.Fs } fails { seeker_core.SeekerErr
     put_n(mut b, s.segments.len_linear())
     for i in 0..s.segments.len_linear() {
         put_n(mut b, std.sync.Shared.with(s.segments[i], { g => g.seg_id }))
-        seeker_core.put_bytes(mut b, s.seg_live[i].encode().view_of())
+        seeker_core.put_bytes(mut b, seeker_core.encode_bitset(s.seg_live[i]).view_of())
     }
     put_n(mut b, s.tombstones.len())
     for id in s.tombstones.keys_view() {
@@ -1026,7 +1026,7 @@ fn Shard.smallest(s: Shard, count: u64) -> Set<u64> {
 fn Shard.merge_chosen(mut s: Shard, chosen: Set<u64>) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let sources: Vec<std.sync.Shared<Segment>> = Vec.new_linear()
     defer release_all(move sources)
-    let live: Vec<bitmap.Dense> = []
+    let live: Vec<std.BitSet> = []
     for i in 0..s.segments.len_linear() {
         if chosen.contains(i) {
             sources.push_linear(std.sync.Shared.share(s.segments[i]))
@@ -1164,10 +1164,10 @@ pub fn Shard.segments(s: Shard) -> Vec<SegmentInfo> {
     out
 }
 
-fn FieldRef.live_vectors(f: FieldRef, src: [u8], live: bitmap.Dense) -> Vec<(u32, Vec<f32>)> {
+fn FieldRef.live_vectors(f: FieldRef, src: [u8], live: std.BitSet) -> Vec<(u32, Vec<f32>)> {
     let out: Vec<(u32, Vec<f32>)> = []
     for entry in f.vectors(src) {
-        if live.contains(entry.0.to_u64()) {
+        if live.get(entry.0.to_u64()) {
             out.push(entry.clone())
         }
     }

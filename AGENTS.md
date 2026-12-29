@@ -1,6 +1,6 @@
 # bloodseeker (`github.com/mattstyles333/bloodseeker`)
 
-Elasticsearch 8.x / OpenSearch 2.x compatible search, analytics and vector engine in pure Blood `0.0.25`. Apache 2.0, public repo.
+Elasticsearch 8.x / OpenSearch 2.x compatible search, analytics and vector engine in pure Blood `0.0.26`. Apache 2.0, public repo.
 
 ## Layout (12 workspace packages)
 

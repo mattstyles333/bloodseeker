@@ -131,3 +131,49 @@ pub fn decode_delta_u32(src: [u8], count: u64, mut pos: u64) -> Vec<u32> fails {
     }
     out
 }
+
+priv const BDNS_MAGIC: u32 = 0x534e_4442
+priv const BDNS_VERSION: u32 = 1
+
+/// Encodes a dense bitset in the BDNS v1 wire format.
+pub fn encode_bitset(bs: std.BitSet) -> Vec<u8> {
+    let words = bs.words()
+    let n = words.len()
+    while n > 0 && words[n - 1] == 0 {
+        n -= 1
+    }
+    let out = std.bytes.Bytes.with_capacity(16 + (n << 3))
+    out.push_u32_le(BDNS_MAGIC)
+    out.push_u32_le(BDNS_VERSION)
+    out.push_u64_le(n)
+    for i in 0..n {
+        out.push_u64_le(words[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a dense bitset from the BDNS v1 wire format.
+pub fn decode_bitset(src: [u8]) -> std.BitSet fails { SeekerError } {
+    if src.len() < 16 {
+        fail SeekerError.parse_error("BDNS header truncated")
+    }
+    let pos: u64 = 0
+    if get_u32_le(src, mut pos)? != BDNS_MAGIC {
+        fail SeekerError.parse_error("invalid BDNS magic")
+    }
+    if get_u32_le(src, mut pos)? != BDNS_VERSION {
+        fail SeekerError.parse_error("unsupported BDNS version")
+    }
+    let n = get_u64_le(src, mut pos)?
+    if n > std.BitSet.MAX_WORDS || src.len() != 16 + (n << 3) {
+        fail SeekerError.parse_error("invalid BDNS length")
+    }
+    let words: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        words.push(get_u64_le(src, mut pos)?)
+    }
+    match std.BitSet.from_words(move words) {
+        .Some(bs) => bs,
+        .None => fail SeekerError.parse_error("invalid BDNS words"),
+    }
+}

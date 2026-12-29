@@ -365,7 +365,7 @@ fn point_at(src: [u8], s: Span, j: u64) -> (u64, u32) {
     (le64(src, at), le32(src, at + 8))
 }
 
-fn FieldRef.ints_within(f: FieldRef, src: [u8], live: bitmap.Dense, range: RangeI64) -> Vec<u32> {
+fn FieldRef.ints_within(f: FieldRef, src: [u8], live: std.BitSet, range: RangeI64) -> Vec<u32> {
     let out: Vec<u32> = []
     let points = src[f.ints.off..f.ints.off + f.ints.len]
     let all = Span { off: 0, len: f.ints.len }
@@ -386,14 +386,14 @@ fn FieldRef.ints_within(f: FieldRef, src: [u8], live: bitmap.Dense, range: Range
         if int_above(std.u64.cast_signed(point.0), range.hi, range.hi_inc) {
             break
         }
-        if live.contains(point.1.to_u64()) {
+        if live.get(point.1.to_u64()) {
             out.push(point.1)
         }
     }
     out
 }
 
-fn FieldRef.floats_within(f: FieldRef, src: [u8], live: bitmap.Dense, range: RangeF64) -> Vec<u32> {
+fn FieldRef.floats_within(f: FieldRef, src: [u8], live: std.BitSet, range: RangeF64) -> Vec<u32> {
     let out: Vec<u32> = []
     let points = src[f.floats.off..f.floats.off + f.floats.len]
     let all = Span { off: 0, len: f.floats.len }
@@ -415,7 +415,7 @@ fn FieldRef.floats_within(f: FieldRef, src: [u8], live: bitmap.Dense, range: Ran
         if above(std.f64.from_bits(point.0), range.hi, range.hi_inc) {
             break
         }
-        if live.contains(point.1.to_u64()) {
+        if live.get(point.1.to_u64()) {
             out.push(point.1)
         }
     }
@@ -423,7 +423,7 @@ fn FieldRef.floats_within(f: FieldRef, src: [u8], live: bitmap.Dense, range: Ran
     for j in 0..f.ints.len / 12 {
         let point = point_at(ints, whole, j)
         let x = std.u64.cast_signed(point.0).to_f64()
-        if !below(x, range.lo, range.lo_inc) && !above(x, range.hi, range.hi_inc) && live.contains(point.1.to_u64()) {
+        if !below(x, range.lo, range.lo_inc) && !above(x, range.hi, range.hi_inc) && live.get(point.1.to_u64()) {
             out.push(point.1)
         }
     }
@@ -436,17 +436,17 @@ fn FieldRef.length_of(f: FieldRef, src: [u8], doc_id: u32) -> u32 {
 
 /// Documents holding the field, in constant time. Exact while nothing is deleted or every row
 /// has the field; otherwise deleted rows still count, as in Lucene before a merge.
-fn FieldRef.field_doc_count(f: FieldRef, live: bitmap.Dense) -> u64 { std.num.min(u32_count(f.len_doc), live.len()) }
+fn FieldRef.field_doc_count(f: FieldRef, live: std.BitSet) -> u64 { std.num.min(u32_count(f.len_doc), live.len()) }
 
 /// Total length and document count of the live documents.
-fn FieldRef.live_lengths(f: FieldRef, src: [u8], live: bitmap.Dense, untouched: bool) -> (u64, u64) {
+fn FieldRef.live_lengths(f: FieldRef, src: [u8], live: std.BitSet, untouched: bool) -> (u64, u64) {
     if untouched {
         return (f.total_len, u32_count(f.len_doc))
     }
     let total: u64 = 0
     let docs: u64 = 0
     for j in 0..u32_count(f.len_doc) {
-        if live.contains(u32_at(src, f.len_doc, j).to_u64()) {
+        if live.get(u32_at(src, f.len_doc, j).to_u64()) {
             total += token_length(u32_at(src, f.len_val, j)).to_u64()
             docs += 1
         }
@@ -466,7 +466,7 @@ fn FieldRef.values_of(f: FieldRef, src: [u8], doc_id: u32) -> Vec<seeker_core.Do
 }
 
 /// `r_doc_values_batch` of a merged shard: no hashing, one pass of spans, one typed copy.
-fn FieldRef.values_batch(f: FieldRef, src: [u8], live: bitmap.Dense, doc_ids: [u32]) -> seeker_core.TypedCol {
+fn FieldRef.values_batch(f: FieldRef, src: [u8], live: std.BitSet, doc_ids: [u32]) -> seeker_core.TypedCol {
     let docs = src[f.dv_doc.off..f.dv_doc.off + f.dv_doc.len]
     let starts = src[f.dv_start.off..f.dv_start.off + f.dv_start.len]
     let lens = src[f.dv_len.off..f.dv_len.off + f.dv_len.len]
@@ -478,7 +478,7 @@ fn FieldRef.values_batch(f: FieldRef, src: [u8], live: bitmap.Dense, doc_ids: [u
         let doc_id = doc_ids[i]
         let start: u64 = 0
         let len: u64 = 0
-        if live.contains(doc_id.to_u64()) {
+        if live.get(doc_id.to_u64()) {
             if seek_raw(docs, all, doc_id, mut cursor) is .Some(v) {
                 // `dv_start` and `dv_len` are as long as `dv_doc`, checked on open.
                 start = le32(starts, v * 4).to_u64()
