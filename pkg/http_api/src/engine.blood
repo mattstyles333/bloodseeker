@@ -1139,7 +1139,19 @@ pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs,
         }
         if body.get("script") is .Some(script) {
             let (code, params) = script_parts(script)
-            let (_, after) = seeker_query.eval_painless(code, current.source, params, 0.0)?
+            let (op, after) = seeker_query.eval_update_painless(code, current.source, params, "index")?
+            if op == "noop" || op == "none" {
+                if e.batching {
+                    e.touch(i, shard_of(e, i, a.id, args.routing))
+                }
+                return (jo([("_index", js(name)), ("_id", js(a.id)), ("_version", ju(current.version)), ("result", js("noop")), ("_seq_no", ju(current.seq_no)), ("_primary_term", ju(current.primary_term))]), 200)
+            }
+            if op == "delete" {
+                return e.delete_document(args)?
+            }
+            if op != "index" {
+                fail bad("Invalid operation [$op], expected [index], [delete] or [noop]")
+            }
             next = after.clone()
         } else {
             let .Some(patch) = body.get("doc") else { fail bad("_update requires [doc] or [script]") }
@@ -1158,7 +1170,13 @@ pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs,
             if update_bool(body, "scripted_upsert", false) {
                 if body.get("script") is .Some(script) {
                     let (code, params) = script_parts(script)
-                    let (_, after) = seeker_query.eval_painless(code, next, params, 0.0)?
+                    let (op, after) = seeker_query.eval_update_painless(code, next, params, "create")?
+                    if op == "noop" || op == "none" || op == "delete" {
+                        return (jo([("_index", js(name)), ("_id", js(a.id)), ("_version", ji(0)), ("result", js("noop")), ("_seq_no", ji(-2)), ("_primary_term", ji(0))]), 200)
+                    }
+                    if op != "create" && op != "index" {
+                        fail bad("Invalid operation [$op], expected [create], [index], [delete] or [noop]")
+                    }
                     next = after.clone()
                 }
             }
@@ -1175,7 +1193,18 @@ pub fn script_parts(script: seeker_core.JsonVal) -> (str, seeker_core.JsonVal) {
     if script.as_str() is .Some(s) {
         return (s.clone(), jobj0())
     }
-    (sget(script, "source"), script.get("params") ?? jobj0())
+    let code = if script.get("source") is .Some(sv) && sv.as_str() is .Some(s) {
+        s.clone()
+    } else if script.get("inline") is .Some(iv) && iv.as_str() is .Some(s) {
+        s.clone()
+    } else {
+        ""
+    }
+    let params = match script.get("params") {
+        .Some(p) if !p.is_null() => p.clone(),
+        _ => jobj0(),
+    }
+    (move code, move params)
 }
 
 pub fn BloodseekerEngine.doc_json(e: BloodseekerEngine, i: u64, id: str, routing: str, source_filter: seeker_core.JsonVal) -> (seeker_core.JsonVal, u16) {

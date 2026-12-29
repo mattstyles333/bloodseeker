@@ -221,20 +221,76 @@ priv fn uri_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_cor
     req
 }
 
-fn alias_filter(defs: Vec<seeker_core.AliasDef>, expr: str, index: str) -> Option<seeker_core.JsonVal> {
+priv fn expr_matches_index(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_core.DataStreamDef>, part: str, index: str) -> (bool, bool, Vec<seeker_core.JsonVal>) {
+    let is_wild = part == "_all" || part.contains("*")
+    let pattern = if part == "_all" { "*" } else { part.clone() }
+    let hidden = pattern.starts_with(".")
+    let included = false
+    let unfiltered = false
     let filters: Vec<seeker_core.JsonVal> = []
-    for part in expr.split(",") {
-        if part == index {
-            return .None
+    if if is_wild { star_glob(pattern, index) && (hidden || !index.starts_with(".")) } else { part == index } {
+        included = true
+        unfiltered = true
+    }
+    for s in data_streams {
+        if s.indices.contains(index) && (if is_wild { star_glob(pattern, s.name) } else { part == s.name }) {
+            included = true
+            unfiltered = true
         }
-        for a in defs {
-            if a.index == index && a.alias == part {
-                let .Some(f) = a.filter else { return .None }
-                filters.push(f.clone())
+    }
+    for a in aliases {
+        if a.index == index && (if is_wild { star_glob(pattern, a.alias) && (hidden || !a.alias.starts_with(".")) } else { part == a.alias }) {
+            included = true
+            match a.filter {
+                .None => {
+                    unfiltered = true
+                    filters.clear()
+                },
+                .Some(f) => {
+                    if !unfiltered {
+                        filters.push(f.clone())
+                    }
+                },
             }
         }
     }
-    if filters.is_empty() { .None } else { .Some(jo([("bool", jo([("should", ja(move filters)), ("minimum_should_match", ji(1))]))])) }
+    (included, unfiltered, move filters)
+}
+
+fn alias_filter(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_core.DataStreamDef>, expr: str, index: str) -> Option<seeker_core.JsonVal> {
+    let raw_expr = if expr.is_empty() { "_all" } else { expr.clone() }
+    let included = false
+    let unfiltered = false
+    let filters: Vec<seeker_core.JsonVal> = []
+    for raw in raw_expr.split(",") {
+        let part = raw.trim().clone()
+        if part.is_empty() {
+            continue
+        }
+        if part.starts_with("-") {
+            let excl = part[1..part.len()].clone()
+            let (matched, _, _) = expr_matches_index(aliases, data_streams, excl, index)
+            if matched {
+                included = false
+                unfiltered = false
+                filters.clear()
+            }
+            continue
+        }
+        let (matched, is_unfiltered, part_filters) = expr_matches_index(aliases, data_streams, part, index)
+        if matched {
+            included = true
+            if is_unfiltered {
+                unfiltered = true
+                filters.clear()
+            } else if !unfiltered {
+                for f in part_filters {
+                    filters.push(f.clone())
+                }
+            }
+        }
+    }
+    if !included || unfiltered || filters.is_empty() { .None } else { .Some(jo([("bool", jo([("should", ja(move filters)), ("minimum_should_match", ji(1))]))])) }
 }
 
 /// The indices behind `expr` with at least one selected shard, the parsed selection, and whether
@@ -309,7 +365,7 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
         if selected.is_empty() {
             continue
         }
-        let local = local_request(e.cm.cluster.aliases, expr, name, req)
+        let local = local_request(e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name, req)
         for s in selected {
             targets.push((locals.len(), i, s))
         }
@@ -455,12 +511,12 @@ fn check_search_dsl(req: seeker_core.SearchRequest) fails { seeker_core.SeekerEr
 }
 
 /// The request one index's shards run: its own window, and the alias filter if it has one.
-fn local_request(aliases: Vec<seeker_core.AliasDef>, expr: str, name: str, req: seeker_core.SearchRequest) -> seeker_core.SearchRequest {
+fn local_request(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_core.DataStreamDef>, expr: str, name: str, req: seeker_core.SearchRequest) -> seeker_core.SearchRequest {
     let local = req.clone()
     local.indices = [name.clone()]
     local.from = 0
     local.size = if req.size > std.u64.MAX - req.from { std.u64.MAX } else { req.from + req.size }
-    if alias_filter(aliases, expr, name) is .Some(f) {
+    if alias_filter(aliases, data_streams, expr, name) is .Some(f) {
         // Alias filters narrow the query itself, so aggregations see them too.
         local.query = jo([("bool", jo([("must", ja([local.query.clone()])), ("filter", ja([f.clone()]))]))])
     }
@@ -1060,65 +1116,191 @@ fn count_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.S
 
 /// Every matching hit as `(index, id, source)`, for reindex and the by-query APIs.
 pub fn BloodseekerEngine.matching(mut e: BloodseekerEngine, expr: str, query: seeker_core.JsonVal, limit: u64) -> Vec<seeker_core.SearchHit> needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    e.matching_spec(expr, query, [], .None, limit)?
+}
+
+priv fn BloodseekerEngine.matching_spec(mut e: BloodseekerEngine, expr: str, query: seeker_core.JsonVal, sort: Vec<seeker_core.JsonVal>, routing: Option<str>, limit: u64) -> Vec<seeker_core.SearchHit> needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let req = seeker_core.SearchRequest.new([])
     req.query = query.clone()
+    req.sort = sort.clone()
     req.size = limit
     req.track_total_hits = std.i64.MAX
     req.scroll_ttl_ms = .Some(60000)
+    req.seq_no_primary_term = true
+    if routing is .Some(r) {
+        req.routing = .Some(r.clone())
+        req.shard_select = true
+    }
     let resp = e.search(expr, req)?
     std.mem.replace(mut resp.hits, [])
 }
 
-pub fn BloodseekerEngine.by_query(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, delete: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let req = uri_request(body, q)?
-    if req.pit_id is .Some(_) {
-        fail bad("point in time is only supported by _search")
+pub fn BloodseekerEngine.by_query(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, delete: bool) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let preflight: Result<(ByQuerySpec, ByQueryTargets), seeker_core.SeekerError> = try {
+        let s = validate_by_query_request(body, q, delete)?
+        let t = by_query_resolve_targets(e, expr, q)?
+        (move s, move t)
     }
-    let limit = (body.get("max_docs") ?? ju(1000000)).as_i64() ?? 1000000
-    let hits = e.matching(expr, req.query, limit.to_u64())?
+    let (spec, resolved) = match preflight {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            e.pre_effect_refused = true
+            fail err.clone()
+        },
+    }
+    let effective_expr = match resolved {
+        .Empty => return (empty_by_query_json(delete), 200),
+        .Run(eff) => eff,
+    }
+    if spec.max_docs == 0 {
+        return (empty_by_query_json(delete), 200)
+    }
+    let hits = e.matching_spec(effective_expr, spec.query, spec.sort, spec.routing, spec.max_docs)?
+    if !delete {
+        for h in hits {
+            if h.index.is_empty() {
+                continue
+            }
+            let i = e.need(h.index)?
+            if e.get_record_shard(i, h.id, "") is .Some((s, _)) && source_disabled(e, i, s) {
+                fail seeker_core.SeekerError.new(400, "document_source_missing_exception", "[${h.id}]: document source missing").with_index(h.index).with_shard(s.to_u32())
+            }
+        }
+    }
     e.batching = true
-    let applied: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.apply_by_query(hits, body, q, delete)
+    let applied: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.apply_by_query(hits, body, q, delete, spec.conflicts)
     e.end_batch()?
-    let out = applied?
-    out.clone()
+    applied?
 }
 
-priv fn BloodseekerEngine.apply_by_query(mut e: BloodseekerEngine, hits: Vec<seeker_core.SearchHit>, body: seeker_core.JsonVal, q: Vec<(str, str)>, delete: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let done: u64 = 0
+priv fn BloodseekerEngine.apply_by_query(mut e: BloodseekerEngine, hits: Vec<seeker_core.SearchHit>, body: seeker_core.JsonVal, q: Vec<(str, str)>, delete: bool, conflicts: str) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let deleted: u64 = 0
+    let updated: u64 = 0
+    let noops: u64 = 0
+    let version_conflicts: u64 = 0
+    let aborted = false
     let failures: Vec<seeker_core.JsonVal> = []
     for h in hits {
-        let a = WriteArgs.new(h.index, h.id)
         if h.index.is_empty() {
             continue
         }
         let i = e.need(h.index)?
-        let .Some(current) = e.get_record(i, h.id, "") else { continue }
+        let a = WriteArgs.new(h.index, h.id)
+        let .Some((_, current)) = e.get_record_shard(i, h.id, "") else {
+            if h.seq_no is .Some(_) {
+                version_conflicts += 1
+                let err = seeker_core.SeekerError.version_conflict(h.index, h.id, "version conflict, document already deleted")
+                if conflicts == "abort" {
+                    failures.push(seeker_core.SeekerError.to_es_json(err))
+                    aborted = true
+                    break
+                }
+            }
+            continue
+        }
         a.routing = current.routing.clone()
+        a.if_seq_no = h.seq_no
+        a.if_primary_term = h.primary_term
         let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = if delete {
             try e.delete_document(a)
-        } else {
-            let source = current.source.clone()
-            if body.get("script") is .Some(script) {
-                let (code, params) = script_parts(script)
-                let (_, after) = seeker_query.eval_painless(code, source, params, 0.0)?
-                source = after.clone()
+        } else if body.get("script") is .Some(script) {
+            let (code, params) = script_parts(script)
+            let (op, after) = seeker_query.eval_update_painless(code, current.source, params, "index")?
+            if op == "noop" || op == "none" {
+                noops += 1
+                continue
+            }
+            if op == "delete" {
+                let del_res: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.delete_document(a)
+                match del_res {
+                    .Ok((_, 200)) => deleted += 1,
+                    .Ok(_) => {},
+                    .Err(err) => {
+                        if err.status == 409 {
+                            version_conflicts += 1
+                            if conflicts == "abort" {
+                                failures.push(seeker_core.SeekerError.to_es_json(err))
+                                aborted = true
+                                break
+                            }
+                        } else {
+                            failures.push(seeker_core.SeekerError.to_es_json(err))
+                        }
+                    },
+                }
+                continue
+            }
+            if op != "index" {
+                fail bad("Invalid operation [$op], expected [index], [delete] or [noop]")
             }
             a.pipeline = param(q, "pipeline") ?? ""
-            try e.index_document(a, source)
+            try e.index_document(a, after)
+        } else {
+            a.pipeline = param(q, "pipeline") ?? ""
+            try e.index_document(a, current.source)
         }
         match result {
-            .Ok(_) => done += 1,
-            .Err(err) => failures.push(seeker_core.SeekerError.to_es_json(err)),
+            .Ok(_) => if delete { deleted += 1 } else { updated += 1 },
+            .Err(err) => {
+                if err.status == 409 {
+                    version_conflicts += 1
+                    if conflicts == "abort" {
+                        failures.push(seeker_core.SeekerError.to_es_json(err))
+                        aborted = true
+                        break
+                    }
+                } else {
+                    failures.push(seeker_core.SeekerError.to_es_json(err))
+                }
+            },
         }
     }
-    let out = jo([("took", ji(0)), ("timed_out", jb(false)), ("total", ju(hits.len())), ("batches", ji(1)), ("version_conflicts", ji(0)), ("noops", ji(0)), ("failures", ja(move failures))])
-    out.set_field(if delete { "deleted" } else { "updated" }, ju(done))
-    out
+    let batches: u64 = if hits.is_empty() { 0 } else { 1 }
+    let out = jo([("took", ji(0)), ("timed_out", jb(false)), ("total", ju(hits.len())), ("batches", ju(batches)), ("version_conflicts", ju(version_conflicts)), ("noops", ju(noops)), ("deleted", ju(deleted)), ("failures", ja(move failures))])
+    if !delete {
+        out.set_field("updated", ju(updated))
+    }
+    (move out, if aborted { 409 } else { 200 })
 }
 
-pub fn BloodseekerEngine.reindex(mut e: BloodseekerEngine, body: seeker_core.JsonVal) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let source = body.get("source") ?? jobj0()
-    let dest = body.get("dest") ?? jobj0()
+struct ReindexPlan {
+    pub effective_expr: str,
+    pub empty: bool,
+    pub target: str,
+    pub dest: seeker_core.JsonVal,
+    pub source_query: seeker_core.JsonVal,
+    pub source_sort: Vec<seeker_core.JsonVal>,
+    pub source_routing: Option<str>,
+    pub require_alias: bool,
+    pub limit: u64,
+    pub conflicts: str,
+}
+
+priv fn BloodseekerEngine.validate_reindex_plan(e: BloodseekerEngine, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> ReindexPlan fails { seeker_core.SeekerError } {
+    let .Some(top_fields) = body.as_object() else { fail by_query_parse_err("request body must be an object") }
+    check_allowed_keys(top_fields, ["source", "dest", "script", "max_docs", "size", "conflicts"], "_reindex")?
+    let source = match body.get("source") {
+        .Some(sv) => {
+            let .Some(sf) = sv.as_object() else { fail by_query_parse_err("[source] must be an object") }
+            check_allowed_keys(sf, ["index", "query", "size", "sort", "remote", "routing"], "source")?
+            sv.clone()
+        },
+        .None => jobj0(),
+    }
+    if source.get("remote") is .Some(rv) && !rv.is_null() {
+        fail bad("remote reindex is not supported")
+    }
+    if source.get("size") is .Some(sv) && !sv.is_null() {
+        let _ = parse_pos_i64_json("source.size", sv)?
+    }
+    let dest = match body.get("dest") {
+        .Some(dv) => {
+            let .Some(df) = dv.as_object() else { fail by_query_parse_err("[dest] must be an object") }
+            check_allowed_keys(df, ["index", "op_type", "pipeline", "require_alias"], "dest")?
+            dv.clone()
+        },
+        .None => jobj0(),
+    }
     let from = source.get("index") ?? js("")
     let expr: str = if from.as_array() is .Some(list) {
         let names: Vec<str> = []
@@ -1134,44 +1316,180 @@ pub fn BloodseekerEngine.reindex(mut e: BloodseekerEngine, body: seeker_core.Jso
         fail bad("_reindex requires source.index and dest.index")
     }
     e.reindex_reject_stream_destination(target)?
-    let sources = e.resolve(expr)?
+    let dest_raw = dest.get("index") ?? seeker_core.json_null()
+    if dest_raw.as_str() is .None {
+        fail reindex_refusal("dest.index must be a string")
+    }
+    if !by_query_valid_source_index(from) {
+        fail reindex_refusal("source.index must be a string or a list of strings")
+    }
+    if dest.get("op_type") is .Some(ov) && !ov.is_null() {
+        let .Some(op_s) = ov.as_str() else { fail bad("dest.op_type must be [index] or [create]") }
+        if op_s != "index" && op_s != "create" {
+            fail bad("Invalid op_type [$op_s], expected [index] or [create]")
+        }
+    }
+    let require_alias = false
+    if dest.get("require_alias") is .Some(rv) && !rv.is_null() {
+        let .Some(flag_val) = require_alias_value(rv) else { fail bad("failed to parse [dest.require_alias]") }
+        require_alias = flag_val
+    }
+    if require_alias {
+        check_reindex_require_alias(e, target)?
+    }
+    let source_query = match source.get("query") {
+        .Some(qv) if !qv.is_null() => {
+            if qv.as_object() is .None {
+                fail by_query_parse_err("[source.query] must be an object")
+            }
+            let _ = seeker_query.parse_query(qv)?
+            qv.clone()
+        },
+        _ => jo([("match_all", jobj0())]),
+    }
+    let source_sort: Vec<seeker_core.JsonVal> = []
+    if source.get("sort") is .Some(sv) && !sv.is_null() {
+        source_sort = validate_sort_spec(sv)?
+    }
+    let source_routing: Option<str> = match source.get("routing") {
+        .Some(rv) if !rv.is_null() => {
+            let .Some(rs) = rv.as_str() else { fail by_query_parse_err("[source.routing] must be a string") }
+            .Some(rs.clone())
+        },
+        _ => .None,
+    }
+    validate_script_field(body)?
+    let conflicts = validate_conflicts(body, q)?
+    let url_max = parse_url_max_docs(q)?
+    let limit: u64 = 1000000
+    if url_max is .Some(n) {
+        limit = n
+    }
+    if body.get("size") is .Some(sv) && !sv.is_null() {
+        limit = parse_nonneg_i64_json("size", sv)?
+    }
+    if body.get("max_docs") is .Some(mv) && !mv.is_null() {
+        limit = parse_nonneg_i64_json("max_docs", mv)?
+    }
+    let resolved = by_query_resolve_targets(e, expr, q)?
+    let (empty, effective_expr) = match resolved {
+        .Empty => (true, ""),
+        .Run(eff) => (false, eff),
+    }
+    let sources: Vec<str> = if empty { [] } else { e.resolve(effective_expr)? }
     for n in sources {
         if n == target {
             fail reindex_refusal("reindex cannot write into an index its reading from [$target]")
         }
     }
     e.reindex_writer_guard(dest, source, target, sources)?
-    let limit = (body.get("max_docs") ?? ju(1000000)).as_i64() ?? 1000000
-    let hits = e.matching(expr, source.get("query") ?? jo([("match_all", jobj0())]), limit.to_u64())?
-    e.batching = true
-    let copied: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.copy_hits(hits, target, body)
-    e.end_batch()?
-    let out = copied?
-    out.clone()
+    ReindexPlan { effective_expr, empty, target, dest, source_query, source_sort, source_routing, require_alias, limit, conflicts }
 }
 
-priv fn BloodseekerEngine.copy_hits(mut e: BloodseekerEngine, hits: Vec<seeker_core.SearchHit>, target: str, body: seeker_core.JsonVal) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let dest = body.get("dest") ?? jobj0()
+pub fn BloodseekerEngine.reindex(mut e: BloodseekerEngine, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let checked: Result<ReindexPlan, seeker_core.SeekerError> = try e.validate_reindex_plan(body, q)
+    let plan = match checked {
+        .Ok(p) => p,
+        .Err(err) => {
+            e.pre_effect_refused = true
+            fail err.clone()
+        },
+    }
+    if plan.empty || plan.limit == 0 {
+        return (empty_reindex_json(), 200)
+    }
+    let hits = e.matching_spec(plan.effective_expr, plan.source_query, plan.source_sort, plan.source_routing, plan.limit)?
+    for h in hits {
+        if h.index.is_empty() {
+            continue
+        }
+        let src_i = e.need(h.index)?
+        let disabled = !e.indices[src_i].mapping.source_enabled || hit_source(h) is .None
+        if !disabled {
+            if e.get_record_shard(src_i, h.id, "") is .Some((s, _)) && source_disabled(e, src_i, s) {
+                disabled = true
+            }
+        }
+        if disabled {
+            fail seeker_core.SeekerError.new(400, "document_source_missing_exception", "[${h.id}]: document source missing").with_index(h.index)
+        }
+    }
+    e.batching = true
+    let copied: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.copy_hits(hits, plan.target, plan.dest, body, plan.require_alias, plan.conflicts)
+    e.end_batch()?
+    copied?
+}
+
+priv fn BloodseekerEngine.copy_hits(mut e: BloodseekerEngine, hits: Vec<seeker_core.SearchHit>, target: str, dest: seeker_core.JsonVal, body: seeker_core.JsonVal, require_alias: bool, conflicts: str) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let created: u64 = 0
     let updated: u64 = 0
+    let deleted: u64 = 0
+    let noops: u64 = 0
+    let version_conflicts: u64 = 0
+    let aborted = false
     let failures: Vec<seeker_core.JsonVal> = []
+    let op_type = if sget(dest, "op_type") == "create" { "create" } else { "index" }
     for h in hits {
         let doc = hit_source(h) ?? jobj0()
-        if body.get("script") is .Some(script) {
-            let (code, params) = script_parts(script)
-            let (_, after) = seeker_query.eval_painless(code, doc, params, 0.0)?
-            doc = after.clone()
-        }
         let a = WriteArgs.new(target, h.id)
         a.pipeline = sget(dest, "pipeline")
-        if sget(dest, "op_type") == "create" {
-            a.op_type = "create"
+        a.op_type = op_type.clone()
+        a.require_alias = require_alias
+        if body.get("script") is .Some(script) {
+            let (code, params) = script_parts(script)
+            let (op, after) = seeker_query.eval_update_painless(code, doc, params, "index")?
+            if op == "noop" || op == "none" {
+                noops += 1
+                continue
+            }
+            if op == "delete" {
+                let writer = seeker_ingest.resolve_write_target(e.cm.cluster, target)?
+                if e.find(writer) is .None {
+                    continue
+                }
+                let del_res: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.delete_document(a)
+                match del_res {
+                    .Ok((_, 200)) => deleted += 1,
+                    .Ok(_) => {},
+                    .Err(err) => {
+                        if err.status == 404 {
+                            // Document absent in destination: do not fail or count as deleted.
+                        } else if err.status == 409 {
+                            version_conflicts += 1
+                            if conflicts == "abort" {
+                                failures.push(seeker_core.SeekerError.to_es_json(err))
+                                aborted = true
+                                break
+                            }
+                        } else {
+                            failures.push(seeker_core.SeekerError.to_es_json(err))
+                        }
+                    },
+                }
+                continue
+            }
+            if op != "index" {
+                fail bad("Invalid operation [$op], expected [index], [delete] or [noop]")
+            }
+            doc = after.clone()
         }
         let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.index_document(a, doc)
         match result {
             .Ok(r) => if r.1 == 201 { created += 1 } else { updated += 1 },
-            .Err(err) => failures.push(seeker_core.SeekerError.to_es_json(err)),
+            .Err(err) => {
+                if err.status == 409 {
+                    version_conflicts += 1
+                    if conflicts == "abort" {
+                        failures.push(seeker_core.SeekerError.to_es_json(err))
+                        aborted = true
+                        break
+                    }
+                } else {
+                    failures.push(seeker_core.SeekerError.to_es_json(err))
+                }
+            },
         }
     }
-    jo([("took", ji(0)), ("timed_out", jb(false)), ("total", ju(hits.len())), ("created", ju(created)), ("updated", ju(updated)), ("deleted", ji(0)), ("batches", ji(1)), ("failures", ja(move failures))])
+    let batches: u64 = if hits.is_empty() { 0 } else { 1 }
+    (jo([("took", ji(0)), ("timed_out", jb(false)), ("total", ju(hits.len())), ("created", ju(created)), ("updated", ju(updated)), ("deleted", ju(deleted)), ("batches", ju(batches)), ("version_conflicts", ju(version_conflicts)), ("noops", ju(noops)), ("failures", ja(move failures))]), if aborted { 409 } else { 200 })
 }

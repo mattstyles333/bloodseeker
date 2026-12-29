@@ -18,6 +18,7 @@ struct PitContext {
     /// The expression it was opened with, which decides the alias filters.
     pub expr: str,
     pub aliases: Vec<seeker_core.AliasDef>,
+    pub data_streams: Vec<seeker_core.DataStreamDef>,
     pub created_ms: i64,
     /// Atomics, so that searches running beside each other can extend the context.
     pub keep_alive_ms: std.sync.Shared<std.sync.Atomic<u64>>,
@@ -41,7 +42,7 @@ priv fn PitIndex.close(move i: PitIndex) {
 }
 
 priv fn PitContext.close(move c: PitContext) {
-    let PitContext { id: _, expr: _, aliases: _, created_ms: _, keep_alive_ms, expires_ms, indices } = move c
+    let PitContext { id: _, expr: _, aliases: _, data_streams: _, created_ms: _, keep_alive_ms, expires_ms, indices } = move c
     std.sync.Shared.release_atomic(move keep_alive_ms)
     std.sync.Shared.release_atomic(move expires_ms)
     std.Vec.drain_with(move indices, { move i => PitIndex.close(move i) })
@@ -265,6 +266,7 @@ priv fn BloodseekerEngine.open_pit(mut e: BloodseekerEngine, expr: str, q: Vec<(
         id: id.clone(),
         expr: expr.clone(),
         aliases: e.cm.cluster.aliases.clone(),
+        data_streams: e.cm.cluster.data_streams.clone(),
         created_ms: now,
         keep_alive_ms: std.sync.Shared.new(std.sync.Atomic.new(keep.to_u64())),
         expires_ms: std.sync.Shared.new(std.sync.Atomic.new((now + keep).to_u64())),
@@ -529,7 +531,7 @@ priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, req: seeke
     for n in 0..count {
         let name = e.pits.contexts[k].indices[n].name.clone()
         let i = e.need(name)?
-        let local = local_request(e.pits.contexts[k].aliases, e.pits.contexts[k].expr, name, req)
+        let local = local_request(e.pits.contexts[k].aliases, e.pits.contexts[k].data_streams, e.pits.contexts[k].expr, name, req)
         // The current limits, not those of the open-time clone. `pit_lost_index` has made sure
         // the name is still the same index.
         let current_window = e.indices[i].settings.max_result_window

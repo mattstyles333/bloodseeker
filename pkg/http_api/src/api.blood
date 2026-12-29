@@ -211,13 +211,20 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
         },
         "_analyze" => ok(e.analyze("", parse_body(body)?)?),
         "_reindex" => {
-            if try { check_by_query_refresh(c.q)? } is .Err(err) {
-                e.pre_effect_refused = true
-                fail err.clone()
+            let parsed_res: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try {
+                check_by_query_refresh(c.q)?
+                parse_body(body)?
             }
-            let out = e.reindex(parse_body(body)?)?
+            let parsed = match parsed_res {
+                .Ok(v) => v,
+                .Err(err) => {
+                    e.pre_effect_refused = true
+                    fail err.clone()
+                },
+            }
+            let (out, status) = e.reindex(parsed, c.q)?
             e.after_by_query_write("", c.q)?
-            ok(out)
+            coded(status, out)
         },
         "_aliases" => {
             if !writes(c.method) {
@@ -552,13 +559,20 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
         "_search_shards" => ok(e.stats_json(target)?),
         "_analyze" => ok(e.analyze(target, parse_body(body)?)?),
         "_update_by_query" | "_delete_by_query" => {
-            if try { check_by_query_refresh(c.q)? } is .Err(err) {
-                e.pre_effect_refused = true
-                fail err.clone()
+            let parsed_res: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try {
+                check_by_query_refresh(c.q)?
+                parse_body(body)?
             }
-            let out = e.by_query(target, parse_body(body)?, c.q, op == "_delete_by_query")?
+            let parsed = match parsed_res {
+                .Ok(v) => v,
+                .Err(err) => {
+                    e.pre_effect_refused = true
+                    fail err.clone()
+                },
+            }
+            let (out, status) = e.by_query(target, parsed, c.q, op == "_delete_by_query")?
             e.after_by_query_write(target, c.q)?
-            ok(out)
+            coded(status, out)
         },
         "_mapping" | "_mappings" => {
             if writes(c.method) {
