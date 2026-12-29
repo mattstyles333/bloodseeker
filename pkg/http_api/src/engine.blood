@@ -31,11 +31,21 @@ pub struct IndexState {
     /// Bumped when the mapping or settings are changed by request, which outdates documents
     /// analyzed ahead of the write.
     pub schema: u64,
+    /// Process-unique identity of `settings`; nothing reads it yet.
+    settings_id: u64,
+    /// Process-unique identity of the declared `mapping`; nothing reads it yet.
+    declared_id: u64,
     /// The index's writer in a split server, which holds the rest of this state while the
     /// global engine does not.
     cell: Option<std.sync.Shared<std.sync.Mutex<Cell>>>,
-    /// A published snapshot this state owns a handle on. Nothing sets or reads it yet.
+    /// This state's own snapshot, held while `refresh_interval` is -1 and the index is open.
+    /// Nothing reads it yet.
     pin: Option<std.sync.Shared<PublishedIndex>>,
+    /// Writer proof that `pin` is the snapshot taken while entering -1, retired with the pin.
+    /// Nothing reads it yet.
+    pin_transition: Option<PinTransitionProof>,
+    /// Shards the current request has tried to write; emptied around every request. Nothing reads it yet.
+    touched: Set<u64>,
 }
 
 pub fn ShardSlot.close(move s: ShardSlot) {
@@ -48,8 +58,12 @@ priv fn close_slots(move slots: Vec<ShardSlot>) {
 }
 
 pub fn IndexState.close(move i: IndexState) {
-    let IndexState { name: _, uuid: _, created_ms: _, settings: _, mapping: _, analyzer: _, shards, closed: _, vec_fields: _, gen: _, schema: _, cell, pin } = move i
+    let IndexState { name: _, uuid: _, created_ms: _, settings: _, mapping: _, analyzer: _, shards, closed: _, vec_fields: _, gen: _, schema: _, settings_id: _, declared_id: _, cell, pin, pin_transition, touched: _ } = move i
     close_slots(move shards)
+    match move pin_transition {
+        .Some(t) => PinTransitionProof.close(move t),
+        .None => {},
+    }
     match move pin {
         .Some(p) => published_release(move p),
         .None => {},
@@ -59,6 +73,92 @@ pub fn IndexState.close(move i: IndexState) {
         .Some(c) => cell_kill(move c),
         .None => {},
     }
+}
+
+/// Prepares index `i` and takes its own snapshot. A closed index or one already pinned is left
+/// alone, and a failure leaves it unpinned. A failed shard is never captured: its memory may hold
+/// writes its WAL lost.
+fn BloodseekerEngine.hold_pin(mut e: BloodseekerEngine, i: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    if e.indices[i].closed || e.indices[i].pin is .Some(_) {
+        return
+    }
+    for s in 0..e.indices[i].shards.len() {
+        e.indices[i].shards[s].shard.check_writable()?
+    }
+    e.prepare(i)?
+    let analyzer = std.sync.Shared.new(e.indices[i].analyzer.clone())
+    let settings = std.sync.Shared.new(e.indices[i].settings.clone())
+    let taken = std.sync.Shared.new(published_of(e, i, move analyzer, move settings, true, .None))
+    match std.mem.replace(mut e.indices[i].pin, .Some(move taken)) {
+        .Some(p) => {
+            published_release(move p)
+            e.retire_pin_transition(i)
+        },
+        .None => {},
+    }
+}
+
+/// `hold_pin` for an index just opened, if its settings ask for one.
+fn BloodseekerEngine.pin_opened(mut e: BloodseekerEngine, i: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    if e.indices[i].settings.refresh_interval_ms < 0 {
+        e.hold_pin(i)?
+    }
+}
+
+fn BloodseekerEngine.release_pin(mut e: BloodseekerEngine, i: u64) {
+    e.retire_pin_transition(i)
+    match std.mem.replace(mut e.indices[i].pin, .None) {
+        .Some(p) => published_release(move p),
+        .None => {},
+    }
+}
+
+/// Whether index `i` holds a pin of itself with its shard count.
+fn BloodseekerEngine.pin_fits(e: BloodseekerEngine, i: u64) -> bool {
+    let fits = false
+    if e.indices[i].pin is .Some(h) {
+        std.sync.Shared.with(h, { p => fits = p.uuid == e.indices[i].uuid && p.shards.len() == e.indices[i].shards.len() })
+    }
+    fits
+}
+
+/// Replaces index `i`'s pin, refreshing and capturing only the `marked` shards. False, with nothing
+/// done, on a closed or unpinned index, a pin of another index or shard count, or no mark naming a
+/// shard. A failure, a marked shard that has failed included, leaves the old pin.
+fn BloodseekerEngine.republish_pin(mut e: BloodseekerEngine, i: u64, marked: Set<u64>) -> bool needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    if e.indices[i].closed {
+        return false
+    }
+    let count = e.indices[i].shards.len()
+    let named = false
+    for s in 0..count {
+        if marked.contains(s) {
+            named = true
+        }
+    }
+    if !named || !e.pin_fits(i) {
+        return false
+    }
+    for s in 0..count {
+        if marked.contains(s) {
+            e.indices[i].shards[s].shard.check_writable()?
+        }
+    }
+    for s in 0..count {
+        if marked.contains(s) {
+            e.prepare_shard(i, s)?
+        }
+    }
+    let made: Option<std.sync.Shared<PublishedIndex>> = if e.indices[i].pin is .Some(h) { .Some(republished_of(e, i, h, marked)) } else { .None }
+    let .Some(next) = move made else { return false }
+    match std.mem.replace(mut e.indices[i].pin, .Some(move next)) {
+        .Some(p) => {
+            published_release(move p)
+            e.retire_pin_transition(i)
+        },
+        .None => {},
+    }
+    true
 }
 
 /// The arguments of one document write.
@@ -289,7 +389,8 @@ pub fn vector_of(v: seeker_core.JsonVal) -> Option<Vec<f32>> {
     .Some(move out)
 }
 
-priv fn BloodseekerEngine.check_vector(e: BloodseekerEngine, i: u64, field: str, declared: u32, v: [f32]) -> () fails { seeker_core.SeekerError } {
+/// Dimensions a vector in `field` must have; 0 while nothing has fixed them.
+priv fn BloodseekerEngine.expected_dims(e: BloodseekerEngine, i: u64, field: str, declared: u32) -> u64 {
     let expected = declared.to_u64()
     if expected == 0 {
         // Without declared dims the first stored vector fixes them for the whole index.
@@ -301,6 +402,11 @@ priv fn BloodseekerEngine.check_vector(e: BloodseekerEngine, i: u64, field: str,
             }
         }
     }
+    expected
+}
+
+priv fn BloodseekerEngine.check_vector(e: BloodseekerEngine, i: u64, field: str, declared: u32, v: [f32]) -> () fails { seeker_core.SeekerError } {
+    let expected = e.expected_dims(i, field, declared)
     if v.len() == 0 || v.len() > 65536 || (expected != 0 && v.len() != expected) {
         fail seeker_core.SeekerError.mapper_error("field [$field] has ${v.len()} dimensions, expected $expected")
     }
@@ -438,11 +544,20 @@ pub fn BloodseekerEngine.load_index(mut e: BloodseekerEngine, name: str) -> bool
         vec_fields: [],
         gen: 0,
         schema: 0,
+        settings_id: std.sync.next_unique_id(),
+        declared_id: std.sync.next_unique_id(),
         cell: .None,
         pin: .None,
+        pin_transition: .None,
+        touched: Set.new(),
     })
     e.alias_gen += 1
     e.rebuild_graphs(e.indices.len() - 1, true)?
+    // Startup and restore must not fail over the pin: the index loads unpinned.
+    let pinned: Result<(), seeker_core.SeekerError> = try e.pin_opened(e.indices.len() - 1)
+    if pinned is .Err(_) {
+        return true
+    }
     true
 }
 
@@ -530,7 +645,16 @@ pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body:
     let replicas = settings.number_of_replicas
     let vec_fields: Vec<(str, seeker_core.FieldMapping)> = []
     vector_fields(mapping.properties, "", mut vec_fields)
-    e.indices.push_linear(IndexState { name: name.clone(), uuid, created_ms: now, settings: move settings, mapping: move mapping, analyzer: move analyzer, shards: move shards, closed: false, vec_fields: move vec_fields, gen: 0, schema: 0, cell: .None, pin: .None })
+    e.indices.push_linear(IndexState { name: name.clone(), uuid, created_ms: now, settings: move settings, mapping: move mapping, analyzer: move analyzer, shards: move shards, closed: false, vec_fields: move vec_fields, gen: 0, schema: 0, settings_id: std.sync.next_unique_id(), declared_id: std.sync.next_unique_id(), cell: .None, pin: .None, pin_transition: .None, touched: Set.new() })
+    let pinned: Result<(), seeker_core.SeekerError> = try e.pin_opened(e.indices.len() - 1)
+    if pinned is .Err(err) {
+        // Nothing else knows of the index yet, so dropping its state undoes the create.
+        match move e.indices.try_remove(e.indices.len() - 1) {
+            .Some(made) => IndexState.close(move made),
+            .None => {},
+        }
+        fail err.clone()
+    }
     e.alias_gen += 1
     e.cm.allocate_index_shards(name, num_shards, replicas)
     let aliases = fields_of(body.get("aliases") ?? jobj0())
@@ -611,13 +735,87 @@ pub fn BloodseekerEngine.prepare(mut e: BloodseekerEngine, i: u64) needs { std.s
         fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$name]")
     }
     for s in 0..e.indices[i].shards.len() {
-        if e.indices[i].shards[s].dirty {
-            // It refreshes itself, and must see how many segments that adds.
-            let analyzer = e.indices[i].analyzer.clone()
-            e.indices[i].shards[s].restamp()
-            e.indices[i].shards[s].shard.maybe_tiered_merge(analyzer)?
-            e.indices[i].shards[s].dirty = false
+        e.prepare_shard(i, s)?
+    }
+}
+
+/// `prepare` for one shard; the caller has checked that the index is open.
+fn BloodseekerEngine.prepare_shard(mut e: BloodseekerEngine, i: u64, s: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    if e.indices[i].shards[s].dirty {
+        // It refreshes itself, and must see how many segments that adds.
+        let analyzer = e.indices[i].analyzer.clone()
+        e.indices[i].shards[s].restamp()
+        e.indices[i].shards[s].shard.maybe_tiered_merge(analyzer)?
+        e.indices[i].shards[s].dirty = false
+    }
+}
+
+/// Records that the current request has tried to write shard `s` of index `i`.
+fn BloodseekerEngine.touch(mut e: BloodseekerEngine, i: u64, s: u64) {
+    let _ = e.indices[i].touched.insert(s)
+}
+
+/// The existing index a refused explicit-id `index` write was routed to. `None` when the write
+/// would have been turned away before a shard, or takes a pipeline. Creates nothing.
+priv fn BloodseekerEngine.refused_target(e: BloodseekerEngine, a: WriteArgs) -> Option<u64> {
+    if a.id.is_empty() || a.id.len() > 512 || a.op_type != "index" || !e.alias_allows(a) {
+        return .None
+    }
+    let checked: Result<(), seeker_core.SeekerError> = try a.check(a.op_type)
+    if checked is .Err(_) {
+        return .None
+    }
+    let resolved: Option<str> = try seeker_ingest.resolve_write_target(e.cm.cluster, a.index)
+    let .Some(target) = resolved else { return .None }
+    let .Some(i) = e.find(target) else { return .None }
+    if e.indices[i].closed || e.indices[i].settings.write_blocked || e.indices[i].settings.read_only {
+        return .None
+    }
+    let pipeline = if a.pipeline.is_empty() { sget(e.indices[i].settings.extra, "default_pipeline") } else { a.pipeline.clone() }
+    if !pipeline.is_empty() && pipeline != "_none" {
+        return .None
+    }
+    .Some(i)
+}
+
+/// Records the shard of a refused write whose source was not JSON.
+fn BloodseekerEngine.touch_unparsed(mut e: BloodseekerEngine, a: WriteArgs) {
+    if e.refused_target(a) is .Some(i) {
+        e.touch(i, shard_of(e, i, a.id, a.routing))
+    }
+}
+
+/// Records the shard of a refused write whose source is not an object, or has a vector of the
+/// wrong length. Other refusals are left to the marks made at the shard.
+fn BloodseekerEngine.touch_refused(mut e: BloodseekerEngine, a: WriteArgs, doc: seeker_core.JsonVal) {
+    let .Some(i) = e.refused_target(a) else { return }
+    if !(doc is .Object { .. }) {
+        e.touch(i, shard_of(e, i, a.id, a.routing))
+        return
+    }
+    // In `store_document`'s order, so only the refusal it reported counts.
+    for f in e.indices[i].vec_fields.clone() {
+        let .Some(raw) = doc.get_path(f.0) else { continue }
+        if raw is .Null {
+            continue
         }
+        let .Some(v) = vector_of(raw) else { return }
+        let expected = e.expected_dims(i, f.0, f.1.dims)
+        if v.len() != 0 && v.len() <= 65536 && expected != 0 && v.len() != expected {
+            e.touch(i, shard_of(e, i, a.id, a.routing))
+            return
+        }
+        let checked: Result<(), seeker_core.SeekerError> = try e.check_vector(i, f.0, f.1.dims, v.view_of())
+        if checked is .Err(_) {
+            return
+        }
+    }
+}
+
+/// Forgets the recorded shards, so none carry over from one request to another.
+fn BloodseekerEngine.clear_touched(mut e: BloodseekerEngine) {
+    for i in 0..e.indices.len() {
+        e.indices[i].touched.clear()
     }
 }
 
@@ -764,6 +962,7 @@ priv fn BloodseekerEngine.store_document(mut e: BloodseekerEngine, i: u64, a: Wr
         }
     }
     let s = shard_of(e, i, id, a.routing)
+    e.touch(i, s)
     let old: Option<u32> = .None
     if !e.indices[i].shards[s].graphs.is_empty() {
         old = e.indices[i].shards[s].shard.live_doc_id(id)
@@ -826,6 +1025,7 @@ fn BloodseekerEngine.delete_document_mode(mut e: BloodseekerEngine, a: WriteArgs
     let _ = e.need(target)?
     let i = e.write_index(target)?
     let s = shard_of(e, i, a.id, a.routing)
+    e.touch(i, s)
     let missing_tombstone = allow_missing_tombstone && e.cm.raft.peers.is_empty() && e.is_plain_concrete_target(a.index, target) && a.if_seq_no.is_none() && a.if_primary_term.is_none() && a.version.is_none() && !a.version_type_given && a.version_type == "internal" && !e.indices[i].shards[s].shard.exists_doc(a.id)
     if missing_tombstone {
         e.indices[i].shards[s].restamp()
@@ -914,11 +1114,19 @@ pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs,
     if found is .Some((selected, current)) {
         if a.if_seq_no is .Some(n) {
             if n != current.seq_no {
+                if e.batching {
+                    let routing = if a.routing.is_empty() { current.routing.clone() } else { a.routing.clone() }
+                    e.touch(i, shard_of(e, i, a.id, routing))
+                }
                 fail seeker_core.SeekerError.version_conflict(name, a.id, "required seqNo [$n], current [${current.seq_no}]")
             }
         }
         if a.if_primary_term is .Some(t) {
             if t != current.primary_term {
+                if e.batching {
+                    let routing = if a.routing.is_empty() { current.routing.clone() } else { a.routing.clone() }
+                    e.touch(i, shard_of(e, i, a.id, routing))
+                }
                 fail seeker_core.SeekerError.version_conflict(name, a.id, "required primary term [$t], current [${current.primary_term}]")
             }
         }
@@ -936,6 +1144,9 @@ pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs,
             let .Some(patch) = body.get("doc") else { fail bad("_update requires [doc] or [script]") }
             next = seeker_core.JsonVal.deep_merge(current.source, patch)
             if next.equals(current.source) && update_bool(body, "detect_noop", true) {
+                if e.batching {
+                    e.touch(i, shard_of(e, i, a.id, args.routing))
+                }
                 return (jo([("_index", js(name)), ("_id", js(a.id)), ("_version", ju(current.version)), ("result", js("noop")), ("_seq_no", ju(current.seq_no)), ("_primary_term", ju(current.primary_term))]), 200)
             }
         }

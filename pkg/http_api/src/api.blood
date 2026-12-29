@@ -332,6 +332,23 @@ fn exists(found: bool) -> HttpResponseData {
     reply(if found { 200 } else { 404 }, "application/json", "")
 }
 
+/// A `_doc` write. A refused `PUT` also records the shard it was routed to.
+priv fn BloodseekerEngine.put_or_post(mut e: BloodseekerEngine, method: str, a: WriteArgs, body: [u8]) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try parse_body(body)
+    if parsed is .Err(err) {
+        if method == "PUT" {
+            e.touch_unparsed(a)
+        }
+        fail err.clone()
+    }
+    let source = parsed?
+    let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.index_document(a, source)
+    if result is .Err(_) && method == "PUT" {
+        e.touch_refused(a, source)
+    }
+    result?
+}
+
 pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     e.index_route_planned(c, body, CheckedBulk.none(), false, false, false)?
 }
@@ -380,23 +397,26 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
         "_doc" => {
             if writes(c.method) {
                 let a = WriteArgs.from_query(target, id, c.q)
-                let parsed_doc: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try parse_body(body)
-                let doc = match parsed_doc {
-                    .Ok(v) => v,
-                    .Err(err) => {
-                        if replay_doc {
+                if replay_doc {
+                    let parsed_doc: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try parse_body(body)
+                    let doc = match parsed_doc {
+                        .Ok(v) => v,
+                        .Err(err) => {
                             e.pre_effect_refused = true
-                        }
-                        fail err.clone()
-                    },
+                            fail err.clone()
+                        },
+                    }
+                    let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.index_document(a, doc)
+                    let (out, status) = e.finish_write(move result, target, c.q)?
+                    return coded(status, out)
                 }
-                let (out, status) = e.index_document(a, doc)?
-                e.after_write(target, c.q)?
+                let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.put_or_post(c.method, a, body)
+                let (out, status) = e.finish_write(move result, target, c.q)?
                 return coded(status, out)
             }
             if c.method == "DELETE" {
-                let (out, status) = e.delete_document_mode(WriteArgs.from_query(target, id, c.q), allow_missing_tombstone)?
-                e.after_write(target, c.q)?
+                let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.delete_document_mode(WriteArgs.from_query(target, id, c.q), allow_missing_tombstone)
+                let (out, status) = e.finish_write(move result, target, c.q)?
                 return coded(status, out)
             }
             if c.method == "GET" || c.method == "HEAD" {
@@ -427,8 +447,8 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
                     fail err.clone()
                 },
             }
-            let (out, status) = e.index_document(a, doc)?
-            e.after_write(target, c.q)?
+            let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.index_document(a, doc)
+            let (out, status) = e.finish_write(move result, target, c.q)?
             coded(status, out)
         },
         "_source" => {
@@ -482,8 +502,8 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
                     },
                 }
             }
-            let (out, status) = e.update_document(effective, doc)?
-            e.after_write(target, c.q)?
+            let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.update_document(effective, doc)
+            let (out, status) = e.finish_write(move result, target, c.q)?
             coded(status, out)
         },
         "_bulk" => {
@@ -567,17 +587,18 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
         "_segments" => ok(e.segments_json(target)?),
         "_refresh" | "_flush" | "_forcemerge" | "_cache" => ok(e.maintain(target, op, c.q)?),
         "_open" | "_close" => {
-            for n in e.resolve(target)? {
-                let i = e.need(n)?
-                if op == "_close" {
+            if op == "_open" {
+                e.open_indices(e.resolve(target)?)?
+            } else {
+                for n in e.resolve(target)? {
+                    let i = e.need(n)?
                     e.flush_index(i)?
-                }
-                e.indices[i].closed = op == "_close"
-                if op == "_close" {
+                    e.indices[i].closed = true
                     e.release_pits(n, false)
+                    e.indices[i].gen += 1
+                    e.release_pin(i)
+                    e.save_meta(i)?
                 }
-                e.indices[i].gen += 1
-                e.save_meta(i)?
             }
             e.replicate_op(("POST", "/$target/$op", ""), "")
             ok(jo([("acknowledged", jb(true)), ("shards_acknowledged", jb(true))]))
@@ -827,11 +848,13 @@ fn decode_request(method: str, path: str, query: str, headers: Vec<(str, str)>, 
 /// Runs a decoded request against the engine, turning failures into Elasticsearch error bodies.
 fn BloodseekerEngine.execute(mut e: BloodseekerEngine, r: Inbound, body: [u8], checked: CheckedBulk, move replay: ReplayPlan) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     e.request_total += 1
+    e.clear_touched()
     e.pre_effect_refused = false
     if r.early is .Some(err) {
         if pre_effect_alias_call(r.call) {
             e.pre_effect_refused = true
         }
+        e.clear_touched()
         return error_reply(err)
     }
     let result: Result<HttpResponseData, seeker_core.SeekerError> = if r.unpacked is .Some(bytes) {
@@ -839,6 +862,7 @@ fn BloodseekerEngine.execute(mut e: BloodseekerEngine, r: Inbound, body: [u8], c
     } else {
         try e.route_planned(r.call, body, checked, move replay, r.external_http)
     }
+    e.clear_touched()
     match move result {
         .Ok(out) => out,
         .Err(err) => error_reply(err),

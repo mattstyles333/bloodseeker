@@ -1,0 +1,134 @@
+namespace seeker_http
+
+/// Why a frozen published shard cannot be bound to a current schema for reading.
+@derive(Copy, Eq, Show)
+pub enum BindRefusal {
+    /// The current schema changes a field's semantics, identity, layout, source masks,
+    /// analysis or an unmeasured setting. There is no safe read through this snapshot.
+    Ineligible,
+    /// The current schema adds fields. A read on an added field would find no column in the
+    /// frozen snapshot and could fall back to `_source`, treating historical text as indexed
+    /// values. Binding additions is refused until every read path is proved fallback-safe.
+    AddedFields,
+}
+
+/// A frozen published shard read under a compatible current schema.
+///
+/// The shard and its snapshot are borrowed, never cloned, owned or closed here; the caller
+/// keeps the published shard alive. Document data and metadata always come from the frozen
+/// snapshot. Schema answers come from the current schema, which is only attachable when
+/// `classify_schema` reports `Unchanged`.
+pub struct BoundShard {
+    priv frozen: view PublishedShard,
+    priv mapping: seeker_core.IndexMapping,
+    priv settings: seeker_core.IndexSettings,
+    priv unfiltered_source: bool,
+    priv copy_targets: Set<str>,
+}
+
+/// Binds `frozen` to `current` only when the schema is unchanged.
+///
+/// `frozen_uuid` and `frozen_shard_count` identify the frozen index the shard belongs to;
+/// its mapping and settings are read from the frozen snapshot itself. Additions and
+/// ineligible schemas fail closed.
+pub fn bind_published(frozen: view PublishedShard, frozen_uuid: str, frozen_shard_count: u64, current: SchemaFacts) -> Result<BoundShard, BindRefusal> {
+    let frozen_facts = SchemaFacts {
+        uuid: frozen_uuid.clone(),
+        shard_count: frozen_shard_count,
+        settings: frozen.snap.r_settings(),
+        mapping: frozen.snap.r_mapping(),
+    }
+    match classify_schema(current, frozen_facts) {
+        .Unchanged => {},
+        .AddedFields => return .Err(.AddedFields),
+        .Ineligible => return .Err(.Ineligible),
+    }
+    let targets: Set<str> = Set.new()
+    collect_copy_targets(mut targets, current.mapping.properties)
+    let unfiltered = current.mapping.source_enabled && current.mapping.source_includes.is_empty() && current.mapping.source_excludes.is_empty()
+    .Ok(BoundShard {
+        frozen,
+        mapping: current.mapping.clone(),
+        settings: current.settings.clone(),
+        unfiltered_source: unfiltered,
+        copy_targets: move targets,
+    })
+}
+
+priv fn collect_copy_targets(mut out: Set<str>, fields: Vec<seeker_core.FieldMapping>) {
+    for f in fields {
+        for target in f.copy_to {
+            let _ = out.insert(target.clone())
+        }
+        collect_copy_targets(mut out, f.properties)
+        collect_copy_targets(mut out, f.sub_fields)
+    }
+}
+
+/// The frozen snapshot with the bound current schema in front of it.
+impl seeker_core.ShardReader for BoundShard {
+    fn index_name(r: BoundShard) -> str { r.frozen.snap.r_index_name() }
+    fn mapping(r: BoundShard) -> seeker_core.IndexMapping { r.mapping.clone() }
+    fn settings(r: BoundShard) -> seeker_core.IndexSettings { r.settings.clone() }
+    fn field_mapping(r: BoundShard, field: str) -> Option<seeker_core.FieldMapping> { seeker_core.IndexMapping.lookup_field(r.mapping, field) }
+    fn bm25_params(r: BoundShard) -> (f64, f64) { (r.settings.bm25_k1, r.settings.bm25_b) }
+    fn source_unfiltered(r: BoundShard) -> bool { r.unfiltered_source }
+    fn read_projection(r: BoundShard, source: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> {
+        if !r.mapping.source_enabled {
+            return .None
+        }
+        .Some(seeker_index.filter_source(source, r.mapping.source_includes, r.mapping.source_excludes))
+    }
+    fn has_copy_to(r: BoundShard, target: str) -> bool { r.copy_targets.contains(target) }
+    fn doc_count(r: BoundShard) -> u64 { r.frozen.snap.r_doc_count() }
+    fn max_doc_id(r: BoundShard) -> u32 { r.frozen.snap.r_max_doc_id() }
+    fn is_live(r: BoundShard, doc_id: u32) -> bool { r.frozen.snap.r_is_live(doc_id) }
+    fn live_doc_ids(r: BoundShard) -> Vec<u32> { r.frozen.snap.r_live_doc_ids() }
+    fn doc_by_id(r: BoundShard, doc_id: u32) -> Option<seeker_core.DocRecord> { r.frozen.snap.r_doc_by_id(doc_id) }
+    fn doc_for_output(r: BoundShard, doc_id: u32) -> Option<(seeker_core.DocRecord, seeker_core.ReadSource)> { r.frozen.snap.r_doc_for_output(doc_id) }
+    fn doc_raw(r: BoundShard, doc_id: u32) -> Option<(seeker_core.DocMeta, Option<Vec<u8>>)> { r.frozen.snap.r_doc_raw(doc_id) }
+    fn doc_id_for_external_id(r: BoundShard, ext_id: str) -> Option<u32> { r.frozen.snap.r_doc_id_for_external_id(ext_id) }
+    fn external_id(r: BoundShard, doc_id: u32) -> Option<str> { r.frozen.snap.r_external_id(doc_id) }
+    fn postings(r: BoundShard, field: str, term: str) -> Vec<seeker_core.PostingHit> { r.frozen.snap.r_postings(field, term) }
+    fn postings_docs(r: BoundShard, field: str, term: str) -> Vec<u32> { r.frozen.snap.r_postings_docs(field, term) }
+    fn terms_with_prefix(r: BoundShard, field: str, prefix: str) -> Vec<str> { r.frozen.snap.r_terms_with_prefix(field, prefix) }
+    fn all_terms(r: BoundShard, field: str) -> Vec<str> { r.frozen.snap.r_all_terms(field) }
+    fn term_stats(r: BoundShard, field: str, term: str) -> seeker_core.TermStats { r.frozen.snap.r_term_stats(field, term) }
+    fn field_totals(r: BoundShard, field: str) -> (u64, u64, u64) { r.frozen.snap.r_field_totals(field) }
+    fn field_length(r: BoundShard, field: str, doc_id: u32) -> u32 { r.frozen.snap.r_field_length(field, doc_id) }
+    fn avg_field_length(r: BoundShard, field: str) -> f64 { r.frozen.snap.r_avg_field_length(field) }
+    fn doc_values(r: BoundShard, field: str, doc_id: u32) -> Vec<seeker_core.DocValue> { r.frozen.snap.r_doc_values(field, doc_id) }
+    fn doc_values_batch(r: BoundShard, field: str, doc_ids: [u32]) -> seeker_core.TypedCol { r.frozen.snap.r_doc_values_batch(field, doc_ids) }
+    fn has_nested_columns(r: BoundShard, path: str) -> bool { r.frozen.snap.r_has_nested_columns(path) }
+    fn nested_elem_count(r: BoundShard, path: str, doc_id: u32) -> u32 { r.frozen.snap.r_nested_elem_count(path, doc_id) }
+    fn nested_elem_count_row(r: BoundShard, path: str, doc_id: u32) -> Option<u32> { r.frozen.snap.r_nested_elem_count_row(path, doc_id) }
+    fn nested_elem_values(r: BoundShard, path: str, doc_id: u32, elem_idx: u32, field: str) -> Vec<seeker_core.DocValue> { r.frozen.snap.r_nested_elem_values(path, doc_id, elem_idx, field) }
+    fn nested_batch(r: BoundShard, path: str, fields: [str], doc_ids: [u32]) -> seeker_core.NestedBatch { r.frozen.snap.r_nested_batch(path, fields, doc_ids) }
+    fn range_i64(r: BoundShard, field: str, lo: Option<i64>, lo_inc: bool, hi: Option<i64>, hi_inc: bool) -> Vec<u32> { r.frozen.snap.r_range_i64(field, seeker_index.RangeI64 { lo, lo_inc, hi, hi_inc }) }
+    fn range_f64(r: BoundShard, field: str, lo: Option<f64>, lo_inc: bool, hi: Option<f64>, hi_inc: bool) -> Vec<u32> { r.frozen.snap.r_range_f64(field, seeker_index.RangeF64 { lo, lo_inc, hi, hi_inc }) }
+    fn field_exists_docs(r: BoundShard, field: str) -> Vec<u32> { r.frozen.snap.r_field_exists_docs(field) }
+    fn knn_search(r: BoundShard, field: str, query_vec: [f32], k: u64, ef: u64, allowed_docs: Option<Vec<u32>>) -> Vec<seeker_core.KnnHit> {
+        for i in 0..r.frozen.graphs.len() {
+            if r.frozen.graphs[i].0 == field {
+                return r.frozen.graphs[i].1.search(query_vec, k, ef, allowed_docs)
+            }
+        }
+        r.frozen.snap.r_knn_search(field, query_vec, k, ef, allowed_docs)
+    }
+    fn analyze_field(r: BoundShard, field: str, text: str, for_search: bool) -> Vec<seeker_core.Token> {
+        let out: Vec<seeker_core.Token> = []
+        std.sync.Shared.with(r.frozen.analyzer, { a => out = r.frozen.snap.r_analyze_field(a, field, text, for_search) })
+        out
+    }
+    fn analyze_with(r: BoundShard, analyzer_name: str, text: str) -> Vec<seeker_core.Token> {
+        let out: Vec<seeker_core.Token> = []
+        std.sync.Shared.with(r.frozen.analyzer, { a => out = seeker_core.TextAnalyzer.analyze(a, analyzer_name, text) })
+        out
+    }
+    fn filter_cache_get(r: BoundShard, key: str) -> Option<Vec<u64>> {
+        std.sync.Shared.with_mutex(r.frozen.filter_cache, { mut c => c.get(key) })
+    }
+    fn filter_cache_put(r: BoundShard, key: str, bits: Vec<u64>) {
+        std.sync.Shared.with_mutex(r.frozen.filter_cache, { mut c => c.put(key, bits.clone()) })
+    }
+}

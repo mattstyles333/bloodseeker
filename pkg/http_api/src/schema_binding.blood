@@ -1,0 +1,320 @@
+namespace seeker_http
+
+/// The schema facts of one open index state: either the current `IndexState` or a frozen
+/// `PublishedIndex`. The classifier compares these facts, not the `schema` counter, so it can
+/// prove what a frozen read may safely use.
+pub struct SchemaFacts {
+    pub uuid: str,
+    /// The actual shard count (`shards.len()` on the live or frozen state).
+    pub shard_count: u64,
+    pub settings: seeker_core.IndexSettings,
+    pub mapping: seeker_core.IndexMapping,
+}
+
+/// Whether a current schema may be bound to a read frozen under another schema.
+@derive(Copy, Eq, Show)
+pub enum SchemaBinding {
+    /// The schema is semantically identical for reads. Only measured read-time settings (the
+    /// result and inner-result windows and request-cache enablement) may differ.
+    Unchanged,
+    /// All existing field semantics and settings are unchanged, and the current schema only
+    /// adds fields, sub-fields or properties. Reads that touch an added field must take a
+    /// fallback-safe path rather than treating the frozen documents as indexed under it.
+    AddedFields,
+    /// Compatibility is not proved: identity, layout, analysis, an existing field's semantics,
+    /// source masks, dynamic mode, templates or an unmeasured setting differs. Fail closed.
+    Ineligible,
+}
+
+/// Classifies binding `current` to a read frozen under `frozen`.
+pub fn classify_schema(current: SchemaFacts, frozen: SchemaFacts) -> SchemaBinding {
+    if current.uuid.is_empty() || current.uuid != frozen.uuid {
+        return .Ineligible
+    }
+    if current.shard_count == 0 || current.shard_count != frozen.shard_count {
+        return .Ineligible
+    }
+    if current.settings.number_of_shards.to_u64() != current.shard_count || frozen.settings.number_of_shards.to_u64() != frozen.shard_count {
+        return .Ineligible
+    }
+    if current.settings.number_of_replicas != frozen.settings.number_of_replicas {
+        return .Ineligible
+    }
+    if current.settings.refresh_interval_ms != frozen.settings.refresh_interval_ms {
+        return .Ineligible
+    }
+    if current.settings.codec != frozen.settings.codec {
+        return .Ineligible
+    }
+    if current.settings.bm25_k1 != frozen.settings.bm25_k1 || current.settings.bm25_b != frozen.settings.bm25_b {
+        return .Ineligible
+    }
+    if current.settings.read_only != frozen.settings.read_only || current.settings.write_blocked != frozen.settings.write_blocked {
+        return .Ineligible
+    }
+    if !same_analysis(frozen.settings.analysis, current.settings.analysis) {
+        return .Ineligible
+    }
+    if !same_other_settings(frozen.settings.extra, current.settings.extra) {
+        return .Ineligible
+    }
+    mapping_binding(frozen.mapping, current.mapping)
+}
+
+/// The mapping root fields that affect reads, then the additive-only field comparison.
+/// `dynamic_set`, `source_set`, `fielddata_default` and `from_template` are merge history
+/// flags, not read semantics, and do not decide a binding.
+priv fn mapping_binding(frozen: seeker_core.IndexMapping, current: seeker_core.IndexMapping) -> SchemaBinding {
+    if frozen.dynamic != current.dynamic {
+        return .Ineligible
+    }
+    if frozen.source_enabled != current.source_enabled {
+        return .Ineligible
+    }
+    if frozen.source_includes != current.source_includes || frozen.source_excludes != current.source_excludes {
+        return .Ineligible
+    }
+    if !same_templates(frozen.dynamic_templates, current.dynamic_templates) {
+        return .Ineligible
+    }
+    fields_binding(frozen.properties, current.properties)
+}
+
+priv fn same_templates(frozen: Vec<seeker_core.DynamicTemplate>, current: Vec<seeker_core.DynamicTemplate>) -> bool {
+    if frozen.len() != current.len() {
+        return false
+    }
+    for i in 0..frozen.len() {
+        let a = frozen[i]
+        let b = current[i]
+        if a.name != b.name || a.match_mapping_type != b.match_mapping_type || a.match_pattern != b.match_pattern || a.unmatch_pattern != b.unmatch_pattern {
+            return false
+        }
+        if !same_field(a.mapping, b.mapping) {
+            return false
+        }
+    }
+    true
+}
+
+/// Every frozen field must remain in order with its semantics intact; otherwise the change is a
+/// removal, reorder or edit. Unmatched current fields are additions.
+priv fn fields_binding(frozen: Vec<seeker_core.FieldMapping>, current: Vec<seeker_core.FieldMapping>) -> SchemaBinding {
+    let at: u64 = 0
+    let result: SchemaBinding = .Unchanged
+    for c in current {
+        if at < frozen.len() && c.name == frozen[at].name {
+            result = combine(result, field_binding(frozen[at], c))
+            at += 1
+        } else if frozen_has(frozen, c.name) {
+            return .Ineligible
+        } else {
+            result = combine(result, .AddedFields)
+        }
+    }
+    if at != frozen.len() {
+        return .Ineligible
+    }
+    result
+}
+
+priv fn frozen_has(frozen: Vec<seeker_core.FieldMapping>, name: str) -> bool {
+    for f in frozen {
+        if f.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn field_binding(frozen: seeker_core.FieldMapping, current: seeker_core.FieldMapping) -> SchemaBinding {
+    if !same_field_properties(frozen, current) {
+        return .Ineligible
+    }
+    let children = fields_binding(frozen.properties, current.properties)
+    if children == .Ineligible {
+        return .Ineligible
+    }
+    let multi = fields_binding(frozen.sub_fields, current.sub_fields)
+    combine(children, multi)
+}
+
+/// Whether two fields have identical semantics apart from their children.
+priv fn same_field_properties(a: seeker_core.FieldMapping, b: seeker_core.FieldMapping) -> bool {
+    if a.name != b.name || a.field_type != b.field_type {
+        return false
+    }
+    if a.analyzer != b.analyzer || a.search_analyzer != b.search_analyzer || a.normalizer != b.normalizer {
+        return false
+    }
+    if a.index != b.index || a.store != b.store || a.doc_values != b.doc_values {
+        return false
+    }
+    if !same_optional_bool(a.fielddata, b.fielddata) {
+        return false
+    }
+    if vector_mode(a.term_vector) != vector_mode(b.term_vector) {
+        return false
+    }
+    if a.ignore_above != b.ignore_above || !same_optional_json(a.null_value, b.null_value) {
+        return false
+    }
+    if a.copy_to != b.copy_to || a.boost != b.boost || a.similarity != b.similarity {
+        return false
+    }
+    if a.dims != b.dims || a.vector_similarity != b.vector_similarity {
+        return false
+    }
+    if a.hnsw_m != b.hnsw_m || a.hnsw_ef_construction != b.hnsw_ef_construction || a.alias_path != b.alias_path {
+        return false
+    }
+    true
+}
+
+/// An empty `term_vector` and `no` are the same mode everywhere a read consults it.
+priv fn vector_mode(mode: str) -> str {
+    if mode.is_empty() { "no" } else { mode.clone() }
+}
+
+priv fn same_optional_bool(a: Option<bool>, b: Option<bool>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y,
+            .None => false,
+        },
+        .None => b is .None,
+    }
+}
+
+priv fn same_optional_json(a: Option<seeker_core.JsonVal>, b: Option<seeker_core.JsonVal>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => seeker_core.JsonVal.equals(x, y),
+            .None => false,
+        },
+        .None => b is .None,
+    }
+}
+
+/// Exact field comparison including children, for dynamic templates.
+priv fn same_field(a: seeker_core.FieldMapping, b: seeker_core.FieldMapping) -> bool {
+    if !same_field_properties(a, b) {
+        return false
+    }
+    if !same_fields_exact(a.properties, b.properties) || !same_fields_exact(a.sub_fields, b.sub_fields) {
+        return false
+    }
+    true
+}
+
+priv fn same_fields_exact(a: Vec<seeker_core.FieldMapping>, b: Vec<seeker_core.FieldMapping>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if !same_field(a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn same_analysis(a: seeker_core.AnalysisSettings, b: seeker_core.AnalysisSettings) -> bool {
+    if !same_defs(a.analyzers, b.analyzers) || !same_defs(a.normalizers, b.normalizers) {
+        return false
+    }
+    if !same_named_json(a.tokenizers, b.tokenizers) || !same_named_json(a.char_filters, b.char_filters) {
+        return false
+    }
+    same_named_json(a.token_filters, b.token_filters)
+}
+
+priv fn same_defs(a: Vec<seeker_core.AnalyzerDef>, b: Vec<seeker_core.AnalyzerDef>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.name != y.name || x.analyzer_type != y.analyzer_type || x.tokenizer != y.tokenizer {
+            return false
+        }
+        if x.char_filters != y.char_filters || x.filters != y.filters {
+            return false
+        }
+        if !seeker_core.JsonVal.equals(x.params, y.params) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn same_named_json(a: Vec<(str, seeker_core.JsonVal)>, b: Vec<(str, seeker_core.JsonVal)>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].0 != b[i].0 || !seeker_core.JsonVal.equals(a[i].1, b[i].1) {
+            return false
+        }
+    }
+    true
+}
+
+/// Settings kept in `extra` must match exactly apart from the measured read-time window and
+/// request-cache changes. Every other key, including keys this engine does not interpret, is
+/// compared as-is.
+priv fn same_other_settings(frozen: seeker_core.JsonVal, current: seeker_core.JsonVal) -> bool {
+    let left = without_read_time_settings(frozen, "")
+    let right = without_read_time_settings(current, "")
+    seeker_core.JsonVal.equals(left, right)
+}
+
+priv fn without_read_time_settings(v: seeker_core.JsonVal, prefix: str) -> seeker_core.JsonVal {
+    match v {
+        .Object { fields } => {
+            let out: Vec<(str, seeker_core.JsonVal)> = []
+            for f in fields {
+                let path = if prefix.is_empty() { f.0.clone() } else { "$prefix.${f.0}" }
+                if read_time_setting(path) {
+                    continue
+                }
+                let kept = without_read_time_settings(f.1, path)
+                if is_empty_object(kept) {
+                    continue
+                }
+                out.push((f.0.clone(), move kept))
+            }
+            seeker_core.json_obj(move out)
+        }
+        .Array { items } => {
+            let out: Vec<seeker_core.JsonVal> = []
+            for item in items {
+                out.push(without_read_time_settings(item, prefix))
+            }
+            seeker_core.json_arr(move out)
+        }
+        _ => v.clone(),
+    }
+}
+
+priv fn read_time_setting(path: str) -> bool {
+    path == "max_inner_result_window" || path == "requests.cache.enable"
+}
+
+priv fn is_empty_object(v: seeker_core.JsonVal) -> bool {
+    match v {
+        .Object { fields } => fields.is_empty(),
+        _ => false,
+    }
+}
+
+priv fn combine(a: SchemaBinding, b: SchemaBinding) -> SchemaBinding {
+    if a == .Ineligible || b == .Ineligible {
+        return .Ineligible
+    }
+    if a == .AddedFields || b == .AddedFields {
+        return .AddedFields
+    }
+    .Unchanged
+}
