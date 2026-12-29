@@ -218,65 +218,23 @@ priv fn frozen_bitset_bytes(segments: u64, high_water_doc_id: u32) -> u64 fails 
     frozen_cost_mul(segments, per_segment)?
 }
 
-/// Computes checked conservative retained and transient lower bounds for a prospective frozen
-/// scroll context from the selected snapshots' admission facts. The selected targets and the
-/// requested sort/range fields are supplied by the future validated cohort; this helper does
-/// not admit, open, cache or mutate anything. It sums each selected target's full snapshot
-/// facts without deduplicating snapshots shared with open PITs or other contexts, so callers
-/// must keep it separate from admission accounting until fresh snapshot accounting exists.
-fn frozen_admission_lower_bound(indices: Vec<PitIndex>, targets: Vec<(u64, u64)>, page_size: u64, sort_field: Option<str>, range_field: Option<str>) -> FrozenCostLowerBound fails { seeker_core.SeekerError } {
-    if targets.len() > std.u32.MAX.to_u64() + 1 {
-        fail seeker_core.SeekerError.internal("frozen cost target count overflows u32")
-    }
-    let live_docs: u64 = 0
-    let stored_docs: u64 = 0
-    let segment_bytes: u64 = 0
-    let deletion_bitset_bytes: u64 = 0
-    let descriptor_bytes: u64 = 0
-    let doc_id_index_bytes: u64 = 0
-    let numeric_doc_values: u64 = 0
-    let range_points: u64 = 0
-    let range_doc_values: u64 = 0
-    let max_id_bytes: u64 = 0
-    let max_routing_bytes: u64 = 0
-    let max_source_bytes: u64 = 0
-    for slot in 0..targets.len() {
-        let at = targets[slot].0
-        let ordinal = targets[slot].1
-        if at >= indices.len() {
-            fail seeker_core.SeekerError.internal("frozen cost target index is out of range")
+priv fn frozen_admission_facts_from_handle(frozen: std.sync.Shared<PublishedIndex>, ordinal: u64, sort_field: Option<str>, range_field: Option<str>) -> seeker_index.FrozenAdmissionFacts fails { seeker_core.SeekerError } {
+    let got: Result<seeker_index.FrozenAdmissionFacts, seeker_core.SeekerError> = std.sync.Shared.with(frozen, { p =>
+        if ordinal >= p.shards.len() {
+            .Err(seeker_core.SeekerError.internal("frozen cost target shard is out of range"))
+        } else {
+            std.sync.Shared.with(p.shards[ordinal], { h =>
+                let ran: Result<seeker_index.FrozenAdmissionFacts, seeker_core.SeekerError> = try h.snap.frozen_admission_facts(sort_field, range_field)
+                ran
+            })
         }
-        let got: Result<seeker_index.FrozenAdmissionFacts, seeker_core.SeekerError> = std.sync.Shared.with(indices[at].frozen, { p =>
-            if ordinal >= p.shards.len() {
-                .Err(seeker_core.SeekerError.internal("frozen cost target shard is out of range"))
-            } else {
-                std.sync.Shared.with(p.shards[ordinal], { h =>
-                    let ran: Result<seeker_index.FrozenAdmissionFacts, seeker_core.SeekerError> = try h.snap.frozen_admission_facts(sort_field, range_field)
-                    ran
-                })
-            }
-        })
-        let facts = got?
-        live_docs = frozen_cost_add(live_docs, facts.live_docs)?
-        stored_docs = frozen_cost_add(stored_docs, facts.stored_docs)?
-        segment_bytes = frozen_cost_add(segment_bytes, facts.segment_bytes)?
-        deletion_bitset_bytes = frozen_cost_add(deletion_bitset_bytes, frozen_bitset_bytes(facts.segments, facts.high_water_doc_id)?)?
-        let field_descriptors = frozen_cost_mul(facts.field_descriptors, FROZEN_FIELD_DESCRIPTOR_BYTES)?
-        let table_descriptors = frozen_cost_mul(facts.table_descriptors, FROZEN_TABLE_DESCRIPTOR_BYTES)?
-        let nested_columns = frozen_cost_mul(facts.nested_column_descriptors, FROZEN_NESTED_COLUMN_DESCRIPTOR_BYTES)?
-        let segment_meta = frozen_cost_mul(facts.segments, FROZEN_SEGMENT_METADATA_BYTES)?
-        let shard_descriptors = frozen_cost_add(frozen_cost_sum3(field_descriptors, table_descriptors, nested_columns)?, segment_meta)?
-        descriptor_bytes = frozen_cost_add(descriptor_bytes, shard_descriptors)?
-        doc_id_index_bytes = frozen_cost_add(doc_id_index_bytes, frozen_cost_mul(facts.stored_docs, FROZEN_DOC_ID_INDEX_BYTES)?)?
-        numeric_doc_values = frozen_cost_add(numeric_doc_values, facts.sort.numeric_doc_values)?
-        range_points = frozen_cost_add(range_points, facts.range.range_points)?
-        range_doc_values = frozen_cost_add(range_doc_values, facts.range.numeric_doc_values)?
-        max_id_bytes = std.num.max(max_id_bytes, facts.max_id_bytes.to_u64())
-        max_routing_bytes = std.num.max(max_routing_bytes, facts.max_routing_bytes.to_u64())
-        max_source_bytes = std.num.max(max_source_bytes, facts.max_source_bytes.to_u64())
-    }
+    })
+    got?
+}
+
+priv fn frozen_admission_lower_bound_finalize(targets_len: u64, live_docs: u64, stored_docs: u64, segment_bytes: u64, deletion_bitset_bytes: u64, descriptor_bytes: u64, doc_id_index_bytes: u64, numeric_doc_values: u64, range_points: u64, range_doc_values: u64, max_id_bytes: u64, max_routing_bytes: u64, max_source_bytes: u64, page_size: u64, range_field: Option<str>) -> FrozenCostLowerBound fails { seeker_core.SeekerError } {
     let snapshot_retained_bytes = frozen_cost_add(frozen_cost_add(frozen_cost_add(segment_bytes, deletion_bitset_bytes)?, descriptor_bytes)?, doc_id_index_bytes)?
-    let context_meta = frozen_cost_add(FROZEN_SCROLL_CONTEXT_BYTES, frozen_cost_mul(targets.len(), FROZEN_SCROLL_TARGET_BYTES)?)?
+    let context_meta = frozen_cost_add(FROZEN_SCROLL_CONTEXT_BYTES, frozen_cost_mul(targets_len, FROZEN_SCROLL_TARGET_BYTES)?)?
     let context_rows = frozen_cost_mul(live_docs, FROZEN_SCROLL_ROW_BYTES)?
     let context_retained_bytes = frozen_cost_add(context_meta, context_rows)?
     let retained_bytes = frozen_cost_add(snapshot_retained_bytes, context_retained_bytes)?
@@ -308,4 +266,97 @@ fn frozen_admission_lower_bound(indices: Vec<PitIndex>, targets: Vec<(u64, u64)>
         page_payload_bytes,
         pre_rank_bytes,
     }
+}
+
+/// Computes checked conservative retained and transient lower bounds for a prospective frozen
+/// scroll context from the selected snapshots' admission facts.
+fn frozen_admission_lower_bound(indices: Vec<PitIndex>, targets: Vec<(u64, u64)>, page_size: u64, sort_field: Option<str>, range_field: Option<str>) -> FrozenCostLowerBound fails { seeker_core.SeekerError } {
+    if targets.len() > std.u32.MAX.to_u64() + 1 {
+        fail seeker_core.SeekerError.internal("frozen cost target count overflows u32")
+    }
+    let live_docs: u64 = 0
+    let stored_docs: u64 = 0
+    let segment_bytes: u64 = 0
+    let deletion_bitset_bytes: u64 = 0
+    let descriptor_bytes: u64 = 0
+    let doc_id_index_bytes: u64 = 0
+    let numeric_doc_values: u64 = 0
+    let range_points: u64 = 0
+    let range_doc_values: u64 = 0
+    let max_id_bytes: u64 = 0
+    let max_routing_bytes: u64 = 0
+    let max_source_bytes: u64 = 0
+    for slot in 0..targets.len() {
+        let at = targets[slot].0
+        let ordinal = targets[slot].1
+        if at >= indices.len() {
+            fail seeker_core.SeekerError.internal("frozen cost target index is out of range")
+        }
+        let facts = frozen_admission_facts_from_handle(indices[at].frozen, ordinal, sort_field, range_field)?
+        live_docs = frozen_cost_add(live_docs, facts.live_docs)?
+        stored_docs = frozen_cost_add(stored_docs, facts.stored_docs)?
+        segment_bytes = frozen_cost_add(segment_bytes, facts.segment_bytes)?
+        deletion_bitset_bytes = frozen_cost_add(deletion_bitset_bytes, frozen_bitset_bytes(facts.segments, facts.high_water_doc_id)?)?
+        let field_descriptors = frozen_cost_mul(facts.field_descriptors, FROZEN_FIELD_DESCRIPTOR_BYTES)?
+        let table_descriptors = frozen_cost_mul(facts.table_descriptors, FROZEN_TABLE_DESCRIPTOR_BYTES)?
+        let nested_columns = frozen_cost_mul(facts.nested_column_descriptors, FROZEN_NESTED_COLUMN_DESCRIPTOR_BYTES)?
+        let segment_meta = frozen_cost_mul(facts.segments, FROZEN_SEGMENT_METADATA_BYTES)?
+        let shard_descriptors = frozen_cost_add(frozen_cost_sum3(field_descriptors, table_descriptors, nested_columns)?, segment_meta)?
+        descriptor_bytes = frozen_cost_add(descriptor_bytes, shard_descriptors)?
+        doc_id_index_bytes = frozen_cost_add(doc_id_index_bytes, frozen_cost_mul(facts.stored_docs, FROZEN_DOC_ID_INDEX_BYTES)?)?
+        numeric_doc_values = frozen_cost_add(numeric_doc_values, facts.sort.numeric_doc_values)?
+        range_points = frozen_cost_add(range_points, facts.range.range_points)?
+        range_doc_values = frozen_cost_add(range_doc_values, facts.range.numeric_doc_values)?
+        max_id_bytes = std.num.max(max_id_bytes, facts.max_id_bytes.to_u64())
+        max_routing_bytes = std.num.max(max_routing_bytes, facts.max_routing_bytes.to_u64())
+        max_source_bytes = std.num.max(max_source_bytes, facts.max_source_bytes.to_u64())
+    }
+    frozen_admission_lower_bound_finalize(targets.len(), live_docs, stored_docs, segment_bytes, deletion_bitset_bytes, descriptor_bytes, doc_id_index_bytes, numeric_doc_values, range_points, range_doc_values, max_id_bytes, max_routing_bytes, max_source_bytes, page_size, range_field)?
+}
+
+/// Companion to `frozen_admission_lower_bound` for `FrozenScroll.indices`, skipping `.None`
+/// members whose snapshots have already been released.
+fn frozen_admission_lower_bound_opt(indices: Vec<Option<PitIndex>>, targets: Vec<(u64, u64)>, page_size: u64, sort_field: Option<str>, range_field: Option<str>) -> FrozenCostLowerBound fails { seeker_core.SeekerError } {
+    if targets.len() > std.u32.MAX.to_u64() + 1 {
+        fail seeker_core.SeekerError.internal("frozen cost target count overflows u32")
+    }
+    let live_docs: u64 = 0
+    let stored_docs: u64 = 0
+    let segment_bytes: u64 = 0
+    let deletion_bitset_bytes: u64 = 0
+    let descriptor_bytes: u64 = 0
+    let doc_id_index_bytes: u64 = 0
+    let numeric_doc_values: u64 = 0
+    let range_points: u64 = 0
+    let range_doc_values: u64 = 0
+    let max_id_bytes: u64 = 0
+    let max_routing_bytes: u64 = 0
+    let max_source_bytes: u64 = 0
+    for slot in 0..targets.len() {
+        let at = targets[slot].0
+        let ordinal = targets[slot].1
+        if at >= indices.len() {
+            fail seeker_core.SeekerError.internal("frozen cost target index is out of range")
+        }
+        let .Some(held) = indices[at] else { continue }
+        let facts = frozen_admission_facts_from_handle(held.frozen, ordinal, sort_field, range_field)?
+        live_docs = frozen_cost_add(live_docs, facts.live_docs)?
+        stored_docs = frozen_cost_add(stored_docs, facts.stored_docs)?
+        segment_bytes = frozen_cost_add(segment_bytes, facts.segment_bytes)?
+        deletion_bitset_bytes = frozen_cost_add(deletion_bitset_bytes, frozen_bitset_bytes(facts.segments, facts.high_water_doc_id)?)?
+        let field_descriptors = frozen_cost_mul(facts.field_descriptors, FROZEN_FIELD_DESCRIPTOR_BYTES)?
+        let table_descriptors = frozen_cost_mul(facts.table_descriptors, FROZEN_TABLE_DESCRIPTOR_BYTES)?
+        let nested_columns = frozen_cost_mul(facts.nested_column_descriptors, FROZEN_NESTED_COLUMN_DESCRIPTOR_BYTES)?
+        let segment_meta = frozen_cost_mul(facts.segments, FROZEN_SEGMENT_METADATA_BYTES)?
+        let shard_descriptors = frozen_cost_add(frozen_cost_sum3(field_descriptors, table_descriptors, nested_columns)?, segment_meta)?
+        descriptor_bytes = frozen_cost_add(descriptor_bytes, shard_descriptors)?
+        doc_id_index_bytes = frozen_cost_add(doc_id_index_bytes, frozen_cost_mul(facts.stored_docs, FROZEN_DOC_ID_INDEX_BYTES)?)?
+        numeric_doc_values = frozen_cost_add(numeric_doc_values, facts.sort.numeric_doc_values)?
+        range_points = frozen_cost_add(range_points, facts.range.range_points)?
+        range_doc_values = frozen_cost_add(range_doc_values, facts.range.numeric_doc_values)?
+        max_id_bytes = std.num.max(max_id_bytes, facts.max_id_bytes.to_u64())
+        max_routing_bytes = std.num.max(max_routing_bytes, facts.max_routing_bytes.to_u64())
+        max_source_bytes = std.num.max(max_source_bytes, facts.max_source_bytes.to_u64())
+    }
+    frozen_admission_lower_bound_finalize(targets.len(), live_docs, stored_docs, segment_bytes, deletion_bitset_bytes, descriptor_bytes, doc_id_index_bytes, numeric_doc_values, range_points, range_doc_values, max_id_bytes, max_routing_bytes, max_source_bytes, page_size, range_field)?
 }

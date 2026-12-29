@@ -9,33 +9,28 @@ priv fn frozen_page_error(reason: str) -> seeker_core.SeekerError {
     seeker_core.SeekerError.internal(reason)
 }
 
-/// Builds the hits for the page starting at absolute global rank `offset` of `c.rows`.
-/// Returns an empty page at the end (or for a zero size). Each active slot is fetched once
-/// with metadata-only `fetch_scroll_meta` on its frozen shard at `c.created_ms`, preserving
-/// row scores, tie order, named matches, metadata and page order without decompressing
-/// `_source`. Unsupported requests or missing direct sort values fail closed; malformed
-/// alignments fail instead of trapping.
-fn frozen_page_hits(c: FrozenScroll, offset: u64, size: u64) -> Vec<seeker_core.SearchHit> fails { seeker_core.SeekerError } {
-    if c.requests.len() != c.indices.len() {
-        fail frozen_page_error("frozen scroll needs one request per index")
+/// Builds up to `size` surviving hits starting at global rank `offset` of `c.rows` and
+/// returns `(hits, next_offset)`. Rows belonging to lost members are skipped without
+/// counting toward `size`. Each active slot is fetched once on its frozen shard at
+/// `c.created_ms` using metadata-only projection when `c.meta_only` is set or general
+/// `fetch_scroll` with the member's open-time effective mapping otherwise.
+fn frozen_page_slice(c: FrozenScroll, offset: u64, size: u64) -> (Vec<seeker_core.SearchHit>, u64) fails { seeker_core.SeekerError } {
+    if c.requests.len() != c.indices.len() || c.members.len() != c.indices.len() || c.mappings.len() != c.indices.len() {
+        fail frozen_page_error("frozen scroll needs aligned members, mappings, requests and indices")
     }
     let total = c.rows.len()
     if offset > total {
         fail frozen_page_error("frozen scroll offset is past its rows")
     }
     if size == 0 || offset == total {
-        return []
+        return ([], offset)
     }
-    let count = std.num.min(size, total - offset)
     let active: Vec<(u32, u64, u64)> = []
     let docs_by_slot: Map<u32, Vec<seeker_query.ScoredDoc>> = Map.new()
     let positions_by_slot: Map<u32, Vec<u64>> = Map.new()
-    let page: Vec<Option<seeker_core.SearchHit>> = []
-    for _ in 0..count {
-        page.push(.None)
-    }
-    for rel in 0..count {
-        let rank = offset + rel
+    let rank = offset
+    let collected: u64 = 0
+    while rank < total && collected < size {
         let .Some(row) = c.rows.get_cloned(rank) else {
             fail frozen_page_error("frozen scroll row is out of range")
         }
@@ -46,8 +41,19 @@ fn frozen_page_hits(c: FrozenScroll, offset: u64, size: u64) -> Vec<seeker_core.
         if target.0 >= c.indices.len() {
             fail frozen_page_error("frozen scroll target index is out of range")
         }
+        if c.members[target.0].lost {
+            rank += 1
+            continue
+        }
         let shards: u64 = 0
-        std.sync.Shared.with(c.indices[target.0].frozen, { p => shards = p.shards.len() })
+        let present = false
+        if c.indices[target.0] is .Some(idx) {
+            std.sync.Shared.with(idx.frozen, { p => shards = p.shards.len() })
+            present = true
+        }
+        if !present {
+            fail frozen_page_error("frozen scroll target index snapshot is missing")
+        }
         if target.1 >= shards {
             fail frozen_page_error("frozen scroll target shard is out of range")
         }
@@ -57,7 +63,17 @@ fn frozen_page_hits(c: FrozenScroll, offset: u64, size: u64) -> Vec<seeker_core.
             active.push((slot, target.0, target.1))
         }
         docs_by_slot.push_entry(slot, move doc)
-        positions_by_slot.push_entry(slot, rel)
+        positions_by_slot.push_entry(slot, collected)
+        collected += 1
+        rank += 1
+    }
+    let next_offset = rank
+    if collected == 0 {
+        return ([], next_offset)
+    }
+    let page: Vec<Option<seeker_core.SearchHit>> = []
+    for _ in 0..collected {
+        page.push(.None)
     }
     for (slot, index_pos, shard) in active {
         let .Some(docs) = docs_by_slot.shift_remove(slot) else {
@@ -70,12 +86,19 @@ fn frozen_page_hits(c: FrozenScroll, offset: u64, size: u64) -> Vec<seeker_core.
             fail frozen_page_error("frozen scroll slot documents and positions are misaligned")
         }
         let expected = docs.len()
-        let done: Result<Vec<seeker_core.SearchHit>, seeker_core.SeekerError> = std.sync.Shared.with(c.indices[index_pos].frozen, { p =>
+        let .Some(idx) = c.indices[index_pos] else {
+            fail frozen_page_error("frozen scroll target index snapshot is missing")
+        }
+        let done: Result<Vec<seeker_core.SearchHit>, seeker_core.SeekerError> = std.sync.Shared.with(idx.frozen, { p =>
             if shard >= p.shards.len() {
                 .Err(frozen_page_error("frozen scroll target shard is out of range"))
             } else {
                 std.sync.Shared.with(p.shards[shard], { h =>
-                    let ran: Result<Vec<seeker_core.SearchHit>, seeker_core.SeekerError> = try seeker_query.fetch_scroll_meta(h, c.requests[index_pos], c.created_ms, docs)
+                    let ran: Result<Vec<seeker_core.SearchHit>, seeker_core.SeekerError> = if c.meta_only {
+                        try seeker_query.fetch_scroll_meta(h, c.requests[index_pos], c.created_ms, docs)
+                    } else {
+                        try seeker_query.fetch_scroll(h, c.requests[index_pos], c.created_ms, docs, c.mappings[index_pos])
+                    }
                     ran
                 })
             }
@@ -91,10 +114,10 @@ fn frozen_page_hits(c: FrozenScroll, offset: u64, size: u64) -> Vec<seeker_core.
                     let .Some(pos) = positions.get_cloned(at) else {
                         fail frozen_page_error("frozen scroll slot positions are misaligned")
                     }
-                    if pos >= count {
+                    if pos >= collected {
                         fail frozen_page_error("frozen scroll page position is out of range")
                     }
-                    page[count - 1 - pos] = .Some(move hit)
+                    page[collected - 1 - pos] = .Some(move hit)
                     at += 1
                 }
             },
@@ -108,5 +131,5 @@ fn frozen_page_hits(c: FrozenScroll, offset: u64, size: u64) -> Vec<seeker_core.
         }
         out.push(move hit)
     }
-    out
+    (move out, next_offset)
 }

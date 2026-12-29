@@ -128,6 +128,84 @@ priv fn BloodseekerEngine.frozen_field_proven(e: BloodseekerEngine, k: u64, n: u
     proven
 }
 
+/// Same direct-numeric coverage proof on an already-frozen `PublishedIndex`.
+fn frozen_published_field_proven(p: PublishedIndex, field: str) -> bool {
+    if field.is_empty() || field.starts_with("_") || field.contains("*") {
+        return false
+    }
+    if p.shards.is_empty() || p.mapping_state == .Unproven {
+        return false
+    }
+    let proven = true
+    let expected: Option<seeker_core.FieldType> = .None
+    for s in 0..p.shards.len() {
+        let one = false
+        std.sync.Shared.with(p.shards[s], { h =>
+            match h.snap.r_field_mapping(field) {
+                .Some(fm) => {
+                    if eligible_numeric_type(fm.field_type) && fm.doc_values && h.snap.frozen_numeric_coverage(field) {
+                        one = true
+                        match expected {
+                            .Some(previous) => {
+                                if fm.field_type != previous {
+                                    one = false
+                                }
+                            },
+                            .None => {
+                                expected = .Some(fm.field_type)
+                            },
+                        }
+                    }
+                },
+                .None => {},
+            }
+        })
+        if !one {
+            proven = false
+        }
+    }
+    proven
+}
+
+/// Whether a scroll opening on a single surviving published index can use metadata-only
+/// page projection (`fetch_scroll_meta`).
+fn frozen_meta_only_eligible(e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, req: seeker_core.SearchRequest, p: PublishedIndex) -> bool {
+    if p.mapping_state == .Unproven {
+        return false
+    }
+    if !e.frozen_eligible(expr, body, q, req) {
+        return false
+    }
+    if req.sort.len() == 1 {
+        let spec = req.sort[0]
+        let sort_field: Option<str> = if spec is .Str { val } {
+            .Some(val.clone())
+        } else if spec.as_object() is .Some(entries) && entries.len() == 1 {
+            .Some(entries[0].0.clone())
+        } else {
+            return false
+        }
+        if sort_field is .Some(f) && f != "_doc" && !frozen_published_field_proven(p, f) {
+            return false
+        }
+    }
+    if req.query.as_object() is .Some(entries) && entries.len() == 1 {
+        let kind = entries[0].0.clone()
+        if kind == "range" {
+            let .Some(fields) = entries[0].1.as_object() else { return false }
+            if fields.len() != 1 {
+                return false
+            }
+            if !frozen_published_field_proven(p, fields[0].0) {
+                return false
+            }
+        }
+    } else {
+        return false
+    }
+    true
+}
+
 /// Checked sum of the lower-bound snapshot charges of every snapshot retained by the
 /// frozen contexts currently in the store. The store ledger excludes snapshots, so this
 /// is what keeps successive admissions from stacking uncharged snapshots past the byte
@@ -137,14 +215,14 @@ priv fn BloodseekerEngine.frozen_existing_snapshot_charge(e: BloodseekerEngine) 
     for c in 0..e.frozen_scrolls.contexts.len() {
         let targets: Vec<(u64, u64)> = []
         for n in 0..e.frozen_scrolls.contexts[c].indices.len() {
-            let held = e.frozen_scrolls.contexts[c].indices[n]
+            let .Some(held) = e.frozen_scrolls.contexts[c].indices[n] else { continue }
             let shard_count: u64 = 0
             std.sync.Shared.with(held.frozen, { p => shard_count = p.shards.len() })
             for s in 0..shard_count {
                 targets.push((n, s))
             }
         }
-        let built: Result<FrozenCostLowerBound, seeker_core.SeekerError> = try frozen_admission_lower_bound(e.frozen_scrolls.contexts[c].indices, targets, 1, .None, .None)
+        let built: Result<FrozenCostLowerBound, seeker_core.SeekerError> = try frozen_admission_lower_bound_opt(e.frozen_scrolls.contexts[c].indices, targets, 1, .None, .None)
         let facts = built?
         total = frozen_cost_add(total, facts.snapshot_retained_bytes)?
     }

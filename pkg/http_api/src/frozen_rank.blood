@@ -7,7 +7,7 @@ namespace seeker_http
 /// The shard's response has exact totals and maximum score but no hits; a query failure or a
 /// fetch-dependent source block stays on `ShardOut.blocked` for the caller.
 priv fn frozen_rank_reader<R: ?Discard + seeker_core.ShardReader>(reader: R, shard: u32, mapping: seeker_core.IndexMapping, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> (ShardOut, seeker_query.ScrollRank) fails { seeker_core.SeekerError } {
-    let rank = seeker_query.rank_scroll(reader, local, now)?
+    let rank = seeker_query.rank_scroll(reader, local, now, mapping)?
     let total = rank.docs.len()
     let relation: str = "eq"
     if local.track_total_hits >= 0 && total > local.track_total_hits.to_u64() {
@@ -49,14 +49,14 @@ priv fn frozen_rank_reader<R: ?Discard + seeker_core.ShardReader>(reader: R, sha
 
 /// Ranks `ordinal` of the frozen published index `p` in place, without page fetching or
 /// live wiring. Out-of-range ordinals fail before reading a shard.
-fn frozen_rank_shard(p: PublishedIndex, ordinal: u64, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> (ShardOut, seeker_query.ScrollRank) fails { seeker_core.SeekerError } {
+fn frozen_rank_shard(p: PublishedIndex, ordinal: u64, effective_mapping: seeker_core.IndexMapping, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> (ShardOut, seeker_query.ScrollRank) fails { seeker_core.SeekerError } {
     if ordinal >= p.shards.len() {
         fail seeker_core.SeekerError.internal("frozen rank shard ordinal is out of range")
     }
     if p.mapping_state == .Unproven {
         fail seeker_core.SeekerError.internal("frozen scroll rank requires proven mapping")
     }
-    let mapping = p.mapping.clone()
+    let mapping = effective_mapping.clone()
     let out: Option<Result<(ShardOut, seeker_query.ScrollRank), seeker_core.SeekerError>> = .None
     std.sync.Shared.with(p.shards[ordinal], { h =>
         let ran: Result<(ShardOut, seeker_query.ScrollRank), seeker_core.SeekerError> = try frozen_rank_reader(h, ordinal.to_u32(), mapping, local, specs, has_aggs, now)

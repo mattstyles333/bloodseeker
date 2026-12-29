@@ -31,6 +31,16 @@ pub const MAX_FROZEN_SCROLL_ROWS: u64 = 4000000
 /// 512 MiB cap on charged context, target, row and named-match state.
 pub const MAX_FROZEN_SCROLL_BYTES: u64 = 536870912
 
+/// One participating member index in a frozen scroll context.
+struct ScrollMember {
+    pub name: str,
+    pub uuid: str,
+    pub shards: u64,
+    pub hits: u64,
+    pub max_score: Option<f64>,
+    pub lost: bool,
+}
+
 /// One frozen scroll context. Taking it out of the store gives exclusive ownership until the
 /// caller returns it after a successful page or releases it exactly once on failure.
 struct FrozenScroll {
@@ -39,11 +49,17 @@ struct FrozenScroll {
     pub expires_ms: i64,
     pub keep_alive_ms: i64,
     pub page_size: u64,
+    /// True when pages use metadata-only projection (`fetch_scroll_meta`).
+    pub meta_only: bool,
     /// The per-page response envelope with `hits` empty; callers fill it from `rows`.
     pub header: seeker_core.SearchResponse,
     /// Offset into `rows` of the next page to build.
     pub next_offset: u64,
-    pub indices: Vec<PitIndex>,
+    /// Per-member metadata aligned 1:1 with `indices`, `requests` and `mappings`.
+    pub members: Vec<ScrollMember>,
+    /// Effective merged mapping per member index at open time.
+    pub mappings: Vec<seeker_core.IndexMapping>,
+    pub indices: Vec<Option<PitIndex>>,
     /// One local search request per index, aligned with `indices`.
     pub requests: Vec<seeker_core.SearchRequest>,
     /// Each slot maps to `(index position in indices, shard ordinal)`.
@@ -68,14 +84,19 @@ fn FrozenScrollStore.new() -> FrozenScrollStore {
     FrozenScrollStore { contexts: Vec.new_linear(), counter: 0, rows_retained: 0, bytes_retained: 0 }
 }
 
-priv fn frozen_scroll_index_close(move i: PitIndex) {
+fn frozen_scroll_index_close(move i: PitIndex) {
     let PitIndex { name: _, uuid: _, gen: _, schema: _, frozen } = move i
     published_release(move frozen)
 }
 
 priv fn FrozenScroll.close(move c: FrozenScroll) {
-    let FrozenScroll { id: _, created_ms: _, expires_ms: _, keep_alive_ms: _, page_size: _, header: _, next_offset: _, indices, requests: _, targets: _, rows: _, names: _ } = move c
-    std.Vec.drain_with(move indices, { move i => frozen_scroll_index_close(move i) })
+    let FrozenScroll { id: _, created_ms: _, expires_ms: _, keep_alive_ms: _, page_size: _, meta_only: _, header: _, next_offset: _, members: _, mappings: _, indices, requests: _, targets: _, rows: _, names: _ } = move c
+    std.Vec.drain_with(move indices, { move opt =>
+        match move opt {
+            .Some(i) => frozen_scroll_index_close(move i),
+            .None => {},
+        }
+    })
 }
 
 /// Releases every context still held by the store. Contexts taken out by a caller must be
@@ -91,8 +112,28 @@ fn FrozenScrollStore.retained_bytes(s: FrozenScrollStore) -> u64 { s.bytes_retai
 
 fn FrozenScrollStore.context_count(s: FrozenScrollStore) -> u64 { s.contexts.len() }
 
+fn FrozenScroll.surviving_shards(c: FrozenScroll) -> u64 {
+    let count: u64 = 0
+    for m in c.members {
+        if !m.lost {
+            count += m.shards
+        }
+    }
+    count
+}
+
+fn FrozenScroll.lost_shards(c: FrozenScroll) -> u64 {
+    let count: u64 = 0
+    for m in c.members {
+        if m.lost {
+            count += m.shards
+        }
+    }
+    count
+}
+
 priv fn FrozenScroll.accounted_bytes(c: FrozenScroll) -> u64 {
-    let bytes = FROZEN_SCROLL_CONTEXT_BYTES + c.targets.len() * FROZEN_SCROLL_TARGET_BYTES + c.rows.len() * FROZEN_SCROLL_ROW_BYTES
+    let bytes = FROZEN_SCROLL_CONTEXT_BYTES + c.targets.len() * FROZEN_SCROLL_TARGET_BYTES + c.members.len() * FROZEN_SCROLL_TARGET_BYTES + c.rows.len() * FROZEN_SCROLL_ROW_BYTES
     for rank in c.names.keys_view() {
         if c.names.lookup(rank) is .Some(names) {
             bytes += FROZEN_SCROLL_NAME_ENTRY_BYTES
@@ -137,7 +178,7 @@ priv fn FrozenScrollStore.retire(mut s: FrozenScrollStore, move c: FrozenScroll)
     FrozenScroll.close(move c)
 }
 
-priv fn FrozenScrollStore.remove_at(mut s: FrozenScrollStore, k: u64) {
+fn FrozenScrollStore.remove_at(mut s: FrozenScrollStore, k: u64) {
     match s.contexts.try_remove(k) {
         .Some(gone) => s.retire(move gone),
         .None => {},
@@ -160,8 +201,14 @@ priv fn FrozenScroll.validate(c: FrozenScroll) fails { seeker_core.SeekerError }
     if !c.header.failures.is_empty() || c.header.timed_out {
         fail seeker_core.SeekerError.internal("frozen scroll header must not carry failures or timeouts")
     }
-    if c.requests.len() != c.indices.len() {
-        fail seeker_core.SeekerError.internal("frozen scroll needs one request per index")
+    if c.members.is_empty() {
+        fail seeker_core.SeekerError.internal("frozen scroll requires at least one member")
+    }
+    if c.members.len() != c.indices.len() || c.mappings.len() != c.indices.len() || c.requests.len() != c.indices.len() {
+        fail seeker_core.SeekerError.internal("frozen scroll needs aligned members, mappings, requests and indices")
+    }
+    if c.surviving_shards() == 0 {
+        fail seeker_core.SeekerError.internal("frozen scroll requires at least one surviving shard")
     }
     if c.next_offset > c.rows.len() {
         fail seeker_core.SeekerError.internal("frozen scroll offset is past its rows")
@@ -172,7 +219,14 @@ priv fn FrozenScroll.validate(c: FrozenScroll) fails { seeker_core.SeekerError }
             fail seeker_core.SeekerError.internal("frozen scroll target index is out of range")
         }
         let shards: u64 = 0
-        std.sync.Shared.with(c.indices[at].frozen, { p => shards = p.shards.len() })
+        let present = false
+        if c.indices[at] is .Some(idx) {
+            std.sync.Shared.with(idx.frozen, { p => shards = p.shards.len() })
+            present = true
+        }
+        if !present {
+            fail seeker_core.SeekerError.internal("frozen scroll target index snapshot is missing")
+        }
         if c.targets[k].1 >= shards {
             fail seeker_core.SeekerError.internal("frozen scroll target shard is out of range")
         }
@@ -192,15 +246,18 @@ priv fn FrozenScroll.validate(c: FrozenScroll) fails { seeker_core.SeekerError }
 /// Admits a frozen context and returns its generated cursor id, or fails before admission
 /// while releasing every supplied frozen snapshot handle exactly once. Expired contexts are
 /// swept first. The context and named-match accounting must fit both retained limits.
-fn FrozenScrollStore.insert(mut s: FrozenScrollStore, move header: seeker_core.SearchResponse, move indices: Vec<PitIndex>, move requests: Vec<seeker_core.SearchRequest>, move targets: Vec<(u64, u64)>, move rows: Vec<(u32, u32, f64)>, move names: Map<u64, Vec<str>>, page_size: u64, next_offset: u64, keep_alive_ms: i64, now_ms: i64) -> str fails { seeker_core.SeekerError } {
+fn FrozenScrollStore.insert(mut s: FrozenScrollStore, move header: seeker_core.SearchResponse, move indices: Vec<Option<PitIndex>>, move members: Vec<ScrollMember>, move mappings: Vec<seeker_core.IndexMapping>, move requests: Vec<seeker_core.SearchRequest>, move targets: Vec<(u64, u64)>, move rows: Vec<(u32, u32, f64)>, move names: Map<u64, Vec<str>>, meta_only: bool, page_size: u64, next_offset: u64, keep_alive_ms: i64, now_ms: i64) -> str fails { seeker_core.SeekerError } {
     let c = FrozenScroll {
         id: "",
         created_ms: now_ms,
         expires_ms: 0,
         keep_alive_ms: keep_alive_ms,
         page_size: page_size,
+        meta_only: meta_only,
         header: move header,
         next_offset: next_offset,
+        members: move members,
+        mappings: move mappings,
         indices: move indices,
         requests: move requests,
         targets: move targets,
@@ -258,12 +315,10 @@ fn FrozenScrollStore.take(mut s: FrozenScrollStore, id: str, keep_alive_ms: Opti
     c
 }
 
-/// Returns `c` after its page was built: advances `next_offset` by this page (clamped to the
-/// rows) and renews expiry from `now_ms` with the context's keep-alive.
-fn FrozenScrollStore.return_after_page(mut s: FrozenScrollStore, move c: FrozenScroll, now_ms: i64) {
-    let remaining = if c.next_offset < c.rows.len() { c.rows.len() - c.next_offset } else { 0 }
-    let step = std.num.min(c.page_size, remaining)
-    c.next_offset += step
+/// Returns `c` after its page was built: sets `next_offset` (clamped to the rows)
+/// and renews expiry from `now_ms` with the context's keep-alive.
+fn FrozenScrollStore.return_after_page(mut s: FrozenScrollStore, move c: FrozenScroll, new_offset: u64, now_ms: i64) {
+    c.next_offset = std.num.min(new_offset, c.rows.len())
     c.expires_ms = now_ms + c.keep_alive_ms
     s.contexts.push_linear(move c)
 }
@@ -300,8 +355,7 @@ priv fn clear_frozen_context(mut s: FrozenScrollStore, id: str) -> (bool, u64) {
         return (had, 1)
     }
     if s.position(id) is .Some(k) {
-        let shards = s.contexts[k].header.shards
-        let freed: u64 = if shards.successful > shards.skipped { (shards.successful - shards.skipped).to_u64() } else { 0 }
+        let freed = s.contexts[k].surviving_shards()
         s.remove_at(k)
         return (true, freed)
     }
