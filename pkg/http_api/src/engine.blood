@@ -73,6 +73,8 @@ pub struct WriteArgs {
     pub if_primary_term: Option<u64>,
     pub version: Option<u64>,
     pub version_type: str,
+    /// The request explicitly named `version_type`, including `internal`.
+    pub version_type_given: bool,
     pub pipeline: str,
     /// Index, create and update only: the target must be an alias, never a concrete name.
     pub require_alias: bool,
@@ -81,7 +83,7 @@ pub struct WriteArgs {
 }
 
 pub fn WriteArgs.new(index: str, id: str) -> WriteArgs {
-    WriteArgs { index: index.clone(), id: id.clone(), routing: "", op_type: "index", op_given: false, if_seq_no: .None, if_primary_term: .None, version: .None, version_type: "internal", pipeline: "", require_alias: false, error: .None }
+    WriteArgs { index: index.clone(), id: id.clone(), routing: "", op_type: "index", op_given: false, if_seq_no: .None, if_primary_term: .None, version: .None, version_type: "internal", version_type_given: false, pipeline: "", require_alias: false, error: .None }
 }
 
 pub fn WriteArgs.from_query(index: str, id: str, q: Vec<(str, str)>) -> WriteArgs {
@@ -745,12 +747,47 @@ priv fn BloodseekerEngine.store_document(mut e: BloodseekerEngine, i: u64, a: Wr
     (write_json(name, outcome), status)
 }
 
+priv fn BloodseekerEngine.is_plain_concrete_target(e: BloodseekerEngine, requested: str, resolved: str) -> bool {
+    if requested != resolved || !e.cm.cluster.indices.contains(requested) {
+        return false
+    }
+    for al in e.cm.cluster.aliases {
+        if al.alias == requested {
+            return false
+        }
+    }
+    for ds in e.cm.cluster.data_streams {
+        if ds.name == requested {
+            return false
+        }
+        for backing in ds.indices {
+            if backing == requested {
+                return false
+            }
+        }
+    }
+    true
+}
+
 pub fn BloodseekerEngine.delete_document(mut e: BloodseekerEngine, a: WriteArgs) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    e.delete_document_mode(a, false)?
+}
+
+fn BloodseekerEngine.delete_document_mode(mut e: BloodseekerEngine, a: WriteArgs, allow_missing_tombstone: bool) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     a.check("delete")?
     let target = seeker_ingest.resolve_write_target(e.cm.cluster, a.index)?
     let _ = e.need(target)?
     let i = e.write_index(target)?
     let s = shard_of(e, i, a.id, a.routing)
+    let missing_tombstone = allow_missing_tombstone && e.cm.raft.peers.is_empty() && e.is_plain_concrete_target(a.index, target) && a.if_seq_no.is_none() && a.if_primary_term.is_none() && a.version.is_none() && !a.version_type_given && a.version_type == "internal" && !e.indices[i].shards[s].shard.exists_doc(a.id)
+    if missing_tombstone {
+        e.indices[i].shards[s].restamp()
+        e.indices[i].shards[s].shard.set_bulk_mode(e.batching)
+        let outcome = e.indices[i].shards[s].shard.delete_missing_tombstone(a.id)?
+        e.indices[i].shards[s].dirty = true
+        e.indices[i].gen += 1
+        return (write_json(target, outcome), 404)
+    }
     let old: Option<u32> = .None
     if !e.indices[i].shards[s].graphs.is_empty() {
         old = e.indices[i].shards[s].shard.live_doc_id(a.id)

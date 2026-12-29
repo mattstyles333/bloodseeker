@@ -167,7 +167,7 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
         },
     }
     if !first.starts_with("_") || is_all_settings(c) {
-        return e.index_route_planned(c, body, checked, false, external_http)?
+        return e.index_route_planned(c, body, checked, false, external_http, true)?
     }
     match first {
         "_search" => {
@@ -195,7 +195,7 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
                     fail err.clone()
                 }
             }
-            ok(e.bulk_planned("", body, c.q, checked)?)
+            ok(e.bulk_planned("", body, c.q, checked, true)?)
         },
         "_mget" => e.mget_reply("", parse_body(body)?, c.q)?,
         "_count" => e.count_reply("", body, c.q)?,
@@ -330,12 +330,12 @@ fn exists(found: bool) -> HttpResponseData {
 }
 
 pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
-    e.index_route_planned(c, body, CheckedBulk.none(), false, false)?
+    e.index_route_planned(c, body, CheckedBulk.none(), false, false, false)?
 }
 
 /// `replay_doc` is true only on the peer-replay path (`_internal/shard/write` inner
 /// execution), never for ordinary writes: a failed document decode there is pre-effect.
-priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call, body: [u8], checked: CheckedBulk, replay_doc: bool, external_http: bool) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call, body: [u8], checked: CheckedBulk, replay_doc: bool, external_http: bool, allow_missing_tombstone: bool) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let target = seg(c, 0)
     let op = seg(c, 1)
     let id = seg(c, 2)
@@ -392,7 +392,7 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
                 return coded(status, out)
             }
             if c.method == "DELETE" {
-                let (out, status) = e.delete_document(WriteArgs.from_query(target, id, c.q))?
+                let (out, status) = e.delete_document_mode(WriteArgs.from_query(target, id, c.q), allow_missing_tombstone)?
                 e.after_write(target, c.q)?
                 return coded(status, out)
             }
@@ -459,7 +459,7 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
                     fail err.clone()
                 }
             }
-            ok(e.bulk_planned(target, body, c.q, checked)?)
+            ok(e.bulk_planned(target, body, c.q, checked, allow_missing_tombstone)?)
         },
         "_mget" => e.mget_reply(target, parse_body(body)?, c.q)?,
         "_search" => {
@@ -701,7 +701,7 @@ pub fn BloodseekerEngine.index_or_cluster(mut e: BloodseekerEngine, c: Call, bod
 priv fn BloodseekerEngine.index_or_cluster_planned(mut e: BloodseekerEngine, c: Call, body: [u8], checked: CheckedBulk, replay_doc: bool) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let first = seg(c, 0)
     if !first.starts_with("_") {
-        return e.index_route_planned(c, body, checked, replay_doc, false)?
+        return e.index_route_planned(c, body, checked, replay_doc, false, false)?
     }
     if first == "_aliases" {
         e.alias_request(body)?

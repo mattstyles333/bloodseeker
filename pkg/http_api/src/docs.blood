@@ -36,16 +36,16 @@ priv fn meta_text(meta: seeker_core.JsonVal, key: str, fallback: str) -> str {
 
 /// NDJSON bulk; a failing item is reported in place and the rest still run.
 pub fn BloodseekerEngine.bulk(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
-    e.bulk_planned(default_index, body, q, CheckedBulk.none())?
+    e.bulk_planned(default_index, body, q, CheckedBulk.none(), false)?
 }
 
 /// Bulk with an already checked plan when the server preflighted the request, otherwise
 /// checks the body before any counters, batching or write work.
-fn BloodseekerEngine.bulk_planned(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>, checked: CheckedBulk) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+fn BloodseekerEngine.bulk_planned(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>, checked: CheckedBulk, allow_missing_tombstone: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     if !checked.present {
         let outcome: Result<CheckedBulk, BulkPreflightRefusal> = try check_bulk(default_index, body, q)
         match outcome {
-            .Ok(plan) => return e.bulk_ready(default_index, q, plan)?,
+            .Ok(plan) => return e.bulk_ready(default_index, q, plan, allow_missing_tombstone)?,
             .Err(refusal) => {
                 // Typed preflight refusal (X528), here reached without the server's plan:
                 // nothing was counted or attempted, so publish nothing.
@@ -54,13 +54,13 @@ fn BloodseekerEngine.bulk_planned(mut e: BloodseekerEngine, default_index: str, 
             },
         }
     }
-    e.bulk_ready(default_index, q, checked)?
+    e.bulk_ready(default_index, q, checked, allow_missing_tombstone)?
 }
 
-priv fn BloodseekerEngine.bulk_ready(mut e: BloodseekerEngine, default_index: str, q: Vec<(str, str)>, checked: CheckedBulk) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.bulk_ready(mut e: BloodseekerEngine, default_index: str, q: Vec<(str, str)>, checked: CheckedBulk, allow_missing_tombstone: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     e.bulk_total += 1
     e.batching = true
-    let reply = e.bulk_lines(checked)
+    let reply = e.bulk_lines(checked, allow_missing_tombstone)
     // Synced before replying even when an item or a later step failed.
     e.end_batch()?
     e.after_write(default_index, q)?
@@ -464,9 +464,9 @@ priv fn BloodseekerEngine.bulk_target(e: BloodseekerEngine, op: BulkOp) -> Optio
     .Some(i)
 }
 
-priv fn BloodseekerEngine.bulk_one(mut e: BloodseekerEngine, op: BulkOp, lines: Vec<view str>, mut out: BulkReply) needs { std.sys.Fs, std.sys.Clock } {
+priv fn BloodseekerEngine.bulk_one(mut e: BloodseekerEngine, op: BulkOp, lines: Vec<view str>, mut out: BulkReply, allow_missing_tombstone: bool) needs { std.sys.Fs, std.sys.Clock } {
     let source: view str = if op.verb == "delete" { "" } else { lines[op.source_at] }
-    let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.bulk_item(op.verb, op.args, source)
+    let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.bulk_item_mode(op.verb, op.args, source, allow_missing_tombstone)
     add_item(mut out, op, move result)
 }
 
@@ -584,7 +584,7 @@ priv fn BloodseekerEngine.commit_prepared(mut e: BloodseekerEngine, i: u64, s: u
 
 /// Applies every action in request order. A target with several documents has them prepared on
 /// every core, after its first one has had the chance to create the index and its fields.
-priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, checked: CheckedBulk) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, checked: CheckedBulk, allow_missing_tombstone: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let lines = bulk_line_views(checked.text, checked.lines)
     let out = BulkReply { items: [], errors: false }
     let slots: Vec<Option<Ready>> = std.mem.replace(mut e.ahead, [])
@@ -616,7 +616,7 @@ priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, checked: CheckedB
             }
         }
         if !done {
-            e.bulk_one(checked.ops[k], lines, mut out)
+            e.bulk_one(checked.ops[k], lines, mut out, allow_missing_tombstone)
         }
         if many && !warmed.contains(checked.ops[k].args.index) {
             if e.bulk_target(checked.ops[k]) is .Some(i) {
@@ -629,6 +629,10 @@ priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, checked: CheckedB
 }
 
 pub fn BloodseekerEngine.bulk_item(mut e: BloodseekerEngine, verb: str, a: WriteArgs, source: str) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    e.bulk_item_mode(verb, a, source, false)?
+}
+
+priv fn BloodseekerEngine.bulk_item_mode(mut e: BloodseekerEngine, verb: str, a: WriteArgs, source: str, allow_missing_tombstone: bool) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     if a.index.is_empty() {
         fail bad("index is missing")
     }
@@ -636,7 +640,7 @@ pub fn BloodseekerEngine.bulk_item(mut e: BloodseekerEngine, verb: str, a: Write
         fail bad("id is missing")
     }
     if verb == "delete" {
-        return e.delete_document(a)?
+        return e.delete_document_mode(a, allow_missing_tombstone)?
     }
     let doc = seeker_core.JsonVal.parse_bytes(source)?
     if verb == "update" {
