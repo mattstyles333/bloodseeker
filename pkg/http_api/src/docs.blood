@@ -73,6 +73,8 @@ struct BulkOp {
     pub args: WriteArgs,
     /// The source line; unused by `delete`.
     pub source_at: u64,
+    /// Whether an `update` action supplied a positive `retry_on_conflict`.
+    pub retry_positive: bool,
     /// Set when the action line was not JSON.
     pub broken: Option<seeker_core.SeekerError>,
 }
@@ -256,14 +258,12 @@ priv fn parse_actions(default_index: str, physical: Vec<view str>, q: Vec<(str, 
         match action {
             .Ok(v) => line = move v,
             .Err(err) => {
-                ops.push(BulkOp { verb: "index", args: WriteArgs.new("", ""), source_at: 0, broken: .Some(err.clone()) })
+                ops.push(BulkOp { verb: "index", args: WriteArgs.new("", ""), source_at: 0, retry_positive: false, broken: .Some(err.clone()) })
                 continue
             },
         }
         // The parsed tree has already merged repeated keys, so the text is scanned for them.
-        if !action_shape(std.bytes.of_str(physical[at - 1])) {
-            fail bad("Malformed action/metadata line [$mark]")
-        }
+        check_action_shape(std.bytes.of_str(physical[at - 1]), mark)?
         let entry = fields_of(line)
         let verb = entry[0].0.clone()
         let meta = entry[0].1.clone()
@@ -326,7 +326,11 @@ priv fn parse_actions(default_index: str, physical: Vec<view str>, q: Vec<(str, 
             }
         }
         let kind: str = if verb == "index" { a.op_type.clone() } else { verb.clone() }
-        a.set_guards(kind, guards)
+        if verb == "update" {
+            a.set_update_meta_guards(guards)
+        } else {
+            a.set_guards(kind, guards)
+        }
         for p in q {
             if is_guard(p.0) {
                 a.error = .Some(invalid_guard("[_bulk] does not accept the [${p.0}] parameter"))
@@ -336,19 +340,15 @@ priv fn parse_actions(default_index: str, physical: Vec<view str>, q: Vec<(str, 
         if (verb == "index" || verb == "create") && a.id.len() > 512 {
             a.error = .Some(invalid_guard("_id is too long, must be no longer than 512 bytes"))
         }
-        // An update's own refusals only where URL and guard validation left no error: the
-        // long id first, then a positive retry against a compare-and-write pair.
-        if verb == "update" && a.error.is_none() {
-            if a.id.len() > 512 {
+        let retry_positive = false
+        if verb == "update" {
+            if a.error.is_none() && a.id.len() > 512 {
                 a.error = .Some(invalid_guard("_id is too long, must be no longer than 512 bytes"))
-            } else if a.if_seq_no.is_some() && a.if_primary_term.is_some() {
-                let retry = meta.get("retry_on_conflict")
-                if (retry_count(retry ?? seeker_core.json_null()) ?? 0) > 0 {
-                    a.error = .Some(invalid_guard("compare and write operations can not be retried"))
-                }
             }
+            let retry = meta.get("retry_on_conflict")
+            retry_positive = (retry_count(retry ?? seeker_core.json_null()) ?? 0) > 0
         }
-        ops.push(BulkOp { verb: verb.clone(), args: move a, source_at, broken: .None })
+        ops.push(BulkOp { verb: verb.clone(), args: move a, source_at, retry_positive, broken: .None })
     }
 }
 
@@ -377,25 +377,20 @@ fn check_bulk(default_index: str, body: [u8], q: Vec<(str, str)>) -> CheckedBulk
     // Guarded-upsert refusals gather in request order but are sent only after every
     // existing ordered error above has passed for every action.
     let refusals: Vec<str> = []
-    for op in ops {
-        if op.broken is .Some(err) {
+    for idx in 0..ops.len() {
+        if ops[idx].broken is .Some(err) {
             fail BulkPreflightRefusal { error: err.clone() }
         }
-        if op.args.error is .Some(err) {
+        if ops[idx].args.error is .Some(err) {
             fail BulkPreflightRefusal { error: err.clone() }
         }
         // Only then an update's physical source line, blank or not, is checked in this
         // same ordered pass: structural parsing above keeps precedence, and other verbs
         // keep their line alignment and handling.
-        if op.verb == "update" {
-            let source_check: Result<UpdateBodyFacts, seeker_core.SeekerError> = try check_bulk_update_source(text, spans.view_of(), op.source_at)
+        if ops[idx].verb == "update" {
+            let source_check: Result<UpdateBodyFacts, seeker_core.SeekerError> = try check_bulk_update_source(text, spans.view_of(), ops[idx].source_at)
             match source_check {
-                .Ok(facts) => {
-                    // A valid parsed metadata pair, or a complete top-level body pair.
-                    // Body facts only ever refuse: they never guard an admitted write.
-                    let guarded = (op.args.if_seq_no.is_some() && op.args.if_primary_term.is_some()) || (facts.seq_ok && facts.term_ok)
-                    collect_update_refusals(guarded, facts, mut refusals)
-                },
+                .Ok(facts) => apply_update_body_guards(mut ops[idx].args, ops[idx].retry_positive, facts, mut refusals),
                 .Err(err) => fail BulkPreflightRefusal { error: err.clone() },
             }
         }

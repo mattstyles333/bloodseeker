@@ -108,6 +108,21 @@ pub fn WriteArgs.from_query(index: str, id: str, q: Vec<(str, str)>) -> WriteArg
     a
 }
 
+pub fn WriteArgs.from_update_query(index: str, id: str, q: Vec<(str, str)>) -> WriteArgs {
+    let a = WriteArgs.new(index, id)
+    a.routing = param(q, "routing") ?? ""
+    a.op_type = param(q, "op_type") ?? "index"
+    a.op_given = param(q, "op_type").is_some()
+    a.pipeline = param(q, "pipeline") ?? ""
+    a.set_update_url_guards(q)
+    let required: Result<bool, seeker_core.SeekerError> = try require_alias_param(q)
+    match required {
+        .Ok(v) => a.require_alias = v,
+        .Err(err) => a.error = .Some(err.clone()),
+    }
+    a
+}
+
 /// Whether `require_alias` lets the write go to the name it was sent to. This must run before
 /// the target is resolved, which can create an index.
 fn BloodseekerEngine.alias_allows(e: BloodseekerEngine, a: WriteArgs) -> bool {
@@ -844,6 +859,16 @@ fn source_disabled(e: BloodseekerEngine, i: u64, s: u64) -> bool {
     !e.indices[i].shards[s].shard.current_mapping().source_enabled
 }
 
+/// Reads a boolean update body option, accepting JSON booleans and `"true"` / `"false"` strings.
+priv fn update_bool(body: seeker_core.JsonVal, key: str, default: bool) -> bool {
+    let .Some(v) = body.get(key) else { return default }
+    match v {
+        .Bool { val } => val,
+        .Str { val } => if val == "true" { true } else if val == "false" { false } else { default },
+        _ => default,
+    }
+}
+
 /// The `_update` API: partial `doc`, `script`, `upsert` and `doc_as_upsert`.
 pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs, body: seeker_core.JsonVal) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     a.check("update")?
@@ -878,7 +903,7 @@ pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs,
         } else {
             let .Some(patch) = body.get("doc") else { fail bad("_update requires [doc] or [script]") }
             next = seeker_core.JsonVal.deep_merge(current.source, patch)
-            if next.equals(current.source) && ((body.get("detect_noop") ?? jb(true)).as_bool() ?? true) {
+            if next.equals(current.source) && update_bool(body, "detect_noop", true) {
                 return (jo([("_index", js(name)), ("_id", js(a.id)), ("_version", ju(current.version)), ("result", js("noop")), ("_seq_no", ju(current.seq_no)), ("_primary_term", ju(current.primary_term))]), 200)
             }
         }
@@ -886,14 +911,14 @@ pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs,
         args.op_type = "create"
         if body.get("upsert") is .Some(up) {
             next = up.clone()
-            if (body.get("scripted_upsert") ?? jb(false)).as_bool() ?? false {
+            if update_bool(body, "scripted_upsert", false) {
                 if body.get("script") is .Some(script) {
                     let (code, params) = script_parts(script)
                     let (_, after) = seeker_query.eval_painless(code, next, params, 0.0)?
                     next = after.clone()
                 }
             }
-        } else if (body.get("doc_as_upsert") ?? jb(false)).as_bool() ?? false {
+        } else if update_bool(body, "doc_as_upsert", false) {
             next = body.get("doc") ?? jobj0()
         } else {
             fail seeker_core.SeekerError.doc_missing(name, a.id)

@@ -55,6 +55,87 @@ fn require_alias_value(v: seeker_core.JsonVal) -> Option<bool> {
     .Some(text == "true")
 }
 
+/// Strict ASCII `Long.parseLong` syntax: optional single leading `+` or `-` followed by
+/// one or more ASCII digits, fitting in signed 64-bit integer range.
+fn parse_guard_str_i64(s: str) -> Option<i64> {
+    if s.is_empty() {
+        return .None
+    }
+    let first = s.byte(0)
+    if first == '+' {
+        let .Some(rest) = std.text.get_view(s, 1, s.len()) else { return .None }
+        if rest.is_empty() {
+            return .None
+        }
+        for i in 0..rest.len() {
+            let c = rest.byte(i)
+            if c < '0' || c > '9' {
+                return .None
+            }
+        }
+        let parsed: Option<i64> = try std.num.parse_i64(rest)
+        return parsed
+    }
+    let start: u64 = if first == '-' { 1 } else { 0 }
+    if start >= s.len() {
+        return .None
+    }
+    for i in start..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(s)
+    parsed
+}
+
+/// Converts a finite JSON float/exponent to `i64` truncated toward zero, rejecting
+/// non-finite values and values at or outside `(-2^63, 2^63)`.
+fn parse_guard_f64_i64(f: f64) -> Option<i64> {
+    if !std.f64.is_finite(f) || f >= 9223372036854775808.0 || f <= -9223372036854775808.0 {
+        return .None
+    }
+    if f > -1.0 && f < 1.0 {
+        return .Some(0)
+    }
+    .Some(f.to_i64())
+}
+
+/// Parses a raw JSON number token as an `i64` guard value: plain integers use exact
+/// `parse_i64`, while fractions and exponents parse as `f64` and truncate toward zero.
+fn parse_json_guard_i64(raw: [u8]) -> Option<i64> {
+    let text = std.text.from_utf8_lossy(raw)
+    let is_float = for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '.' || c == 'e' || c == 'E' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !is_float {
+        let parsed: Option<i64> = try std.num.parse_i64(text)
+        return parsed
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(text)
+    match parsed {
+        .Some(f) => parse_guard_f64_i64(f),
+        .None => .None,
+    }
+}
+
+/// A bulk update metadata guard value: `.Int`, finite `.Float` truncated toward zero,
+/// or strict integer `.Str` (with optional leading `+`).
+fn guard_number_meta(v: seeker_core.JsonVal) -> Option<i64> {
+    match v {
+        .Int { val } => .Some(val),
+        .Float { val } => parse_guard_f64_i64(val),
+        .Str { val } => parse_guard_str_i64(val),
+        _ => .None,
+    }
+}
+
 /// A decimal integer in `0..=max`, given as a JSON integer or a string.
 fn guard_number(key: str, v: seeker_core.JsonVal, max: u64) -> u64 fails { seeker_core.SeekerError } {
     let text: str = match v {
@@ -137,6 +218,126 @@ fn WriteArgs.set_guards(mut a: WriteArgs, verb: str, guards: Vec<(str, seeker_co
     }
 }
 
+/// Reads direct `_update` URL guard parameters into `a`. Uses last-wins for
+/// `if_seq_no`/`if_primary_term`, rejects floats and negative values, and defers
+/// pair-completeness and `if_primary_term == 0` until after body overlay.
+priv fn WriteArgs.read_update_url_guards(mut a: WriteArgs, q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
+    let seen: Set<str> = Set.new()
+    for p in q {
+        if !is_guard(p.0) {
+            continue
+        }
+        let key = p.0.clone()
+        if key == "version" || key == "version_type" {
+            if !seen.insert(key.clone()) {
+                fail invalid_guard("[$key] must not be repeated")
+            }
+            if key == "version" {
+                a.version = .Some(guard_number(key, js(p.1), MAX_VERSION)?)
+            } else {
+                if p.1 != "internal" && p.1 != "external" && p.1 != "external_gt" && p.1 != "external_gte" {
+                    fail bad_guard("version type [${p.1}] is not supported")
+                }
+                a.version_type_given = true
+                a.version_type = p.1.clone()
+            }
+        } else if key != "if_seq_no" && key != "if_primary_term" {
+            fail bad_guard("unknown parameter [$key]")
+        }
+    }
+    if last_param(q, "if_seq_no") is .Some(text) {
+        let .Some(n) = parse_guard_str_i64(text) else {
+            fail bad_guard("failed to parse [if_seq_no] value [$text]")
+        }
+        if n < 0 {
+            fail bad_guard("sequence numbers must be non negative. got [$n].")
+        }
+        a.if_seq_no = .Some(n.to_u64())
+    }
+    if last_param(q, "if_primary_term") is .Some(text) {
+        let .Some(n) = parse_guard_str_i64(text) else {
+            fail bad_guard("failed to parse [if_primary_term] value [$text]")
+        }
+        if n < 0 {
+            fail bad_guard("primary term must be non negative. got [$n]")
+        }
+        a.if_primary_term = .Some(n.to_u64())
+    }
+    a.check_versions("update")?
+}
+
+fn WriteArgs.set_update_url_guards(mut a: WriteArgs, q: Vec<(str, str)>) {
+    let read: Result<(), seeker_core.SeekerError> = try a.read_update_url_guards(q)
+    if read is .Err(err) {
+        a.error = .Some(err.clone())
+    }
+}
+
+/// Reads bulk `update` action metadata guard fields into `a`. Accepts integer, finite
+/// float (truncated toward zero), and strict integer string values for `if_seq_no` and
+/// `if_primary_term`, deferring pair-completeness and `if_primary_term == 0` until after
+/// body overlay.
+priv fn WriteArgs.read_update_meta_guards(mut a: WriteArgs, guards: Vec<(str, seeker_core.JsonVal)>) fails { seeker_core.SeekerError } {
+    let seen: Set<str> = Set.new()
+    for g in guards {
+        let key = g.0.clone()
+        if !seen.insert(key.clone()) {
+            fail invalid_guard("[$key] must not be repeated")
+        }
+        if key == "version" {
+            a.version = .Some(guard_number(key, g.1, MAX_VERSION)?)
+        } else if key == "if_seq_no" {
+            let .Some(n) = guard_number_meta(g.1) else {
+                fail bad_guard("failed to parse [if_seq_no]")
+            }
+            if n < 0 {
+                fail bad_guard("sequence numbers must be non negative. got [$n]")
+            }
+            a.if_seq_no = .Some(n.to_u64())
+        } else if key == "if_primary_term" {
+            let .Some(n) = guard_number_meta(g.1) else {
+                fail bad_guard("failed to parse [if_primary_term]")
+            }
+            if n < 0 {
+                fail bad_guard("primary term must be non negative. got [$n]")
+            }
+            a.if_primary_term = .Some(n.to_u64())
+        } else if key == "version_type" {
+            let kind = g.1.as_str() ?? ""
+            if kind != "internal" && kind != "external" && kind != "external_gt" && kind != "external_gte" {
+                fail bad_guard("version type [$kind] is not supported")
+            }
+            a.version_type_given = true
+            a.version_type = kind.clone()
+        } else {
+            fail bad_guard("unknown parameter [$key]")
+        }
+    }
+    a.check_versions("update")?
+}
+
+fn WriteArgs.set_update_meta_guards(mut a: WriteArgs, guards: Vec<(str, seeker_core.JsonVal)>) {
+    let read: Result<(), seeker_core.SeekerError> = try a.read_update_meta_guards(guards)
+    if read is .Err(err) {
+        a.error = .Some(err.clone())
+    }
+}
+
+/// Checks direct `_update` arguments before the body is overlaid: defers guard
+/// pair-completeness and `if_primary_term == 0` until after body overlay.
+fn WriteArgs.check_update_pre_body(a: WriteArgs) fails { seeker_core.SeekerError } {
+    if a.error is .Some(err) {
+        fail err.clone()
+    }
+    if a.op_type != "index" && a.op_type != "create" {
+        fail invalid_guard("unknown op_type [${a.op_type}]")
+    }
+    if a.op_given {
+        fail invalid_guard("update operations do not accept op_type")
+    }
+    a.check_versions("update")?
+}
+
 /// Fails before anything is touched when `op_type` or versioning cannot apply to `verb`.
 fn WriteArgs.check(a: WriteArgs, verb: str) fails { seeker_core.SeekerError } {
     if a.error is .Some(err) {
@@ -148,40 +349,54 @@ fn WriteArgs.check(a: WriteArgs, verb: str) fails { seeker_core.SeekerError } {
     if a.op_given && (verb == "delete" || verb == "update") {
         fail invalid_guard("$verb operations do not accept op_type")
     }
+    if a.if_seq_no.is_some() != a.if_primary_term.is_some() || (a.if_primary_term ?? 1) == 0 {
+        fail invalid_guard("if_seq_no and if_primary_term must be set together, with a positive primary term")
+    }
     a.check_versions(verb)?
 }
 
-/// Whether an action line is one verb whose metadata is an object without repeated keys.
-fn action_shape(line: Vec<u8>) -> bool {
-    let found: Result<bool, std.json.Bad> = try scan_action(line)
-    match found {
-        .Ok(sound) => sound,
-        .Err(_) => false,
+/// Checks that an action line is one verb whose metadata is an object without repeated keys.
+/// Repeated decoded keys fail with `400 json_parse_exception`; any other malformed shape
+/// fails with `Malformed action/metadata line [$mark]`.
+fn check_action_shape(line: Vec<u8>, mark: u64) fails { seeker_core.SeekerError } {
+    if !scan_action(line)? {
+        fail bad("Malformed action/metadata line [$mark]")
     }
 }
 
-fn scan_action(line: Vec<u8>) -> bool fails { std.json.Bad } {
-    let cur = std.json.Pull.new(line.view_of())
-    if !(cur.peek_kind()? is .Object) {
-        return false
-    }
-    let verbs: u64 = 0
-    let keys: Set<str> = Set.new()
-    cur.enter_object()?
-    while cur.next_field_key()? is .Some(_) {
-        verbs += 1
+fn scan_action(line: Vec<u8>) -> bool fails { seeker_core.SeekerError } {
+    try {
+        let cur = std.json.Pull.new(line.view_of())
         if !(cur.peek_kind()? is .Object) {
             return false
         }
+        let verbs: u64 = 0
+        let outer_keys: Set<str> = Set.new()
         cur.enter_object()?
-        while cur.next_field_key()? is .Some(name) {
-            if !keys.insert(std.json.key_str(name)?) {
+        while cur.next_field_key()? is .Some(outer_name) {
+            let outer_key = std.json.key_str(outer_name)?
+            if !outer_keys.insert(outer_key.clone()) {
+                fail seeker_core.SeekerError.new(400, "json_parse_exception", "Duplicate field '$outer_key'")
+            }
+            verbs += 1
+            if !(cur.peek_kind()? is .Object) {
                 return false
             }
-            cur.skip_value()?
+            let inner_keys: Set<str> = Set.new()
+            cur.enter_object()?
+            while cur.next_field_key()? is .Some(name) {
+                let key = std.json.key_str(name)?
+                if !inner_keys.insert(key.clone()) {
+                    fail seeker_core.SeekerError.new(400, "json_parse_exception", "Duplicate field '$key'")
+                }
+                cur.skip_value()?
+            }
         }
+        verbs == 1
+    } catch {
+        std.json.Bad { .. } => false,
+        _ => ?,
     }
-    verbs == 1
 }
 
 /// The query a peer needs to apply the same write: routing and external versioning.
