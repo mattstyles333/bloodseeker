@@ -21,28 +21,89 @@ fn check_search_flags(body: seeker_core.JsonVal, q: Vec<(str, str)>) fails { see
     }
 }
 
-/// Every `_msearch` header line, before the URL parameters and the first item: a repeated key,
-/// one that does not parse, a misspelled partial-results or `include_unmapped` key, or a value
-/// that is not `true` or `false` (boolean or exact string) refuses the whole request.
-fn check_msearch_headers(lines: Vec<view str>) fails { seeker_core.SeekerError } {
-    let at: u64 = 0
-    while at + 1 < lines.len() {
-        if repeated_key(std.bytes.of_str(lines[at])) is .Some(name) {
-            fail seeker_core.SeekerError.new(400, "json_parse_exception", "Duplicate field '$name'")
+/// Validates one `_msearch` header line: a repeated key, invalid JSON, unsupported metadata
+/// key, invalid boolean value, or null/unbounded `index`/`indices` refuses the whole request.
+fn check_msearch_header_line(line: str) fails { seeker_core.SeekerError } {
+    if repeated_key(std.bytes.of_str(line)) is .Some(name) {
+        fail seeker_core.SeekerError.new(400, "json_parse_exception", "Duplicate field '$name'")
+    }
+    let header = parse_msearch_header(line)?
+    let .Some(fields) = header.as_object() else { return }
+    for f in fields {
+        if !is_msearch_header_key(f.0) {
+            fail seeker_core.SeekerError.bad_request("key [${f.0}] is not supported in the metadata section")
         }
-        let header = seeker_core.JsonVal.parse(lines[at])?
-        for name in ["ALLOW_PARTIAL_SEARCH_RESULTS", "allowPartialSearchResults", "include_unmapped"] {
-            if header.get(name) is .Some(_) {
-                fail seeker_core.SeekerError.bad_request("key [$name] is not supported in the metadata section")
-            }
-        }
-        if header.get("allow_partial_search_results") is .Some(v) {
-            let text = v.as_str() ?? v.to_json()
+        if f.0 == "allow_partial_search_results" {
+            let text = f.1.as_str() ?? f.1.to_json()
             if text != "true" && text != "false" {
                 fail seeker_core.SeekerError.bad_request("Could not convert [null] to boolean")
             }
+        } else if f.0 == "ignore_unavailable" || f.0 == "ignoreUnavailable" || f.0 == "allow_no_indices" || f.0 == "allowNoIndices" {
+            check_msearch_header_bool(f.0, f.1)?
+        } else if f.0 == "index" || f.0 == "indices" {
+            check_msearch_header_index(f.1)?
         }
-        at += 2
+    }
+}
+
+priv fn parse_msearch_header(line: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse(line)
+    match parsed {
+        .Ok(v) => v,
+        .Err(err) => {
+            if err.reason.starts_with("invalid JSON: trailing content") {
+                fail seeker_core.SeekerError.new(400, "json_parse_exception", err.reason)
+            }
+            let kind: str = if json_input_ended(line) { "json_e_o_f_exception" } else { "json_parse_exception" }
+            fail seeker_core.SeekerError.new(400, kind, err.reason)
+        },
+    }
+}
+
+priv fn is_msearch_header_key(key: str) -> bool {
+    match key {
+        "index" | "indices" | "search_type" | "searchType" | "ccs_minimize_roundtrips" | "ccsMinimizeRoundtrips" | "request_cache" | "requestCache" | "preference" | "routing" | "allow_partial_search_results" | "expand_wildcards" | "expandWildcards" | "ignore_unavailable" | "ignoreUnavailable" | "allow_no_indices" | "allowNoIndices" | "ignore_throttled" | "ignoreThrottled" | "cancel_after_time_interval" | "cancelAfterTimeInterval" | "phase_took" => true,
+        _ => false,
+    }
+}
+
+priv fn check_msearch_header_bool(key: str, v: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    match v {
+        .Null | .Bool { .. } => {},
+        .Str { val } => {
+            if !val.is_empty() && val != "true" && val != "false" {
+                fail bad_boolean(val)
+            }
+        },
+        .Int { .. } | .Float { .. } | .Array { .. } | .Object { .. } => {
+            fail seeker_core.SeekerError.bad_request("Could not convert [$key] to boolean")
+        },
+    }
+}
+
+priv fn check_msearch_header_index(v: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    match v {
+        .Null => fail seeker_core.SeekerError.bad_request("index must not be null"),
+        .Str { .. } => {},
+        .Array { items } => {
+            for item in items {
+                if item is .Null {
+                    fail seeker_core.SeekerError.bad_request("index must not be null")
+                }
+                if !(item is .Str { .. }) {
+                    let budget: u64 = MAX_HEADER_INDEX_NODES
+                    if msearch_index_text(item, 0, mut budget) is .None {
+                        fail seeker_core.SeekerError.bad_request("index metadata exceeds maximum nesting or size")
+                    }
+                }
+            }
+        },
+        .Int { .. } | .Float { .. } | .Bool { .. } | .Object { .. } => {
+            let budget: u64 = MAX_HEADER_INDEX_NODES
+            if msearch_index_text(v, 0, mut budget) is .None {
+                fail seeker_core.SeekerError.bad_request("index metadata exceeds maximum nesting or size")
+            }
+        },
     }
 }
 

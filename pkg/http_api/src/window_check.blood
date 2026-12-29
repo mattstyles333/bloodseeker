@@ -4,32 +4,19 @@ namespace seeker_http
 /// `top_hits`, or a malformed nested `inner_hits`, in body order; then the URL's. Only the `_search` and `_msearch` paths call this, before they
 /// run anything; other values keep the errors their own parsers give.
 fn check_window(body: seeker_core.JsonVal, q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
-    check_body_window(body)?
+    check_body_window_mode(body, false)?
     check_url_window(q)?
 }
 
-/// `check_window` for every `_msearch` line pair, before the first one runs. A body that does
-/// not parse refuses the whole request, and a header that does not parse ends the scan so the
-/// caller's loop refuses the request as it always has. Trailing bytes after a complete JSON
-/// value keep their item error. The URL window is checked after every body has parsed.
-fn check_msearch_window(lines: Vec<view str>, q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
-    let at: u64 = 0
-    while at + 1 < lines.len() {
-        let header: Option<seeker_core.JsonVal> = try seeker_core.JsonVal.parse(lines[at])
-        if header is .None {
-            return
-        }
-        let parsed = parse_msearch_body(lines[at + 1])?
-        if parsed is .Some(body) {
-            require_msearch_body_object(body)?
-            check_body_window(drop_empty_inner_hits(body))?
-            check_stored_fields(body)?
-            check_include_unmapped(body)?
-        }
-        at += 2
-    }
-    if at > 0 {
-        check_url_window(q)?
+/// Body checks for one `_msearch` line pair. A body that does not parse refuses the whole
+/// request; trailing bytes after a complete JSON value keep their item error.
+fn check_msearch_body_line(line: str) fails { seeker_core.SeekerError } {
+    let parsed = parse_msearch_body(line)?
+    if parsed is .Some(body) {
+        require_msearch_body_object(body)?
+        check_body_window_mode(drop_empty_inner_hits(body), true)?
+        check_stored_fields(body)?
+        check_include_unmapped(body)?
     }
 }
 
@@ -67,7 +54,7 @@ priv fn require_msearch_body_object(body: seeker_core.JsonVal) fails { seeker_co
 
 /// Whether parse failure of `line` is input ending inside a JSON value: at end of input, or
 /// inside an unclosed string, but not merely after a trailing comma.
-priv fn json_input_ended(line: str) -> bool {
+fn json_input_ended(line: str) -> bool {
     if line_ends_in_string(line) {
         return true
     }
@@ -110,7 +97,7 @@ priv fn line_ends_with_comma(line: str) -> bool {
     line.len() > 0 && line.byte(line.len() - 1) == ','
 }
 
-priv fn check_body_window(body: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+priv fn check_body_window_mode(body: seeker_core.JsonVal, strict_window_strings: bool) fails { seeker_core.SeekerError } {
     let .Some(fields) = body.as_object() else { return }
     for f in fields {
         if f.0 == "aggs" || f.0 == "aggregations" {
@@ -118,6 +105,19 @@ priv fn check_body_window(body: seeker_core.JsonVal) fails { seeker_core.SeekerE
         } else if f.0 == "from" || f.0 == "size" {
             if negative_int(f.1) is .Some(n) {
                 fail negative_window(f.0, n)
+            }
+            if strict_window_strings {
+                if f.1 is .Str { val } {
+                    let parsed: Option<i64> = try std.num.parse_i64(val)
+                    match parsed {
+                        .None => fail seeker_core.SeekerError.new(400, "number_format_exception", "For input string: \"$val\""),
+                        .Some(n) => {
+                            if n < 0 {
+                                fail negative_window(f.0, n)
+                            }
+                        },
+                    }
+                }
             }
         } else if f.0 == "query" || f.0 == "post_filter" {
             check_query_inner_hits(f.1)?
@@ -147,7 +147,7 @@ priv fn check_agg_window(aggs: seeker_core.JsonVal) fails { seeker_core.SeekerEr
     }
 }
 
-priv fn check_url_window(q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
+fn check_url_window(q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
     for name in ["from", "size"] {
         let .Some(v) = param(q, name) else { continue }
         let parsed: Option<i64> = try std.num.parse_i64(v)
