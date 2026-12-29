@@ -1,0 +1,462 @@
+namespace seeker_http
+
+/// `*` wildcard match matching `seeker_ingest` index pattern rules.
+priv fn star_glob(pattern: str, name: str) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    let star: u64 = 0
+    let mark: u64 = 0
+    let starred = false
+    while n < name.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            starred = true
+            star = p
+            mark = n
+            p += 1
+        } else if p < pattern.len() && pattern.byte(p) == name.byte(n) {
+            p += 1
+            n += 1
+        } else if starred {
+            p = star + 1
+            mark += 1
+            n = mark
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' {
+        p += 1
+    }
+    p == pattern.len()
+}
+
+priv fn by_query_parse_err(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "parsing_exception", reason)
+}
+
+priv fn by_query_valid_source_index(v: seeker_core.JsonVal) -> bool {
+    if v.as_str() is .Some(_) {
+        return true
+    }
+    if v.as_array() is .Some(items) {
+        for item in items {
+            if item.as_str() is .None {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn check_allowed_keys(fields: Vec<(str, seeker_core.JsonVal)>, allowed: [str], context: str) fails { seeker_core.SeekerError } {
+    for f in fields {
+        let ok = for k in allowed {
+            if f.0 == k {
+                break true
+            }
+        } else {
+            false
+        }
+        if !ok {
+            fail by_query_parse_err("Unknown key for [$context]: [${f.0}]")
+        }
+    }
+}
+
+priv fn parse_nonneg_i64_json(field: str, v: seeker_core.JsonVal) -> u64 fails { seeker_core.SeekerError } {
+    match v {
+        .Int { val } => {
+            if val < 0 {
+                fail bad("[$field] must be non-negative")
+            }
+            val.to_u64()
+        },
+        .Str { val } => {
+            let parsed: Option<i64> = try std.num.parse_i64(val)
+            let .Some(n) = parsed else { fail by_query_parse_err("[$field] must be a non-negative integer") }
+            if n < 0 {
+                fail bad("[$field] must be non-negative")
+            }
+            n.to_u64()
+        },
+        _ => fail by_query_parse_err("[$field] must be a non-negative integer"),
+    }
+}
+
+priv fn parse_pos_i64_json(field: str, v: seeker_core.JsonVal) -> u64 fails { seeker_core.SeekerError } {
+    let n = parse_nonneg_i64_json(field, v)?
+    if n == 0 {
+        fail bad("[$field] must be a positive integer")
+    }
+    n
+}
+
+priv fn parse_url_max_docs(q: Vec<(str, str)>) -> Option<u64> fails { seeker_core.SeekerError } {
+    let out: Option<u64> = .None
+    for p in q {
+        if p.0 == "max_docs" {
+            if p.1.is_empty() {
+                fail bad("failed to parse [max_docs]")
+            }
+            let parsed: Option<i64> = try std.num.parse_i64(p.1)
+            let .Some(n) = parsed else { fail bad("failed to parse [max_docs] value [${p.1}]") }
+            if n < 0 {
+                fail bad("[max_docs] must be non-negative")
+            }
+            out = .Some(n.to_u64())
+        }
+    }
+    out
+}
+
+priv fn validate_conflicts(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> str fails { seeker_core.SeekerError } {
+    let mode = "abort"
+    for p in q {
+        if p.0 == "conflicts" {
+            if p.1 != "abort" && p.1 != "proceed" {
+                fail bad("Invalid conflicts value [${p.1}], expected [abort] or [proceed]")
+            }
+            mode = p.1.clone()
+        }
+    }
+    if body.get("conflicts") is .Some(cv) && !cv.is_null() {
+        let .Some(s) = cv.as_str() else { fail by_query_parse_err("[conflicts] must be a string") }
+        if s != "abort" && s != "proceed" {
+            fail bad("Invalid conflicts value [$s], expected [abort] or [proceed]")
+        }
+        mode = s.clone()
+    }
+    mode
+}
+
+priv fn validate_sort_item(item: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if item.as_str() is .Some(s) {
+        if s.trim().is_empty() {
+            fail by_query_parse_err("[sort] field name cannot be empty")
+        }
+        return item.clone()
+    }
+    if item.as_object() is .Some(fields) {
+        if fields.len() != 1 {
+            fail by_query_parse_err("[sort] object must have exactly one field")
+        }
+        let spec = fields[0].1.clone()
+        if spec.as_str() is .Some(order) {
+            if order != "asc" && order != "desc" {
+                fail by_query_parse_err("[sort] order must be [asc] or [desc]")
+            }
+        } else if spec.as_object() is .Some(_) {
+            if spec.get("order") is .Some(ov) {
+                let .Some(order) = ov.as_str() else { fail by_query_parse_err("[sort] order must be [asc] or [desc]") }
+                if order != "asc" && order != "desc" {
+                    fail by_query_parse_err("[sort] order must be [asc] or [desc]")
+                }
+            }
+        } else {
+            fail by_query_parse_err("[sort] field value must be an order string or object")
+        }
+        return item.clone()
+    }
+    fail by_query_parse_err("[sort] must be a string, object, or array")
+}
+
+priv fn validate_sort_spec(v: seeker_core.JsonVal) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    if v.as_array() is .Some(items) {
+        let out: Vec<seeker_core.JsonVal> = []
+        for item in items {
+            out.push(validate_sort_item(item)?)
+        }
+        return out
+    }
+    [validate_sort_item(v)?]
+}
+
+priv fn validate_script_field(body: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let .Some(sv) = body.get("script") else { return }
+    if sv.as_str() is .Some(code) {
+        if code.trim().is_empty() {
+            fail bad("[script] source cannot be empty")
+        }
+        seeker_query.check_update_painless(code)?
+        return
+    }
+    let .Some(fields) = sv.as_object() else { fail by_query_parse_err("[script] must be a string or object") }
+    check_allowed_keys(fields, ["source", "inline", "lang", "params"], "script")?
+    if sv.get("lang") is .Some(lv) && !lv.is_null() {
+        let .Some(lang) = lv.as_str() else { fail by_query_parse_err("[script.lang] must be a string") }
+        if lang != "painless" {
+            fail bad("script_lang not supported [$lang]")
+        }
+    }
+    let has_source = sv.get("source") is .Some(x) && !x.is_null()
+    let has_inline = sv.get("inline") is .Some(x) && !x.is_null()
+    if has_source && has_inline {
+        fail bad("[script] cannot specify both [source] and [inline]")
+    }
+    let code_val: Option<seeker_core.JsonVal> = if has_source { sv.get("source") } else if has_inline { sv.get("inline") } else { .None }
+    let .Some(cv) = code_val else { fail bad("[script] requires [source] or [inline]") }
+    let .Some(code) = cv.as_str() else { fail by_query_parse_err("[script] source must be a string") }
+    if code.trim().is_empty() {
+        fail bad("[script] source cannot be empty")
+    }
+    if sv.get("params") is .Some(pv) && !pv.is_null() {
+        if pv.as_object() is .None {
+            fail by_query_parse_err("[script.params] must be an object")
+        }
+    }
+    seeker_query.check_update_painless(code)?
+}
+
+struct ByQuerySpec {
+    pub query: seeker_core.JsonVal,
+    pub sort: Vec<seeker_core.JsonVal>,
+    pub routing: Option<str>,
+    pub max_docs: u64,
+    pub conflicts: str,
+}
+
+priv fn validate_by_query_request(body: seeker_core.JsonVal, q: Vec<(str, str)>, delete: bool) -> ByQuerySpec fails { seeker_core.SeekerError } {
+    let .Some(fields) = body.as_object() else { fail by_query_parse_err("request body must be an object") }
+    if delete {
+        check_allowed_keys(fields, ["query", "max_docs", "conflicts", "sort"], "_delete_by_query")?
+    } else {
+        check_allowed_keys(fields, ["query", "script", "max_docs", "conflicts", "sort"], "_update_by_query")?
+    }
+    for p in q {
+        if p.0 == "from" || p.0 == "size" || p.0 == "pit" {
+            fail bad("request contains unrecognized parameter [${p.0}]")
+        }
+    }
+    let has_body_q = body.get("query") is .Some(_)
+    let url_q: Option<str> = match param(q, "q") {
+        .Some(s) if !s.trim().is_empty() => .Some(s.clone()),
+        _ => .None,
+    }
+    if delete && !has_body_q && url_q is .None {
+        fail seeker_core.SeekerError.new(400, "action_request_validation_exception", "Validation Failed: 1: query is missing;")
+    }
+    if body.get("query") is .Some(qv) {
+        if qv.as_object() is .None {
+            fail by_query_parse_err("[query] must be an object")
+        }
+        let _ = seeker_query.parse_query(qv)?
+    }
+    let query = if url_q is .Some(text) {
+        let qs = jo([("query", js(text)), ("default_operator", js(param(q, "default_operator") ?? "OR"))])
+        if param(q, "df") is .Some(df) {
+            qs.set_field("default_field", js(df))
+        }
+        let built = jo([("query_string", move qs)])
+        let _ = seeker_query.parse_query(built)?
+        built
+    } else if body.get("query") is .Some(qv) {
+        qv.clone()
+    } else {
+        jo([("match_all", jobj0())])
+    }
+    let conflicts = validate_conflicts(body, q)?
+    let url_max = parse_url_max_docs(q)?
+    let max_docs: u64 = 1000000
+    if url_max is .Some(n) {
+        max_docs = n
+    }
+    if body.get("max_docs") is .Some(mv) && !mv.is_null() {
+        max_docs = parse_nonneg_i64_json("max_docs", mv)?
+    }
+    let sort: Vec<seeker_core.JsonVal> = []
+    if body.get("sort") is .Some(sv) && !sv.is_null() {
+        sort = validate_sort_spec(sv)?
+    }
+    if !delete {
+        validate_script_field(body)?
+    }
+    ByQuerySpec { query: move query, sort: move sort, routing: param(q, "routing"), max_docs, conflicts: move conflicts }
+}
+
+enum ByQueryTargets {
+    Empty,
+    Run(str),
+}
+
+priv fn parse_expand_wildcards(q: Vec<(str, str)>) -> str fails { seeker_core.SeekerError } {
+    let mode = "open"
+    for p in q {
+        if p.0 == "expand_wildcards" {
+            if p.1 != "open" && p.1 != "none" {
+                fail bad("expand_wildcards [${p.1}] is not supported")
+            }
+            mode = p.1.clone()
+        }
+    }
+    mode
+}
+
+priv fn by_query_resolve_targets(e: BloodseekerEngine, expr: str, q: Vec<(str, str)>) -> ByQueryTargets fails { seeker_core.SeekerError } {
+    let options = literal_options(q)?
+    let expand_mode = parse_expand_wildcards(q)?
+    let expand_none = expand_mode == "none"
+    let explicit_all = expr.is_empty() || expr == "_all" || expr == "*"
+    if explicit_all {
+        if expand_none {
+            if expr.is_empty() {
+                if !options.allow_no_indices {
+                    fail seeker_core.SeekerError.new(404, "index_not_found_exception", "no such index")
+                }
+                return .Empty
+            }
+            if !options.ignore_unavailable {
+                fail seeker_core.SeekerError.index_not_found(expr)
+            }
+            if !options.allow_no_indices {
+                fail seeker_core.SeekerError.index_not_found(expr)
+            }
+            return .Empty
+        }
+        let resolved = e.resolve(expr)?
+        let has_open = for name in resolved {
+            let i = e.need(name)?
+            if !e.indices[i].closed {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_open {
+            if !options.allow_no_indices {
+                fail seeker_core.SeekerError.new(404, "index_not_found_exception", "no such index")
+            }
+            return .Empty
+        }
+        return .Run(expr.clone())
+    }
+    let kept_parts: Vec<str> = []
+    let first_missing: Option<str> = .None
+    let first_closed: Option<str> = .None
+    for raw in expr.split(",") {
+        let part = raw.trim().clone()
+        if part.is_empty() {
+            continue
+        }
+        if part.starts_with("-") {
+            kept_parts.push(part)
+            continue
+        }
+        if !expand_none && (part == "_all" || part.contains("*")) {
+            kept_parts.push(part)
+            continue
+        }
+        if e.find(part) is .Some(i) {
+            if e.indices[i].closed {
+                if first_closed is .None {
+                    first_closed = .Some(part.clone())
+                }
+            } else {
+                kept_parts.push(part)
+            }
+            continue
+        }
+        let matched_alias_or_stream = false
+        let has_open_member = false
+        for a in e.cm.cluster.aliases {
+            if a.alias == part {
+                matched_alias_or_stream = true
+                if e.find(a.index) is .Some(i) {
+                    if e.indices[i].closed {
+                        if first_closed is .None {
+                            first_closed = .Some(a.index.clone())
+                        }
+                    } else {
+                        has_open_member = true
+                    }
+                }
+            }
+        }
+        for s in e.cm.cluster.data_streams {
+            if s.name == part {
+                matched_alias_or_stream = true
+                for idx in s.indices {
+                    if e.find(idx) is .Some(i) {
+                        if e.indices[i].closed {
+                            if first_closed is .None {
+                                first_closed = .Some(idx.clone())
+                            }
+                        } else {
+                            has_open_member = true
+                        }
+                    }
+                }
+            }
+        }
+        if matched_alias_or_stream {
+            if has_open_member || !options.ignore_unavailable {
+                kept_parts.push(part)
+            }
+        } else if first_missing is .None {
+            first_missing = .Some(part.clone())
+        }
+    }
+    if !options.ignore_unavailable {
+        if first_missing is .Some(m) {
+            fail seeker_core.SeekerError.index_not_found(m)
+        }
+        if first_closed is .Some(c) {
+            fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$c]")
+        }
+    }
+    let has_positive = for p in kept_parts {
+        if !p.starts_with("-") {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_positive {
+        if !options.allow_no_indices {
+            if first_missing is .Some(m) {
+                fail seeker_core.SeekerError.index_not_found(m)
+            }
+            fail seeker_core.SeekerError.new(404, "index_not_found_exception", "no such index")
+        }
+        return .Empty
+    }
+    let effective = std.text.join(kept_parts, ",")
+    let resolved = e.resolve(effective)?
+    let has_open = for name in resolved {
+        let i = e.need(name)?
+        if !e.indices[i].closed {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_open {
+        if !options.allow_no_indices {
+            fail seeker_core.SeekerError.new(404, "index_not_found_exception", "no such index")
+        }
+        return .Empty
+    }
+    .Run(move effective)
+}
+
+priv fn check_reindex_require_alias(e: BloodseekerEngine, target: str) fails { seeker_core.SeekerError } {
+    for a in e.cm.cluster.aliases {
+        if a.alias == target {
+            return
+        }
+    }
+    if e.cm.cluster.indices.contains(target) || e.find(target).is_some() {
+        fail bad("destination [$target] is a concrete index and [require_alias] is [true]")
+    }
+    fail seeker_core.SeekerError.new(404, "index_not_found_exception", "no such index [$target] and [require_alias] request flag is [true]").with_index(target)
+}
+
+priv fn empty_by_query_json(delete: bool) -> seeker_core.JsonVal {
+    let out = jo([("took", ji(0)), ("timed_out", jb(false)), ("total", ji(0)), ("batches", ji(0)), ("version_conflicts", ji(0)), ("noops", ji(0)), ("failures", ja([]))])
+    out.set_field(if delete { "deleted" } else { "updated" }, ji(0))
+    out
+}
+
+priv fn empty_reindex_json() -> seeker_core.JsonVal {
+    jo([("took", ji(0)), ("timed_out", jb(false)), ("total", ji(0)), ("created", ji(0)), ("updated", ji(0)), ("deleted", ji(0)), ("batches", ji(0)), ("version_conflicts", ji(0)), ("noops", ji(0)), ("failures", ja([]))])
+}
