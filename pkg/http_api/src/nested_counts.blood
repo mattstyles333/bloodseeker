@@ -182,14 +182,38 @@ fn nested_count_shard_preference(text: str) -> bool {
     }
 }
 
-/// Whether validated URL parameters `q` are empty or a single valid `_shards:` preference beside
-/// an optional `request_cache` set to exactly `true` or `false`.
+/// Whether `text` is one nonempty comma-separated list of unpadded literal routing tokens,
+/// with no empty token, whitespace or control character.
+fn nested_count_routing(text: str) -> bool {
+    if text.is_empty() || text.starts_with(",") || text.ends_with(",") || text.contains(",,") {
+        return false
+    }
+    for part in text.split(",") {
+        if part.is_empty() {
+            return false
+        }
+        for c in part.chars() {
+            if c < 0x20 || (c >= 0x7f && c <= 0x9f) {
+                return false
+            }
+            let ch = std.text.Char.check(c) ?? std.text.Char(0xFFFD)
+            if std.text.is_whitespace(ch) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Whether validated URL parameters `q` are empty or one each of a valid `_shards:` preference,
+/// `request_cache` set to exactly `true` or `false`, and a well-formed routing list.
 fn nested_count_params_eligible(q: Vec<(str, str)>) -> bool {
-    if q.len() > 2 {
+    if q.len() > 3 {
         return false
     }
     let seen_preference = false
     let seen_request_cache = false
+    let seen_routing = false
     for p in q {
         if p.0 == "preference" {
             if seen_preference || !nested_count_shard_preference(p.1) {
@@ -201,6 +225,11 @@ fn nested_count_params_eligible(q: Vec<(str, str)>) -> bool {
                 return false
             }
             seen_request_cache = true
+        } else if p.0 == "routing" {
+            if seen_routing || !nested_count_routing(p.1) {
+                return false
+            }
+            seen_routing = true
         } else {
             return false
         }
