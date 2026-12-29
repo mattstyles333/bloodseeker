@@ -469,7 +469,16 @@ pub fn BloodseekerEngine.aliases_json(e: BloodseekerEngine, expr: str, name: str
 /// Applies `_aliases` actions atomically: all of them, or none.
 pub fn BloodseekerEngine.alias_actions(mut e: BloodseekerEngine, body: seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let next = e.cm.cluster.clone()
-    seeker_ingest.apply_alias_actions(mut next, body)?
+    let applied: Result<(), seeker_core.SeekerError> = try seeker_ingest.apply_alias_actions(mut next, body)
+    match applied {
+        .Ok(_) => {},
+        .Err(err) => {
+            // Refused on the clone, before install: nothing was mutated, saved or queued.
+            // Mark it explicitly so the caller publishes nothing for this request.
+            e.pre_effect_refused = true
+            fail err.clone()
+        },
+    }
     // `remove_index` actions drop names from the state; their data goes too.
     let removed: Vec<str> = []
     for name in e.cm.cluster.indices {
@@ -487,6 +496,24 @@ pub fn BloodseekerEngine.alias_actions(mut e: BloodseekerEngine, body: seeker_co
     }
     e.cm.save_state()?
     e.replicate_op(("POST", "/_aliases", ""), body.to_json())
+}
+
+/// One raw `_aliases` write body: wire duplicate check, one parse, then the atomic apply
+/// (whose parsed structural guard runs before the clone). A wire or parse refusal happens
+/// before install and is marked like a clone refusal; post-install failures are not.
+pub fn BloodseekerEngine.alias_request(mut e: BloodseekerEngine, body: [u8]) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let checked: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try {
+        check_alias_wire(body)?
+        let parsed = parse_body(body)?
+        move parsed
+    }
+    match checked {
+        .Ok(parsed) => e.alias_actions(parsed)?,
+        .Err(err) => {
+            e.pre_effect_refused = true
+            fail err.clone()
+        },
+    }
 }
 
 pub fn BloodseekerEngine.cluster_route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs } fails { seeker_core.SeekerError } {
