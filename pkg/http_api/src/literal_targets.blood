@@ -345,3 +345,378 @@ priv fn literal_empty_search(req: seeker_core.SearchRequest, node: str) -> seeke
     let (merged, _) = finish_search(req, 0, specs, has_aggs, node, [])?
     merged
 }
+
+/// Structured target of one `_msearch` item header.
+enum MsearchTarget {
+    /// Inherited path target or string header `index`/`indices` (comma-split when non-empty;
+    /// empty means all open indices).
+    Expr(str),
+    /// Non-empty array (or non-string scalar/object converted to text) header `index`/`indices`.
+    /// Each element is one atomic target name and is never comma-split.
+    List(Vec<str>),
+}
+
+/// Classification outcome for one `_msearch` item that preserves the no-comma-split invariant
+/// for `MsearchTarget.List`.
+enum MsearchResolved {
+    /// Execute existing resolution/search with this safe expression (for `.List`, every
+    /// comma-free non-empty survivor only).
+    Run(str),
+    /// Explicit 0-shard empty search response (`200`, 0 hits, 0 shards).
+    Empty,
+    /// Terminal item error (`404 index_not_found_exception` or `400 index_closed_exception`).
+    Fail(seeker_core.SeekerError),
+}
+
+/// Per-item literal target options, starting from the validated URL options and applying
+/// wire-order header overrides. Empty string and `null` reset the field to `base`.
+fn msearch_item_options(header: seeker_core.JsonVal, base: LiteralTargetOptions) -> LiteralTargetOptions {
+    let options = base
+    let .Some(fields) = header.as_object() else { return options }
+    for f in fields {
+        if f.0 == "ignore_unavailable" || f.0 == "ignoreUnavailable" {
+            options.ignore_unavailable = header_bool_override(f.1, base.ignore_unavailable)
+        } else if f.0 == "allow_no_indices" || f.0 == "allowNoIndices" {
+            options.allow_no_indices = header_bool_override(f.1, base.allow_no_indices)
+        }
+    }
+    options
+}
+
+priv fn header_bool_override(v: seeker_core.JsonVal, base: bool) -> bool {
+    match v {
+        .Bool { val } => val,
+        .Str { val } => {
+            if val == "true" {
+                true
+            } else if val == "false" {
+                false
+            } else {
+                base
+            }
+        },
+        .Null => base,
+        _ => base,
+    }
+}
+
+/// Whether the `_msearch` header sets a non-null `expand_wildcards` / `expandWildcards` key
+/// (last occurrence in wire order wins).
+fn header_has_expand_wildcards(header: seeker_core.JsonVal) -> bool {
+    let found = false
+    let .Some(fields) = header.as_object() else { return false }
+    for f in fields {
+        if f.0 == "expand_wildcards" || f.0 == "expandWildcards" {
+            found = !(f.1 is .Null)
+        }
+    }
+    found
+}
+
+priv fn has_expr_syntax(part: str) -> bool {
+    part.contains("*") || part.contains("?") || part.starts_with("-") || part.starts_with("+") || part.starts_with("<")
+}
+
+priv fn msearch_expr_decision(options: LiteralTargetOptions, expr: str, move open: Vec<str>, first_missing: Option<str>, first_closed: Option<str>) -> MsearchResolved {
+    let decision = literal_decision(options, move open, first_missing, first_closed)
+    match decision {
+        .Open(_) => .Run(literal_expr(move decision, expr)),
+        .Empty => .Empty,
+        .Missing(name) => .Fail(seeker_core.SeekerError.index_not_found(name)),
+        .Closed(name) => .Fail(seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$name]")),
+        .NoIndices => .Fail(seeker_core.SeekerError.new(404, "index_not_found_exception", "no such index")),
+        .Defer => .Run(expr.clone()),
+    }
+}
+
+priv fn msearch_list_decision(
+    options: LiteralTargetOptions,
+    needs_defer: bool,
+    safe_expr_parts: Vec<str>,
+    move open: Vec<str>,
+    first_missing: Option<str>,
+    first_closed: Option<str>,
+    first_comma_missing: Option<str>,
+    first_unmatchable: Option<str>,
+) -> MsearchResolved {
+    if needs_defer {
+        if !options.ignore_unavailable {
+            if first_comma_missing is .Some(name) {
+                return .Fail(seeker_core.SeekerError.index_not_found(name))
+            }
+        }
+        if !safe_expr_parts.is_empty() {
+            return .Run(std.text.join(safe_expr_parts, ","))
+        }
+        if options.allow_no_indices {
+            return .Empty
+        }
+        return .Fail(seeker_core.SeekerError.index_not_found(first_comma_missing ?? (first_unmatchable ?? "")))
+    }
+    if !open.is_empty() || first_missing is .Some(_) || first_closed is .Some(_) {
+        let decision = literal_decision(options, move open, first_missing, first_closed)
+        return match move decision {
+            .Open(names) => .Run(std.text.join(names, ",")),
+            .Empty => .Empty,
+            .Missing(name) => .Fail(seeker_core.SeekerError.index_not_found(name)),
+            .Closed(name) => .Fail(seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$name]")),
+            .NoIndices => .Fail(seeker_core.SeekerError.new(404, "index_not_found_exception", "no such index")),
+            .Defer => .Empty,
+        }
+    }
+    if options.allow_no_indices {
+        .Empty
+    } else {
+        .Fail(seeker_core.SeekerError.index_not_found(first_unmatchable ?? ""))
+    }
+}
+
+priv fn msearch_pit_target(target: MsearchTarget) -> MsearchResolved {
+    match target {
+        .Expr(expr) => .Run(expr.clone()),
+        .List(items) => {
+            let joined = std.text.join(items, ",")
+            if joined.is_empty() {
+                .Run(",")
+            } else {
+                .Run(move joined)
+            }
+        },
+    }
+}
+
+/// Per-item deferral inputs for `_msearch` literal target classification.
+@derive(Copy)
+struct MsearchDefer {
+    deferred_base: bool,
+    has_pit: bool,
+}
+
+/// Classifies one `_msearch` item target against the engine's exact index, alias and stream state.
+fn literal_targets_engine_msearch(e: BloodseekerEngine, target: MsearchTarget, options: LiteralTargetOptions, defer: MsearchDefer) -> MsearchResolved {
+    let MsearchDefer { deferred_base, has_pit } = defer
+    if has_pit {
+        return msearch_pit_target(target)
+    }
+    match target {
+        .Expr(expr) => {
+            if deferred_base || expr.is_empty() {
+                return .Run(expr.clone())
+            }
+            let open: Vec<str> = []
+            let first_missing: Option<str> = .None
+            let first_closed: Option<str> = .None
+            for raw in expr.split(",") {
+                let part = raw.trim().clone()
+                if !plain_literal(part, raw) {
+                    return .Run(expr.clone())
+                }
+                for a in e.cm.cluster.aliases {
+                    if a.alias == part {
+                        return .Run(expr.clone())
+                    }
+                }
+                for d in e.cm.cluster.data_streams {
+                    if d.name == part {
+                        return .Run(expr.clone())
+                    }
+                }
+                match e.find(part) {
+                    .Some(i) => {
+                        if e.indices[i].closed {
+                            if first_closed is .None {
+                                first_closed = .Some(part.clone())
+                            }
+                        } else if !open.contains(part.clone()) {
+                            open.push(part.clone())
+                        }
+                    },
+                    .None => {
+                        if first_missing is .None {
+                            first_missing = .Some(part.clone())
+                        }
+                    },
+                }
+            }
+            msearch_expr_decision(options, expr, move open, first_missing, first_closed)
+        },
+        .List(items) => {
+            let open: Vec<str> = []
+            let first_missing: Option<str> = .None
+            let first_closed: Option<str> = .None
+            let first_comma_missing: Option<str> = .None
+            let first_unmatchable: Option<str> = .None
+            let safe_expr_parts: Vec<str> = []
+            let needs_defer = false
+            for part in items {
+                if part.is_empty() || part.contains(",") {
+                    if !has_expr_syntax(part) {
+                        if first_comma_missing is .None {
+                            first_comma_missing = .Some(part.clone())
+                        }
+                        if first_missing is .None {
+                            first_missing = .Some(part.clone())
+                        }
+                    } else if first_unmatchable is .None {
+                        first_unmatchable = .Some(part.clone())
+                    }
+                } else {
+                    safe_expr_parts.push(part.clone())
+                    let item_defer = deferred_base || part == "_all" || has_expr_syntax(part)
+                    if !item_defer {
+                        for a in e.cm.cluster.aliases {
+                            if a.alias == part {
+                                item_defer = true
+                            }
+                        }
+                    }
+                    if !item_defer {
+                        for d in e.cm.cluster.data_streams {
+                            if d.name == part {
+                                item_defer = true
+                            }
+                        }
+                    }
+                    if item_defer {
+                        needs_defer = true
+                    } else {
+                        match e.find(part) {
+                            .Some(i) => {
+                                if e.indices[i].closed {
+                                    if first_closed is .None {
+                                        first_closed = .Some(part.clone())
+                                    }
+                                } else if !open.contains(part.clone()) {
+                                    open.push(part.clone())
+                                }
+                            },
+                            .None => {
+                                if first_missing is .None {
+                                    first_missing = .Some(part.clone())
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+            msearch_list_decision(options, needs_defer, safe_expr_parts, move open, first_missing, first_closed, first_comma_missing, first_unmatchable)
+        },
+    }
+}
+
+/// Classifies one `_msearch` item target against the published view's exact index, alias and
+/// stream state.
+fn literal_targets_view_msearch(v: View, target: MsearchTarget, options: LiteralTargetOptions, defer: MsearchDefer) -> MsearchResolved {
+    let MsearchDefer { deferred_base, has_pit } = defer
+    if has_pit {
+        return msearch_pit_target(target)
+    }
+    match target {
+        .Expr(expr) => {
+            if deferred_base || expr.is_empty() {
+                return .Run(expr.clone())
+            }
+            let open: Vec<str> = []
+            let first_missing: Option<str> = .None
+            let first_closed: Option<str> = .None
+            for raw in expr.split(",") {
+                let part = raw.trim().clone()
+                if !plain_literal(part, raw) {
+                    return .Run(expr.clone())
+                }
+                for a in v.cluster.aliases {
+                    if a.alias == part {
+                        return .Run(expr.clone())
+                    }
+                }
+                for d in v.cluster.data_streams {
+                    if d.name == part {
+                        return .Run(expr.clone())
+                    }
+                }
+                match v.find(part) {
+                    .Some(i) => {
+                        let closed = false
+                        std.sync.Shared.with(v.indices[i], { x => closed = x.closed })
+                        if closed {
+                            if first_closed is .None {
+                                first_closed = .Some(part.clone())
+                            }
+                        } else if !open.contains(part.clone()) {
+                            open.push(part.clone())
+                        }
+                    },
+                    .None => {
+                        if first_missing is .None {
+                            first_missing = .Some(part.clone())
+                        }
+                    },
+                }
+            }
+            msearch_expr_decision(options, expr, move open, first_missing, first_closed)
+        },
+        .List(items) => {
+            let open: Vec<str> = []
+            let first_missing: Option<str> = .None
+            let first_closed: Option<str> = .None
+            let first_comma_missing: Option<str> = .None
+            let first_unmatchable: Option<str> = .None
+            let safe_expr_parts: Vec<str> = []
+            let needs_defer = false
+            for part in items {
+                if part.is_empty() || part.contains(",") {
+                    if !has_expr_syntax(part) {
+                        if first_comma_missing is .None {
+                            first_comma_missing = .Some(part.clone())
+                        }
+                        if first_missing is .None {
+                            first_missing = .Some(part.clone())
+                        }
+                    } else if first_unmatchable is .None {
+                        first_unmatchable = .Some(part.clone())
+                    }
+                } else {
+                    safe_expr_parts.push(part.clone())
+                    let item_defer = deferred_base || part == "_all" || has_expr_syntax(part)
+                    if !item_defer {
+                        for a in v.cluster.aliases {
+                            if a.alias == part {
+                                item_defer = true
+                            }
+                        }
+                    }
+                    if !item_defer {
+                        for d in v.cluster.data_streams {
+                            if d.name == part {
+                                item_defer = true
+                            }
+                        }
+                    }
+                    if item_defer {
+                        needs_defer = true
+                    } else {
+                        match v.find(part) {
+                            .Some(i) => {
+                                let closed = false
+                                std.sync.Shared.with(v.indices[i], { x => closed = x.closed })
+                                if closed {
+                                    if first_closed is .None {
+                                        first_closed = .Some(part.clone())
+                                    }
+                                } else if !open.contains(part.clone()) {
+                                    open.push(part.clone())
+                                }
+                            },
+                            .None => {
+                                if first_missing is .None {
+                                    first_missing = .Some(part.clone())
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+            msearch_list_decision(options, needs_defer, safe_expr_parts, move open, first_missing, first_closed, first_comma_missing, first_unmatchable)
+        },
+    }
+}

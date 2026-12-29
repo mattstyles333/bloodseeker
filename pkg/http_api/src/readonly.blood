@@ -351,17 +351,19 @@ priv fn BloodseekerEngine.count_read(e: BloodseekerEngine, aux: std.sync.Shared<
 priv fn BloodseekerEngine.msearch_read(e: BloodseekerEngine, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, default_index: str, body: [u8], q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let body_text = std.text.from_utf8_lossy(body)
     let lines = lines_of(body_text)
-    let params = msearch_request_params(default_index, body, lines, q)?
+    let (params, url_options) = msearch_request_params(default_index, body, lines, q)?
     let responses: Vec<seeker_core.JsonVal> = []
     let at: u64 = 0
     while at + 1 < lines.len() {
         let header = seeker_core.JsonVal.parse_bytes(lines[at])?
-        let index = msearch_index(header, default_index)
+        let target = msearch_target(header, default_index)
+        let item_options = msearch_item_options(header, url_options)
+        let deferred_base = param(q, "scroll") is .Some(_) || param(q, "expand_wildcards") is .Some(_) || header_has_expand_wildcards(header)
         let text = lines[at + 1]
         at += 2
         let allow_nested = param(q, "scroll") is .None && param(q, "scroll_id") is .None && param(q, "pit") is .None
         let (line_params, header_nested) = msearch_line_params(header, params)
-        let result: Result<Option<seeker_core.JsonVal>, seeker_core.SeekerError> = try e.one_search_read(aux, index, text, line_params, allow_nested && header_nested)
+        let result: Result<Option<seeker_core.JsonVal>, seeker_core.SeekerError> = try e.one_search_read(aux, target, text, line_params, allow_nested && header_nested, item_options, deferred_base)
         match result {
             .Ok(found) => {
                 let .Some(v) = found else { return .None }
@@ -373,10 +375,29 @@ priv fn BloodseekerEngine.msearch_read(e: BloodseekerEngine, aux: std.sync.Share
     .Some(ok(jo([("took", ji(0)), ("responses", ja(move responses))])))
 }
 
-priv fn BloodseekerEngine.one_search_read(e: BloodseekerEngine, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, index: str, text: str, q: Vec<(str, str)>, allow_nested: bool) -> Option<seeker_core.JsonVal> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.one_search_read(e: BloodseekerEngine, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, target: MsearchTarget, text: str, q: Vec<(str, str)>, allow_nested: bool, item_options: LiteralTargetOptions, deferred_base: bool) -> Option<seeker_core.JsonVal> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let body = drop_empty_inner_hits(seeker_core.JsonVal.parse(text)?)
-    let req = if allow_nested { arm_nested_count_read(move search_request(body, q)?, body, q) } else { search_request(body, q)? }
-    let req = select_shards_from_query(move req, q)
-    let .Some(resp) = e.run_search_read(aux, index, body, req, q, true)? else { return .None }
-    .Some(search_json(resp, req.track_total_hits))
+    let has_pit = body.get("pit") is .Some(_)
+    match literal_targets_engine_msearch(e, target, item_options, MsearchDefer { deferred_base, has_pit }) {
+        .Run(target_expr) => {
+            let req = if allow_nested { arm_nested_count_read(move search_request(body, q)?, body, q) } else { search_request(body, q)? }
+            let req = select_shards_from_query(move req, q)
+            let .Some(resp) = e.run_search_read(aux, target_expr, body, req, q, true)? else { return .None }
+            .Some(search_json(resp, req.track_total_hits))
+        },
+        .Empty => {
+            let req = search_request(body, q)?
+            check_search_dsl(req)?
+            let _ = seeker_agg.parse_aggs(req.aggs)?
+            let merged = literal_empty_search(req, e.config.node_id)?
+            std.sync.Shared.with_mutex(aux, { mut a => a.search_total += 1 })
+            .Some(search_json(merged, req.track_total_hits))
+        },
+        .Fail(err) => {
+            let req = search_request(body, q)?
+            check_search_dsl(req)?
+            let _ = seeker_agg.parse_aggs(req.aggs)?
+            fail err
+        },
+    }
 }

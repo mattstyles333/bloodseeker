@@ -676,17 +676,19 @@ fn mget_error(index: str, id: str, err: seeker_core.SeekerError) -> seeker_core.
 pub fn BloodseekerEngine.msearch(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let body_text = std.text.from_utf8_lossy(body)
     let lines = lines_of(body_text)
-    let params = msearch_request_params(default_index, body, lines, q)?
+    let (params, url_options) = msearch_request_params(default_index, body, lines, q)?
     let responses: Vec<seeker_core.JsonVal> = []
     let at: u64 = 0
     while at + 1 < lines.len() {
         let header = seeker_core.JsonVal.parse_bytes(lines[at])?
         let text = lines[at + 1]
         at += 2
-        let index = msearch_index(header, default_index)
+        let target = msearch_target(header, default_index)
+        let item_options = msearch_item_options(header, url_options)
+        let deferred_base = param(q, "scroll") is .Some(_) || param(q, "expand_wildcards") is .Some(_) || header_has_expand_wildcards(header)
         let allow_nested = param(q, "scroll") is .None && param(q, "scroll_id") is .None && param(q, "pit") is .None
         let (line_params, header_nested) = msearch_line_params(header, params)
-        let result: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.one_search(index, text, line_params, allow_nested && header_nested)
+        let result: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.one_search_msearch(target, text, line_params, item_options, MsearchItemFlags { allow_nested: allow_nested && header_nested, deferred_base })
         match result {
             .Ok(v) => responses.push(msearch_item(.Ok(v.clone()))),
             .Err(err) => responses.push(msearch_item(.Err(err.clone()))),
@@ -695,28 +697,95 @@ pub fn BloodseekerEngine.msearch(mut e: BloodseekerEngine, default_index: str, b
     jo([("took", ji(0)), ("responses", ja(move responses))])
 }
 
-/// The index expression of one `_msearch` header line.
-fn msearch_index(header: seeker_core.JsonVal, default_index: str) -> str {
-    let .Some(v) = header.get("index") else { return default_index.clone() }
-    if v.as_array() is .Some(list) {
-        let names: Vec<str> = []
-        for n in list {
-            names.push(n.as_str() ?? "")
-        }
-        return std.text.join(names, ",")
+const MAX_HEADER_INDEX_DEPTH: u64 = 32
+const MAX_HEADER_INDEX_NODES: u64 = 256
+
+/// Java `String.valueOf` text of one non-string header `index`/`indices` value or nested
+/// element, bounded by depth and node count.
+fn msearch_index_text(v: seeker_core.JsonVal, depth: u64, mut budget: u64) -> Option<str> {
+    if depth > MAX_HEADER_INDEX_DEPTH || budget == 0 {
+        return .None
     }
-    v.as_str() ?? ""
+    budget -= 1
+    match v {
+        .Null => .Some("null"),
+        .Bool { val } => .Some(if val { "true" } else { "false" }),
+        .Int { .. } | .Float { .. } => .Some(v.to_json()),
+        .Str { val } => .Some(val.clone()),
+        .Array { items } => {
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                let .Some(part) = msearch_index_text(items[i].clone(), depth + 1, mut budget) else { return .None }
+                out.push(part)
+            }
+            out.push("]")
+            .Some(move out)
+        },
+        .Object { fields } => {
+            let out: str = "{"
+            for i in 0..fields.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                let .Some(part) = msearch_index_text(fields[i].1.clone(), depth + 1, mut budget) else { return .None }
+                out.push(fields[i].0.clone())
+                out.push("=")
+                out.push(part)
+            }
+            out.push("}")
+            .Some(move out)
+        },
+    }
 }
 
-/// `_msearch` framing shared by every path: a nonempty body must end with LF (CRLF is fine),
-/// a lone valid header with no partner is the reference action validation error, and a final
-/// lone header after complete pairs leaves those pairs' responses intact.
-fn check_msearch_frame(body: [u8], lines: Vec<view str>) fails { seeker_core.SeekerError } {
-    if body.len() > 0 && body[body.len() - 1] != '\n' {
-        fail bad("The msearch request must be terminated by a newline [\n]")
+/// The structured target of one `_msearch` header line. Array elements and non-string values
+/// are kept atomic and never split on commas.
+fn msearch_target(header: seeker_core.JsonVal, default_index: str) -> MsearchTarget {
+    let found: Option<seeker_core.JsonVal> = .None
+    if header.as_object() is .Some(fields) {
+        for f in fields {
+            if f.0 == "index" || f.0 == "indices" {
+                found = .Some(f.1.clone())
+            }
+        }
     }
-    if lines.len() != 1 {
-        return
+    let .Some(v) = found else { return .Expr(default_index.clone()) }
+    match v {
+        .Str { val } => .Expr(val.clone()),
+        .Array { items } => {
+            if items.is_empty() {
+                return .Expr("")
+            }
+            let names: Vec<str> = []
+            for item in items {
+                let budget: u64 = MAX_HEADER_INDEX_NODES
+                let text = msearch_index_text(item, 0, mut budget) ?? ""
+                names.push(move text)
+            }
+            .List(move names)
+        },
+        .Int { .. } | .Float { .. } | .Bool { .. } | .Object { .. } => {
+            let budget: u64 = MAX_HEADER_INDEX_NODES
+            let text = msearch_index_text(v, 0, mut budget) ?? ""
+            .List([move text])
+        },
+        .Null => .Expr(default_index.clone()),
+    }
+}
+
+/// `_msearch` framing shared by every path: empty bodies are refused, a nonempty body must end
+/// with LF (CRLF is fine), blank-only bodies are refused, a lone valid header with no partner
+/// is the reference action validation error, and a final lone header after complete pairs
+/// leaves those pairs' responses intact.
+fn check_msearch_frame(body: [u8], lines: Vec<view str>) fails { seeker_core.SeekerError } {
+    if body.is_empty() {
+        fail seeker_core.SeekerError.new(400, "parse_exception", "request body or source parameter is required")
+    }
+    if body[body.len() - 1] != '\n' {
+        fail bad("The msearch request must be terminated by a newline [\n]")
     }
     let breaks: u64 = 0
     for i in 0..body.len() {
@@ -724,7 +793,13 @@ fn check_msearch_frame(body: [u8], lines: Vec<view str>) fails { seeker_core.See
             breaks += 1
         }
     }
-    if breaks != 1 {
+    if lines.is_empty() {
+        if breaks == 1 {
+            fail seeker_core.SeekerError.new(400, "action_request_validation_exception", "Validation Failed: 1: no requests added;")
+        }
+        fail seeker_core.SeekerError.parse_error("Failed to parse content to map")
+    }
+    if lines.len() != 1 || breaks != 1 {
         return
     }
     let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse(lines[0])
@@ -735,16 +810,29 @@ fn check_msearch_frame(body: [u8], lines: Vec<view str>) fails { seeker_core.See
     }
 }
 
-/// The whole-request `_msearch` preflight, in one order on every path: framing, then header keys,
-/// then every pair's body selector and window checks and the URL window (which ignores
-/// `filter_path` and `scroll`), then the URL parameters.
-fn msearch_request_params(default_index: str, body: [u8], lines: Vec<view str>, q: Vec<(str, str)>) -> Vec<(str, str)> fails { seeker_core.SeekerError } {
+/// Validates every complete `_msearch` line pair in wire order (header then body), followed
+/// by the URL window when at least one complete pair is present.
+fn check_msearch_pairs(lines: Vec<view str>, q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
+    let at: u64 = 0
+    while at + 1 < lines.len() {
+        check_msearch_header_line(lines[at])?
+        check_msearch_body_line(lines[at + 1])?
+        at += 2
+    }
+    if at > 0 {
+        check_url_window(q)?
+    }
+}
+
+/// The whole-request `_msearch` preflight, in one order on every path: framing, pair-order
+/// header and body checks plus the URL window, URL parameters and literal target options, then
+/// query DSL validation.
+fn msearch_request_params(default_index: str, body: [u8], lines: Vec<view str>, q: Vec<(str, str)>) -> (Vec<(str, str)>, LiteralTargetOptions) fails { seeker_core.SeekerError } {
     check_msearch_frame(body, lines)?
-    check_msearch_headers(lines)?
-    check_msearch_window(lines, q)?
-    let params = msearch_params(default_index, q)?
+    check_msearch_pairs(lines, q)?
+    let (params, url_options) = msearch_params(default_index, q)?
     check_msearch_dsl(lines)?
-    params
+    (move params, url_options)
 }
 
 /// Parses each complete `_msearch` body's query DSL so a malformed query fails the whole
@@ -771,12 +859,12 @@ fn check_msearch_dsl(lines: Vec<view str>) fails { seeker_core.SeekerError } {
     }
 }
 
-/// The URL parameters each `_msearch` line inherits. Every `_msearch` path calls this before its
-/// first line, so a URL source selector, `allow_partial_search_results` or `preference` refuses
-/// the whole request; line bodies keep their own.
-fn msearch_params(default_index: str, q: Vec<(str, str)>) -> Vec<(str, str)> fails { seeker_core.SeekerError } {
+/// The URL parameters each `_msearch` line inherits, plus the validated literal target
+/// options. URL boolean validation runs before unrecognized-parameter rejection.
+fn msearch_params(default_index: str, q: Vec<(str, str)>) -> (Vec<(str, str)>, LiteralTargetOptions) fails { seeker_core.SeekerError } {
+    let url_options = literal_options(q)?
     let unknown: Vec<str> = []
-    for name in ["_source", "_source_excludes", "_source_includes", "allow_partial_search_results", "fields", "include_unmapped", "preference", "stored_fields"] {
+    for name in ["_source", "_source_excludes", "_source_includes", "allow_partial_search_results", "fields", "include_unmapped", "preference", "request_cache", "stored_fields"] {
         if param(q, name) is .Some(_) {
             unknown.push("[$name]")
         }
@@ -793,11 +881,11 @@ fn msearch_params(default_index: str, q: Vec<(str, str)>) -> Vec<(str, str)> fai
             params.push(p.clone())
         }
     }
-    params
+    (move params, url_options)
 }
 
 /// The URL parameters of one line pair, plus its header's `allow_partial_search_results`,
-/// which `check_msearch_headers` has already checked, string `preference`, and the observed
+/// which `check_msearch_header_line` has already checked, string `preference`, and the observed
 /// `routing` override. The second value is false for a non-string routing or preference header
 /// so no `_msearch` path arms a nested count read for that pair.
 fn msearch_line_params(header: seeker_core.JsonVal, params: Vec<(str, str)>) -> (Vec<(str, str)>, bool) {
@@ -853,6 +941,34 @@ fn msearch_item(result: Result<seeker_core.JsonVal, seeker_core.SeekerError>) ->
 
 pub fn BloodseekerEngine.one_search(mut e: BloodseekerEngine, index: str, text: str, q: Vec<(str, str)>, allow_nested: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     e.search_http_api(index, drop_empty_inner_hits(seeker_core.JsonVal.parse(text)?), q, allow_nested)?
+}
+
+@derive(Copy)
+struct MsearchItemFlags {
+    allow_nested: bool,
+    deferred_base: bool,
+}
+
+fn BloodseekerEngine.one_search_msearch(mut e: BloodseekerEngine, target: MsearchTarget, text: str, q: Vec<(str, str)>, item_options: LiteralTargetOptions, flags: MsearchItemFlags) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let body = drop_empty_inner_hits(seeker_core.JsonVal.parse(text)?)
+    let has_pit = body.get("pit") is .Some(_)
+    match literal_targets_engine_msearch(e, target, item_options, MsearchDefer { deferred_base: flags.deferred_base, has_pit }) {
+        .Run(target_expr) => e.search_http_api(target_expr, body, q, flags.allow_nested)?,
+        .Empty => {
+            let req = search_request(body, q)?
+            check_search_dsl(req)?
+            let _ = seeker_agg.parse_aggs(req.aggs)?
+            let merged = literal_empty_search(req, e.config.node_id)?
+            e.search_total += 1
+            search_json(merged, req.track_total_hits)
+        },
+        .Fail(err) => {
+            let req = search_request(body, q)?
+            check_search_dsl(req)?
+            let _ = seeker_agg.parse_aggs(req.aggs)?
+            fail err
+        },
+    }
 }
 
 /// A missing or expired scroll context is reported inside a search phase, as PIT does.
