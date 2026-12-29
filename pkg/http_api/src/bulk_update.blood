@@ -15,14 +15,52 @@ priv fn update_source_bad(depth: u64, at: u64, expected: str, found: std.json.To
     seeker_core.SeekerError.new(400, kind, "invalid JSON at byte $at: expected $expected")
 }
 
+/// Top-level facts of a bulk update source, for refusal only: never a write guard.
+/// `seq_ok` and `term_ok` hold only for plain integer tokens (`-` and digits alone),
+/// nonnegative for the sequence and positive for the term.
+@derive(Copy)
+struct UpdateBodyFacts {
+    pub seq_ok: bool,
+    pub term_ok: bool,
+    pub dau_true: bool,
+    pub upsert_obj: bool,
+}
+
+/// Whether the number token `raw` is a plain integer token: nonnegative, or positive
+/// when `want_positive`. Fractions, exponents, strings and other spellings are not.
+priv fn guard_int_token(raw: [u8], want_positive: bool) -> bool {
+    let at: u64 = if raw.len() > 0 && raw[0] == '-' { 1 } else { 0 }
+    if at >= raw.len() {
+        return false
+    }
+    let nonzero = false
+    for i in at..raw.len() {
+        let c = raw[i]
+        if c < '0' || c > '9' {
+            return false
+        }
+        if c != '0' {
+            nonzero = true
+        }
+    }
+    if at == 1 {
+        return !want_positive && !nonzero
+    }
+    if want_positive {
+        return nonzero
+    }
+    true
+}
+
 /// Refuses an update whose first source value is not a complete object free of repeated
 /// decoded keys, or whose physical source line is blank. Only the first value is scanned:
 /// it stops at its closing brace, so a second value or trailing garbage is left to the
 /// execution parser, which may then fail the item where the references take the first
 /// object. Decoded names are compared as text, so an isolated-surrogate escape that
 /// decodes lossily to U+FFFD collides with a literal U+FFFD name: that lossy collision is
-/// the limit of comparing decoded keys.
-fn check_bulk_update_source(text: str, spans: [(u64, u64)], source_at: u64) -> () fails { seeker_core.SeekerError } {
+/// the limit of comparing decoded keys. On success the top-level facts gathered on that
+/// same scan are returned for the guarded-upsert refusal in `docs.blood`.
+fn check_bulk_update_source(text: str, spans: [(u64, u64)], source_at: u64) -> UpdateBodyFacts fails { seeker_core.SeekerError } {
     if source_at == 0 || source_at >= spans.len() {
         fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[1:0] [UpdateRequest] Expected START_OBJECT but was: null")
     }
@@ -75,16 +113,18 @@ fn check_bulk_update_source(text: str, spans: [(u64, u64)], source_at: u64) -> (
         }
         fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[1:1] [UpdateRequest] Expected START_OBJECT but was: $token")
     }
-    scan_update_object(mut cur, 0)?
+    let facts = UpdateBodyFacts { seq_ok: false, term_ok: false, dau_true: false, upsert_obj: false }
+    scan_update_object(mut cur, 0, mut facts)?
+    facts
 }
 
 /// Scans one value for repeated keys, `depth` containers enclosing it. Nesting is bounded
 /// by `std.json.MAX_DEPTH`, enforced when an object or array is entered.
-priv fn scan_update_value(mut cur: std.json.Pull, depth: u64) -> () fails { seeker_core.SeekerError } {
+priv fn scan_update_value(mut cur: std.json.Pull, depth: u64, mut facts: UpdateBodyFacts) -> () fails { seeker_core.SeekerError } {
     try {
         match cur.peek_kind()? {
-            .Object => scan_update_object(mut cur, depth)?,
-            .Array => scan_update_array(mut cur, depth)?,
+            .Object => scan_update_object(mut cur, depth, mut facts)?,
+            .Array => scan_update_array(mut cur, depth, mut facts)?,
             _ => cur.skip_value()?,
         }
     } catch {
@@ -94,8 +134,9 @@ priv fn scan_update_value(mut cur: std.json.Pull, depth: u64) -> () fails { seek
 }
 
 /// Scans the object at `cur`, `depth` containers enclosing it: the outermost update object
-/// is depth 0, so its repeated keys are top-level.
-priv fn scan_update_object(mut cur: std.json.Pull, depth: u64) -> () fails { seeker_core.SeekerError } {
+/// is depth 0, so its repeated keys are top-level. Only depth 0 gathers body facts:
+/// nested keys are document content, never guards or upserts.
+priv fn scan_update_object(mut cur: std.json.Pull, depth: u64, mut facts: UpdateBodyFacts) -> () fails { seeker_core.SeekerError } {
     try {
         cur.enter_object()?
         let keys: Set<str> = Set.new()
@@ -105,7 +146,32 @@ priv fn scan_update_object(mut cur: std.json.Pull, depth: u64) -> () fails { see
                 let kind: str = if depth == 0 { "json_parse_exception" } else { "x_content_parse_exception" }
                 fail seeker_core.SeekerError.new(400, kind, "Duplicate field '$name'")
             }
-            scan_update_value(mut cur, depth + 1)?
+            let handled = false
+            if depth == 0 && name == "if_seq_no" && (cur.peek_kind()? is .Number) {
+                facts.seq_ok = guard_int_token(cur.read_raw()?, false)
+                handled = true
+            } else if depth == 0 && name == "if_primary_term" && (cur.peek_kind()? is .Number) {
+                facts.term_ok = guard_int_token(cur.read_raw()?, true)
+                handled = true
+            } else if depth == 0 && name == "doc_as_upsert" {
+                let kind = cur.peek_kind()?
+                if kind is .Bool {
+                    if cur.read_bool()? {
+                        facts.dau_true = true
+                    }
+                    handled = true
+                } else if kind is .Str {
+                    if cur.read_str()? == "true" {
+                        facts.dau_true = true
+                    }
+                    handled = true
+                }
+            } else if depth == 0 && name == "upsert" && (cur.peek_kind()? is .Object) {
+                facts.upsert_obj = true
+            }
+            if !handled {
+                scan_update_value(mut cur, depth + 1, mut facts)?
+            }
         }
     } catch {
         std.json.Bad { at, expected, found } => fail update_source_bad(depth + 1, at, expected, found),
@@ -114,11 +180,11 @@ priv fn scan_update_object(mut cur: std.json.Pull, depth: u64) -> () fails { see
 }
 
 /// Scans the array at `cur`, `depth` containers enclosing it.
-priv fn scan_update_array(mut cur: std.json.Pull, depth: u64) -> () fails { seeker_core.SeekerError } {
+priv fn scan_update_array(mut cur: std.json.Pull, depth: u64, mut facts: UpdateBodyFacts) -> () fails { seeker_core.SeekerError } {
     try {
         cur.enter_array()?
         while cur.next_elem_kind()? is .Some(_) {
-            scan_update_value(mut cur, depth + 1)?
+            scan_update_value(mut cur, depth + 1, mut facts)?
         }
     } catch {
         std.json.Bad { at, expected, found } => fail update_source_bad(depth + 1, at, expected, found),
