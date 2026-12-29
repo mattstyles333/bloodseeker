@@ -468,6 +468,20 @@ pub fn BloodseekerEngine.aliases_json(e: BloodseekerEngine, expr: str, name: str
 
 /// Applies `_aliases` actions atomically: all of them, or none.
 pub fn BloodseekerEngine.alias_actions(mut e: BloodseekerEngine, body: seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let valid: Result<(), seeker_core.SeekerError> = try seeker_ingest.validate_destructive_aliases(body)
+    match valid {
+        .Ok(_) => {},
+        .Err(err) => {
+            e.pre_effect_refused = true
+            fail err.clone()
+        },
+    }
+    // Fail closed on destructive alias batches whenever Raft peers are configured,
+    // both at origin and replay (regardless of `e.replicate`).
+    if seeker_ingest.is_destructive_aliases(body) && !e.cm.raft.peers.is_empty() {
+        e.pre_effect_refused = true
+        fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "destructive alias action [remove_index] is not supported with configured Raft peers")
+    }
     let next = e.cm.cluster.clone()
     let applied: Result<(), seeker_core.SeekerError> = try seeker_ingest.apply_alias_actions(mut next, body)
     match applied {

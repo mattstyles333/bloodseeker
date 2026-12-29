@@ -441,6 +441,11 @@ priv fn validate_destructive_shape(body: seeker_core.JsonVal) fails { seeker_cor
     }
 }
 
+/// Whether a parsed `_aliases` body contains any `remove_index` action.
+pub fn is_destructive_aliases(body: seeker_core.JsonVal) -> bool {
+    destructive_body(body)
+}
+
 /// Refuses malformed parsed `_aliases` batches containing `remove_index` before target resolution.
 pub fn validate_destructive_aliases(body: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
     if destructive_body(body) {
@@ -448,22 +453,61 @@ pub fn validate_destructive_aliases(body: seeker_core.JsonVal) fails { seeker_co
     }
 }
 
+priv fn stream_write_owner(state: seeker_core.ClusterState, index: str) -> Option<str> {
+    for s in state.data_streams {
+        if !s.indices.is_empty() && s.indices[s.indices.len() - 1] == index {
+            return .Some(s.name.clone())
+        }
+    }
+    .None
+}
+
+priv fn pattern_matches_stream(state: seeker_core.ClusterState, pattern: str) -> Option<str> {
+    for s in state.data_streams {
+        if glob(pattern, s.name) {
+            return .Some(s.name.clone())
+        }
+    }
+    .None
+}
+
 /// Resolves one destructive action's index operands against the original
-/// state to concrete indices only: an exact alias is refused, and a
-/// wildcard matches concrete indices, never alias or stream names.
-priv fn plan_indices(state: seeker_core.ClusterState, cfg: seeker_core.JsonVal) -> Vec<str> fails { seeker_core.SeekerError } {
+/// state to concrete indices only: an exact alias or stream is refused, a
+/// wildcard rejects stream names and stream write backings (also via alias),
+/// and never widens alias names into deletion targets.
+priv fn plan_indices(state: seeker_core.ClusterState, op: str, cfg: seeker_core.JsonVal) -> Vec<str> fails { seeker_core.SeekerError } {
     let out: Vec<str> = []
     for expr in both(cfg, "index", "indices")? {
         let found: Vec<str> = []
         if expr.contains("*") || expr == "_all" {
             let pattern = if expr == "_all" { "*" } else { expr.clone() }
             let hidden = pattern.starts_with(".")
+            if pattern_matches_stream(state, pattern) is .Some(sname) {
+                fail bad("expression [$expr] matches data stream [$sname] and cannot be used in a destructive alias batch")
+            }
+            for a in state.aliases {
+                if glob(pattern, a.alias) && (hidden || !a.alias.starts_with(".")) {
+                    if stream_write_owner(state, a.index) is .Some(sname) {
+                        fail bad("expression [$expr] matches alias [${a.alias}] pointing to write index [${a.index}] of data stream [$sname]")
+                    }
+                }
+            }
             for index in state.indices {
                 if glob(pattern, index) && (hidden || !index.starts_with(".")) {
+                    if stream_write_owner(state, index) is .Some(sname) {
+                        fail bad("index [$index] is the write index for data stream [$sname] and cannot be removed")
+                    }
                     add_unique(mut found, index)
                 }
             }
+        } else if stream_at(state, expr).is_some() {
+            fail bad("data stream [$expr] cannot be modified by destructive alias action")
         } else if state.indices.contains(expr) {
+            if op == "remove_index" {
+                if stream_write_owner(state, expr) is .Some(sname) {
+                    fail bad("index [$expr] is the write index for data stream [$sname] and cannot be removed")
+                }
+            }
             found.push(expr.clone())
         } else {
             let is_alias = false
@@ -490,7 +534,8 @@ priv fn plan_indices(state: seeker_core.ClusterState, cfg: seeker_core.JsonVal) 
 // Compiles every destructive action's targets once against the original
 // state, add and remove siblings included, so applying the batch on the
 // clone never re-resolves an index expression an earlier sibling could
-// widen or narrow.
+// widen or narrow. Any later operand overlapping an earlier remove_index
+// refuses the whole batch.
 priv fn destructive_targets(state: seeker_core.ClusterState, actions: Vec<seeker_core.JsonVal>) -> Vec<Vec<str>> fails { seeker_core.SeekerError } {
     let frozen: Vec<Vec<str>> = []
     let added: Vec<str> = []
@@ -504,7 +549,12 @@ priv fn destructive_targets(state: seeker_core.ClusterState, actions: Vec<seeker
         let op = entry[0].0.clone()
         let cfg = entry[0].1.clone()
         if op == "add" || op == "remove" || op == "remove_index" {
-            let targets = plan_indices(state, cfg)?
+            let targets = plan_indices(state, op, cfg)?
+            for name in targets {
+                if removed.contains(name) {
+                    fail seeker_core.SeekerError.index_not_found(name)
+                }
+            }
             if op == "add" {
                 for name in targets.clone() {
                     add_unique(mut added, name)
