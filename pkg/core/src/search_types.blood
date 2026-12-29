@@ -30,6 +30,7 @@ pub struct SearchRequest {
     pub runtime_mappings: JsonVal,
     pub highlight: Option<JsonVal>,
     pub suggest: Option<JsonVal>,
+    pub suggest_only: bool,
     pub collapse: Option<JsonVal>,
     pub post_filter: Option<JsonVal>,
     pub search_after: Vec<JsonVal>,
@@ -107,6 +108,7 @@ pub struct SearchResponse {
     pub hits: Vec<SearchHit>,
     pub aggregations: Option<JsonVal>,
     pub suggest: Option<JsonVal>,
+    pub suggest_only: bool,
     pub scroll_id: Option<str>,
     pub pit_id: Option<str>,
     pub profile: Option<JsonVal>,
@@ -135,6 +137,7 @@ pub fn SearchRequest.new(move indices: Vec<str>) -> SearchRequest {
         runtime_mappings: json_obj([]),
         highlight: .None,
         suggest: .None,
+        suggest_only: false,
         collapse: .None,
         post_filter: .None,
         search_after: [],
@@ -243,6 +246,17 @@ priv fn docvalue_fields_of(body: JsonVal) -> Vec<DocValueField> fails { SeekerEr
     out
 }
 
+priv fn json_value_token(v: JsonVal) -> str {
+    match v {
+        .Null => "VALUE_NULL",
+        .Bool { .. } => "VALUE_BOOLEAN",
+        .Int { .. } | .Float { .. } => "VALUE_NUMBER",
+        .Str { .. } => "VALUE_STRING",
+        .Array { .. } => "START_ARRAY",
+        .Object { .. } => "START_OBJECT",
+    }
+}
+
 priv fn count_of(v: JsonVal, key: str, fallback: u64) -> u64 fails { SeekerError } {
     let n = number_of(v, key, fallback.to_f64())?
     if n < 0.0 {
@@ -284,7 +298,16 @@ pub fn SearchRequest.from_json(move indices: Vec<str>, body: JsonVal) -> SearchR
     r.script_fields = body.get("script_fields") ?? json_obj([])
     r.runtime_mappings = body.get("runtime_mappings") ?? json_obj([])
     r.highlight = body.get("highlight")
-    r.suggest = body.get("suggest")
+    let has_suggest = false
+    if body.get("suggest") is .Some(v) {
+        match v {
+            .Object { fields } => {
+                has_suggest = true
+                r.suggest = if fields.is_empty() { .None } else { .Some(v.clone()) }
+            },
+            _ => fail SeekerError.parse_error("Unknown key for a ${json_value_token(v)} in [suggest]."),
+        }
+    }
     r.collapse = body.get("collapse")
     r.post_filter = body.get("post_filter")
     if body.get("search_after") is .Some(after) {
@@ -316,6 +339,24 @@ pub fn SearchRequest.from_json(move indices: Vec<str>, body: JsonVal) -> SearchR
     }
     r.version = bool_of(body, "version", false)
     r.seq_no_primary_term = bool_of(body, "seq_no_primary_term", false)
+    let has_aggs = match r.aggs {
+        .Null => false,
+        .Object { fields } => !fields.is_empty(),
+        _ => true,
+    }
+    let has_knn = match r.knn {
+        .None | .Some(.Null) => false,
+        _ => true,
+    }
+    let has_hybrid = match r.hybrid {
+        .None | .Some(.Null) => false,
+        _ => true,
+    }
+    let has_rank = match r.rank {
+        .None | .Some(.Null) => false,
+        _ => true,
+    }
+    r.suggest_only = has_suggest && body.get("query") is .None && !has_aggs && !has_knn && !has_hybrid && !has_rank
     r
 }
 
@@ -447,6 +488,7 @@ pub fn SearchResponse.new(shards: u32) -> SearchResponse {
         hits: [],
         aggregations: .None,
         suggest: .None,
+        suggest_only: false,
         scroll_id: .None,
         pit_id: .None,
         profile: .None,
