@@ -770,20 +770,41 @@ pub fn BloodseekerEngine.delete_document(mut e: BloodseekerEngine, a: WriteArgs)
     (write_json(target, outcome), status)
 }
 
-/// Real-time get of one document by id.
-pub fn BloodseekerEngine.get_record(e: BloodseekerEngine, i: u64, id: str, routing: str) -> Option<seeker_core.DocRecord> {
+/// The shard holding a live document, and the document, in get_record's search order.
+fn BloodseekerEngine.get_record_shard(e: BloodseekerEngine, i: u64, id: str, routing: str) -> Option<(u64, seeker_core.DocRecord)> {
     if !routing.is_empty() || e.indices[i].shards.len() == 1 {
-        return e.indices[i].shards[shard_of(e, i, id, routing)].shard.get_doc(id)
+        let s = shard_of(e, i, id, routing)
+        if e.indices[i].shards[s].shard.get_doc(id) is .Some(d) {
+            return .Some((s, d.clone()))
+        }
+        return .None
     }
-    if e.indices[i].shards[shard_of(e, i, id, "")].shard.get_doc(id) is .Some(d) {
-        return .Some(d.clone())
+    let first = shard_of(e, i, id, "")
+    if e.indices[i].shards[first].shard.get_doc(id) is .Some(d) {
+        return .Some((first, d.clone()))
     }
     for s in 0..e.indices[i].shards.len() {
         if e.indices[i].shards[s].shard.get_doc(id) is .Some(d) {
-            return .Some(d.clone())
+            return .Some((s, d.clone()))
         }
     }
     .None
+}
+
+/// Real-time get of one document by id.
+pub fn BloodseekerEngine.get_record(e: BloodseekerEngine, i: u64, id: str, routing: str) -> Option<seeker_core.DocRecord> {
+    match e.get_record_shard(i, id, routing) {
+        .Some((_, d)) => .Some(d),
+        .None => .None,
+    }
+}
+
+/// Whether the index or the selected shard currently has `_source.enabled: false`.
+fn source_disabled(e: BloodseekerEngine, i: u64, s: u64) -> bool {
+    if !e.indices[i].mapping.source_enabled {
+        return true
+    }
+    !e.indices[i].shards[s].shard.current_mapping().source_enabled
 }
 
 /// The `_update` API: partial `doc`, `script`, `upsert` and `doc_as_upsert`.
@@ -792,15 +813,23 @@ pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs,
     e.check_alias(a)?
     let i = e.write_index(a.index)?
     let name = e.indices[i].name.clone()
-    let found = e.get_record(i, a.id, a.routing)
+    let found = e.get_record_shard(i, a.id, a.routing)
     let args = a.clone()
     args.op_type = "index"
     let next = jobj0()
-    if found is .Some(current) {
+    if found is .Some((selected, current)) {
         if a.if_seq_no is .Some(n) {
             if n != current.seq_no {
                 fail seeker_core.SeekerError.version_conflict(name, a.id, "required seqNo [$n], current [${current.seq_no}]")
             }
+        }
+        if a.if_primary_term is .Some(t) {
+            if t != current.primary_term {
+                fail seeker_core.SeekerError.version_conflict(name, a.id, "required primary term [$t], current [${current.primary_term}]")
+            }
+        }
+        if source_disabled(e, i, selected) {
+            fail seeker_core.SeekerError.new(400, "document_source_missing_exception", "[${a.id}]: document source missing").with_index(name).with_shard(selected.to_u32())
         }
         if args.routing.is_empty() {
             args.routing = current.routing.clone()
