@@ -437,15 +437,48 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
         },
         "_update" => {
             let a = WriteArgs.from_query(target, id, c.q)
-            let parsed_doc: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try parse_body(body)
-            let doc = match parsed_doc {
-                .Ok(v) => v,
-                .Err(err) => {
-                    if replay_doc {
+            let doc = if replay_doc {
+                let parsed_doc: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try parse_body(body)
+                match parsed_doc {
+                    .Ok(v) => v,
+                    .Err(err) => {
                         e.pre_effect_refused = true
+                        fail err.clone()
+                    },
+                }
+            } else {
+                let checked_doc: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try {
+                    a.check("update")?
+                    if a.id.len() > 512 {
+                        fail invalid_guard("_id is too long, must be no longer than 512 bytes")
                     }
-                    fail err.clone()
-                },
+                    if a.if_seq_no.is_some() && a.if_primary_term.is_some() {
+                        for p in c.q {
+                            if p.0 == "retry_on_conflict" {
+                                let parsed_retry: Option<i64> = try std.num.parse_i64(p.1)
+                                if (parsed_retry ?? 0) > 0 {
+                                    fail invalid_guard("compare and write operations can not be retried")
+                                }
+                            }
+                        }
+                    }
+                    let facts = check_direct_update_body(body)?
+                    let parsed = parse_body(body)?
+                    let guarded = (a.if_seq_no.is_some() && a.if_primary_term.is_some()) || (facts.seq_ok && facts.term_ok)
+                    let refusals: Vec<str> = []
+                    collect_update_refusals(guarded, facts, mut refusals)
+                    if !refusals.is_empty() {
+                        fail format_update_refusals(refusals)
+                    }
+                    parsed
+                }
+                match checked_doc {
+                    .Ok(v) => v,
+                    .Err(err) => {
+                        e.pre_effect_refused = true
+                        fail err.clone()
+                    },
+                }
             }
             let (out, status) = e.update_document(a, doc)?
             e.after_write(target, c.q)?

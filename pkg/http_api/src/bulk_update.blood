@@ -134,6 +134,75 @@ fn check_bulk_update_source(text: str, spans: [(u64, u64)], source_at: u64) -> U
     facts
 }
 
+/// Appends update request validation refusals in reference order.
+fn collect_update_refusals(guarded: bool, facts: UpdateBodyFacts, mut refusals: Vec<str>) {
+    if guarded && facts.dau_true {
+        refusals.push("compare and write operations can not be used with upsert")
+    }
+    if guarded && facts.upsert_obj {
+        refusals.push("upsert requests don't support `if_seq_no` and `if_primary_term`")
+    }
+    if !facts.has_doc && !facts.has_script {
+        refusals.push("script or doc is missing")
+    }
+    if facts.has_doc && facts.has_script {
+        refusals.push("can't provide both script and doc")
+    }
+    if facts.dau_true && !facts.has_doc {
+        refusals.push("doc must be specified if doc_as_upsert is enabled")
+    }
+}
+
+/// Formats accumulated update validation refusals as a 400 validation error.
+fn format_update_refusals(refusals: Vec<str>) -> seeker_core.SeekerError {
+    let reason: str = "Validation Failed: "
+    for i in 0..refusals.len() {
+        reason.push("${i + 1}: ${refusals[i]};")
+    }
+    seeker_core.SeekerError.new(400, "action_request_validation_exception", reason)
+}
+
+/// Scans a direct `_update` request body for strict UTF-8, object shape, repeated
+/// decoded keys, trailing content, and top-level field types. On success returns
+/// the refusal-only `UpdateBodyFacts` gathered on that scan.
+fn check_direct_update_body(body: [u8]) -> UpdateBodyFacts fails { seeker_core.SeekerError } {
+    let text = try {
+        std.text.from_utf8_slice(body)?
+    } catch {
+        std.Malformed { .. } => fail bad("request body is not valid UTF-8"),
+    }
+    let blank = true
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+            blank = false
+        }
+    }
+    if blank {
+        fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[1:0] [UpdateRequest] Expected START_OBJECT but was: null")
+    }
+    let cur = std.json.Pull.new(body)
+    let kind: std.json.Kind = try {
+        cur.peek_kind()?
+    } catch {
+        std.json.Bad { at, expected, found } => fail update_source_bad(0, at, expected, found),
+    }
+    if !(kind is .Object) {
+        let token = json_token_name(kind)
+        fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[1:1] [UpdateRequest] Expected START_OBJECT but was: $token")
+    }
+    let facts = UpdateBodyFacts { seq_ok: false, term_ok: false, dau_true: false, upsert_obj: false, has_doc: false, has_script: false }
+    let type_err: Option<seeker_core.SeekerError> = .None
+    scan_update_object(mut cur, 0, mut facts, mut type_err)?
+    if !cur.at_end() {
+        fail seeker_core.SeekerError.parse_error("invalid JSON: trailing content after value")
+    }
+    if type_err is .Some(err) {
+        fail err.clone()
+    }
+    facts
+}
+
 /// Scans one value for repeated keys, `depth` containers enclosing it. Nesting is bounded
 /// by `std.json.MAX_DEPTH`, enforced when an object or array is entered.
 priv fn scan_update_value(mut cur: std.json.Pull, depth: u64, mut facts: UpdateBodyFacts, mut type_err: Option<seeker_core.SeekerError>) -> () fails { seeker_core.SeekerError } {
