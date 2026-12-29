@@ -270,6 +270,18 @@ priv fn parse_actions(default_index: str, lines: Vec<view str>, q: Vec<(str, str
         if (verb == "index" || verb == "create") && a.id.len() > 512 {
             a.error = .Some(invalid_guard("_id is too long, must be no longer than 512 bytes"))
         }
+        // An update's own refusals only where URL and guard validation left no error: the
+        // long id first, then a positive retry against a compare-and-write pair.
+        if verb == "update" && a.error.is_none() {
+            if a.id.len() > 512 {
+                a.error = .Some(invalid_guard("_id is too long, must be no longer than 512 bytes"))
+            } else if a.if_seq_no.is_some() && a.if_primary_term.is_some() {
+                let retry = meta.get("retry_on_conflict")
+                if (retry_count(retry ?? seeker_core.json_null()) ?? 0) > 0 {
+                    a.error = .Some(invalid_guard("compare and write operations can not be retried"))
+                }
+            }
+        }
         ops.push(BulkOp { verb: verb.clone(), args: move a, source_at, broken: .None })
     }
 }
