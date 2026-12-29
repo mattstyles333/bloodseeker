@@ -54,7 +54,6 @@ priv fn parse_simple_flags(v: seeker_core.JsonVal) -> u32 fails { seeker_core.Se
     let raw = v.get("flags")
     match raw {
         .None => FLAG_ALL,
-        .Some(.Null) => FLAG_ALL,
         .Some(.Int { val }) => {
             if val == -1 {
                 return FLAG_ALL
@@ -62,9 +61,6 @@ priv fn parse_simple_flags(v: seeker_core.JsonVal) -> u32 fails { seeker_core.Se
             fail seeker_core.SeekerError.bad_request("Unknown simple_query_string flag [$val]")
         },
         .Some(.Str { val }) => {
-            if val == "-1" {
-                return FLAG_ALL
-            }
             let mask: u32 = 0
             let parts = val.split("|")
             for part in parts {
@@ -316,13 +312,17 @@ priv fn simple_term(spec: SimpleSpec, mut at: u64, to: u64, mut tree: SimpleTree
         return
     }
     let word = simple_text(move raw)?
+    let edits: u64 = if fuzzy {
+        std.num.min(simple_tilde(spec.text, mut at, to, spec.flags, 2), 2)
+    } else {
+        0
+    }
     // Analyzers drop bare punctuation; negating it must not come to mean every document.
-    if tree.negations % 2 == 1 && !fuzzy && !simple_has_word(word) {
+    if tree.negations % 2 == 1 && (!fuzzy || edits == 0) && !simple_has_word(word) {
         tree.pending = 0
         return
     }
     let branch: Query = if fuzzy {
-        let edits = std.num.min(simple_tilde(spec.text, mut at, to, spec.flags, 2), 2)
         if edits == 0 { simple_match(spec, word) } else { simple_fuzzy(spec, word, edits) }
     } else if prefix {
         simple_prefix(spec, word[0..word.len() - 1])
@@ -344,10 +344,9 @@ priv fn simple_quoted(spec: SimpleSpec, mut at: u64, to: u64, mut tree: SimpleTr
             // `""~n` is an empty phrase with a slop: read whole, adding nothing.
             at += 1
             let _ = simple_tilde(spec.text, mut at, to, spec.flags, 0)
-        } else {
-            tree.pending = 0
-            at += 1
         }
+        tree.pending = 0
+        at += 1
         return
     }
     let raw = std.bytes.Bytes.new()
@@ -366,16 +365,19 @@ priv fn simple_quoted(spec: SimpleSpec, mut at: u64, to: u64, mut tree: SimpleTr
     let slop: u64 = 0
     if (spec.flags & (FLAG_NEAR | FLAG_SLOP)) != 0 && at + 1 < to && spec.text.byte(at + 1) == '~' {
         at += 1
-        slop = simple_tilde(spec.text, mut at, to, spec.flags, 0)
-    } else {
-        at += 1
+        if at + 1 < to {
+            slop = simple_tilde(spec.text, mut at, to, spec.flags, 2)
+        }
     }
     // Analyzers drop bare punctuation; negating it must not come to mean every document.
     if tree.negations % 2 == 1 && !simple_has_word(phrase) {
         tree.pending = 0
+        at += 1
         return
     }
     simple_add(mut tree, simple_phrase(spec, phrase, slop), spec.all, mut wraps)?
+    // As in Lucene, this also swallows the character that ended the slop.
+    at += 1
 }
 
 /// Parses `spec.text[from..to]`; empty when it holds no term.
@@ -449,11 +451,11 @@ priv fn parse_simple(v: seeker_core.JsonVal, text: str) -> Query fails { seeker_
     let analyzer: str = match v.get("analyzer") {
         .None => "",
         .Some(a) => match a {
-            .Null => "",
             .Str { val } => val.clone(),
             _ => fail bad("[simple_query_string] [analyzer] must be a string"),
         },
     }
+    let flags = parse_simple_flags(v)?
     // Java's `trim`: everything up to and including the space character.
     let from: u64 = 0
     let to = text.len()
@@ -466,7 +468,6 @@ priv fn parse_simple(v: seeker_core.JsonVal, text: str) -> Query fails { seeker_
     if to == from + 1 && text.byte(from) == '*' {
         return .MatchAll { boost: 1.0 }
     }
-    let flags = parse_simple_flags(v)?
     let fields = boosted_fields(v.get("fields"))
     if fields.is_empty() {
         fields.push(("*", 1.0))
