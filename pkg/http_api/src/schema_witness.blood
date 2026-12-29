@@ -1,0 +1,199 @@
+namespace seeker_http
+
+/// Why a writer index state cannot yield a coherent schema witness. Every refusal fails closed:
+/// no witness is created or reused.
+@derive(Copy, Eq, Show)
+pub enum SchemaWitnessRefusal {
+    /// The state is a split-server stub: it is cell-backed and holds no writer shards of its own.
+    Stub,
+    /// A closed index has no coherent writer schema to witness.
+    Closed,
+    /// The state lacks a concrete name or UUID, or its declared shard count, shard ordinals or
+    /// shard index names do not form the complete ordered layout of this index.
+    IncompleteLayout,
+}
+
+/// Process-local identity tuple for one coherent writer `IndexState`.
+///
+/// It names the index UUID, the identities of its replaced settings and declared mapping, and
+/// every shard in ordinal order by its number and current mapping identity. Those identities are
+/// immutable and change on every replacement of the corresponding facts, including dynamic
+/// mapping additions and recovery loads. No mapping or settings body is copied into the witness.
+pub struct SchemaWitness {
+    /// Process-unique identity of this witness. A fresh one is issued whenever any fact changes;
+    /// exact reuse keeps the prior identity.
+    pub id: u64,
+    /// The concrete index UUID.
+    pub uuid: str,
+    /// Identity of the settings currently installed on the index state.
+    pub settings_id: u64,
+    /// Identity of the declared mapping currently installed on the index state.
+    pub declared_id: u64,
+    /// Ordered by shard ordinal: `(shard number, shard mapping identity)`.
+    pub shards: Vec<(u64, u64)>,
+}
+
+/// Facts gathered from a coherent writer state, before assigning a witness identity.
+priv struct WitnessFacts {
+    uuid: str,
+    settings_id: u64,
+    declared_id: u64,
+    shards: Vec<(u64, u64)>,
+}
+
+/// Immutable schema facts captured with their witness from one coherent writer state.
+///
+/// Fields are package-private and constructed only by `capture_schema`, so a caller cannot forge
+/// a witness/capture pair.
+pub struct CapturedSchema {
+    priv witness: SchemaWitness,
+    /// Settings body paired with `witness.settings_id`.
+    priv settings: seeker_core.IndexSettings,
+    /// Shard mapping bodies in ordinal order, matching `witness.shards`.
+    priv shards: Vec<seeker_core.IndexMapping>,
+    /// The declared mapping completely merged with every captured shard mapping, as
+    /// `merged_mapping` does. `None` when any merge failed; a partial merge is never exposed.
+    /// Future bindings must require `Some`.
+    priv merged: Option<seeker_core.IndexMapping>,
+}
+
+/// Takes a fresh witness of writer state `i`.
+///
+/// Fails closed for a split stub, a closed index or an incomplete/incoherent layout. It reads
+/// identities only: no mapping or settings object is cloned.
+pub fn schema_witness(i: IndexState) -> Result<SchemaWitness, SchemaWitnessRefusal> {
+    let facts = witness_facts(i)?
+    .Ok(new_witness(move facts))
+}
+
+/// Reuses `prior` exactly when every witness fact still matches writer state `i`; otherwise
+/// returns a fresh witness with a new `id`.
+///
+/// Fails closed on the same conditions as `schema_witness`. Fact comparison is exact and
+/// ordered, and reads identities only, with no mapping or settings cloned.
+pub fn reuse_schema_witness(i: IndexState, move prior: SchemaWitness) -> Result<SchemaWitness, SchemaWitnessRefusal> {
+    let facts = witness_facts(i)?
+    let same = prior.uuid == facts.uuid && prior.settings_id == facts.settings_id && prior.declared_id == facts.declared_id && same_shards(prior.shards, facts.shards)
+    if same {
+        return .Ok(move prior)
+    }
+    .Ok(new_witness(move facts))
+}
+
+/// Captures schema facts and their witness from coherent writer state `i`, reusing the exact
+/// `prior` handle with no mapping clone or merge when every witness fact still matches.
+///
+/// A fresh capture reads each shard mapping body once with `mapping_state`, verifies that the
+/// body's identity is the witnessed identity, and builds the merged mapping once from those
+/// captured shards. Any failed merge records an absent merged mapping while retaining the
+/// coherent shard bodies and settings. Fails closed on stub, closed or incoherent layout, on any
+/// identity/body mismatch, and never reuses prior facts after a refusal.
+pub fn capture_schema(i: IndexState, move prior: Option<std.sync.Shared<CapturedSchema>>) -> Result<std.sync.Shared<CapturedSchema>, SchemaWitnessRefusal> {
+    let facts = match witness_facts(i) {
+        .Ok(found) => move found,
+        .Err(err) => {
+            unused_capture(move prior)
+            return .Err(err)
+        },
+    }
+    match move prior {
+        .Some(h) => {
+            let same = false
+            std.sync.Shared.with(h, { p =>
+                same = p.witness.uuid == facts.uuid && p.witness.settings_id == facts.settings_id && p.witness.declared_id == facts.declared_id && same_shards(p.witness.shards, facts.shards)
+            })
+            if same {
+                return .Ok(move h)
+            }
+            std.sync.Shared.release(move h)
+            capture_fresh(i, move facts)
+        },
+        .None => capture_fresh(i, move facts),
+    }
+}
+
+priv fn capture_fresh(i: IndexState, move facts: WitnessFacts) -> Result<std.sync.Shared<CapturedSchema>, SchemaWitnessRefusal> {
+    let settings = i.settings.clone()
+    let shards: Vec<seeker_core.IndexMapping> = Vec.with_capacity(facts.shards.len())
+    for s in 0..facts.shards.len() {
+        let (id, mapping) = i.shards[s].shard.mapping_state()
+        if id != facts.shards[s].1 {
+            return .Err(.IncompleteLayout)
+        }
+        shards.push(move mapping)
+    }
+    let merged = i.mapping.clone()
+    let complete = for s in 0..shards.len() {
+        if try { seeker_core.IndexMapping.merge(mut merged, shards[s])? } is .Err(_) {
+            break false
+        }
+    } else {
+        true
+    }
+    let merged_opt: Option<seeker_core.IndexMapping> = if complete { .Some(move merged) } else { .None }
+    .Ok(std.sync.Shared.new(CapturedSchema {
+        witness: new_witness(move facts),
+        settings,
+        shards: move shards,
+        merged: move merged_opt,
+    }))
+}
+
+priv fn unused_capture(move slot: Option<std.sync.Shared<CapturedSchema>>) {
+    match move slot {
+        .Some(h) => std.sync.Shared.release(move h),
+        .None => {},
+    }
+}
+
+priv fn new_witness(move facts: WitnessFacts) -> SchemaWitness {
+    SchemaWitness {
+        id: std.sync.next_unique_id(),
+        uuid: facts.uuid,
+        settings_id: facts.settings_id,
+        declared_id: facts.declared_id,
+        shards: facts.shards,
+    }
+}
+
+priv fn witness_facts(i: IndexState) -> Result<WitnessFacts, SchemaWitnessRefusal> {
+    if i.cell is .Some(_) && i.shards.is_empty() {
+        return .Err(.Stub)
+    }
+    if i.closed {
+        return .Err(.Closed)
+    }
+    if i.name.is_empty() || i.uuid.is_empty() || i.shards.is_empty() {
+        return .Err(.IncompleteLayout)
+    }
+    let count = i.shards.len()
+    if i.settings.number_of_shards.to_u64() != count {
+        return .Err(.IncompleteLayout)
+    }
+    let shards: Vec<(u64, u64)> = []
+    for s in 0..count {
+        let stats = i.shards[s].shard.stats()
+        if stats.index != i.name || stats.shard_id.to_u64() != s {
+            return .Err(.IncompleteLayout)
+        }
+        shards.push((stats.shard_id.to_u64(), i.shards[s].shard.mapping_id()))
+    }
+    .Ok(WitnessFacts {
+        uuid: i.uuid.clone(),
+        settings_id: i.settings_id,
+        declared_id: i.declared_id,
+        shards: move shards,
+    })
+}
+
+priv fn same_shards(a: Vec<(u64, u64)>, b: Vec<(u64, u64)>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for k in 0..a.len() {
+        if a[k].0 != b[k].0 || a[k].1 != b[k].1 {
+            return false
+        }
+    }
+    true
+}

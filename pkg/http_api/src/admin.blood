@@ -187,6 +187,8 @@ pub fn BloodseekerEngine.put_mapping(mut e: BloodseekerEngine, expr: str, body: 
             e.indices[i].shards[s].dirty = true
         }
         e.indices[i].mapping = move next
+        e.indices[i].declared_id = std.sync.next_unique_id()
+        e.retire_pin_transition(i)
         e.save_meta(i)?
         e.rebuild_graphs(i, false)?
     }
@@ -253,33 +255,72 @@ priv fn BloodseekerEngine.check_named_targets(e: BloodseekerEngine, expr: str) f
 pub fn BloodseekerEngine.put_settings(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let patch = flat_settings(body.get("settings") ?? body.clone())
     check_inner_window(mut patch)?
-    let prepared: Vec<(u64, seeker_core.IndexSettings, seeker_analysis.AnalyzerRegistry)> = []
-    for name in e.resolve(expr)? {
+    let names = e.resolve(expr)?
+    // A refused change must leave every target untouched, so all are checked first.
+    for name in names {
         let i = e.need(name)?
-        let current = flat_settings(seeker_core.IndexSettings.to_json(e.indices[i].settings))
-        let merged = seeker_core.JsonVal.deep_merge(current, patch)
-        if patch.get("max_inner_result_window") is .Some(_) {
-            reset_inner_window(mut merged)
-        }
-        // A null result window resets it: without the key, parsing applies the default.
-        if merged.get("max_result_window") is .Some(v) && v.is_null() {
-            let _ = merged.remove_field("max_result_window")
-        }
-        let next = seeker_core.IndexSettings.from_json(merged)?
-        // An update that does not name the window keeps its origin; a null one removes it.
-        if patch.get("max_result_window") is .None {
-            next.window_origin = e.indices[i].settings.window_origin
-        }
-        check_counts(next)?
-        if next.number_of_shards != e.indices[i].settings.number_of_shards {
-            fail bad("final index setting [index.number_of_shards], not updateable")
-        }
-        let analyzer = seeker_analysis.AnalyzerRegistry.from_settings(next.analysis)?
-        validate_mapping_analyzers(e.merged_mapping(i), analyzer)?
-        prepared.push((i, move next, move analyzer))
+        let _ = e.settings_after(i, patch)?
     }
-    for entry in move prepared {
-        let (i, next, analyzer) = move entry
+    let done: Result<(), seeker_core.SeekerError> = try e.apply_settings(names, patch)
+    if done is .Err(err) {
+        // Only a pin captured above for a change that was never applied sits beside such a setting.
+        for name in names {
+            let i = e.need(name)?
+            if e.indices[i].settings.refresh_interval_ms >= 0 {
+                e.release_pin(i)
+            }
+        }
+        fail err.clone()
+    }
+}
+
+/// What `patch` would make of index `i`'s settings, with their analyzer.
+priv fn BloodseekerEngine.settings_after(e: BloodseekerEngine, i: u64, patch: seeker_core.JsonVal) -> (seeker_core.IndexSettings, seeker_analysis.AnalyzerRegistry) fails { seeker_core.SeekerError } {
+    let current = flat_settings(seeker_core.IndexSettings.to_json(e.indices[i].settings))
+    let merged = seeker_core.JsonVal.deep_merge(current, patch)
+    if patch.get("max_inner_result_window") is .Some(_) {
+        reset_inner_window(mut merged)
+    }
+    // A null result window resets it: without the key, parsing applies the default.
+    if merged.get("max_result_window") is .Some(v) && v.is_null() {
+        let _ = merged.remove_field("max_result_window")
+    }
+    let next = seeker_core.IndexSettings.from_json(merged)?
+    // An update that does not name the window keeps its origin; a null one removes it.
+    if patch.get("max_result_window") is .None {
+        next.window_origin = e.indices[i].settings.window_origin
+    }
+    check_counts(next)?
+    if next.number_of_shards != e.indices[i].settings.number_of_shards {
+        fail bad("final index setting [index.number_of_shards], not updateable")
+    }
+    let analyzer = seeker_analysis.AnalyzerRegistry.from_settings(next.analysis)?
+    validate_mapping_analyzers(e.merged_mapping(i), analyzer)?
+    (move next, move analyzer)
+}
+
+priv fn BloodseekerEngine.apply_settings(mut e: BloodseekerEngine, names: Vec<str>, patch: seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    // Entering -1 pins what was searchable before the change, on every target before any changes.
+    for name in names {
+        let i = e.need(name)?
+        let (next, _) = e.settings_after(i, patch)?
+        if e.indices[i].settings.refresh_interval_ms >= 0 && next.refresh_interval_ms < 0 {
+            e.hold_pin(i)?
+        }
+    }
+    for name in names {
+        let i = e.need(name)?
+        let (next, analyzer) = e.settings_after(i, patch)?
+        let entering = e.indices[i].settings.refresh_interval_ms >= 0 && next.refresh_interval_ms < 0
+        // The exact pre-change capture, taken before this target changes and retained only by a
+        // transition proof issued below; the pin above was captured from this same state.
+        let pre_state: Option<std.sync.Shared<CapturedSchema>> = .None
+        if entering {
+            match capture_schema(e.indices[i], .None) {
+                .Ok(captured) => unused_capture(std.mem.replace(mut pre_state, .Some(move captured))),
+                .Err(_) => {},
+            }
+        }
         e.indices[i].gen += 1
         e.indices[i].schema += 1
         for s in 0..e.indices[i].shards.len() {
@@ -290,6 +331,62 @@ pub fn BloodseekerEngine.put_settings(mut e: BloodseekerEngine, expr: str, body:
         }
         e.indices[i].analyzer = move analyzer
         e.indices[i].settings = move next
+        e.indices[i].settings_id = std.sync.next_unique_id()
+        // Only an entering target can receive a proof; every settings change installs a fresh
+        // settings identity, so any other outcome retires the prior proof with `None` here.
+        let proof: Option<PinTransitionProof> = .None
+        if entering {
+            match move pre_state {
+                .Some(captured) => unused_proof(std.mem.replace(mut proof, e.pin_transition(i, move captured))),
+                .None => {},
+            }
+        } else {
+            unused_capture(move pre_state)
+        }
+        e.set_pin_transition(i, move proof)
+        if e.indices[i].settings.refresh_interval_ms >= 0 {
+            e.release_pin(i)
+        }
+        e.save_meta(i)?
+    }
+}
+
+/// `_open`: every closed target takes its pin before any is left open, so a failure can be retried.
+pub fn BloodseekerEngine.open_indices(mut e: BloodseekerEngine, names: Vec<str>) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let opening: Vec<u64> = []
+    for name in names {
+        let i = e.need(name)?
+        if e.indices[i].closed {
+            opening.push(i)
+        }
+    }
+    let done: Result<(), seeker_core.SeekerError> = try e.apply_open(names, opening)
+    if done is .Err(err) {
+        for i in opening {
+            if e.indices[i].closed {
+                e.release_pin(i)
+            }
+        }
+        fail err.clone()
+    }
+}
+
+priv fn BloodseekerEngine.apply_open(mut e: BloodseekerEngine, names: Vec<str>, opening: Vec<u64>) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    for i in opening {
+        // Ahead of the capture, which records it.
+        e.indices[i].gen += 1
+        e.indices[i].closed = false
+        let pinned: Result<(), seeker_core.SeekerError> = try e.pin_opened(i)
+        e.indices[i].closed = true
+        pinned?
+    }
+    for name in names {
+        let i = e.need(name)?
+        if e.indices[i].closed {
+            e.indices[i].closed = false
+        } else {
+            e.indices[i].gen += 1
+        }
         e.save_meta(i)?
     }
 }
@@ -307,13 +404,59 @@ priv fn BloodseekerEngine.has_unrefreshed(e: BloodseekerEngine, i: u64) -> bool 
     false
 }
 
+priv fn BloodseekerEngine.pin_unavailable(e: BloodseekerEngine, i: u64) -> seeker_core.SeekerError {
+    let name = e.indices[i].name.clone()
+    seeker_core.SeekerError.new(503, "unavailable_shards_exception", "published snapshot of [$name] is unavailable").with_index(name)
+}
+
+/// On a single node, refuses an explicit refresh before it prepares anything: every open -1 target
+/// needs a pin of its own shards and no failed shard. Past this and preparation, no publication fails.
+priv fn BloodseekerEngine.check_refresh(e: BloodseekerEngine, names: Vec<str>) fails { seeker_core.SeekerError } {
+    if !e.cm.raft.peers.is_empty() {
+        return
+    }
+    for name in names {
+        let i = e.need(name)?
+        if e.indices[i].closed || e.indices[i].settings.refresh_interval_ms >= 0 {
+            continue
+        }
+        if !e.pin_fits(i) {
+            fail e.pin_unavailable(i)
+        }
+        for s in 0..e.indices[i].shards.len() {
+            e.indices[i].shards[s].shard.check_writable()?
+        }
+    }
+}
+
+/// An explicit refresh of open index `i`: republishes every shard of its -1 pin, even a clean one.
+/// Nothing is done with a refresh interval or peers. A failure leaves the old pin.
+priv fn BloodseekerEngine.refresh_pin(mut e: BloodseekerEngine, i: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    if e.indices[i].settings.refresh_interval_ms >= 0 || !e.cm.raft.peers.is_empty() {
+        return
+    }
+    let all: Set<u64> = Set.new()
+    for s in 0..e.indices[i].shards.len() {
+        let _ = all.insert(s)
+    }
+    if !e.republish_pin(i, all)? {
+        fail e.pin_unavailable(i)
+    }
+}
+
 /// `_refresh`, `_flush`, `_forcemerge` and `_cache/clear`.
 pub fn BloodseekerEngine.maintain(mut e: BloodseekerEngine, expr: str, op: str, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let count: u64 = 0
     if op == "_cache" {
         e.req_cache.clear()
     }
-    for name in e.resolve(expr)? {
+    let names = e.resolve(expr)?
+    if op == "_refresh" {
+        e.check_refresh(names)?
+    }
+    // Pins change only once every target is prepared, so a failure leaves all of them.
+    let publishing: Vec<u64> = []
+    for name in names {
         let i = e.need(name)?
         if e.indices[i].closed {
             continue
@@ -321,6 +464,7 @@ pub fn BloodseekerEngine.maintain(mut e: BloodseekerEngine, expr: str, op: str, 
         count += e.indices[i].shards.len()
         // Nothing to make searchable: keeping the generation keeps every cached reply.
         if op == "_refresh" && !e.has_unrefreshed(i) {
+            publishing.push(i)
             continue
         }
         if op == "_flush" {
@@ -338,6 +482,12 @@ pub fn BloodseekerEngine.maintain(mut e: BloodseekerEngine, expr: str, op: str, 
             e.indices[i].gen += 1
             e.prepare(i)?
         }
+        if op == "_refresh" {
+            publishing.push(i)
+        }
+    }
+    for i in publishing {
+        e.refresh_pin(i)?
     }
     jo([("_shards", shards_ok(count))])
 }

@@ -1,0 +1,181 @@
+namespace seeker_http
+
+/// Retained writer proof that the held pin is the snapshot taken while entering disabled refresh.
+///
+/// Issued once, by the writer in `apply_settings`, only when an index moves from
+/// `refresh_interval_ms >= 0` to `< 0`, the pin `hold_pin` captured for that change is proved
+/// against the exact pre-change state, and the settings delta is only the refresh interval plus
+/// the permitted read-time settings (`max_result_window`, `max_inner_result_window` and
+/// request-cache enablement, as `same_other_settings` already allows). The proof retains that
+/// pre-state capture, so no reader ever has to invent a fresh witness or clone a settings or
+/// mapping body to check the transition later. Analysis, declared and shard mappings, layout and
+/// every other setting are unchanged where a proof exists; every other outcome issues no proof.
+/// The proof is retired with its pin and is never reused for a replaced pin, a new epoch or
+/// changed settings or mapping identities. Nothing reads it yet: the pin stays inert.
+pub struct PinTransitionProof {
+    /// Process-unique identity of this proof, fresh at issue.
+    pub id: u64,
+    /// Epoch of the exact pin this proof was issued for. A republished or replaced pin has a
+    /// different epoch and is never covered by this proof.
+    pub pin_epoch: u64,
+    pub name: str,
+    pub uuid: str,
+    /// Shard count of the layout both sides share.
+    pub shard_count: u64,
+    /// Declared-mapping identity shared by the pre-state, the pin and the post state.
+    pub declared_id: u64,
+    /// Ordered by shard ordinal: `(shard number, shard mapping identity)`, unchanged across the
+    /// transition.
+    pub shard_ids: Vec<(u64, u64)>,
+    /// Identity of the settings in force before the change.
+    pub pre_settings_id: u64,
+    /// Identity of the settings installed by the change.
+    pub post_settings_id: u64,
+    /// Identity of the retained pre-change witness.
+    pub pre_witness_id: u64,
+    /// The exact pre-change capture: its settings body, shard mapping bodies and complete merged
+    /// mapping. Released with the proof.
+    priv pre: std.sync.Shared<CapturedSchema>,
+}
+
+fn PinTransitionProof.close(move p: PinTransitionProof) {
+    let PinTransitionProof { id: _, pin_epoch: _, name: _, uuid: _, shard_count: _, declared_id: _, shard_ids: _, pre_settings_id: _, post_settings_id: _, pre_witness_id: _, pre } = move p
+    unused_capture(.Some(move pre))
+}
+
+fn unused_proof(move slot: Option<PinTransitionProof>) {
+    match move slot {
+        .Some(p) => PinTransitionProof.close(move p),
+        .None => {},
+    }
+}
+
+/// Drops any proof on index `i`, releasing its retained pre-state capture.
+fn BloodseekerEngine.retire_pin_transition(mut e: BloodseekerEngine, i: u64) {
+    match std.mem.replace(mut e.indices[i].pin_transition, .None) {
+        .Some(p) => PinTransitionProof.close(move p),
+        .None => {},
+    }
+}
+
+/// Replaces any proof on index `i` with `proof`, releasing the previous retained capture.
+fn BloodseekerEngine.set_pin_transition(mut e: BloodseekerEngine, i: u64, move proof: Option<PinTransitionProof>) {
+    match std.mem.replace(mut e.indices[i].pin_transition, move proof) {
+        .Some(p) => PinTransitionProof.close(move p),
+        .None => {},
+    }
+}
+
+/// The pre-change facts a transition proof is issued against.
+priv struct TransitionPre {
+    witness_id: u64,
+    uuid: str,
+    settings_id: u64,
+    declared_id: u64,
+    shard_ids: Vec<(u64, u64)>,
+    settings: seeker_core.IndexSettings,
+    /// The capture's complete merged mapping. A capture whose merge failed yields no facts.
+    merged: seeker_core.IndexMapping,
+}
+
+priv fn transition_pre(cap: view CapturedSchema) -> Option<TransitionPre> {
+    let .Some(merged) = cap.merged.clone() else { return .None }
+    .Some(TransitionPre {
+        witness_id: cap.witness.id,
+        uuid: cap.witness.uuid.clone(),
+        settings_id: cap.witness.settings_id,
+        declared_id: cap.witness.declared_id,
+        shard_ids: cap.witness.shards.clone(),
+        settings: cap.settings.clone(),
+        merged: move merged,
+    })
+}
+
+/// Exact settings equality, every field including `extra`, for the writer's one-time checks.
+priv fn same_settings_exact(a: view seeker_core.IndexSettings, b: view seeker_core.IndexSettings) -> bool {
+    a.number_of_shards == b.number_of_shards && a.number_of_replicas == b.number_of_replicas && a.refresh_interval_ms == b.refresh_interval_ms && a.max_result_window == b.max_result_window && a.window_origin == b.window_origin && a.codec == b.codec && a.bm25_k1 == b.bm25_k1 && a.bm25_b == b.bm25_b && a.read_only == b.read_only && a.write_blocked == b.write_blocked && same_analysis(a.analysis, b.analysis) && seeker_core.JsonVal.equals(a.extra, b.extra)
+}
+
+/// The epoch of `p` when it is exactly the snapshot of the pre-change state `facts`: open, proven,
+/// same UUID, declared mapping and layout, aggregate settings and complete merged mapping equal to
+/// the pre-state, and every frozen shard naming this index with the witnessed mapping identity and
+/// the pre-change settings. `None` otherwise; a partial or unproven pin never matches.
+priv fn transition_pin(p: view PublishedIndex, name: str, facts: view TransitionPre) -> Option<u64> {
+    if p.epoch == 0 || p.closed || p.uuid != facts.uuid || p.declared_id == 0 || p.declared_id != facts.declared_id || p.mapping_state == .Unproven || p.shards.len() != facts.shard_ids.len() {
+        return .None
+    }
+    let settings_same = false
+    std.sync.Shared.with(p.settings, { s => settings_same = same_settings_exact(s, facts.settings) })
+    if !settings_same {
+        return .None
+    }
+    let pin_facts = SchemaFacts { uuid: p.uuid.clone(), shard_count: p.shards.len(), settings: std.sync.Shared.with(p.settings, { s => s.clone() }), mapping: p.mapping.clone() }
+    let pre_facts = SchemaFacts { uuid: facts.uuid.clone(), shard_count: facts.shard_ids.len(), settings: facts.settings.clone(), mapping: facts.merged.clone() }
+    let pin_facts_again = SchemaFacts { uuid: p.uuid.clone(), shard_count: p.shards.len(), settings: std.sync.Shared.with(p.settings, { s => s.clone() }), mapping: p.mapping.clone() }
+    let pre_facts_again = SchemaFacts { uuid: facts.uuid.clone(), shard_count: facts.shard_ids.len(), settings: facts.settings.clone(), mapping: facts.merged.clone() }
+    if classify_schema(pin_facts, pre_facts) != .Unchanged || classify_schema(pre_facts_again, pin_facts_again) != .Unchanged {
+        return .None
+    }
+    for s in 0..p.shards.len() {
+        let shard_same = false
+        std.sync.Shared.with(p.shards[s], { h =>
+            let shard_settings = h.snap.r_settings()
+            shard_same = h.snap.r_index_name() == name && h.snap.mapping_id() == facts.shard_ids[s].1 && same_settings_exact(shard_settings, facts.settings)
+        })
+        if !shard_same {
+            return .None
+        }
+    }
+    .Some(p.epoch)
+}
+
+/// Issues the transition proof for index `i` if its held pin and the settings just installed prove
+/// the entering-`-1` transition against the retained pre-change capture `pre`.
+///
+/// Writer-only, called from `apply_settings` after the post-change settings and their fresh
+/// identity are installed, so the proof binds that exact `post_settings_id`. The settings delta
+/// must be only the refresh interval entering `< 0` plus the permitted read-time settings, with
+/// analysis and every other compared setting unchanged; the declared mapping identity, layout and
+/// ordered shard mapping identities must still be the pre-change ones. Any failure releases `pre`
+/// and issues nothing.
+fn BloodseekerEngine.pin_transition(e: BloodseekerEngine, i: u64, move pre: std.sync.Shared<CapturedSchema>) -> Option<PinTransitionProof> {
+    let facts: Option<TransitionPre> = .None
+    std.sync.Shared.with(pre, { cap => facts = transition_pre(cap) })
+    let .Some(facts) = move facts else {
+        unused_capture(.Some(move pre))
+        return .None
+    }
+    let pin_epoch: Option<u64> = .None
+    if e.indices[i].pin is .Some(h) {
+        std.sync.Shared.with(h, { p => pin_epoch = transition_pin(p, e.indices[i].name, facts) })
+    }
+    let .Some(epoch) = pin_epoch else {
+        unused_capture(.Some(move pre))
+        return .None
+    }
+    let delta_same = facts.settings.refresh_interval_ms >= 0 && e.indices[i].settings.refresh_interval_ms < 0 && facts.settings.number_of_shards == e.indices[i].settings.number_of_shards && facts.settings.number_of_replicas == e.indices[i].settings.number_of_replicas && facts.settings.codec == e.indices[i].settings.codec && facts.settings.bm25_k1 == e.indices[i].settings.bm25_k1 && facts.settings.bm25_b == e.indices[i].settings.bm25_b && facts.settings.read_only == e.indices[i].settings.read_only && facts.settings.write_blocked == e.indices[i].settings.write_blocked && same_analysis(facts.settings.analysis, e.indices[i].settings.analysis) && same_other_settings(facts.settings.extra, e.indices[i].settings.extra)
+    let post_same = e.indices[i].declared_id == facts.declared_id && facts.declared_id != 0 && e.indices[i].uuid == facts.uuid && e.indices[i].settings.number_of_shards.to_u64() == facts.shard_ids.len() && e.indices[i].shards.len() == facts.shard_ids.len() && e.indices[i].settings_id != 0 && e.indices[i].settings_id != facts.settings_id
+    if !delta_same || !post_same {
+        unused_capture(.Some(move pre))
+        return .None
+    }
+    for s in 0..facts.shard_ids.len() {
+        if facts.shard_ids[s].0 != s || e.indices[i].shards[s].shard.mapping_id() != facts.shard_ids[s].1 {
+            unused_capture(.Some(move pre))
+            return .None
+        }
+    }
+    .Some(PinTransitionProof {
+        id: std.sync.next_unique_id(),
+        pin_epoch: epoch,
+        name: e.indices[i].name.clone(),
+        uuid: facts.uuid.clone(),
+        shard_count: facts.shard_ids.len(),
+        declared_id: facts.declared_id,
+        shard_ids: facts.shard_ids.clone(),
+        pre_settings_id: facts.settings_id,
+        post_settings_id: e.indices[i].settings_id,
+        pre_witness_id: facts.witness_id,
+        pre: move pre,
+    })
+}

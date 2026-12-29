@@ -29,6 +29,68 @@ pub fn BloodseekerEngine.after_write(mut e: BloodseekerEngine, target: str, q: V
     let _ = target
 }
 
+/// On `?refresh` true or bare, on a single node, republishes the marked shards of each open pinned
+/// -1 index. Every index is tried; the first failure is reported and that index keeps its old pin.
+priv fn BloodseekerEngine.publish_touched(mut e: BloodseekerEngine, q: Vec<(str, str)>) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let refresh = param(q, "refresh") ?? "false"
+    if (refresh != "true" && !refresh.is_empty()) || !e.cm.raft.peers.is_empty() {
+        return
+    }
+    let failed: Option<seeker_core.SeekerError> = .None
+    for i in 0..e.indices.len() {
+        if e.indices[i].settings.refresh_interval_ms >= 0 || e.indices[i].touched.len() == 0 {
+            continue
+        }
+        let marked = e.indices[i].touched.clone()
+        let done: Result<bool, seeker_core.SeekerError> = try e.republish_pin(i, marked)
+        if done is .Err(err) && failed is .None {
+            failed = .Some(err.clone())
+        }
+    }
+    if failed is .Some(err) {
+        fail err.clone()
+    }
+}
+
+/// After a refused write: publishes what it marked, unless the fault was the server's, which may
+/// have left a write unsynced. False when a publication failed, keeping the old pin; the caller
+/// reports the refusal either way.
+priv fn BloodseekerEngine.publish_refused(mut e: BloodseekerEngine, err: seeker_core.SeekerError, q: Vec<(str, str)>) -> bool needs { std.sys.Fs } {
+    if err.status >= 500 {
+        return true
+    }
+    let published: Result<(), seeker_core.SeekerError> = try e.publish_touched(q)
+    published.is_ok()
+}
+
+/// The reply of one direct write, refreshed and published as the request asked.
+pub fn BloodseekerEngine.finish_write(mut e: BloodseekerEngine, move result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError>, target: str, q: Vec<(str, str)>) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    match move result {
+        .Ok(reply) => {
+            e.after_write(target, q)?
+            e.publish_touched(q)?
+            move reply
+        },
+        .Err(err) => {
+            let _ = e.publish_refused(err, q)
+            fail err.clone()
+        },
+    }
+}
+
+/// Whether a bulk reply holds an item that failed through the server's fault.
+fn bulk_server_fault(reply: seeker_core.JsonVal) -> bool {
+    let items = (reply.get("items") ?? jobj0()).as_array() ?? []
+    for item in items {
+        for op in fields_of(item) {
+            if ((op.1.get("status") ?? ju(0)).as_i64() ?? 0) >= 500 {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn meta_text(meta: seeker_core.JsonVal, key: str, fallback: str) -> str {
     let v = sget(meta, key)
     if v.is_empty() { fallback.clone() } else { v }
@@ -64,6 +126,11 @@ priv fn BloodseekerEngine.bulk_ready(mut e: BloodseekerEngine, default_index: st
     // Synced before replying even when an item or a later step failed.
     e.end_batch()?
     e.after_write(default_index, q)?
+    let published: Result<(), seeker_core.SeekerError> = try e.publish_touched(q)
+    // A failed item is the original fault, so the items are reported over the publication.
+    if published is .Err(err) && !bulk_server_fault(reply) {
+        fail err.clone()
+    }
     move reply
 }
 
@@ -551,6 +618,7 @@ priv fn BloodseekerEngine.commit_prepared(mut e: BloodseekerEngine, i: u64, s: u
     let op_type: str = if a.id.is_empty() { "create" } else { a.op_type.clone() }
     e.indices[i].shards[s].restamp()
     e.indices[i].shards[s].shard.set_bulk_mode(e.batching)
+    e.touch(i, s)
     let outcome = e.indices[i].shards[s].shard.index_doc_prepared(id, a.routing, move prepared, op_type, a.if_seq_no, a.if_primary_term, a.version, a.version_type)?
     e.indices[i].shards[s].dirty = true
     e.indices[i].gen += 1
@@ -619,11 +687,22 @@ priv fn BloodseekerEngine.bulk_item_mode(mut e: BloodseekerEngine, verb: str, a:
     if verb == "delete" {
         return e.delete_document_mode(a, allow_missing_tombstone)?
     }
-    let doc = seeker_core.JsonVal.parse_bytes(source)?
+    let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse_bytes(source)
+    if parsed is .Err(err) {
+        if verb == "index" {
+            e.touch_unparsed(a)
+        }
+        fail err.clone()
+    }
+    let doc = parsed?
     if verb == "update" {
         return e.update_document(a, doc)?
     }
-    e.index_document(a, doc)?
+    let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.index_document(a, doc)
+    if result is .Err(_) && verb == "index" {
+        e.touch_refused(a, doc)
+    }
+    result?
 }
 
 fn mget_error(index: str, id: str, err: seeker_core.SeekerError) -> seeker_core.JsonVal {

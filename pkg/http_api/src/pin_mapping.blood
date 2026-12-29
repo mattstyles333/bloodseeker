@@ -1,0 +1,37 @@
+namespace seeker_http
+
+/// Why a partial pin cannot prove its merged mapping from its frozen snapshots and declared
+/// mapping. Every refusal fails closed: no partial merged mapping is exposed as proven.
+@derive(Copy, Eq, Show)
+enum PinMappingRefusal {
+    /// A frozen shard mapping could not be merged into the declared mapping or an earlier
+    /// frozen shard mapping. A partial merge is never treated as the pin's mapping.
+    MergeFailed,
+}
+
+/// Provenance of a `PublishedIndex` merged mapping.
+@derive(Copy, Eq, Show)
+enum PinMappingState {
+    /// A full publication or PIT snapshot: unchanged ordinary `merged_mapping` behaviour.
+    Published,
+    /// A partial pin: strictly derived from its matching declared mapping and the mappings of
+    /// its ordered frozen shard snapshots, with every merge succeeding.
+    Proven,
+    /// A partial pin whose mapping could not be proven: retained shards belong to another
+    /// declared mapping, an earlier unproven pin was reused, or a merge failed. Its `mapping`
+    /// must not be trusted.
+    Unproven,
+}
+
+/// Derives a partial pin's merged mapping from `declared` and the mappings of its ordered frozen
+/// shard snapshots. Any failed merge refuses the entire mapping instead of continuing with a
+/// partial one.
+fn derive_pin_mapping(declared: seeker_core.IndexMapping, shards: Vec<seeker_core.IndexMapping>) -> Result<seeker_core.IndexMapping, PinMappingRefusal> {
+    let merged = declared.clone()
+    for s in 0..shards.len() {
+        if try { seeker_core.IndexMapping.merge(mut merged, shards[s])? } is .Err(_) {
+            return .Err(.MergeFailed)
+        }
+    }
+    .Ok(move merged)
+}
