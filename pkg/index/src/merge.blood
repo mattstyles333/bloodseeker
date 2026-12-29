@@ -103,10 +103,11 @@ fn Segment.load_table(g: Segment, path: str) -> Option<NestedTable> fails { seek
 fn merge_field(sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, name: str) -> Option<FieldIndex> fails { seeker_core.SeekerError } {
     let fields: Vec<FieldIndex> = []
     let lives: Vec<std.BitSet> = []
+    let untouched: Vec<bool> = []
     let docs: Vec<(u32, u64)> = []
     for i in 0..sources.len() {
-        let read: Result<Option<FieldIndex>, seeker_core.SeekerError> = std.sync.Shared.with(sources[i], { g => try { g.load_field(name)? } })
-        let found: Option<FieldIndex> = match read {
+        let read: Result<(u64, Option<FieldIndex>), seeker_core.SeekerError> = std.sync.Shared.with(sources[i], { g => try { (g.doc_ids.len(), g.load_field(name)?) } })
+        let (seg_total, found) = match read {
             .Ok(x) => x.clone(),
             .Err(e) => fail e.clone(),
         }
@@ -118,6 +119,7 @@ fn merge_field(sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, na
         }
         fields.push(field.clone())
         lives.push(live[i].clone())
+        untouched.push(live[i].len() == seg_total)
     }
     if docs.is_empty() {
         return .None
@@ -155,7 +157,7 @@ fn merge_field(sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, na
             }
         }
     }
-    merge_terms(mut out, fields, lives)
+    merge_terms(mut out, fields, lives, untouched)
     out.order()
     out.dv.compact_to_ords()
     .Some(move out)
@@ -211,43 +213,83 @@ fn merge_table(sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, pa
 }
 
 /// Walks the sorted dictionaries together and copies live postings without decoding them.
-fn merge_terms(mut out: FieldIndex, fields: Vec<FieldIndex>, lives: Vec<std.BitSet>) {
+fn merge_terms(mut out: FieldIndex, fields: Vec<FieldIndex>, lives: Vec<std.BitSet>, untouched: Vec<bool>) {
     let next: Vec<u64> = []
     for _ in fields {
         next.push(0)
     }
-    let term: Vec<u8> = []
+    let matched: Vec<u64> = []
     // (doc, part, payload start, payload end)
     let hits: Vec<(u32, u64, u64, u64)> = []
     let data: Vec<u8> = []
     loop {
-        term.clear()
-        let found = false
+        matched.clear()
+        let win_k: u64 = 0
+        let win_idx: u64 = 0
+        let win_from: u64 = 0
+        let win_to: u64 = 0
         for k in 0..fields.len() {
             if next[k] >= fields[k].term_count() {
                 continue
             }
-            if !found || fields[k].compare_term(next[k], term.view_of()) < 0 {
-                found = true
-                let from = fields[k].term_off[next[k]].to_u64()
-                let to = fields[k].term_off[next[k] + 1].to_u64()
-                term.clear()
-                term.push_bytes(fields[k].term_bytes[from..to])
+            let idx = next[k]
+            let from = fields[k].term_off[idx].to_u64()
+            let to = fields[k].term_off[idx + 1].to_u64()
+            if matched.is_empty() {
+                win_k = k
+                win_idx = idx
+                win_from = from
+                win_to = to
+                matched.push(k)
+            } else {
+                let cmp = compare_bytes(fields[k].term_bytes[from..to], fields[win_k].term_bytes[win_from..win_to])
+                if cmp < 0 {
+                    win_k = k
+                    win_idx = idx
+                    win_from = from
+                    win_to = to
+                    matched.clear()
+                    matched.push(k)
+                } else if cmp == 0 {
+                    matched.push(k)
+                }
             }
         }
-        if !found {
+        if matched.is_empty() {
             break
         }
-        hits.clear()
-        for k in 0..fields.len() {
-            if next[k] >= fields[k].term_count() || fields[k].compare_term(next[k], term.view_of()) != 0 {
-                continue
+        if matched.len() == 1 && untouched[win_k] {
+            let df = fields[win_k].term_df[win_idx]
+            let p_from = fields[win_k].term_start[win_idx].to_u64()
+            let p_to = fields[win_k].term_end(win_idx)
+            if df > 0 && p_from < p_to && p_to <= fields[win_k].posts.len() {
+                out.add_term(fields[win_k].term_bytes[win_from..win_to], df, fields[win_k].posts[p_from..p_to])
             }
-            for d in fields[k].term_docs(next[k]) {
-                if lives[k].get(d.0.to_u64()) {
-                    let end = d.1
-                    let _ = skip_payload(fields[k].posts.view_of(), mut end)
-                    hits.push((d.0, k, d.1, end))
+            next[win_k] += 1
+            continue
+        }
+        hits.clear()
+        let ordered = true
+        let prev_doc: u32 = 0
+        let have_prev = false
+        for k in matched {
+            let t = next[k]
+            let src = fields[k].posts.view_of()
+            let pos = fields[k].term_start[t].to_u64()
+            let end = fields[k].term_end(t)
+            let doc: u32 = 0
+            let all_live = untouched[k]
+            while pos < end {
+                doc += read_n(src, mut pos).to_u32()
+                let pay_start = pos
+                let _ = skip_payload(src, mut pos)
+                if all_live || lives[k].get(doc.to_u64()) {
+                    if have_prev && doc <= prev_doc {
+                        ordered = false
+                    }
+                    prev_doc = doc
+                    have_prev = true
+                    hits.push((doc, k, pay_start, pos))
                 }
             }
             next[k] += 1
@@ -255,8 +297,9 @@ fn merge_terms(mut out: FieldIndex, fields: Vec<FieldIndex>, lives: Vec<std.BitS
         if hits.is_empty() {
             continue
         }
-        // Sources may interleave doc ids, so restore posting order.
-        hits.sort()
+        if !ordered {
+            hits.sort()
+        }
         data.clear()
         let last: u32 = 0
         for h in hits {
@@ -264,6 +307,6 @@ fn merge_terms(mut out: FieldIndex, fields: Vec<FieldIndex>, lives: Vec<std.BitS
             data.push_bytes(fields[h.1].posts[h.2..h.3])
             last = h.0
         }
-        out.add_term(term.view_of(), hits.len().to_u32(), data.view_of())
+        out.add_term(fields[win_k].term_bytes[win_from..win_to], hits.len().to_u32(), data.view_of())
     }
 }

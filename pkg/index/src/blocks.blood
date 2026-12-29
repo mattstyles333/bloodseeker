@@ -149,21 +149,35 @@ fn FieldRef.find_term(f: FieldRef, src: [u8], term: str) -> Option<(u64, u64, u6
     .Some((range.0, range.1, d.terms.term(buf, i).len))
 }
 
-/// Inflates the chunks covering logical posting bytes `from..to` into `cache`.
+/// Inflates the chunks covering logical posting bytes `from..to` into `cache`, reusing any
+/// chunk already present in `cache`.
 fn FieldRef.fill_posts(f: FieldRef, src: [u8], from: u64, to: u64, mut cache: PostCache) {
     let first = from / POST_BLOCK
     let last = (std.num.max(to, from + 1) - 1) / POST_BLOCK
+    let old_lo = cache.lo
+    let old_hi = cache.lo + cache.data.len()
     let data: Vec<u8> = []
     if first != last {
         data = Vec.with_capacity(std.num.min((last + 1) * POST_BLOCK, f.posts_raw_len) - first * POST_BLOCK)
     }
     for k in first..=last {
-        let s = slice_at(src, f.post_block_off, f.posts, k)
-        let part = inflate(src[s.off..s.off + s.len], POST_BLOCK)
-        if k == first && first == last {
-            data = part
+        let c_lo = k * POST_BLOCK
+        let c_hi = std.num.min((k + 1) * POST_BLOCK, f.posts_raw_len)
+        if !cache.data.is_empty() && c_lo >= old_lo && c_hi <= old_hi {
+            data.push_bytes(cache.data[c_lo - old_lo..c_hi - old_lo])
         } else {
-            data.push_bytes(part.view_of())
+            let s = slice_at(src, f.post_block_off, f.posts, k)
+            let part = inflate(src[s.off..s.off + s.len], POST_BLOCK)
+            if part.len() != c_hi - c_lo {
+                cache.lo = 0
+                cache.data = []
+                return
+            }
+            if k == first && first == last {
+                data = part
+            } else {
+                data.push_bytes(part.view_of())
+            }
         }
     }
     cache.lo = first * POST_BLOCK
@@ -181,7 +195,7 @@ fn FieldRef.with_posts<R>(f: FieldRef, src: [u8], from: u64, to: u64, mut cache:
     if cache.data.is_empty() || start < cache.lo || end > cache.lo + cache.data.len() {
         f.fill_posts(src, start, end, mut cache)
     }
-    if end > cache.lo + cache.data.len() {
+    if cache.data.is_empty() || start < cache.lo || end > cache.lo + cache.data.len() {
         let none: Vec<u8> = []
         return g(none.view_of())
     }

@@ -785,12 +785,19 @@ fn prepare_ahead(view: std.sync.Shared<View>, checked: CheckedBulk) -> Vec<Optio
     }
     let lines = bulk_line_views(checked.text, checked.lines)
     std.sync.Shared.with(view, { v =>
+        let budget = PREPARE_BATCH
         for i in 0..v.indices.len() {
+            if budget < 4 {
+                break
+            }
             std.sync.Shared.with(v.indices[i], { x =>
                 if x.plain {
                     let todo: Vec<Todo> = []
                     let shards = view_shard_count(x)
                     for k in 0..checked.ops.len() {
+                        if todo.len() >= budget {
+                            break
+                        }
                         let a = checked.ops[k].args.clone()
                         if !is_document(checked.ops[k]) || (!a.pipeline.is_empty() && a.pipeline != "_none") || a.id.len() > 512 {
                             continue
@@ -808,12 +815,14 @@ fn prepare_ahead(view: std.sync.Shared<View>, checked: CheckedBulk) -> Vec<Optio
                         todo.push(Todo { op: k, shard, id: a.id.clone(), source: std.bytes.of_str(lines[checked.ops[k].source_at]) })
                     }
                     if todo.len() >= 4 {
+                        let dispatched = todo.len()
                         std.sync.Shared.with(x.published, { p =>
                             if p.schema == x.schema {
                                 if x.capture is .Some(c) {
                                     std.sync.Shared.with(c, { cap =>
                                         std.sync.Shared.with(p.analyzer, { a => prepare_all(cap.shards, a, x.uuid, x.schema, todo, mut slots) })
                                     })
+                                    budget -= dispatched
                                 }
                             }
                         })

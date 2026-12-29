@@ -50,7 +50,11 @@ priv fn accumulate_level<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache:
 }
 
 priv fn bucket_state<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, key: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    seeker_core.json_obj([("k", key.clone()), ("n", jint(docs.len())), ("s", accumulate_level(r, mut cache, spec.subs, docs, now_ms)?)])
+    let prev_root = cache.at_root
+    cache.at_root = false
+    let sub: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try accumulate_level(r, mut cache, spec.subs, docs, now_ms)
+    cache.at_root = prev_root
+    seeker_core.json_obj([("k", key.clone()), ("n", jint(docs.len())), ("s", sub?)])
 }
 
 priv fn live_docs<R: ?Discard + seeker_core.ShardReader>(r: R) -> Vec<Doc> {
@@ -73,7 +77,13 @@ priv fn accumulate_single<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache
         "sampler" => sample(spec, docs),
         _ => missing_docs(r, mut cache, spec, docs)?,
     }
-    bucket_state(r, mut cache, spec, seeker_core.json_null(), members, now_ms)?
+    let prev_global = cache.in_global
+    if spec.kind == "global" {
+        cache.in_global = true
+    }
+    let out: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try bucket_state(r, mut cache, spec, seeker_core.json_null(), members, now_ms)
+    cache.in_global = prev_global
+    out?
 }
 
 priv fn sample(spec: AggSpec, docs: [Doc]) -> Vec<Doc> {
@@ -702,7 +712,7 @@ priv fn group_adjacency<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: 
     let separator = p_str(spec.params, "separator", "&")
     let members: Vec<Vec<Doc>> = []
     for filter in filters {
-        members.push(filter_docs(r, mut cache, filter.1, docs, now_ms)?)
+        members.push(cached_filter(r, mut cache, filter.1, docs, now_ms)?)
     }
     let buckets: Vec<seeker_core.JsonVal> = []
     for i in 0..filters.len() {
