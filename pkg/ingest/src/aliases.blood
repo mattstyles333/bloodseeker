@@ -201,11 +201,16 @@ priv fn action_indices(state: seeker_core.ClusterState, cfg: seeker_core.JsonVal
     out
 }
 
-priv fn apply_one(mut state: seeker_core.ClusterState, kind: str, cfg: seeker_core.JsonVal, mut touched: Vec<str>) fails { seeker_core.SeekerError } {
+priv fn apply_one(mut state: seeker_core.ClusterState, kind: str, cfg: seeker_core.JsonVal, mut touched: Vec<str>, frozen: Option<Vec<str>>) fails { seeker_core.SeekerError } {
     if kind != "add" && kind != "remove" && kind != "remove_index" {
         fail bad("unknown alias action [$kind]")
     }
-    let indices = action_indices(state, cfg)?
+    let indices: Vec<str> = []
+    if frozen is .Some(list) {
+        indices = list.clone()
+    } else {
+        indices = action_indices(state, cfg)?
+    }
     if kind == "remove_index" {
         for index in indices {
             forget_index(mut state, index)?
@@ -321,9 +326,37 @@ priv fn check_plural(v: seeker_core.JsonVal, what: str) fails { seeker_core.Seek
     }
 }
 
-priv fn check_object(v: seeker_core.JsonVal, what: str) fails { seeker_core.SeekerError } {
-    if !(v is .Object { .. }) {
-        fail shape_error("[$what] must be an object")
+priv fn check_filter(v: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let fields: Vec<(str, seeker_core.JsonVal)> = match v {
+        .Object { fields } => fields.clone(),
+        _ => fail shape_error("[filter] must be an object"),
+    }
+    if fields.len() != 1 {
+        fail shape_error("[filter] must have exactly one [term] clause")
+    }
+    if fields[0].0 != "term" {
+        fail shape_error("[filter] must have exactly one [term] clause")
+    }
+    let term: Vec<(str, seeker_core.JsonVal)> = match fields[0].1.clone() {
+        .Object { fields } => fields.clone(),
+        _ => fail shape_error("[filter] [term] must be an object"),
+    }
+    if term.len() != 1 {
+        fail shape_error("[filter] [term] must have exactly one field")
+    }
+    if term[0].0.is_empty() {
+        fail shape_error("[filter] [term] must have exactly one field")
+    }
+    match term[0].1.clone() {
+        .Bool { .. } => {},
+        .Int { .. } => {},
+        .Str { .. } => {},
+        .Float { val } => {
+            if !std.f64.is_finite(val) {
+                fail shape_error("[filter] [term] value must be a scalar")
+            }
+        },
+        _ => fail shape_error("[filter] [term] value must be a scalar"),
     }
 }
 
@@ -362,7 +395,7 @@ priv fn validate_action_payload(kind: str, cfg: seeker_core.JsonVal) fails { see
             check_singular(value, "alias")?
             names += 1
         } else if key == "filter" {
-            check_object(value, "filter")?
+            check_filter(value)?
         }
     }
     if targets != 1 {
@@ -411,12 +444,17 @@ pub fn validate_destructive_aliases(body: seeker_core.JsonVal) fails { seeker_co
     }
 }
 
-priv fn reject_same_target_add_remove_index(state: seeker_core.ClusterState, actions: Vec<seeker_core.JsonVal>) fails { seeker_core.SeekerError } {
+// Resolves add and remove_index targets once against the original state.
+// The per-action lists freeze remove_index targets so an alias added by an
+// earlier sibling cannot widen a later destructive action on the clone.
+priv fn destructive_targets(state: seeker_core.ClusterState, actions: Vec<seeker_core.JsonVal>) -> Vec<Vec<str>> fails { seeker_core.SeekerError } {
+    let frozen: Vec<Vec<str>> = []
     let added: Vec<str> = []
     let removed: Vec<str> = []
     for action in actions {
         let entry: Vec<(str, seeker_core.JsonVal)> = action.as_object() ?? []
         if entry.len() != 1 {
+            frozen.push([])
             continue
         }
         let op = entry[0].0.clone()
@@ -425,10 +463,15 @@ priv fn reject_same_target_add_remove_index(state: seeker_core.ClusterState, act
             for name in action_indices(state, cfg)? {
                 add_unique(mut added, name)
             }
+            frozen.push([])
         } else if op == "remove_index" {
-            for name in action_indices(state, cfg)? {
+            let targets = action_indices(state, cfg)?
+            for name in targets.clone() {
                 add_unique(mut removed, name)
             }
+            frozen.push(targets)
+        } else {
+            frozen.push([])
         }
     }
     for name in added {
@@ -436,6 +479,7 @@ priv fn reject_same_target_add_remove_index(state: seeker_core.ClusterState, act
             fail seeker_core.SeekerError.index_not_found(name)
         }
     }
+    frozen
 }
 
 /// Applies `{"actions": [...]}` atomically: on any error `state` is left unchanged.
@@ -448,16 +492,24 @@ pub fn apply_alias_actions(mut state: seeker_core.ClusterState, body: seeker_cor
         fail bad("No action specified")
     }
     let next = state.clone()
-    if destructive {
-        reject_same_target_add_remove_index(next, actions)?
-    }
+    let frozen: Vec<Vec<str>> = if destructive {
+        destructive_targets(state, actions)?
+    } else { [] }
     let touched: Vec<str> = []
+    let at: u64 = 0
     for action in actions {
         let entry: Vec<(str, seeker_core.JsonVal)> = action.as_object() ?? []
         if entry.len() != 1 {
             fail bad("each alias action must have exactly one type")
         }
-        apply_one(mut next, entry[0].0, entry[0].1, mut touched)?
+        let pre: Option<Vec<str>> = .None
+        if destructive {
+            if entry[0].0 == "remove_index" {
+                pre = .Some(frozen[at].clone())
+            }
+        }
+        apply_one(mut next, entry[0].0, entry[0].1, mut touched, pre)?
+        at += 1
     }
     for name in touched {
         if next.indices.contains(name) {

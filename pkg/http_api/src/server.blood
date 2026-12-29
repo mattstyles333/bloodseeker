@@ -384,38 +384,52 @@ priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.S
                     },
                 }
             } else if has_peers && is_peer_write_call(request.call) {
-                let outcome: Result<ReplayPlan, BulkPreflightRefusal> = if request.unpacked is .Some(bytes) {
-                    replay_bulk_plan(bytes.view_of())
+                // With peers configured, every envelope is validated whole before any field
+                // is coerced or any bulk plan is made, so a repeated `path` never reaches
+                // planning or execution. Without peers this branch is skipped and the
+                // engine's no-peer refusal still comes first under the gate. The envelope
+                // is parsed exactly once here and carried into the engine in the plan.
+                let envelope: Result<seeker_core.JsonVal, seeker_core.SeekerError> = if request.unpacked is .Some(bytes) {
+                    try checked_peer_operation(bytes.view_of())
                 } else {
-                    replay_bulk_plan(body)
+                    try checked_peer_operation(body)
                 }
-                match outcome {
-                    .Ok(plan) => {
-                        // An alias replay is refused here, before the writer, on its raw envelope.
-                        let inner_req: Option<seeker_core.JsonVal> = match plan.parsed.clone() {
-                            .Some(req) => .Some(req),
-                            .None => .None,
-                        }
-                        if inner_req is .Some(req) {
-                            if peer_body_is_alias(req) {
-                                let refusal: Result<seeker_core.JsonVal, seeker_core.SeekerError> = if request.unpacked is .Some(bytes) {
-                                    try checked_peer_operation(bytes.view_of())
-                                } else {
-                                    try checked_peer_operation(body)
-                                }
-                                if refusal is .Err(err) {
+                match envelope {
+                    .Err(err) => {
+                        release_view(move view)
+                        std.sync.Shared.with_mutex(aux, { mut a => a.request_total += 1 })
+                        return error_reply(err.clone())
+                    },
+                    .Ok(req) => {
+                        // An alias replay is also parsed- and shape-checked here, before
+                        // the writer, and its one parsed inner body rides in the plan.
+                        let alias_body: Option<seeker_core.JsonVal> = .None
+                        if peer_body_is_alias(req) {
+                            let parsed_alias: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try {
+                                let inner = parse_body(std.bytes.of_str(sget(req, "body")).view_of())?
+                                seeker_ingest.validate_destructive_aliases(inner)?
+                                move inner
+                            }
+                            match parsed_alias {
+                                .Ok(parsed_inner) => alias_body = .Some(move parsed_inner),
+                                .Err(err) => {
                                     release_view(move view)
                                     std.sync.Shared.with_mutex(aux, { mut a => a.request_total += 1 })
                                     return error_reply(err.clone())
-                                }
+                                },
                             }
                         }
-                        replay = move plan
-                    },
-                    .Err(refusal) => {
-                        release_view(move view)
-                        std.sync.Shared.with_mutex(aux, { mut a => a.request_total += 1 })
-                        return error_reply(refusal.error)
+                        let outcome: Result<ReplayPlan, BulkPreflightRefusal> = replay_bulk_plan(move req)
+                        match outcome {
+                            .Ok(plan) => {
+                                replay = ReplayPlan { parsed: move plan.parsed, checked: move plan.checked, alias: move alias_body }
+                            },
+                            .Err(refusal) => {
+                                release_view(move view)
+                                std.sync.Shared.with_mutex(aux, { mut a => a.request_total += 1 })
+                                return error_reply(refusal.error)
+                            },
+                        }
                     },
                 }
             }
@@ -464,9 +478,14 @@ priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.S
     let out = engine.execute(request, body, checked, move replay)
     engine.ahead = []
     std.sync.Shared.with_mutex(aux, { mut a => a.give_back(mut engine) })
-    // Before the cells and the gate open, so that a reply never precedes what it acknowledges.
-    engine.ensure_cells()
-    engine.publish(hub)
+    // An alias batch refused before install changed nothing: publish nothing, create no
+    // cells and refresh nothing for it. Every other outcome — success and any failure
+    // after effects were attempted, including saving — publishes exactly as before.
+    if !engine.pre_effect_refused {
+        // Before the cells and the gate open, so that a reply never precedes what it acknowledges.
+        engine.ensure_cells()
+        engine.publish(hub)
+    }
     engine.detach()
     gate_release_write(gate, move engine)
     out

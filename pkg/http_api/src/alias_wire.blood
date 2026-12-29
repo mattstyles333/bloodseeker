@@ -9,8 +9,9 @@ priv struct AliasWireDup {
 /// Refuses a destructive `_aliases` request whose raw wire text repeats a decoded object key.
 ///
 /// A request is destructive when any action occurrence has the decoded operation key
-/// `remove_index`, including an escaped key or one in a later occurrence of a repeated top-level
-/// `actions` key. Only then are repeated keys checked across the whole body, including add and
+/// `remove_index`, including an escaped key, one in a later occurrence of a repeated top-level
+/// `actions` key, or one in a malformed non-array `actions` value (an entry object, or an entry
+/// nested through arrays). Only then are repeated keys checked across the whole body, including add and
 /// remove siblings and filter objects. Ordinary standalone add and remove requests keep their
 /// existing handling, including repeated keys. `body` is scanned with the bounded JSON pull
 /// parser, and malformed input is left to the shared body parser so its error is unchanged.
@@ -65,8 +66,22 @@ priv fn scan_alias_value(mut cur: std.json.Pull, root: bool) -> (bool, Option<Al
             loop {
                 let .Some(raw) = cur.next_field_key()? else { break }
                 let name = std.json.key_str(raw)?
-                if !keys.insert(name.clone()) && duplicate is .None {
+                let repeated = !keys.insert(name.clone())
+                if repeated && duplicate is .None {
                     duplicate = .Some(AliasWireDup { name: name.clone(), root: root })
+                }
+                // A repeated root `actions` key wins over an earlier nested duplicate; it is
+                // only reported when the request proves destructive, which is known on return.
+                if repeated && root && name == "actions" {
+                    let wins = false
+                    if duplicate is .Some(hit) {
+                        if !hit.root {
+                            wins = true
+                        }
+                    }
+                    if wins {
+                        duplicate = .Some(AliasWireDup { name: name.clone(), root: true })
+                    }
                 }
                 let (below_destructive, below_duplicate) = if root && name == "actions" {
                     scan_alias_actions(mut cur)?
@@ -111,9 +126,13 @@ priv fn scan_alias_value(mut cur: std.json.Pull, root: bool) -> (bool, Option<Al
     }
 }
 
-/// The value of a top-level `actions` field: an array of action entries, or anything else left to
-/// the parsed validation.
+/// The value of a top-level `actions` field: an array of action entries, an object treated as a
+/// single malformed entry so a destructive occurrence is still recognised before collapse, or
+/// anything else left to the parsed validation.
 priv fn scan_alias_actions(mut cur: std.json.Pull) -> (bool, Option<AliasWireDup>) fails { std.json.Bad } {
+    if cur.peek_kind()? is .Object {
+        return scan_alias_action(mut cur)?
+    }
     if !(cur.peek_kind()? is .Array) {
         return scan_alias_value(mut cur, false)?
     }
@@ -137,9 +156,31 @@ priv fn scan_alias_actions(mut cur: std.json.Pull) -> (bool, Option<AliasWireDup
     (destructive, duplicate)
 }
 
-/// One action entry object. Its decoded operation key marks whether the request is destructive;
-/// every key in the entry and its nested payloads still takes part in duplicate detection.
+/// One action entry, or arrays nested around entries in a malformed `actions` value. A direct
+/// decoded operation key of an entry object marks whether the request is destructive; keys in
+/// entry payloads (including filters) do not. Every key in the entry and its nested payloads
+/// still takes part in duplicate detection.
 priv fn scan_alias_action(mut cur: std.json.Pull) -> (bool, Option<AliasWireDup>) fails { std.json.Bad } {
+    if cur.peek_kind()? is .Array {
+        cur.enter_array()?
+        let destructive = false
+        let duplicate: Option<AliasWireDup> = .None
+        loop {
+            if cur.next_elem_kind()? is .None {
+                break
+            }
+            let (below_destructive, below_duplicate) = scan_alias_action(mut cur)?
+            if below_destructive {
+                destructive = true
+            }
+            if duplicate is .None {
+                if below_duplicate is .Some(hit) {
+                    duplicate = .Some(AliasWireDup { name: hit.name.clone(), root: hit.root })
+                }
+            }
+        }
+        return (destructive, duplicate)
+    }
     if !(cur.peek_kind()? is .Object) {
         return scan_alias_value(mut cur, false)?
     }
