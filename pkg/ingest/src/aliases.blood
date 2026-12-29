@@ -347,6 +347,10 @@ priv fn check_filter(v: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
     if term[0].0.is_empty() {
         fail shape_error("[filter] [term] must have exactly one field")
     }
+    // boost and _name are term options, never the field itself.
+    if term[0].0 == "boost" || term[0].0 == "_name" {
+        fail shape_error("[filter] [term] must have exactly one field")
+    }
     match term[0].1.clone() {
         .Bool { .. } => {},
         .Int { .. } => {},
@@ -444,9 +448,49 @@ pub fn validate_destructive_aliases(body: seeker_core.JsonVal) fails { seeker_co
     }
 }
 
-// Resolves add and remove_index targets once against the original state.
-// The per-action lists freeze remove_index targets so an alias added by an
-// earlier sibling cannot widen a later destructive action on the clone.
+/// Resolves one destructive action's index operands against the original
+/// state to concrete indices only: an exact alias is refused, and a
+/// wildcard matches concrete indices, never alias or stream names.
+priv fn plan_indices(state: seeker_core.ClusterState, cfg: seeker_core.JsonVal) -> Vec<str> fails { seeker_core.SeekerError } {
+    let out: Vec<str> = []
+    for expr in both(cfg, "index", "indices")? {
+        let found: Vec<str> = []
+        if expr.contains("*") || expr == "_all" {
+            let pattern = if expr == "_all" { "*" } else { expr.clone() }
+            let hidden = pattern.starts_with(".")
+            for index in state.indices {
+                if glob(pattern, index) && (hidden || !index.starts_with(".")) {
+                    add_unique(mut found, index)
+                }
+            }
+        } else if state.indices.contains(expr) {
+            found.push(expr.clone())
+        } else {
+            let is_alias = false
+            for a in state.aliases {
+                if a.alias == expr {
+                    is_alias = true
+                }
+            }
+            if is_alias {
+                fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "The provided expression [$expr] matches an alias, specify the corresponding concrete indices instead.")
+            }
+            fail seeker_core.SeekerError.index_not_found(expr)
+        }
+        if found.is_empty() {
+            fail seeker_core.SeekerError.index_not_found(expr)
+        }
+        for name in found {
+            add_unique(mut out, name)
+        }
+    }
+    out
+}
+
+// Compiles every destructive action's targets once against the original
+// state, add and remove siblings included, so applying the batch on the
+// clone never re-resolves an index expression an earlier sibling could
+// widen or narrow.
 priv fn destructive_targets(state: seeker_core.ClusterState, actions: Vec<seeker_core.JsonVal>) -> Vec<Vec<str>> fails { seeker_core.SeekerError } {
     let frozen: Vec<Vec<str>> = []
     let added: Vec<str> = []
@@ -459,15 +503,17 @@ priv fn destructive_targets(state: seeker_core.ClusterState, actions: Vec<seeker
         }
         let op = entry[0].0.clone()
         let cfg = entry[0].1.clone()
-        if op == "add" {
-            for name in action_indices(state, cfg)? {
-                add_unique(mut added, name)
+        if op == "add" || op == "remove" || op == "remove_index" {
+            let targets = plan_indices(state, cfg)?
+            if op == "add" {
+                for name in targets.clone() {
+                    add_unique(mut added, name)
+                }
             }
-            frozen.push([])
-        } else if op == "remove_index" {
-            let targets = action_indices(state, cfg)?
-            for name in targets.clone() {
-                add_unique(mut removed, name)
+            if op == "remove_index" {
+                for name in targets.clone() {
+                    add_unique(mut removed, name)
+                }
             }
             frozen.push(targets)
         } else {
@@ -504,9 +550,7 @@ pub fn apply_alias_actions(mut state: seeker_core.ClusterState, body: seeker_cor
         }
         let pre: Option<Vec<str>> = .None
         if destructive {
-            if entry[0].0 == "remove_index" {
-                pre = .Some(frozen[at].clone())
-            }
+            pre = .Some(frozen[at].clone())
         }
         apply_one(mut next, entry[0].0, entry[0].1, mut touched, pre)?
         at += 1
