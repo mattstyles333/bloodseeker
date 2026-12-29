@@ -1,6 +1,6 @@
 # REST API compatibility
 
-Checked by reading the source, except the disabled `_source` update refusal for direct and bulk requests, which was compared with OpenSearch 2.19.2 and Elasticsearch 8.17.4. Term vectors, sorting and cursors, the request cache, `profile`, bulk ids and the write gaps (including refresh behaviour) were checked at `c23bc14959e0`; `_mtermvectors` request handling at `eada3c699d7c`; `_source` reads, search output and selectors at `acd3299faab3`; the rest at `f40279259c10`. Nothing here is certified against the OpenSearch or Elasticsearch test suites. "Supported" means the route exists with the usual request and response shapes, not that every parameter or edge case matches. Unrecognised options are often ignored without an error, so an HTTP 200 is not proof that an option took effect.
+Checked by reading the source, except the disabled `_source` update refusal for direct and bulk requests, which was compared with OpenSearch 2.19.2 and Elasticsearch 8.17.4. Term vectors, sorting and cursors, the request cache, `profile`, bulk ids and the write gaps (including refresh behaviour) were checked at `c23bc14959e0`; `_mtermvectors` request handling at `eada3c699d7c`; `_source` reads, search output and selectors at `acd3299faab3`; bulk terminal newline at `7fd9272088bb`, update guard refusals at `831efd3841d2`; the rest at `f40279259c10`. Nothing here is certified against the OpenSearch or Elasticsearch test suites. "Supported" means the route exists with the usual request and response shapes, not that every parameter or edge case matches. Unrecognised options are often ignored without an error, so an HTTP 200 is not proof that an option took effect.
 
 ## Supported routes
 
@@ -165,12 +165,35 @@ curl 'localhost:9200/notes/_mtermvectors?ids=1,2&fields=body'
 - Skip the cache with `?request_cache=false`, or set `index.requests.cache.enable` to `false`.
 - `profile: true` is accepted but no `profile` section is returned. Its only effect is to bypass the cache.
 
-### Bulk ids
+### Bulk ids and whole-request refusals
 
-- An `_id` longer than 512 bytes (not characters) on any `index` or `create` action rejects the whole `_bulk` request with a 400 before anything is written.
-- `create` on an existing id fails that item with a 409; other items still run. `index` replaces the document.
+`_bulk` is checked before any item runs: every action line is parsed and validated first. Some problems refuse the **whole request** with a 400 — no `items` array, nothing in that request is written, earlier valid items do not run, and that request does not create a missing index. Others fail only their item (an HTTP 200 reply with `errors: true`), and valid siblings still run. Do not assume a malformed request is safe in general: only the preflight refusals below have the nothing-written guarantee.
+
+Whole-request 400 refusals:
+
+- **The body must end with a newline.** After decoding, the last byte must be a line feed (`\n`), even when the final source line is complete JSON. Without it the request is refused with `The bulk request must be terminated by a newline [\n]`. A CRLF ending satisfies this (its last byte is a line feed), and extra blank lines at the end are fine. An empty or whitespace-only body is refused earlier with `request body is required`, and a body that is not valid UTF-8 is refused before that.
+- **Long ids.** An `_id` longer than 512 bytes (not characters) on an `index`, `create` or `update` action refuses the whole request with `_id is too long, must be no longer than 512 bytes`. `delete` actions are not covered by this check.
+- **Retried compare-and-write updates.** An `update` action whose metadata carries **both** `if_seq_no` and `if_primary_term`, together with a positive `retry_on_conflict` (a JSON integer or a decimal string, such as `3` or `"3"`), refuses the whole request with `compare and write operations can not be retried`. A `retry_on_conflict` of `0` does not trigger this. The pair must be in the action metadata: guard parameters on the `_bulk` URL are refused separately, and guards written inside the update source body are ignored. For the same action, the long-id refusal is reported before the retried-guards one, and an earlier guard or URL error wins over both.
+
+```sh
+printf '%s\n' \
+  '{"update": {"_index": "editions", "_id": "1", "if_seq_no": 3, "if_primary_term": 1, "retry_on_conflict": 2}}' \
+  '{"doc": {"status": "reviewed"}}' |
+  curl -X POST localhost:9200/_bulk --data-binary @- -H 'Content-Type: application/x-ndjson'
+# The refusal above is a whole-request 400: drop the final newline and the
+# terminal-newline rule refuses the request the same way.
+```
+
+Item failures, by contrast, leave valid siblings running:
+
+- A bad source line, a 409 conflict, a missing document on an `update`, or a mapping error fails only its item. An action line that is not a valid action, or has unusable versioning parameters, still rejects the whole request.
+- `create` on an existing id fails that item with a 409; `index` replaces the document.
 - `index` or `create` without an `_id` generates one; `update` and `delete` require it.
-- An action line that is not a valid action, or has unusable versioning parameters, also rejects the whole request. A bad source line fails only its item.
+
+Two gaps remain around guarded updates:
+
+- **Guarded upserts are not refused as a whole request.** An `update` that pairs metadata `if_seq_no`/`if_primary_term` with an `upsert`, or with `doc_as_upsert: true`, in its source body passes the refusals above (unless it also has a long id or a positive `retry_on_conflict`), so earlier items in the same request still run. If the document exists, the pair is checked as usual: a mismatch fails that item with a 409, and a match lets the update proceed. If the document is missing, the upsert takes the create path, which rejects compare-and-write, so that item fails with a 400 `create operations do not support compare and write` instead of creating the document — and the missing index has already been created by then (see below). OpenSearch refuses the combination for the whole request before anything runs, so do not send guarded upserts and expect that protection.
+- **Item failures can still create a missing index.** Once a request passes preflight, an `update` naming a missing index (with no upsert) creates that empty index and then fails its item as missing; earlier items have already run. The nothing-written guarantee above covers only the preflight refusals, not execution-time failures.
 
 ### Other behaviour to know
 
