@@ -129,10 +129,10 @@ fn ReplayPlan.none() -> ReplayPlan {
 
 /// Routes one decoded request.
 pub fn BloodseekerEngine.route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { seeker_core.SeekerError } {
-    e.route_planned(c, body, CheckedBulk.none(), ReplayPlan.none())?
+    e.route_planned(c, body, CheckedBulk.none(), ReplayPlan.none(), false)?
 }
 
-priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body: [u8], checked: CheckedBulk, move replay: ReplayPlan) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body: [u8], checked: CheckedBulk, move replay: ReplayPlan, external_http: bool) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let first = seg(c, 0)
     if first == "_internal" {
         return e.internal_planned(c, body, move replay)?
@@ -167,7 +167,7 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
         },
     }
     if !first.starts_with("_") || is_all_settings(c) {
-        return e.index_route_planned(c, body, checked, false, true)?
+        return e.index_route_planned(c, body, checked, false, external_http, true)?
     }
     match first {
         "_search" => {
@@ -187,7 +187,16 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
             e.search_reply("", body, c.q)?
         },
         "_msearch" => ok(e.msearch("", body, c.q)?),
-        "_bulk" => ok(e.bulk_planned("", body, c.q, checked, true)?),
+        "_bulk" => {
+            if external_http && !checked.present && !body.is_empty() {
+                let media: Result<(), seeker_core.SeekerError> = try check_bulk_media(c.headers)
+                if media is .Err(err) {
+                    e.pre_effect_refused = true
+                    fail err.clone()
+                }
+            }
+            ok(e.bulk_planned("", body, c.q, checked, true)?)
+        },
         "_mget" => e.mget_reply("", parse_body(body)?, c.q)?,
         "_count" => e.count_reply("", body, c.q)?,
         "_mtermvectors" => ok(e.mtermvectors("", parse_body(body)?, c.q)?),
@@ -321,12 +330,12 @@ fn exists(found: bool) -> HttpResponseData {
 }
 
 pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
-    e.index_route_planned(c, body, CheckedBulk.none(), false, false)?
+    e.index_route_planned(c, body, CheckedBulk.none(), false, false, false)?
 }
 
 /// `replay_doc` is true only on the peer-replay path (`_internal/shard/write` inner
 /// execution), never for ordinary writes: a failed document decode there is pre-effect.
-priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call, body: [u8], checked: CheckedBulk, replay_doc: bool, allow_missing_tombstone: bool) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call, body: [u8], checked: CheckedBulk, replay_doc: bool, external_http: bool, allow_missing_tombstone: bool) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let target = seg(c, 0)
     let op = seg(c, 1)
     let id = seg(c, 2)
@@ -442,7 +451,16 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
             e.after_write(target, c.q)?
             coded(status, out)
         },
-        "_bulk" => ok(e.bulk_planned(target, body, c.q, checked, allow_missing_tombstone)?),
+        "_bulk" => {
+            if external_http && !checked.present && !body.is_empty() {
+                let media: Result<(), seeker_core.SeekerError> = try check_bulk_media(c.headers)
+                if media is .Err(err) {
+                    e.pre_effect_refused = true
+                    fail err.clone()
+                }
+            }
+            ok(e.bulk_planned(target, body, c.q, checked, allow_missing_tombstone)?)
+        },
         "_mget" => e.mget_reply(target, parse_body(body)?, c.q)?,
         "_search" => {
             if id == "point_in_time" {
@@ -620,6 +638,10 @@ priv fn BloodseekerEngine.internal_planned(mut e: BloodseekerEngine, c: Call, bo
             e.pre_effect_refused = true
             fail bad("nested internal write")
         }
+        if peer_bulk_route(sget(request, "path")) {
+            e.pre_effect_refused = true
+            fail bad("peer shard/write does not accept bulk routes")
+        }
         let was_replicating = e.replicate
         e.replicate = false
         let result: Result<HttpResponseData, seeker_core.SeekerError> = match move alias_body {
@@ -679,7 +701,7 @@ pub fn BloodseekerEngine.index_or_cluster(mut e: BloodseekerEngine, c: Call, bod
 priv fn BloodseekerEngine.index_or_cluster_planned(mut e: BloodseekerEngine, c: Call, body: [u8], checked: CheckedBulk, replay_doc: bool) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let first = seg(c, 0)
     if !first.starts_with("_") {
-        return e.index_route_planned(c, body, checked, replay_doc, false)?
+        return e.index_route_planned(c, body, checked, replay_doc, false, false)?
     }
     if first == "_aliases" {
         e.alias_request(body)?
@@ -742,10 +764,11 @@ struct Inbound {
     call: Call,
     unpacked: Option<Vec<u8>>,
     early: Option<seeker_core.SeekerError>,
+    external_http: bool,
 }
 
 /// Parses the target and unpacks a gzip body. Needs no engine, so the server runs it outside the lock.
-fn decode_request(method: str, path: str, query: str, headers: Vec<(str, str)>, body: [u8], max_body: u64) -> Inbound {
+fn decode_request(method: str, path: str, query: str, headers: Vec<(str, str)>, body: [u8], max_body: u64, external_http: bool) -> Inbound {
     let call = Call { method: method.clone(), path: path.clone(), segs: path_segments(path), q: parse_query_pairs(query), headers: headers.clone() }
     let encoding = header_of(headers, "content-encoding") ?? ""
     let early: Option<seeker_core.SeekerError> = .None
@@ -760,7 +783,7 @@ fn decode_request(method: str, path: str, query: str, headers: Vec<(str, str)>, 
     if size > max_body {
         early = .Some(seeker_core.SeekerError.new(413, "content_too_long_exception", "entity content is too long"))
     }
-    Inbound { call: move call, unpacked: move unpacked, early: move early }
+    Inbound { call: move call, unpacked: move unpacked, early: move early, external_http }
 }
 
 /// Runs a decoded request against the engine, turning failures into Elasticsearch error bodies.
@@ -774,9 +797,9 @@ fn BloodseekerEngine.execute(mut e: BloodseekerEngine, r: Inbound, body: [u8], c
         return error_reply(err)
     }
     let result: Result<HttpResponseData, seeker_core.SeekerError> = if r.unpacked is .Some(bytes) {
-        try e.route_planned(r.call, bytes.view_of(), checked, move replay)
+        try e.route_planned(r.call, bytes.view_of(), checked, move replay, r.external_http)
     } else {
-        try e.route_planned(r.call, body, checked, move replay)
+        try e.route_planned(r.call, body, checked, move replay, r.external_http)
     }
     match move result {
         .Ok(out) => out,
@@ -786,7 +809,7 @@ fn BloodseekerEngine.execute(mut e: BloodseekerEngine, r: Inbound, body: [u8], c
 
 /// Handles one request and always answers.
 pub fn BloodseekerEngine.dispatch(mut e: BloodseekerEngine, method: str, path: str, query: str, headers: Vec<(str, str)>, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    let request = decode_request(method, path, query, headers, body, e.config.max_body_bytes)
+    let request = decode_request(method, path, query, headers, body, e.config.max_body_bytes, false)
     let out = e.execute(request, body, CheckedBulk.none(), ReplayPlan.none())
     finish(mut out, request.call)
     out
