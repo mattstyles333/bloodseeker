@@ -112,6 +112,16 @@ fn remove(mut s: seeker_index.Shard, k: u64, if_seq: Option<u64>, if_term: Optio
     }
 }
 
+/// The opt-in missing-delete operation: a durable tombstone, not `delete_doc`'s no-op.
+fn remove_missing(mut s: seeker_index.Shard, k: u64) -> Result<seeker_index.WriteOutcome, u16> needs { std.sys.Fs } {
+    try {
+        let out = s.delete_missing_tombstone(key_id(k))?
+        .Ok(out)
+    } catch {
+        seeker_core.SeekerError { status, .. } => .Err(status),
+    }
+}
+
 fn refresh_shard(mut s: seeker_index.Shard) needs { std.sys.Fs } fails { Violation } {
     try {
         s.refresh(seeker_analysis.AnalyzerRegistry.new())?
@@ -373,6 +383,50 @@ pub fn Store.delete(mut s: Store, k: u64, stale: bool) needs { std.sys.Fs } fail
     }
     if remove(mut s.parts[k % PARTS], k, .None, .None) is .Err(status) {
         fail broken("agg-doc-count-exact", "partition delete refused with $status")
+    }
+}
+
+/// Unconditional internal delete opting into durable tombstones for missing ids. A live
+/// document takes the ordinary `delete` path; a missing one consumes the exact next
+/// sequence number and version on the main and partition shards, and its tombstone
+/// sequence must not satisfy a stale OCC delete.
+pub fn Store.delete_missing(mut s: Store, k: u64) needs { std.sys.Fs } fails { Violation } {
+    if s.live.lookup(k) is .Some(_) {
+        s.delete(k, false)?
+        return
+    }
+    let id = key_id(k)
+    let want_version = (s.versions.lookup(k) ?? 0) + 1
+    let want_seq = s.next_seq
+    match remove_missing(mut s.main, k) {
+        .Ok(out) => {
+            if out.result != "not_found" || out.created || out.doc_id != 0 {
+                fail broken("delete-no-ghosts", "missing delete of $id reported ${out.result} with doc_id ${out.doc_id}")
+            }
+            if out.version != want_version || out.seq_no != want_seq {
+                fail broken("occ-version-monotonic", "missing delete of $id got _seq_no ${out.seq_no} _version ${out.version}, expected $want_seq and $want_version")
+            }
+            s.versions.insert(k, want_version)
+            s.next_seq = out.seq_no + 1
+            s.dirty = true
+        }
+        .Err(status) => fail broken("delete-no-ghosts", "missing delete refused with $status"),
+    }
+    match remove(mut s.main, k, .Some(want_seq), .Some(1)) {
+        .Err(status) => {
+            if status != 409 {
+                fail broken("occ-version-monotonic", "OCC delete after missing tombstone refused with $status, expected 409")
+            }
+        }
+        .Ok(_) => fail broken("occ-version-monotonic", "OCC delete with the tombstone _seq_no was accepted"),
+    }
+    match remove_missing(mut s.parts[k % PARTS], k) {
+        .Ok(out) => {
+            if out.result != "not_found" || out.created || out.doc_id != 0 || out.version != want_version {
+                fail broken("agg-doc-count-exact", "partition missing delete of $id got _version ${out.version} result ${out.result}, expected $want_version")
+            }
+        }
+        .Err(status) => fail broken("agg-doc-count-exact", "partition missing delete refused with $status"),
     }
 }
 
