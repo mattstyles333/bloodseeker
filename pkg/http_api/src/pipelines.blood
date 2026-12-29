@@ -93,6 +93,34 @@ priv fn matches_name(pattern: str, name: str) -> bool {
     pattern.is_empty() || seeker_query.glob_match(pattern, name)
 }
 
+priv fn validate_composed_template(def: seeker_core.IndexTemplateDef, components: [seeker_core.ComponentTemplateDef]) fails { seeker_core.SeekerError } {
+    if def.kind == .Composable {
+        for wanted in def.composed_of {
+            let found = for i in 0..components.len() {
+                if components[i].name == wanted {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "composable template [${def.name}] template after composition is invalid: component template [$wanted] does not exist")
+            }
+        }
+    }
+    let (composed_settings, composed_mapping) = seeker_ingest.compose_template_def(def, components)
+    let checked: Result<(), seeker_core.SeekerError> = try {
+        let analyzer = seeker_analysis.AnalyzerRegistry.from_settings(composed_settings.analysis)?
+        validate_mapping_analyzers(composed_mapping, analyzer)?
+    }
+    if checked is .Err(err) {
+        if def.kind == .Composable {
+            fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "composable template [${def.name}] template after composition is invalid")
+        }
+        fail err.clone()
+    }
+}
+
 pub fn BloodseekerEngine.template_route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let kind = c.segs[0].clone()
     let name: str = if c.segs.len() > 1 { c.segs[1].clone() } else { "" }
@@ -122,6 +150,11 @@ pub fn BloodseekerEngine.template_route(mut e: BloodseekerEngine, c: Call, body:
                 }
             }
             kept.push(seeker_core.ComponentTemplateDef { name: name.clone(), settings: move settings, mapping: move mapping, aliases: alias_defs(inner.get("aliases") ?? jobj0()) })
+            for t in e.cm.cluster.index_templates {
+                if t.kind == .Composable && t.composed_of.contains(name) {
+                    validate_composed_template(t, kept.view_of())?
+                }
+            }
             e.cm.cluster.component_templates = move kept
         } else {
             let patterns = strings_of(request.get("index_patterns"))
@@ -150,6 +183,7 @@ pub fn BloodseekerEngine.template_route(mut e: BloodseekerEngine, c: Call, body:
                 aliases: alias_defs(inner.get("aliases") ?? jobj0()),
                 kind: template_kind,
             }
+            validate_composed_template(def, e.cm.cluster.component_templates.view_of())?
             let kept: Vec<seeker_core.IndexTemplateDef> = []
             for t in e.cm.cluster.index_templates {
                 if t.name != name {
