@@ -132,9 +132,10 @@ pub fn BloodseekerEngine.put_mapping(mut e: BloodseekerEngine, expr: str, body: 
     if e.replicate {
         check_mapping_names(body)?
     }
-    // A refused `term_vector` or `_source` change must leave every target untouched, so all are checked first.
+    // A refused `term_vector`, `_source` or analyzer change must leave every target untouched, so all are checked first.
     for name in names {
         let i = e.need(name)?
+        validate_mapping_analyzers(incoming, e.indices[i].analyzer)?
         seeker_core.IndexMapping.check_term_vectors(e.indices[i].mapping, incoming)?
         seeker_core.IndexMapping.check_source(e.indices[i].mapping, incoming)?
         // Dynamic fields live only in their shard's mapping.
@@ -148,10 +149,18 @@ pub fn BloodseekerEngine.put_mapping(mut e: BloodseekerEngine, expr: str, body: 
     for name in names {
         let i = e.need(name)?
         let merged = e.merged_mapping(i)
-        seeker_core.IndexMapping.merge(mut merged, incoming)?
+        let patch = incoming.clone()
+        if e.indices[i].analyzer.has_custom_default() {
+            seeker_core.IndexMapping.stamp_new_defaults(merged, mut patch)
+        }
+        seeker_core.IndexMapping.merge(mut merged, patch)?
         for s in 0..e.indices[i].shards.len() {
             let current = e.indices[i].shards[s].shard.current_mapping()
-            seeker_core.IndexMapping.merge(mut current, incoming)?
+            let shard_patch = incoming.clone()
+            if e.indices[i].analyzer.has_custom_default() {
+                seeker_core.IndexMapping.stamp_new_defaults(current, mut shard_patch)
+            }
+            seeker_core.IndexMapping.merge(mut current, shard_patch)?
         }
     }
     // Only validation is all-or-nothing: an IO failure in `save_meta` or `rebuild_graphs`
@@ -159,13 +168,22 @@ pub fn BloodseekerEngine.put_mapping(mut e: BloodseekerEngine, expr: str, body: 
     for name in names {
         let i = e.need(name)?
         let next = e.merged_mapping(i)
-        seeker_core.IndexMapping.merge(mut next, incoming)?
+        let patch = incoming.clone()
+        if e.indices[i].analyzer.has_custom_default() {
+            seeker_core.IndexMapping.stamp_new_defaults(next, mut patch)
+        }
+        seeker_core.IndexMapping.merge(mut next, patch)?
         // Bumped before any shard changes, so a partial failure cannot leave a cached reply valid.
         e.indices[i].gen += 1
         e.indices[i].schema += 1
         for s in 0..e.indices[i].shards.len() {
+            let shard_patch = incoming.clone()
+            if e.indices[i].analyzer.has_custom_default() {
+                let current = e.indices[i].shards[s].shard.current_mapping()
+                seeker_core.IndexMapping.stamp_new_defaults(current, mut shard_patch)
+            }
             e.indices[i].shards[s].restamp()
-            e.indices[i].shards[s].shard.update_mapping(incoming)?
+            e.indices[i].shards[s].shard.update_mapping(shard_patch)?
             e.indices[i].shards[s].dirty = true
         }
         e.indices[i].mapping = move next
@@ -235,6 +253,7 @@ priv fn BloodseekerEngine.check_named_targets(e: BloodseekerEngine, expr: str) f
 pub fn BloodseekerEngine.put_settings(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let patch = flat_settings(body.get("settings") ?? body.clone())
     check_inner_window(mut patch)?
+    let prepared: Vec<(u64, seeker_core.IndexSettings, seeker_analysis.AnalyzerRegistry)> = []
     for name in e.resolve(expr)? {
         let i = e.need(name)?
         let current = flat_settings(seeker_core.IndexSettings.to_json(e.indices[i].settings))
@@ -256,6 +275,11 @@ pub fn BloodseekerEngine.put_settings(mut e: BloodseekerEngine, expr: str, body:
             fail bad("final index setting [index.number_of_shards], not updateable")
         }
         let analyzer = seeker_analysis.AnalyzerRegistry.from_settings(next.analysis)?
+        validate_mapping_analyzers(e.merged_mapping(i), analyzer)?
+        prepared.push((i, move next, move analyzer))
+    }
+    for entry in move prepared {
+        let (i, next, analyzer) = move entry
         e.indices[i].gen += 1
         e.indices[i].schema += 1
         for s in 0..e.indices[i].shards.len() {

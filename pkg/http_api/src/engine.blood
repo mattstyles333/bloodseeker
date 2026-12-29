@@ -505,6 +505,10 @@ pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body:
     // Without request mappings nothing consumed it, and shards must not merge over their own.
     mapping.from_template = false
     let analyzer = seeker_analysis.AnalyzerRegistry.from_settings(settings.analysis)?
+    validate_mapping_analyzers(mapping, analyzer)?
+    if analyzer.has_custom_default() {
+        seeker_core.IndexMapping.stamp_default_analyzer(mut mapping)
+    }
     let now = now_ms()
     let uuid = seeker_core.sha256_hex(std.bytes.of_str("$name/$now/${e.cm.cluster.version}"))[0..22].clone()
     let root = index_root(e.config.data_dir, name)
@@ -546,6 +550,34 @@ pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body:
         seeker_ingest.apply_alias_actions(mut e.cm.cluster, jo([("actions", ja([jo([("add", move spec)])]))]))?
     }
     e.cm.save_state()?
+}
+
+/// Fails when any `analyzer`, `search_analyzer` or `normalizer` in `mapping` is absent from `reg`.
+fn validate_mapping_analyzers(mapping: seeker_core.IndexMapping, reg: seeker_analysis.AnalyzerRegistry) fails { seeker_core.SeekerError } {
+    for f in mapping.properties {
+        validate_field_analyzers(f, reg)?
+    }
+    for t in mapping.dynamic_templates {
+        validate_field_analyzers(t.mapping, reg)?
+    }
+}
+
+priv fn validate_field_analyzers(f: seeker_core.FieldMapping, reg: seeker_analysis.AnalyzerRegistry) fails { seeker_core.SeekerError } {
+    if !f.analyzer.is_empty() && !reg.has_analyzer(f.analyzer) {
+        fail seeker_core.SeekerError.mapper_error("Failed to parse mapping [_doc]: analyzer [${f.analyzer}] has not been configured in mappings")
+    }
+    if !f.search_analyzer.is_empty() && !reg.has_analyzer(f.search_analyzer) {
+        fail seeker_core.SeekerError.mapper_error("Failed to parse mapping [_doc]: search_analyzer [${f.search_analyzer}] has not been configured in mappings")
+    }
+    if !f.normalizer.is_empty() && !reg.has_normalizer(f.normalizer) {
+        fail seeker_core.SeekerError.mapper_error("Failed to parse mapping [_doc]: normalizer [${f.normalizer}] has not been configured in mappings")
+    }
+    for child in f.properties {
+        validate_field_analyzers(child, reg)?
+    }
+    for sub in f.sub_fields {
+        validate_field_analyzers(sub, reg)?
+    }
 }
 
 pub fn BloodseekerEngine.delete_index(mut e: BloodseekerEngine, name: str) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
