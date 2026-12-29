@@ -1,0 +1,344 @@
+namespace seeker_http
+
+/// The first decoded key an object repeats in wire order, and whether it is in the root object.
+priv struct AliasWireDup {
+    name: str,
+    root: bool,
+}
+
+/// Refuses a destructive `_aliases` request whose raw wire text repeats a decoded object key.
+///
+/// A request is destructive when any action occurrence has the decoded operation key
+/// `remove_index`, including an escaped key, one in a later occurrence of a repeated top-level
+/// `actions` key, or one in a malformed non-array `actions` value (an entry object, or an entry
+/// nested through arrays). Only then are repeated keys checked across the whole body, including add and
+/// remove siblings and filter objects. Ordinary standalone add and remove requests keep their
+/// existing handling, including repeated keys. `body` is scanned with the bounded JSON pull
+/// parser, and malformed input is left to the shared body parser so its error is unchanged.
+fn check_alias_wire(body: [u8]) fails { seeker_core.SeekerError } {
+    if alias_wire_blank(body) {
+        return
+    }
+    let cur = std.json.Pull.new(body)
+    let scanned: Result<(bool, Option<AliasWireDup>), std.json.Bad> = try scan_alias_wire(mut cur)
+    let ended = cur.at_end()
+    let .Ok(scan) = move scanned else {
+        let _ = parse_body(body)?
+        return
+    }
+    let (destructive, duplicate) = scan
+    if !ended {
+        let _ = parse_body(body)?
+        return
+    }
+    if !destructive {
+        return
+    }
+    if duplicate is .Some(hit) {
+        let kind: str = if hit.root && hit.name == "actions" { "json_parse_exception" } else { "x_content_parse_exception" }
+        fail seeker_core.SeekerError.new(400, kind, "duplicate field [${hit.name}]")
+    }
+}
+
+priv fn alias_wire_blank(body: [u8]) -> bool {
+    for i in 0..body.len() {
+        let c = body[i]
+        if c != ' ' && c != '\n' && c != '\r' && c != '\t' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn scan_alias_wire(mut cur: std.json.Pull) -> (bool, Option<AliasWireDup>) fails { std.json.Bad } {
+    scan_alias_value(mut cur, true)?
+}
+
+/// Scans one value, recording the first repeated decoded key in each object. In the root object,
+/// the values of `actions` fields are scanned as action entries.
+priv fn scan_alias_value(mut cur: std.json.Pull, root: bool) -> (bool, Option<AliasWireDup>) fails { std.json.Bad } {
+    match cur.peek_kind()? {
+        .Object => {
+            cur.enter_object()?
+            let keys: Set<str> = Set.new()
+            let destructive = false
+            let duplicate: Option<AliasWireDup> = .None
+            loop {
+                let .Some(raw) = cur.next_field_key()? else { break }
+                let name = std.json.key_str(raw)?
+                let repeated = !keys.insert(name.clone())
+                if repeated && duplicate is .None {
+                    duplicate = .Some(AliasWireDup { name: name.clone(), root: root })
+                }
+                // A repeated root `actions` key wins over an earlier nested duplicate; it is
+                // only reported when the request proves destructive, which is known on return.
+                if repeated && root && name == "actions" {
+                    let wins = false
+                    if duplicate is .Some(hit) {
+                        if !hit.root {
+                            wins = true
+                        }
+                    }
+                    if wins {
+                        duplicate = .Some(AliasWireDup { name: name.clone(), root: true })
+                    }
+                }
+                let (below_destructive, below_duplicate) = if root && name == "actions" {
+                    scan_alias_actions(mut cur)?
+                } else {
+                    scan_alias_value(mut cur, false)?
+                }
+                if below_destructive {
+                    destructive = true
+                }
+                if duplicate is .None {
+                    if below_duplicate is .Some(hit) {
+                        duplicate = .Some(AliasWireDup { name: hit.name.clone(), root: hit.root })
+                    }
+                }
+            }
+            (destructive, duplicate)
+        },
+        .Array => {
+            cur.enter_array()?
+            let destructive = false
+            let duplicate: Option<AliasWireDup> = .None
+            loop {
+                if cur.next_elem_kind()? is .None {
+                    break
+                }
+                let (below_destructive, below_duplicate) = scan_alias_value(mut cur, false)?
+                if below_destructive {
+                    destructive = true
+                }
+                if duplicate is .None {
+                    if below_duplicate is .Some(hit) {
+                        duplicate = .Some(AliasWireDup { name: hit.name.clone(), root: hit.root })
+                    }
+                }
+            }
+            (destructive, duplicate)
+        },
+        _ => {
+            cur.skip_value()?
+            (false, .None)
+        },
+    }
+}
+
+/// The value of a top-level `actions` field: an array of action entries, an object treated as a
+/// single malformed entry so a destructive occurrence is still recognised before collapse, or
+/// anything else left to the parsed validation.
+priv fn scan_alias_actions(mut cur: std.json.Pull) -> (bool, Option<AliasWireDup>) fails { std.json.Bad } {
+    if cur.peek_kind()? is .Object {
+        return scan_alias_action(mut cur)?
+    }
+    if !(cur.peek_kind()? is .Array) {
+        return scan_alias_value(mut cur, false)?
+    }
+    cur.enter_array()?
+    let destructive = false
+    let duplicate: Option<AliasWireDup> = .None
+    loop {
+        if cur.next_elem_kind()? is .None {
+            break
+        }
+        let (below_destructive, below_duplicate) = scan_alias_action(mut cur)?
+        if below_destructive {
+            destructive = true
+        }
+        if duplicate is .None {
+            if below_duplicate is .Some(hit) {
+                duplicate = .Some(AliasWireDup { name: hit.name.clone(), root: hit.root })
+            }
+        }
+    }
+    (destructive, duplicate)
+}
+
+/// One action entry, or arrays nested around entries in a malformed `actions` value. A direct
+/// decoded operation key of an entry object marks whether the request is destructive; keys in
+/// entry payloads (including filters) do not. Every key in the entry and its nested payloads
+/// still takes part in duplicate detection.
+priv fn scan_alias_action(mut cur: std.json.Pull) -> (bool, Option<AliasWireDup>) fails { std.json.Bad } {
+    if cur.peek_kind()? is .Array {
+        cur.enter_array()?
+        let destructive = false
+        let duplicate: Option<AliasWireDup> = .None
+        loop {
+            if cur.next_elem_kind()? is .None {
+                break
+            }
+            let (below_destructive, below_duplicate) = scan_alias_action(mut cur)?
+            if below_destructive {
+                destructive = true
+            }
+            if duplicate is .None {
+                if below_duplicate is .Some(hit) {
+                    duplicate = .Some(AliasWireDup { name: hit.name.clone(), root: hit.root })
+                }
+            }
+        }
+        return (destructive, duplicate)
+    }
+    if !(cur.peek_kind()? is .Object) {
+        return scan_alias_value(mut cur, false)?
+    }
+    cur.enter_object()?
+    let keys: Set<str> = Set.new()
+    let destructive = false
+    let duplicate: Option<AliasWireDup> = .None
+    loop {
+        let .Some(raw) = cur.next_field_key()? else { break }
+        let name = std.json.key_str(raw)?
+        if name == "remove_index" {
+            destructive = true
+        }
+        if !keys.insert(name.clone()) && duplicate is .None {
+            duplicate = .Some(AliasWireDup { name: name.clone(), root: false })
+        }
+        let (below_destructive, below_duplicate) = scan_alias_value(mut cur, false)?
+        if below_destructive {
+            destructive = true
+        }
+        if duplicate is .None {
+            if below_duplicate is .Some(hit) {
+                duplicate = .Some(AliasWireDup { name: hit.name.clone(), root: hit.root })
+            }
+        }
+    }
+    (destructive, duplicate)
+}
+
+/// Validates one peer `shard/write` envelope for the internal replay path.
+///
+/// The envelope must be a JSON object with exactly the four string fields `method`, `path`,
+/// `query` and `body`, each decoded key unique. An operation routed to alias execution must be
+/// the exact canonical replay `POST /_aliases` with an empty query; its body string then goes
+/// through the same raw alias wire validation as a public request. Other canonical operations
+/// are returned parsed and unchanged. The caller keeps the no-peer, authorization, parsed
+/// validation, replication flag and gate ordering.
+fn checked_peer_operation(body: [u8]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if peer_key_duplicate(body) is .Some(name) {
+        fail peer_refusal("duplicate field [$name]")
+    }
+    let request = parse_body(body)?
+    let fields = request.as_object() ?? []
+    let seen: Set<str> = Set.new()
+    for f in fields {
+        let known = f.0 == "method" || f.0 == "path" || f.0 == "query" || f.0 == "body"
+        if !known {
+            fail peer_refusal("unknown field [${f.0}]")
+        }
+        if f.1.as_str() is .None {
+            fail peer_refusal("invalid field [${f.0}]")
+        }
+        seen.insert(f.0.clone())
+    }
+    for key in ["method", "path", "query", "body"] {
+        if !seen.contains(key) {
+            fail peer_refusal("missing field [$key]")
+        }
+    }
+    let method = sget(request, "method")
+    let path = sget(request, "path")
+    let query = sget(request, "query")
+    if peer_alias_route(path) {
+        if method != "POST" || path != "/_aliases" || !query.is_empty() {
+            fail peer_refusal("alias replay must be POST /_aliases with an empty query")
+        }
+        let inner = sget(request, "body")
+        check_alias_wire(std.bytes.of_str(inner))?
+    }
+    request
+}
+
+/// Whether an internal replay path can reach alias execution, including alternate routes, verbs
+/// and extra segments. Path segments are decoded as the router decodes them.
+priv fn peer_alias_route(path: str) -> bool {
+    if path.is_empty() {
+        return false
+    }
+    let segs = path_segments(path)
+    if segs.len() == 0 {
+        return false
+    }
+    if segs[0] == "_aliases" || segs[0] == "_alias" {
+        return true
+    }
+    segs.len() >= 2 && (segs[1] == "_aliases" || segs[1] == "_alias")
+}
+
+/// The first decoded top-level object key the envelope repeats in wire order.
+priv fn peer_key_duplicate(body: [u8]) -> Option<str> {
+    let found: Result<Option<str>, std.json.Bad> = try scan_peer_keys(body)
+    match found {
+        .Ok(name) => name.clone(),
+        .Err(_) => .None,
+    }
+}
+
+priv fn scan_peer_keys(body: [u8]) -> Option<str> fails { std.json.Bad } {
+    let cur = std.json.Pull.new(body)
+    if !(cur.peek_kind()? is .Object) {
+        return .None
+    }
+    cur.enter_object()?
+    let keys: Set<str> = Set.new()
+    while cur.next_field_key()? is .Some(raw) {
+        let name = std.json.key_str(raw)?
+        if !keys.insert(name.clone()) {
+            return .Some(name.clone())
+        }
+        cur.skip_value()?
+    }
+    .None
+}
+
+priv fn peer_refusal(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "x_content_parse_exception", reason)
+}
+
+/// Whether this is the root alias-write route whose body carries actions.
+fn is_alias_write_call(c: Call) -> bool {
+    (c.method == "PUT" || c.method == "POST") && c.segs.len() == 1 && c.segs[0] == "_aliases"
+}
+
+/// Whether this outer call can reach an alias batch or a peer replay, so a refusal before
+/// routing effects (decode, authorization, shape or the envelope) is a pre-effect
+/// alias/peer refusal and must publish nothing. Segments mirror dispatch, which ignores
+/// the method for `_internal`, rather than the shape list.
+fn pre_effect_alias_call(c: Call) -> bool {
+    if is_alias_write_call(c) {
+        return true
+    }
+    if c.segs.len() == 3 && c.segs[0] == "_internal" && c.segs[1] == "shard" && c.segs[2] == "write" {
+        return true
+    }
+    if c.segs.len() != 3 || (c.segs[1] != "_alias" && c.segs[1] != "_aliases") {
+        return false
+    }
+    writes(c.method) || c.method == "DELETE"
+}
+
+/// The pure pre-effect check for one destructive-capable alias request: raw duplicate keys first,
+/// then the parsed structural guard. Malformed JSON keeps the shared parser's error.
+fn check_alias_request(body: [u8]) fails { seeker_core.SeekerError } {
+    check_alias_wire(body)?
+    let parsed = parse_body(body)?
+    seeker_ingest.validate_destructive_aliases(parsed)?
+}
+
+/// Whether an already parsed peer envelope routes to alias execution.
+fn peer_body_is_alias(request: seeker_core.JsonVal) -> bool {
+    peer_alias_route(sget(request, "path"))
+}
+
+/// Validates a peer envelope that routes to alias execution before any coercion or replication
+/// toggle; a non-alias replay is returned unchanged.
+fn checked_peer_alias(body: [u8], request: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if peer_body_is_alias(request) {
+        return checked_peer_operation(body)?
+    }
+    request.clone()
+}

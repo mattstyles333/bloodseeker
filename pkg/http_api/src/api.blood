@@ -115,14 +115,16 @@ fn action_of(c: Call) -> (str, str) {
     ("manage", first)
 }
 
-/// A peer replay body the server parsed once, with an inner bulk plan when it has one.
+/// A peer replay body the server parsed and validated once, with an inner bulk plan when
+/// it has one, or the parsed inner body of an alias replay already wire- and shape-checked.
 struct ReplayPlan {
     pub parsed: Option<seeker_core.JsonVal>,
     pub checked: CheckedBulk,
+    pub alias: Option<seeker_core.JsonVal>,
 }
 
 fn ReplayPlan.none() -> ReplayPlan {
-    ReplayPlan { parsed: .None, checked: CheckedBulk.none() }
+    ReplayPlan { parsed: .None, checked: CheckedBulk.none(), alias: .None }
 }
 
 /// Routes one decoded request.
@@ -137,7 +139,16 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
     }
     if e.sec.enabled {
         let (action, index) = action_of(c)
-        let _ = e.sec.check(header_of(c.headers, "authorization"), action, index, now_ms())?
+        let authorized: Result<seeker_cluster.Principal, seeker_core.SeekerError> = try e.sec.check(header_of(c.headers, "authorization"), action, index, now_ms())
+        match authorized {
+            .Ok(_) => {},
+            .Err(err) => {
+                if pre_effect_alias_call(c) {
+                    e.pre_effect_refused = true
+                }
+                fail err.clone()
+            },
+        }
     }
     if c.segs.is_empty() {
         if c.method == "GET" || c.method == "HEAD" {
@@ -145,7 +156,16 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
         }
         fail not_allowed()
     }
-    check_shape(c)?
+    let shaped: Result<(), seeker_core.SeekerError> = try check_shape(c)
+    match shaped {
+        .Ok(_) => {},
+        .Err(err) => {
+            if pre_effect_alias_call(c) {
+                e.pre_effect_refused = true
+            }
+            fail err.clone()
+        },
+    }
     if !first.starts_with("_") || is_all_settings(c) {
         return e.index_route_planned(c, body, checked)?
     }
@@ -187,7 +207,7 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
             if !writes(c.method) {
                 return e.alias_reply(c, "", "")?
             }
-            e.alias_actions(parse_body(body)?)?
+            e.alias_request(body)?
             ok(ack())
         },
         "_alias" => e.alias_reply(c, "", seg(c, 1))?,
@@ -486,7 +506,15 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
         },
         "_alias" | "_aliases" => {
             if writes(c.method) {
-                let spec = parse_body(body)?
+                let parsed_spec: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try parse_body(body)
+                let spec = match parsed_spec {
+                    .Ok(v) => v,
+                    .Err(err) => {
+                        // Decoded before anything was applied: publish nothing.
+                        e.pre_effect_refused = true
+                        fail err.clone()
+                    },
+                }
                 spec.set_field("index", js(target))
                 spec.set_field("alias", js(id))
                 e.alias_actions(jo([("actions", ja([jo([("add", move spec)])]))]))?
@@ -511,14 +539,78 @@ pub fn BloodseekerEngine.internal(mut e: BloodseekerEngine, c: Call, body: [u8])
 
 priv fn BloodseekerEngine.internal_planned(mut e: BloodseekerEngine, c: Call, body: [u8], move replay: ReplayPlan) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     if e.cm.raft.peers.is_empty() {
+        if pre_effect_alias_call(c) {
+            e.pre_effect_refused = true
+        }
         fail seeker_core.SeekerError.forbidden("this node has no peers")
     }
-    let ReplayPlan { parsed, checked } = move replay
+    let ReplayPlan { parsed, checked, alias } = move replay
+    let kind = "${seg(c, 1)}/${seg(c, 2)}"
+    if kind == "shard/write" {
+        // The no-peer refusal above ran first. Every other envelope is validated whole,
+        // before any field is coerced, any bulk plan is used or replication is toggled:
+        // unique string method/path/query/body and no unknown fields, so a repeated
+        // `path` (an alias route collapsed onto a victim) never reaches execution. The
+        // server already validated and parsed the envelope once into `parsed`; embedded
+        // callers validate it here, parsing the envelope exactly once. An alias replay
+        // additionally carries its one parsed inner body, wire- and shape-checked
+        // before the toggle, and that parsed body is what executes.
+        let envelope: Result<(seeker_core.JsonVal, Option<seeker_core.JsonVal>), seeker_core.SeekerError> = try {
+            let req: seeker_core.JsonVal = match parsed.clone() {
+                .Some(v) => move v,
+                .None => checked_peer_operation(body)?,
+            }
+            let inner_alias: Option<seeker_core.JsonVal> = match alias.clone() {
+                .Some(v) => .Some(move v),
+                .None => {
+                    if peer_body_is_alias(req) {
+                        let inner = parse_body(std.bytes.of_str(sget(req, "body")).view_of())?
+                        seeker_ingest.validate_destructive_aliases(inner)?
+                        .Some(move inner)
+                    } else {
+                        .None
+                    }
+                },
+            }
+            (move req, move inner_alias)
+        }
+        let (request, alias_body) = match envelope {
+            .Ok(pair) => pair,
+            .Err(err) => {
+                e.pre_effect_refused = true
+                fail err.clone()
+            },
+        }
+        let inner = Call { method: sget(request, "method"), path: sget(request, "path"), segs: path_segments(sget(request, "path")), q: parse_query_pairs(sget(request, "query")), headers: [] }
+        if seg(inner, 0) == "_internal" {
+            e.pre_effect_refused = true
+            fail bad("nested internal write")
+        }
+        let was_replicating = e.replicate
+        e.replicate = false
+        let result: Result<HttpResponseData, seeker_core.SeekerError> = match move alias_body {
+            .Some(parsed_inner) => {
+                let applied: Result<(), seeker_core.SeekerError> = try e.alias_actions(parsed_inner)
+                match applied {
+                    .Ok(_) => .Ok(ok(ack())),
+                    .Err(err) => .Err(err.clone()),
+                }
+            },
+            .None => {
+                let data = std.bytes.of_str(sget(request, "body"))
+                try e.index_or_cluster_planned(inner, data.view_of(), checked)
+            },
+        }
+        e.replicate = was_replicating
+        match result {
+            .Ok(r) => return ok(jo([("status", ju(r.status.to_u64()))])),
+            .Err(err) => fail err.clone(),
+        }
+    }
     let request = match move parsed {
         .Some(v) => move v,
         .None => parse_body(body)?,
     }
-    let kind = "${seg(c, 1)}/${seg(c, 2)}"
     match kind {
         "raft/vote" => {
             let resp = e.cm.raft_vote(seeker_cluster.VoteReq.from_json(request)?)?
@@ -533,20 +625,6 @@ priv fn BloodseekerEngine.internal_planned(mut e: BloodseekerEngine, c: Call, bo
             e.cm.register_peer(seeker_cluster.node_from_json(request)?)
             e.cm.save_state()?
             ok(ack())
-        },
-        "shard/write" => {
-            let inner = Call { method: sget(request, "method"), path: sget(request, "path"), segs: path_segments(sget(request, "path")), q: parse_query_pairs(sget(request, "query")), headers: [] }
-            if seg(inner, 0) == "_internal" {
-                fail bad("nested internal write")
-            }
-            e.replicate = false
-            let data = std.bytes.of_str(sget(request, "body"))
-            let result: Result<HttpResponseData, seeker_core.SeekerError> = try e.index_or_cluster_planned(inner, data.view_of(), checked)
-            e.replicate = true
-            match result {
-                .Ok(r) => ok(jo([("status", ju(r.status.to_u64()))])),
-                .Err(err) => fail err.clone(),
-            }
         },
         "shard/search" => ok(e.search_api(sget(request, "index"), request.get("body") ?? jobj0(), [])?),
         "shard/get" => {
@@ -570,7 +648,7 @@ priv fn BloodseekerEngine.index_or_cluster_planned(mut e: BloodseekerEngine, c: 
         return e.index_route_planned(c, body, checked)?
     }
     if first == "_aliases" {
-        e.alias_actions(parse_body(body)?)?
+        e.alias_request(body)?
         return ok(ack())
     }
     if first == "_ingest" {
@@ -654,7 +732,11 @@ fn decode_request(method: str, path: str, query: str, headers: Vec<(str, str)>, 
 /// Runs a decoded request against the engine, turning failures into Elasticsearch error bodies.
 fn BloodseekerEngine.execute(mut e: BloodseekerEngine, r: Inbound, body: [u8], checked: CheckedBulk, move replay: ReplayPlan) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     e.request_total += 1
+    e.pre_effect_refused = false
     if r.early is .Some(err) {
+        if pre_effect_alias_call(r.call) {
+            e.pre_effect_refused = true
+        }
         return error_reply(err)
     }
     let result: Result<HttpResponseData, seeker_core.SeekerError> = if r.unpacked is .Some(bytes) {
