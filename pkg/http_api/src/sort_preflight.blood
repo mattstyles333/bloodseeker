@@ -1,0 +1,237 @@
+namespace seeker_http
+
+/// Whether `q` is exactly `match_all`, or a `constant_score` whose direct `filter` is
+/// exactly `match_all`. One level only: nothing inside the query is walked.
+priv fn match_all_query(q: seeker_core.JsonVal) -> bool {
+    let entries = q.as_object() ?? []
+    if entries.len() != 1 {
+        return false
+    }
+    if entries[0].0 == "match_all" {
+        return true
+    }
+    if entries[0].0 != "constant_score" {
+        return false
+    }
+    let .Some(filter) = entries[0].1.get("filter") else { return false }
+    let inner = filter.as_object() ?? []
+    inner.len() == 1 && inner[0].0 == "match_all"
+}
+
+/// Whether an ordinary HTTP `_search`/`_msearch` request may use per-index simple sort
+/// preflight. The query must be match-all (above), so no kNN or hybrid clause can hide in
+/// it, and the request must carry none of the advanced shapes the opt-in leaves strict:
+/// point in time, scroll, rank, top-level kNN or hybrid, collapse, post-filter, rescore,
+/// aggregations, suggest, search-after, script or runtime fields, docvalue fields,
+/// highlight, min-score, explanation or profiling. Sort-key shapes and per-index mappings
+/// are decided by `SearchFields.check_simple`; anything it declines leaves the whole
+/// request strict.
+fn sort_mapped_read(req: seeker_core.SearchRequest) -> bool {
+    !req.sort.is_empty()
+        && req.read_view
+        && req.scroll_ttl_ms is .None
+        && req.pit_id is .None
+        && req.rank is .None
+        && req.knn is .None
+        && req.hybrid is .None
+        && req.collapse is .None
+        && req.post_filter is .None
+        && req.rescore.is_empty()
+        && fields_of(req.aggs).is_empty()
+        && req.suggest is .None
+        && req.search_after.is_empty()
+        && fields_of(req.script_fields).is_empty()
+        && fields_of(req.runtime_mappings).is_empty()
+        && req.docvalue_fields.is_empty()
+        && req.highlight is .None
+        && req.min_score is .None
+        && !req.explain
+        && !req.profile
+        && match_all_query(req.query)
+}
+
+/// Whether any single definition of this index's sort fields declines the cohort: a
+/// decline trait on the declared or any shard's definition, or a later key no source maps.
+/// Settled from individual definitions, so it holds even when gathering them conflicted.
+fn engine_decline_seen(e: BloodseekerEngine, i: u64, local: seeker_core.SearchRequest) -> bool {
+    let at: u64 = 0
+    for spec in local.sort {
+        if field_sort_of(spec) is .Some(pair) {
+            let field = pair.0.clone()
+            let seen = false
+            if e.indices[i].mapping.lookup_field(field) is .Some(def) {
+                seen = true
+                if seeker_query.decline_trait(def, field) {
+                    return true
+                }
+            }
+            for s in 0..e.indices[i].shards.len() {
+                if e.indices[i].shards[s].field_mapping(field) is .Some(def) {
+                    seen = true
+                    if seeker_query.decline_trait(def, field) {
+                        return true
+                    }
+                }
+            }
+            if at > 0 && !seen {
+                return true
+            }
+        }
+        at += 1
+    }
+    false
+}
+
+/// The published snapshot's own decline traits, as `engine_decline_seen`.
+fn published_decline_seen(p: PublishedIndex, local: seeker_core.SearchRequest) -> bool {
+    let at: u64 = 0
+    for spec in local.sort {
+        if field_sort_of(spec) is .Some(pair) {
+            let field = pair.0.clone()
+            let seen = false
+            if p.mapping.lookup_field(field) is .Some(def) {
+                seen = true
+                if seeker_query.decline_trait(def, field) {
+                    return true
+                }
+            }
+            for s in 0..p.shards.len() {
+                if h_field_seen(p, s, field) {
+                    seen = true
+                }
+                if h_trait_seen(p, s, field) {
+                    return true
+                }
+            }
+            if at > 0 && !seen {
+                return true
+            }
+        }
+        at += 1
+    }
+    false
+}
+
+fn h_field_seen(p: PublishedIndex, s: u64, field: str) -> bool {
+    let found = false
+    std.sync.Shared.with(p.shards[s], { h =>
+        if h.field_mapping(field) is .Some(_) {
+            found = true
+        }
+    })
+    found
+}
+
+fn h_trait_seen(p: PublishedIndex, s: u64, field: str) -> bool {
+    let found = false
+    std.sync.Shared.with(p.shards[s], { h =>
+        if h.field_mapping(field) is .Some(def) && seeker_query.decline_trait(def, field) {
+            found = true
+        }
+    })
+    found
+}
+
+/// The preflighted sort fields of one index's request in the engine, from its declared
+/// mapping and all its shards. The third result is false when this index declines the
+/// simple cohort, in which case the caller leaves the whole request strict. The fourth is
+/// a deferred fatal (a conflicting mapping): the caller raises it only when no index
+/// declines, so a declining index keeps the whole request on its strict path. The second
+/// result is this index's sort option refusal.
+fn engine_index_sort_preflight(e: BloodseekerEngine, i: u64, local: seeker_core.SearchRequest) -> (seeker_query.SearchFields, Option<seeker_core.SeekerError>, bool, Option<seeker_core.SeekerError>) {
+    let fields = seeker_query.SearchFields.new(local)
+    if !seeker_query.simple_sort_shape(local) {
+        return (move fields, .None, false, .None)
+    }
+    let added: Result<(), seeker_core.SeekerError> = try fields.add(e.indices[i].mapping)
+    match move added {
+        .Err(err) => return if engine_decline_seen(e, i, local) { (move fields, .None, false, .None) } else { (move fields, .None, true, .Some(move err)) },
+        .Ok(_) => {},
+    }
+    for s in 0..e.indices[i].shards.len() {
+        let observed: Result<(), seeker_core.SeekerError> = try fields.observe(e.indices[i].shards[s])
+        match move observed {
+            .Err(err) => return if engine_decline_seen(e, i, local) { (move fields, .None, false, .None) } else { (move fields, .None, true, .Some(move err)) },
+            .Ok(_) => {},
+        }
+    }
+    match fields.check_simple(local) {
+        .Some(rejection) => (move fields, move rejection, true, .None),
+        .None => (move fields, .None, false, .None),
+    }
+}
+
+/// The preflighted sort fields of one index's request from a published snapshot's mapping
+/// and all of its shard snapshots, declined, refused and deferred exactly as the engine's.
+fn published_index_sort_preflight(p: PublishedIndex, local: seeker_core.SearchRequest) -> (seeker_query.SearchFields, Option<seeker_core.SeekerError>, bool, Option<seeker_core.SeekerError>) {
+    let fields = seeker_query.SearchFields.new(local)
+    if !seeker_query.simple_sort_shape(local) {
+        return (move fields, .None, false, .None)
+    }
+    let added: Result<(), seeker_core.SeekerError> = try fields.add(p.mapping)
+    match move added {
+        .Err(err) => return if published_decline_seen(p, local) { (move fields, .None, false, .None) } else { (move fields, .None, true, .Some(move err)) },
+        .Ok(_) => {},
+    }
+    for s in 0..p.shards.len() {
+        let observed: Result<(), seeker_core.SeekerError> = std.sync.Shared.with(p.shards[s], { h =>
+            let done: Result<(), seeker_core.SeekerError> = try fields.observe(h)
+            move done
+        })
+        match move observed {
+            .Ok(_) => {},
+            .Err(err) => return if published_decline_seen(p, local) { (move fields, .None, false, .None) } else { (move fields, .None, true, .Some(move err)) },
+        }
+    }
+    match fields.check_simple(local) {
+        .Some(rejection) => (move fields, move rejection, true, .None),
+        .None => (move fields, .None, false, .None),
+    }
+}
+
+/// One index in the published view, preflighted inside the same published snapshot its
+/// shards belong to.
+fn view_index_sort_preflight(v: View, i: u64, local: seeker_core.SearchRequest) -> (seeker_query.SearchFields, Option<seeker_core.SeekerError>, bool, Option<seeker_core.SeekerError>) fails { seeker_core.SeekerError } {
+    let out: Option<Result<(seeker_query.SearchFields, Option<seeker_core.SeekerError>, bool, Option<seeker_core.SeekerError>), seeker_core.SeekerError>> = .None
+    std.sync.Shared.with(v.indices[i], { x =>
+        std.sync.Shared.with(x.published, { p =>
+            let ran: Result<(seeker_query.SearchFields, Option<seeker_core.SeekerError>, bool, Option<seeker_core.SeekerError>), seeker_core.SeekerError> = .Ok(published_index_sort_preflight(p, local))
+            out = .Some(move ran)
+        })
+    })
+    let .Some(done) = std.mem.replace(mut out, .None) else { fail seeker_core.SeekerError.internal("sort preflight did not run") }
+    match move done {
+        .Ok(found) => found,
+        .Err(err) => fail err.clone(),
+    }
+}
+
+/// Whether a plan with these per-index refusals must refuse before any accepted shard runs:
+/// no index can answer, or partial results are not allowed.
+fn refusal_before_run(req: seeker_core.SearchRequest, targets: [(u64, u64, u64)], refusals: [Option<seeker_core.SeekerError>]) -> bool {
+    let refused: u64 = 0
+    for t in targets {
+        if refusals[t.0] is .Some(_) {
+            refused += 1
+        }
+    }
+    refused > 0 && (refused == targets.len() || !req.allow_partial)
+}
+
+/// A shard that did not run because another index's refusal decides the whole request.
+fn placeholder_shard() -> ShardOut {
+    ShardOut { response: seeker_core.SearchResponse.new(1), collapse_keys: [], aggs: [], suggest: .None, sort_types: [], blocked: .None }
+}
+
+/// The refused shards of a plan, and placeholders for the accepted shards that need not run.
+fn preflight_outs(locals: [seeker_core.SearchRequest], targets: [(u64, u64, u64)], refusals: [Option<seeker_core.SeekerError>]) -> Vec<ShardOut> {
+    let outs: Vec<ShardOut> = []
+    for t in targets {
+        if refusals[t.0] is .Some(error) {
+            outs.push(refused_shard(locals[t.0], t.2.to_u32(), error))
+        } else {
+            outs.push(placeholder_shard())
+        }
+    }
+    move outs
+}

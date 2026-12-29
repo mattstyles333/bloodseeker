@@ -1,0 +1,53 @@
+namespace seeker_query
+
+// Sort options and `search_after` values that one index's mapping rejects.
+
+/// The `unmapped_type` of a sort element, the type a key on an unmapped field orders by.
+priv fn unmapped_as(spec: seeker_core.JsonVal) -> Option<seeker_core.FieldType> {
+    let entries = spec.as_object() ?? []
+    if entries.len() != 1 {
+        return .None
+    }
+    seeker_core.FieldType.from_name(opt_str(entries[0].1, "unmapped_type", ""))
+}
+
+/// `numeric_type` on a string field, `date_nanos` on a number field, or a `missing` that a numeric or date key cannot read.
+priv fn option_rejection(ftype: Option<seeker_core.FieldType>, spec: seeker_core.JsonVal) -> Option<seeker_core.SeekerError> {
+    let .Some(t) = ftype else { return .None }
+    let entries = spec.as_object() ?? []
+    if entries.len() != 1 {
+        return .None
+    }
+    let options = entries[0].1.clone()
+    if (t == .Keyword || t == .Text) && options.get("numeric_type") is .Some(_) {
+        return .Some(seeker_core.SeekerError.new(400, "query_shard_exception", "[numeric_type] option cannot be set on a non-numeric field, got ${seeker_core.FieldType.name(t)}"))
+    }
+    if is_number_type(t) && options.get("numeric_type") is .Some(numeric_type) && std.text.lower(scalar_text(numeric_type)) == "date_nanos" {
+        return .Some(seeker_core.SeekerError.new(400, "illegal_argument_exception", "trying to convert a known date time formatter to a nanosecond one, wrong field used?"))
+    }
+    if (t == .Date || is_number_type(t)) && options.get("missing") is .Some(missing) && !missing.is_null() {
+        let text = scalar_text(missing)
+        let placed = std.text.lower(text)
+        if placed != "_first" && placed != "_last" && num_of(missing) is .None {
+            return .Some(seeker_core.SeekerError.new(400, "number_format_exception", "For input string: \"$text\""))
+        }
+    }
+    .None
+}
+
+/// A `search_after` string that a numeric or date field key cannot parse.
+priv fn after_rejection(field: str, ftype: Option<seeker_core.FieldType>, value: seeker_core.JsonVal, now_ms: i64) -> Option<seeker_core.SeekerError> {
+    let .Some(t) = ftype else { return .None }
+    let .Str { val } = value else { return .None }
+    let readable = if t == .Date {
+        date_ms(value, now_ms, false) is .Some(_) || num_of(value) is .Some(_)
+    } else {
+        !is_number_type(t) || num_of(value) is .Some(_)
+    }
+    if readable {
+        return .None
+    }
+    let error = seeker_core.SeekerError.bad_request("Failed to parse search_after value for field [$field].")
+    error.caused_by = .Some(if val.is_empty() { "empty String" } else { "For input string: \"$val\"" })
+    .Some(move error)
+}

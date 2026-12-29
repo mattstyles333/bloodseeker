@@ -745,7 +745,8 @@ priv fn gather(col: seeker_core.TypedCol, at: u64, mut bag: Bag) -> bool {
 priv fn extreme(mode: str, numbers: Vec<f64>) -> u64 {
     let best: u64 = 0
     for i in 1..numbers.len() {
-        if (mode == "max" && numbers[i] > numbers[best]) || (mode == "min" && numbers[i] < numbers[best]) {
+        let order = seeker_core.compare_sort_floats(numbers[i], numbers[best])
+        if (mode == "max" && order > 0) || (mode == "min" && order < 0) {
             best = i
         }
     }
@@ -755,7 +756,7 @@ priv fn extreme(mode: str, numbers: Vec<f64>) -> u64 {
 /// `median`, `avg` or (any other mode) the sum.
 priv fn blended(mode: str, mut numbers: Vec<f64>) -> f64 {
     if mode == "median" {
-        numbers.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        numbers.sort_by { a, b => sort_float_ordering(a, b) }
         let mid = numbers.len() / 2
         return if numbers.len() % 2 == 1 { numbers[mid] } else { (numbers[mid - 1] + numbers[mid]) / 2.0 }
     }
@@ -790,11 +791,20 @@ priv fn reduce_bag(mode: str, is_date: bool, mut bag: Bag, now_ms: i64) -> Optio
     }
     let by_value = mode == "min" || mode == "max"
     if bag.ints.len() == total {
+        if by_value {
+            let best = bag.ints[0]
+            for x in bag.ints {
+                if (mode == "max" && x > best) || (mode == "min" && x < best) {
+                    best = x
+                }
+            }
+            return .Some(seeker_core.json_int(best))
+        }
         let numbers: Vec<f64> = []
         for x in bag.ints {
             numbers.push(x.to_f64())
         }
-        return .Some(if by_value { seeker_core.json_int(bag.ints[extreme(mode, numbers)]) } else { seeker_core.json_float(blended(mode, mut numbers)) })
+        return .Some(seeker_core.json_float(blended(mode, mut numbers)))
     }
     if bag.floats.len() == total {
         let numbers: Vec<f64> = []
@@ -926,7 +936,7 @@ priv fn fold_ints(max: bool, off: Vec<u32>, vals: Vec<i64>, at: u64, mut best: O
 priv fn fold_floats(max: bool, off: Vec<u32>, vals: Vec<f64>, at: u64, mut best: Option<f64>) {
     for i in off[at].to_u64()..off[at + 1].to_u64() {
         let v = vals[i]
-        if best is .Some(b) && !((max && v > b) || (!max && v < b)) {
+        if best is .Some(b) && seeker_core.compare_sort_floats(v, b) != (if max { 1 } else { -1 }) {
             continue
         }
         best = .Some(v)

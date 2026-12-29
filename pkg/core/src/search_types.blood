@@ -360,6 +360,19 @@ priv fn score_json(score: Option<f64>) -> JsonVal {
     }
 }
 
+/// A sort value as JSON carries it: an infinity, which has no number form, as a string.
+pub fn wire_sort_value(v: JsonVal) -> JsonVal {
+    if v is .Float { val } {
+        if val == std.f64.INFINITY {
+            return json_str("Infinity")
+        }
+        if val == std.f64.NEG_INFINITY {
+            return json_str("-Infinity")
+        }
+    }
+    v.clone()
+}
+
 pub fn SearchHit.to_es_json(h: SearchHit) -> JsonVal {
     let out: Vec<(str, JsonVal)> = [("_index", json_str(h.index))]
     if !h.hide_id {
@@ -395,7 +408,11 @@ pub fn SearchHit.to_es_json(h: SearchHit) -> JsonVal {
         out.push(("highlight", json_obj(move entries)))
     }
     if !h.sort.is_empty() {
-        out.push(("sort", json_arr(h.sort.clone())))
+        let values: Vec<JsonVal> = []
+        for v in h.sort {
+            values.push(wire_sort_value(v))
+        }
+        out.push(("sort", json_arr(move values)))
     }
     if h.explanation is .Some(explanation) {
         out.push(("_explanation", Explanation.to_json(explanation)))
@@ -543,7 +560,7 @@ priv fn SearchHit.write_es_json(h: SearchHit, mut out: std.bytes.Bytes) {
             if i > 0 {
                 out.push_byte(',')
             }
-            JsonVal.write_json(h.sort[i], mut out)
+            JsonVal.write_json(wire_sort_value(h.sort[i]), mut out)
         }
         out.push_byte(']')
     }

@@ -71,7 +71,11 @@ pub fn expansion_block(total: u64, max: Option<f64>, hits: Vec<seeker_core.Searc
             hit.set_field("_score", seeker_core.json_float(score))
         }
         if !h.sort.is_empty() {
-            hit.set_field("sort", seeker_core.json_arr(h.sort.clone()))
+            let values: Vec<seeker_core.JsonVal> = []
+            for v in h.sort {
+                values.push(seeker_core.wire_sort_value(v))
+            }
+            hit.set_field("sort", seeker_core.json_arr(move values))
         }
         if h.source is .Some(s) {
             hit.set_field("_source", s.clone())
@@ -84,7 +88,7 @@ pub fn expansion_block(total: u64, max: Option<f64>, hits: Vec<seeker_core.Searc
 /// The groups of `wanted` collapse keys in one shard, per expansion and then per key. `req` is
 /// the request the shard's own search ran, `collapse` the clause naming the expansions, and
 /// `active` says which of them this shard answers.
-pub fn expand_groups<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, collapse: seeker_core.JsonVal, wanted: [str], active: [bool], now_ms: i64) -> Vec<Vec<GroupHits>> fails { seeker_core.SeekerError } {
+pub fn expand_groups<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, collapse: seeker_core.JsonVal, wanted: [str], active: [bool], now_ms: i64, mapping: seeker_core.IndexMapping) -> Vec<Vec<GroupHits>> fails { seeker_core.SeekerError } {
     let ctx = new_ctx(r, now_ms)
     let (_, found, allowed) = select_docs(r, req, mut ctx)?
     let field = opt_str(collapse, "field", "")
@@ -118,7 +122,7 @@ pub fn expand_groups<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_co
             let (keys, scored, show_score) = expansion_order(expansions[at])?
             let keep = expansions[at].from.saturating_add(expansions[at].size)
             // One ordering for all the groups: each takes its rows from it in turn.
-            for row in rows_of(r, keys, docs, docs.len(), mut ctx)? {
+            for row in rows_of_in_index(r, keys, docs, docs.len(), mapping, empty_fields(), mut ctx)? {
                 let .Some(slot) = group_of.lookup(row.doc.doc_id) else { continue }
                 if scored {
                     groups[slot].max_score = .Some(std.f64.max(groups[slot].max_score ?? row.doc.score, row.doc.score))
