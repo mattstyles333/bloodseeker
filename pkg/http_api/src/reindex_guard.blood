@@ -1,0 +1,212 @@
+namespace seeker_http
+
+/// Refuses a reindex request before selection, creation or mutation when its writer is not
+/// unambiguous, stable, and disjoint from every concrete source.
+priv fn reindex_refusal(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "action_request_validation_exception", "Validation Failed: 1: $reason;")
+}
+
+priv fn reindex_valid_source_index(v: seeker_core.JsonVal) -> bool {
+    if v.as_str() is .Some(_) {
+        return true
+    }
+    if v.as_array() is .Some(items) {
+        for item in items {
+            if item.as_str() is .None {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn reindex_alias_members(state: seeker_core.ClusterState, name: str) -> u64 {
+    let count: u64 = 0
+    for a in state.aliases {
+        if a.alias == name {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn reindex_alias_writers(state: seeker_core.ClusterState, name: str) -> u64 {
+    let count: u64 = 0
+    for a in state.aliases {
+        if a.alias == name && a.is_write_index {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn reindex_stream(state: seeker_core.ClusterState, name: str) -> Option<u64> {
+    for i in 0..state.data_streams.len() {
+        if state.data_streams[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn reindex_index_known(e: BloodseekerEngine, name: str) -> bool {
+    e.cm.cluster.indices.contains(name) && e.find(name).is_some()
+}
+
+/// Both the destination name and the concrete writer must have a single unambiguous namespace
+/// binding, with every alias and stream member present.
+priv fn reindex_check_destination(e: BloodseekerEngine, dest: str) fails { seeker_core.SeekerError } {
+    let state = e.cm.cluster
+    let concrete = state.indices.contains(dest)
+    let stream = reindex_stream(state, dest).is_some()
+    let aliases = reindex_alias_members(state, dest)
+    let kinds: u64 = (if concrete { 1 } else { 0 }) + (if stream { 1 } else { 0 }) + (if aliases > 0 { 1 } else { 0 })
+    if kinds > 1 {
+        fail reindex_refusal("destination [$dest] collides across index, alias and data stream namespaces")
+    }
+    if aliases > 0 {
+        let writers = reindex_alias_writers(state, dest)
+        if writers > 1 {
+            fail reindex_refusal("destination alias [$dest] has multiple designated writers")
+        }
+        let seen: Vec<str> = []
+        for a in state.aliases {
+            if a.alias != dest {
+                continue
+            }
+            if a.index.is_empty() || seen.contains(a.index) || !reindex_index_known(e, a.index) {
+                fail reindex_refusal("destination alias [$dest] has unresolved or duplicate member [${a.index}]")
+            }
+            seen.push(a.index.clone())
+        }
+    } else if stream {
+        let .Some(at) = reindex_stream(state, dest) else { return }
+        let backings = state.data_streams[at].indices.clone()
+        if backings.is_empty() {
+            fail reindex_refusal("destination data stream [$dest] has no backing index")
+        }
+        for b in backings {
+            if b.is_empty() || !reindex_index_known(e, b) {
+                fail reindex_refusal("destination data stream [$dest] has unresolved backing index [$b]")
+            }
+        }
+    } else if concrete && !reindex_index_known(e, dest) {
+        fail reindex_refusal("destination index [$dest] is not loaded")
+    }
+}
+
+/// The destination must create or resolve a concrete writer whose replay to an identical peer
+/// selects that same writer, and which is not any concrete source.
+priv fn reindex_check_writer(e: BloodseekerEngine, writer: str, sources: Vec<str>) fails { seeker_core.SeekerError } {
+    let state = e.cm.cluster
+    if writer.is_empty() {
+        fail reindex_refusal("reindex destination writer is empty")
+    }
+    if reindex_alias_members(state, writer) > 0 {
+        fail reindex_refusal("an alias is also named for the reindex writer [$writer]")
+    }
+    if reindex_stream(state, writer).is_some() {
+        fail reindex_refusal("a data stream is also named for the reindex writer [$writer]")
+    }
+    let listed = state.indices.contains(writer)
+    let loaded = e.find(writer).is_some()
+    if listed != loaded {
+        fail reindex_refusal("reindex writer [$writer] has inconsistent index state")
+    }
+    let back: Result<str, seeker_core.SeekerError> = try seeker_ingest.resolve_write_target(state, writer)
+    match back {
+        .Ok(resolved) => {
+            if resolved != writer {
+                fail reindex_refusal("reindex writer [$writer] resolves to [$resolved]")
+            }
+        },
+        .Err(err) => fail reindex_refusal("reindex writer [$writer] cannot be resolved: ${err.reason}"),
+    }
+    for s in sources {
+        if s == writer {
+            fail reindex_refusal("reindex destination writer [$writer] is a source index")
+        }
+    }
+    if !loaded {
+        reindex_check_template_aliases(e, writer)?
+    }
+}
+
+/// The template pattern name for an index, matching a data stream's backing index by stream name.
+priv fn reindex_template_pattern(index: str) -> str {
+    if !index.starts_with(".ds-") {
+        return index.clone()
+    }
+    let end = index.len()
+    while end > 4 && index.byte(end - 1) >= '0' && index.byte(end - 1) <= '9' {
+        end -= 1
+    }
+    if end == index.len() || end < 6 || index.byte(end - 1) != '-' {
+        return index.clone()
+    }
+    index[4..end - 1].clone()
+}
+
+/// An auto-created writer inherits matching template aliases. They must not collide with the
+/// writer or an existing index, stream, or unresolved alias, nor leave an ambiguous alias.
+priv fn reindex_check_template_aliases(e: BloodseekerEngine, writer: str) fails { seeker_core.SeekerError } {
+    let state = e.cm.cluster
+    let pattern = reindex_template_pattern(writer)
+    let resolved = seeker_ingest.resolve_templates(pattern, state.index_templates, state.component_templates)
+    for a in resolved.2 {
+        let name = a.alias.clone()
+        if name.is_empty() {
+            fail reindex_refusal("auto-created writer [$writer] would install an unnamed alias")
+        }
+        if name == writer {
+            fail reindex_refusal("auto-created writer [$writer] template alias [$name] collides with the writer")
+        }
+        if state.indices.contains(name) {
+            fail reindex_refusal("auto-created writer [$writer] template alias [$name] collides with an existing index")
+        }
+        if reindex_stream(state, name).is_some() {
+            fail reindex_refusal("auto-created writer [$writer] template alias [$name] collides with a data stream")
+        }
+        let duplicate = false
+        for b in state.aliases {
+            if b.alias == name && b.index == writer {
+                duplicate = true
+            }
+        }
+        if duplicate {
+            fail reindex_refusal("auto-created writer [$writer] template alias [$name] duplicates an existing member")
+        }
+        let members = reindex_alias_members(state, name)
+        let writers = reindex_alias_writers(state, name)
+        let extra: u64 = if a.is_write_index { 1 } else { 0 }
+        let total_writers = writers + extra
+        let total_members = members + 1
+        if total_writers > 1 {
+            fail reindex_refusal("auto-created writer [$writer] template alias [$name] would have multiple designated writers")
+        }
+        if total_writers == 0 && total_members > 1 {
+            fail reindex_refusal("auto-created writer [$writer] template alias [$name] would make an ambiguous alias")
+        }
+    }
+}
+
+pub fn BloodseekerEngine.reindex_writer_guard(e: BloodseekerEngine, dest_value: seeker_core.JsonVal, source_value: seeker_core.JsonVal, target: str, sources: Vec<str>) fails { seeker_core.SeekerError } {
+    let dest_raw = dest_value.get("index") ?? seeker_core.json_null()
+    if dest_raw.as_str() is .None {
+        fail reindex_refusal("dest.index must be a string")
+    }
+    let source_raw = source_value.get("index") ?? seeker_core.json_null()
+    if !reindex_valid_source_index(source_raw) {
+        fail reindex_refusal("source.index must be a string or a list of strings")
+    }
+    reindex_check_destination(e, target)?
+    let state = e.cm.cluster
+    let resolved: Result<str, seeker_core.SeekerError> = try seeker_ingest.resolve_write_target(state, target)
+    let writer = ""
+    match resolved {
+        .Ok(w) => writer = w,
+        .Err(err) => fail reindex_refusal("destination [$target] cannot be resolved: ${err.reason}"),
+    }
+    reindex_check_writer(e, writer, sources)?
+}
