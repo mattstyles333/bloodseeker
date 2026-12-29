@@ -252,7 +252,7 @@ Exact validation order:
   - Strictly refusal-only: top-level body `if_seq_no`/`if_primary_term` values never modify `WriteArgs`, gate, or admit writes. Stale body guards on plain updates and non-integer or partial body guard values are not yet enforced on direct `_update`.
   - Execution-time handling of string `"true"` for `doc_as_upsert` is unchanged.
   - Peer-replay `_update` requests (`_internal/shard/write`) keep their existing decode-refusal behaviour (blank bodies still decode as `{}`).
-  - Only top-level `script` key presence is checked in preflight (its value is still scanned for JSON and duplicate-key validity), and decoded key comparison carries the same lossy isolated-surrogate U+FFFD collision limit as bulk `update`.
+  - Outside the top-level `script` type check (string or object) and direct `script.params` check (`depth == 1`, object or `null`), script grammar and other `script` fields (`source`, `id`, `lang`, `options`, etc.) remain unchecked at preflight (still scanned for JSON and duplicate-key validity), and decoded key comparison carries the same lossy isolated-surrogate U+FFFD collision limit as bulk `update`.
 
 ### Destructive `_aliases` and peer replay guards
 
