@@ -59,7 +59,7 @@ pub fn ShardView.close<A>(move v: ShardView<A>) {
 /// The segment and slot holding a live, searchable document.
 fn Shard.locate(s: Shard, doc_id: u32) -> Option<(u64, u64)> {
     for i in 0..s.segments.len_linear() {
-        if s.seg_live[i].contains(doc_id.to_u64()) {
+        if s.seg_live[i].get(doc_id.to_u64()) {
             if std.sync.Shared.with(s.segments[i], { g => g.slot_of(doc_id) }) is .Some(at) {
                 return .Some((i, at))
             }
@@ -280,7 +280,7 @@ pub fn Shard.r_live_doc_ids(s: Shard) -> Vec<u32> {
     for i in 0..s.segments.len_linear() {
         let part = std.sync.Shared.with(s.segments[i], { g => g.doc_ids.clone() })
         for id in part {
-            if s.seg_live[i].contains(id.to_u64()) {
+            if s.seg_live[i].get(id.to_u64()) {
                 out.push(id)
             }
         }
@@ -499,7 +499,7 @@ fn Shard.nested_batch_one(s: Shard, src: [u8], t: TableRef, fields: [str], doc_i
     let all = Span { off: 0, len: t.doc_ids.len }
     for i in 0..doc_ids.len() {
         let doc_id = doc_ids[i]
-        if s.seg_live[0].contains(doc_id.to_u64()) {
+        if s.seg_live[0].get(doc_id.to_u64()) {
             if seek_raw(ids, all, doc_id, mut cursor) is .Some(slot) {
                 // `elem_start` and `elem_count` are as long as `doc_ids`, checked on open.
                 let count = le32(counts, slot * 4)
@@ -625,7 +625,7 @@ pub fn Shard.r_field_exists_docs(s: Shard, field: str) -> Vec<u32> {
             if seg.field_at.lookup(field) is .Some(k) { Option.Some(seg.reading({ m => seg.fields[k].exists_docs(m.view_of()) })) } else { Option.None }
         }) else { continue }
         for id in part {
-            if s.seg_live[i].contains(id.to_u64()) {
+            if s.seg_live[i].get(id.to_u64()) {
                 out.push(id)
             }
         }

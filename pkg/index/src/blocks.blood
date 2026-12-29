@@ -188,10 +188,10 @@ fn FieldRef.with_posts<R>(f: FieldRef, src: [u8], from: u64, to: u64, mut cache:
     g(cache.data[start - cache.lo..end - cache.lo])
 }
 
-fn hits_of(posts: [u8], live: bitmap.Dense, term_len: u64) -> Vec<seeker_core.PostingHit> {
+fn hits_of(posts: [u8], live: std.BitSet, term_len: u64) -> Vec<seeker_core.PostingHit> {
     let out: Vec<seeker_core.PostingHit> = []
     for d in term_postings(posts) {
-        if live.contains(d.0.to_u64()) {
+        if live.get(d.0.to_u64()) {
             let at = d.1
             out.push(decode_payload_hit(posts, mut at, term_len, d.0))
         }
@@ -200,33 +200,33 @@ fn hits_of(posts: [u8], live: bitmap.Dense, term_len: u64) -> Vec<seeker_core.Po
 }
 
 /// The hits of term `t` for the documents `live` holds.
-fn FieldRef.live_hits(f: FieldRef, src: [u8], live: bitmap.Dense, term: str) -> Vec<seeker_core.PostingHit> {
+fn FieldRef.live_hits(f: FieldRef, src: [u8], live: std.BitSet, term: str) -> Vec<seeker_core.PostingHit> {
     let .Some(t) = f.find_term(src, term) else { return [] }
     let cache = PostCache.new()
     f.with_posts(src, t.0, t.1, mut cache, { posts => hits_of(posts, live, t.2) })
 }
 
-fn docs_of(posts: [u8], live: bitmap.Dense) -> Vec<u32> {
+fn docs_of(posts: [u8], live: std.BitSet) -> Vec<u32> {
     let out: Vec<u32> = []
     let pos: u64 = 0
     let doc: u32 = 0
     while pos < posts.len() {
         doc += read_n(posts, mut pos).to_u32()
         let _ = skip_payload(posts, mut pos)
-        if live.contains(doc.to_u64()) {
+        if live.get(doc.to_u64()) {
             out.push(doc)
         }
     }
     out
 }
 
-fn FieldRef.live_docs(f: FieldRef, src: [u8], live: bitmap.Dense, term: str) -> Vec<u32> {
+fn FieldRef.live_docs(f: FieldRef, src: [u8], live: std.BitSet, term: str) -> Vec<u32> {
     let .Some(t) = f.find_term(src, term) else { return [] }
     let cache = PostCache.new()
     f.with_posts(src, t.0, t.1, mut cache, { posts => docs_of(posts, live) })
 }
 
-fn stats_of(posts: [u8], live: bitmap.Dense) -> (u64, u64) {
+fn stats_of(posts: [u8], live: std.BitSet) -> (u64, u64) {
     let df: u64 = 0
     let ttf: u64 = 0
     let pos: u64 = 0
@@ -234,7 +234,7 @@ fn stats_of(posts: [u8], live: bitmap.Dense) -> (u64, u64) {
     while pos < posts.len() {
         doc += read_n(posts, mut pos).to_u32()
         let tf = skip_payload(posts, mut pos)
-        if live.contains(doc.to_u64()) {
+        if live.get(doc.to_u64()) {
             df += 1
             ttf += tf.to_u64()
         }
@@ -243,18 +243,18 @@ fn stats_of(posts: [u8], live: bitmap.Dense) -> (u64, u64) {
 }
 
 /// Document and total term frequency, without decoding positions.
-fn FieldRef.live_term_stats(f: FieldRef, src: [u8], live: bitmap.Dense, term: str) -> (u64, u64) {
+fn FieldRef.live_term_stats(f: FieldRef, src: [u8], live: std.BitSet, term: str) -> (u64, u64) {
     let .Some(t) = f.find_term(src, term) else { return (0, 0) }
     let cache = PostCache.new()
     f.with_posts(src, t.0, t.1, mut cache, { posts => stats_of(posts, live) })
 }
 
-fn any_live(posts: [u8], live: bitmap.Dense) -> bool {
+fn any_live(posts: [u8], live: std.BitSet) -> bool {
     let pos: u64 = 0
     let doc: u32 = 0
     while pos < posts.len() {
         doc += read_n(posts, mut pos).to_u32()
-        if live.contains(doc.to_u64()) {
+        if live.get(doc.to_u64()) {
             return true
         }
         let _ = skip_payload(posts, mut pos)
@@ -263,7 +263,7 @@ fn any_live(posts: [u8], live: bitmap.Dense) -> bool {
 }
 
 /// Terms under `prefix` with at least one live document; `untouched` skips that check.
-fn FieldRef.live_prefixed(f: FieldRef, src: [u8], live: bitmap.Dense, untouched: bool, prefix: str) -> Vec<str> {
+fn FieldRef.live_prefixed(f: FieldRef, src: [u8], live: std.BitSet, untouched: bool, prefix: str) -> Vec<str> {
     let out: Vec<str> = []
     let want = std.bytes.of_str(prefix)
     let cache = PostCache.new()

@@ -35,7 +35,7 @@ pub struct HnswIndex {
     pub data: Vec<f32>,
     pub norms: Vec<f64>,
     pub live: Map<u32, u32>,
-    pub tombstones: bitmap.Dense,
+    pub tombstones: std.BitSet,
     pub entry: u32,
     pub top_level: u32,
     pub sq8: Sq8,
@@ -48,7 +48,7 @@ pub fn HnswIndex.new(config: HnswConfig) -> HnswIndex {
         data: [],
         norms: [],
         live: Map.new(),
-        tombstones: bitmap.Dense.new(),
+        tombstones: std.BitSet.new(),
         entry: 0,
         top_level: 0,
         sq8: Sq8.new(),
@@ -112,7 +112,7 @@ fn HnswIndex.descend(h: HnswIndex, query: [f32], query_norm: f64, from: Cand, le
 
 /// Beam search on one layer, closest first. With a filter, every node is traversed but only
 /// slots in `allowed` are collected.
-fn HnswIndex.search_layer(h: HnswIndex, query: [f32], query_norm: f64, start: Cand, level: u32, ef: u64, allowed: Option<bitmap.Dense>, quantized: bool, mut scratch: Vec<f32>) -> Vec<Cand> {
+fn HnswIndex.search_layer(h: HnswIndex, query: [f32], query_norm: f64, start: Cand, level: u32, ef: u64, allowed: Option<std.BitSet>, quantized: bool, mut scratch: Vec<f32>) -> Vec<Cand> {
     let visited: Vec<u64> = Vec.with_capacity((h.nodes.len() + 63) / 64)
     for _ in 0..(h.nodes.len() + 63) / 64 {
         visited.push(0)
@@ -161,9 +161,9 @@ fn mark(mut bits: Vec<u64>, slot: u32) -> bool {
     old & bit == 0
 }
 
-fn admits(allowed: Option<bitmap.Dense>, slot: u32) -> bool {
+fn admits(allowed: Option<std.BitSet>, slot: u32) -> bool {
     match allowed {
-        .Some(set) => set.contains(slot.to_u64()),
+        .Some(set) => set.get(slot.to_u64()),
         .None => true,
     }
 }
@@ -311,7 +311,7 @@ pub fn HnswIndex.insert(mut h: HnswIndex, doc_id: u32, vec: [f32]) fails { seeke
 /// Tombstones the document's vector; unknown ids are ignored.
 pub fn HnswIndex.delete(mut h: HnswIndex, doc_id: u32) {
     if h.live.lookup(doc_id) is .Some(slot) {
-        let _ = h.tombstones.insert(slot.to_u64())
+        let _ = h.tombstones.set(slot.to_u64())
         let _ = h.live.remove(doc_id)
     }
 }
@@ -338,11 +338,11 @@ pub fn HnswIndex.get_vector(h: HnswIndex, doc_id: u32) -> Option<Vec<f32>> {
 }
 
 /// Live slots of the allowed documents; duplicates and unknown ids drop out.
-fn HnswIndex.allowed_slots(h: HnswIndex, docs: Vec<u32>) -> bitmap.Dense {
-    let out = bitmap.Dense.new()
+fn HnswIndex.allowed_slots(h: HnswIndex, docs: Vec<u32>) -> std.BitSet {
+    let out = std.BitSet.new()
     for doc_id in docs {
         if h.live.lookup(doc_id) is .Some(slot) {
-            let _ = out.insert(slot.to_u64())
+            let _ = out.set(slot.to_u64())
         }
     }
     out
@@ -376,12 +376,12 @@ fn HnswIndex.hits(h: HnswIndex, candidates: Vec<Cand>, k: u64) -> Vec<seeker_cor
 }
 
 /// Scores every eligible slot, keeping the best `k`.
-fn HnswIndex.scan(h: HnswIndex, query: [f32], k: u64, allowed: Option<bitmap.Dense>) -> Vec<seeker_core.KnnHit> {
+fn HnswIndex.scan(h: HnswIndex, query: [f32], k: u64, allowed: Option<std.BitSet>) -> Vec<seeker_core.KnnHit> {
     let norm = norm_of(query)
     let best = Heap.new(false)
     for i in 0..h.nodes.len() {
         let slot = i.to_u32()
-        if h.tombstones.contains(i) || !admits(allowed, slot) {
+        if h.tombstones.get(i) || !admits(allowed, slot) {
             continue
         }
         let c = Cand { raw: h.raw_to(query, norm, slot), slot }
@@ -413,7 +413,7 @@ pub fn HnswIndex.search(h: HnswIndex, query: [f32], k: u64, ef: u64, allowed_doc
     if !h.usable(query, k) {
         return []
     }
-    let allowed: Option<bitmap.Dense> = .None
+    let allowed: Option<std.BitSet> = .None
     let eligible = h.live.len()
     let filtered = false
     if allowed_docs is .Some(docs) {
@@ -430,10 +430,10 @@ pub fn HnswIndex.search(h: HnswIndex, query: [f32], k: u64, ef: u64, allowed_doc
         return h.scan(query, k, allowed)
     }
     if !filtered && h.live.len() < h.nodes.len() {
-        let set = bitmap.Dense.new()
+        let set = std.BitSet.new()
         for i in 0..h.nodes.len() {
-            if !h.tombstones.contains(i) {
-                let _ = set.insert(i)
+            if !h.tombstones.get(i) {
+                let _ = set.set(i)
             }
         }
         allowed = .Some(set)
