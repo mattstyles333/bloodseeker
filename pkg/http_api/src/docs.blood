@@ -116,6 +116,36 @@ fn bulk_line_views(text: str, spans: Vec<(u64, u64)>) -> Vec<view str> {
     out
 }
 
+/// The trimmed physical lines of `text`, blank lines kept. A line is the segment
+/// ending at an LF, plus a final unterminated segment when one is present, so a
+/// blank line just before the final LF is a line of its own. Blank lines are
+/// retained here so an update's immediate source line survives splitting; callers
+/// skip them where a blank is merely between operations.
+fn bulk_physical_lines(text: str) -> Vec<view str> {
+    let out: Vec<view str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '\n' {
+            let .Some(raw) = std.text.get_view(text, start, at) else {
+                let .Some(empty) = std.text.get_view(text, at, at) else { return out }
+                out.push(std.text.trim_view(empty))
+                start = at + 1
+                at += 1
+                continue
+            }
+            out.push(std.text.trim_view(raw))
+            start = at + 1
+        }
+        at += 1
+    }
+    if start < text.len() {
+        let .Some(raw) = std.text.get_view(text, start, text.len()) else { return out }
+        out.push(std.text.trim_view(raw))
+    }
+    out
+}
+
 /// Whether this call is one of the bulk routes as routed: `POST`/`PUT` `/_bulk` or
 /// `/<non-reserved-index>/_bulk`.
 fn is_bulk_call(c: Call) -> bool {
@@ -205,12 +235,24 @@ priv fn check_metadata(verb: str, meta: seeker_core.JsonVal, at: u64) fails { se
 }
 
 /// Appends the action lines to `ops`; a malformed one fails, unusable versioning is recorded.
-priv fn parse_actions(default_index: str, lines: Vec<view str>, q: Vec<(str, str)>, mut ops: Vec<BulkOp>) fails { seeker_core.SeekerError } {
+/// `physical` keeps every physical line, blanks included, while `counted` tracks the
+/// non-blank numbering `source_at` and the messages use. Blank lines between operations
+/// are skipped; an update's immediate physical line, blank or not, is its source.
+priv fn parse_actions(default_index: str, physical: Vec<view str>, q: Vec<(str, str)>, mut ops: Vec<BulkOp>) fails { seeker_core.SeekerError } {
     let require_alias = require_alias_param(q)?
     let at: u64 = 0
-    while at < lines.len() {
-        let action: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse_bytes(lines[at])
+    let counted: u64 = 0
+    while at < physical.len() {
+        while at < physical.len() && physical[at].is_empty() {
+            at += 1
+        }
+        if at >= physical.len() {
+            break
+        }
+        let action: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse_bytes(physical[at])
         at += 1
+        counted += 1
+        let mark: u64 = counted
         let line: seeker_core.JsonVal = jobj0()
         match action {
             .Ok(v) => line = move v,
@@ -220,23 +262,48 @@ priv fn parse_actions(default_index: str, lines: Vec<view str>, q: Vec<(str, str
             },
         }
         // The parsed tree has already merged repeated keys, so the text is scanned for them.
-        if !action_shape(std.bytes.of_str(lines[at - 1])) {
-            fail bad("Malformed action/metadata line [$at]")
+        if !action_shape(std.bytes.of_str(physical[at - 1])) {
+            fail bad("Malformed action/metadata line [$mark]")
         }
         let entry = fields_of(line)
         let verb = entry[0].0.clone()
         let meta = entry[0].1.clone()
         if verb != "index" && verb != "create" && verb != "update" && verb != "delete" {
-            fail bad("Unknown action [$verb] on line [$at]")
+            fail bad("Unknown action [$verb] on line [$mark]")
         }
-        if verb != "delete" && at >= lines.len() {
-            fail bad("missing source line for [$verb] on line [$at]")
-        }
-        check_metadata(verb, meta, at)?
-        // A delete has no source line.
-        let source_at = at
         if verb != "delete" {
+            if verb == "update" {
+                if at >= physical.len() {
+                    fail bad("missing source line for [$verb] on line [$mark]")
+                }
+            } else {
+                let probe: u64 = at
+                while probe < physical.len() && physical[probe].is_empty() {
+                    probe += 1
+                }
+                if probe >= physical.len() {
+                    fail bad("missing source line for [$verb] on line [$mark]")
+                }
+            }
+        }
+        check_metadata(verb, meta, mark)?
+        // A delete has no source line. An update's source is the physical line right
+        // after its action, blank included: a blank is consumed here so the following
+        // action stays aligned, and `source_at` keeps the non-blank index that line
+        // would have had, which the source check resolves back to the physical line.
+        // Index and create keep taking the next non-blank line, blanks skipped.
+        let source_at = counted
+        if verb == "update" {
             at += 1
+            if !physical[at - 1].is_empty() {
+                counted += 1
+            }
+        } else if verb != "delete" {
+            while at < physical.len() && physical[at].is_empty() {
+                at += 1
+            }
+            at += 1
+            counted += 1
         }
         let index = meta_text(meta, "_index", default_index)
         if index.is_empty() {
@@ -303,7 +370,7 @@ fn check_bulk(default_index: str, body: [u8], q: Vec<(str, str)>) -> CheckedBulk
         fail BulkPreflightRefusal { error: bad("The bulk request must be terminated by a newline [\n]") }
     }
     let ops: Vec<BulkOp> = []
-    let parsed: Result<(), seeker_core.SeekerError> = try parse_actions(default_index, bulk_line_views(text, spans), q, mut ops)
+    let parsed: Result<(), seeker_core.SeekerError> = try parse_actions(default_index, bulk_physical_lines(text), q, mut ops)
     match parsed {
         .Ok(_) => {},
         .Err(err) => fail BulkPreflightRefusal { error: err.clone() },
@@ -314,6 +381,16 @@ fn check_bulk(default_index: str, body: [u8], q: Vec<(str, str)>) -> CheckedBulk
         }
         if op.args.error is .Some(err) {
             fail BulkPreflightRefusal { error: err.clone() }
+        }
+        // Only then an update's physical source line, blank or not, is checked in this
+        // same ordered pass: structural parsing above keeps precedence, and other verbs
+        // keep their line alignment and handling.
+        if op.verb == "update" {
+            let source_check: Result<(), seeker_core.SeekerError> = try check_bulk_update_source(text, spans.view_of(), op.source_at)
+            match source_check {
+                .Ok(_) => {},
+                .Err(err) => fail BulkPreflightRefusal { error: err.clone() },
+            }
         }
     }
     CheckedBulk { present: true, text: move text, lines: move spans, ops: move ops }
