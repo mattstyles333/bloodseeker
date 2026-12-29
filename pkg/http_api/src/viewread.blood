@@ -303,14 +303,40 @@ priv fn view_shard(v: View, t: (u64, u64, u64), local: seeker_core.SearchRequest
 priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.SearchRequest) -> Option<seeker_core.SearchResponse> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
     let now = now_ms()
-    let names = v.resolve(expr)?
-    for name in names {
+    let resolved = v.resolve(expr)?
+    let selection = request_shard_selection(req)
+    let nested_ok = true
+    if req.nested_count_read {
+        let resolved_open: Vec<str> = []
+        for name in resolved {
+            let i = v.need(name)?
+            let closed = false
+            std.sync.Shared.with(v.indices[i], { x => closed = x.closed })
+            if !closed {
+                resolved_open.push(name.clone())
+            }
+        }
+        nested_ok = !nested_count_alias_blocked(v.cluster.aliases, expr, resolved_open)
+    }
+    let names: Vec<str> = []
+    for name in resolved {
         let i = v.need(name)?
+        let shards: u64 = 0
         let window: u64 = 0
-        std.sync.Shared.with(v.indices[i], { x => window = x.window })
+        std.sync.Shared.with(v.indices[i], { x =>
+            window = x.window
+            if !x.closed {
+                shards = x.shard_mappings.len()
+            }
+        })
+        let active = selected_shards(selection, shards)?
+        if active.is_empty() {
+            continue
+        }
         if !source_checked(req) && req.scroll_ttl_ms is .None && (req.from > window || req.size > window - req.from) {
             fail bad("Result window is too large, from + size must be less than or equal to: [$window]")
         }
+        names.push(name.clone())
     }
     if !readable(v, names, ctx)? {
         return .None
@@ -338,8 +364,12 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
         if shards == 0 {
             continue
         }
+        let selected = selected_shards(selection, shards)?
+        if selected.is_empty() {
+            continue
+        }
         let local = local_request(v.cluster.aliases, expr, name, req)
-        for s in 0..shards {
+        for s in selected {
             targets.push((locals.len(), i, s))
             windows.push(max_window)
         }
@@ -350,8 +380,8 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
             if refused is .None && !bounds.is_empty() {
                 let mappings: Vec<seeker_core.IndexMapping> = []
                 std.sync.Shared.with(v.indices[i], { x =>
-                    for found in x.shard_mappings {
-                        mappings.push(found.clone())
+                    for s in selected {
+                        mappings.push(x.shard_mappings[s].clone())
                     }
                     std.sync.Shared.with(x.published, { p => mappings.push(p.mapping.clone()) })
                 })
@@ -363,6 +393,40 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
         }
         refusals.push(move refused)
         locals.push(move local)
+    }
+    if targets.is_empty() {
+        check_search_dsl(req)?
+    }
+    if req.nested_count_read {
+        let shape = nested_count_path_sort(req)
+        let ready = nested_ok && shape is .Some(_)
+        if ready {
+            let path: str = ""
+            let sort_fields: Vec<str> = []
+            if shape is .Some(found) {
+                path = found.0
+                sort_fields = found.1
+            }
+            for t in targets {
+                let ok: bool = false
+                std.sync.Shared.with(v.indices[t.1], { x =>
+                    std.sync.Shared.with(x.published, { p =>
+                        std.sync.Shared.with(p.shards[t.2], { h =>
+                            ok = seeker_query.nested_counts_shard_ready(h, path, sort_fields.view_of())
+                        })
+                    })
+                })
+                if !ok {
+                    ready = false
+                    break
+                }
+            }
+        }
+        if !ready {
+            for k in 0..locals.len() {
+                locals[k].nested_count_read = false
+            }
+        }
     }
     // Snapshots can change between the two passes of an expansion, so the engine serves those
     // over several shards, and words the refusals.
@@ -473,7 +537,7 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
     let parsed = drop_empty_inner_hits(raw)
     check_window(parsed, q)?
     check_search_flags(parsed, q)?
-    let req = single_search_request(parsed, q)?
+    let req = arm_nested_count_read(move single_search_request(parsed, q)?, parsed, q)
     let .Some(resp) = view_run(v, ctx, expr, parsed, req)? else { return .None }
     let complete = resp.failures.is_empty()
     let out = json_reply(seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0))
@@ -498,9 +562,10 @@ priv fn view_count_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Ve
     .Some(move out)
 }
 
-priv fn view_one_search(v: View, ctx: ReadContext, index: str, text: str, q: Vec<(str, str)>) -> Option<seeker_core.JsonVal> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+priv fn view_one_search(v: View, ctx: ReadContext, index: str, text: str, q: Vec<(str, str)>, allow_nested: bool) -> Option<seeker_core.JsonVal> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let body = drop_empty_inner_hits(seeker_core.JsonVal.parse(text)?)
-    let req = search_request(body, q)?
+    let req = if allow_nested { arm_nested_count_read(move search_request(body, q)?, body, q) } else { search_request(body, q)? }
+    let req = select_shards_from_query(move req, q)
     let .Some(resp) = view_run(v, ctx, index, body, req)? else { return .None }
     .Some(search_json(resp, req.track_total_hits))
 }
@@ -516,7 +581,9 @@ priv fn view_msearch(v: View, ctx: ReadContext, default_index: str, body: [u8], 
         let index = msearch_index(header, default_index)
         let text = lines[at + 1]
         at += 2
-        let result: Result<Option<seeker_core.JsonVal>, seeker_core.SeekerError> = try view_one_search(v, ctx, index, text, msearch_line_params(header, params))
+        let allow_nested = param(q, "scroll") is .None && param(q, "scroll_id") is .None && param(q, "pit") is .None
+        let (line_params, header_nested) = msearch_line_params(header, params)
+        let result: Result<Option<seeker_core.JsonVal>, seeker_core.SeekerError> = try view_one_search(v, ctx, index, text, line_params, allow_nested && header_nested)
         match result {
             .Ok(found) => {
                 let .Some(item) = found else { return .None }

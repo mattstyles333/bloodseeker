@@ -1,0 +1,309 @@
+namespace seeker_http
+
+// Parses a search `preference` value for `_shards:` narrowing and selects a request's shards.
+// Placement is unchanged: explicit routing intersects the existing `shard_at` placement.
+
+/// Parsed shard narrowing for one request: its opt-in flag, raw `_shards:` preference text and
+/// routing tokens. `None` leaves that part unrestricted; an empty routing token list selects no
+/// shard. Preference parsing waits for each concrete index's routed targets.
+struct ShardSelection {
+    pub opt_in: bool,
+    pub preference: Option<str>,
+    pub routing: Option<Vec<str>>,
+}
+
+/// Marks an HTTP search, count or `_msearch` pair for shard narrowing, recording the last
+/// `preference` and `routing` query values for parsing once its targets resolve.
+fn select_shards_from_query(move req: seeker_core.SearchRequest, q: Vec<(str, str)>) -> seeker_core.SearchRequest {
+    req.shard_select = true
+    if last_param(q, "preference") is .Some(text) {
+        req.shard_preference_text = .Some(text)
+    }
+    req.routing = last_param(q, "routing")
+    req
+}
+
+/// Raw preference text and routing tokens for a request that opted into shard narrowing.
+fn request_shard_selection(req: seeker_core.SearchRequest) -> ShardSelection {
+    if !req.shard_select {
+        return ShardSelection { opt_in: false, preference: .None, routing: .None }
+    }
+    ShardSelection { opt_in: true, preference: req.shard_preference_text.clone(), routing: routing_tokens(req.routing) }
+}
+
+/// Comma-separated nonempty routing tokens. A present empty or comma-only value is `Some` with
+/// no tokens, which selects no shard; an absent value is `None`, which leaves shards unrestricted.
+fn routing_tokens(routing: Option<str>) -> Option<Vec<str>> {
+    let .Some(text) = routing else { return .None }
+    let tokens: Vec<str> = []
+    for part in text.split(",") {
+        if !part.is_empty() {
+            tokens.push(part.clone())
+        }
+    }
+    .Some(move tokens)
+}
+
+/// The selected ordinals of one concrete `shards`-shard index. Routing places each token once
+/// per index and unions those shards first; the preference ordinals then filter those routed
+/// targets, stopping before any trailing text once every target matched. Chained preferences are
+/// validated only when at least one shard matched.
+fn selected_shards(selection: ShardSelection, shards: u64) -> Vec<u64> fails { seeker_core.SeekerError } {
+    let ShardSelection { opt_in, preference, routing } = selection
+    let candidates: Vec<u64> = []
+    if !opt_in {
+        for s in 0..shards {
+            candidates.push(s)
+        }
+        return move candidates
+    }
+    if routing is .Some(tokens) {
+        let routed: Vec<u64> = []
+        for token in tokens {
+            let placed = shard_at(shards, "", token)
+            if !routed.contains(placed) {
+                routed.push(placed)
+            }
+        }
+        for s in 0..shards {
+            if routed.contains(s) {
+                candidates.push(s)
+            }
+        }
+    } else {
+        for s in 0..shards {
+            candidates.push(s)
+        }
+    }
+    if candidates.is_empty() {
+        return move candidates
+    }
+    let .Some(text) = preference else { return move candidates }
+    if text.is_empty() || text.byte(0) != '_' {
+        return move candidates
+    }
+    let colon = find_byte(text, ':', 0)
+    let kind = match colon {
+        .Some(at) => text[0..at].clone(),
+        .None => text.clone(),
+    }
+    if kind != "_shards" {
+        if known_preference(kind) {
+            return move candidates
+        }
+        fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "no Preference for [$kind]")
+    }
+    let .Some(start) = colon else {
+        fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "no Preference for [_shards]")
+    }
+    let pipe = find_byte(text, '|', start + 1)
+    let end = match pipe {
+        .Some(at) => at,
+        .None => text.len(),
+    }
+    let matched = match_shard_ordinals(text[start + 1..end].clone(), candidates)?
+    if matched.is_empty() {
+        return move matched
+    }
+    if pipe is .Some(at) {
+        if at + 1 < text.len() {
+            check_trailing_preference(text[at + 1..text.len()].clone())?
+        }
+    }
+    move matched
+}
+
+/// The routed candidate shards matched by a comma-separated ordinal list. Follows OpenSearch's
+/// per-shard parsing: trailing empty tokens are dropped, tokens are parsed from the start only
+/// until every candidate matched, negatives and out-of-range ordinals simply do not match, and an
+/// invalid token reached before the last match fails with its number format error.
+priv fn match_shard_ordinals(spec: str, candidates: Vec<u64>) -> Vec<u64> fails { seeker_core.SeekerError } {
+    let matched: Vec<u64> = []
+    let remaining = candidates.len()
+    let end = spec.len()
+    while end > 0 && spec.byte(end - 1) == ',' {
+        end -= 1
+    }
+    if end > 0 && remaining > 0 {
+        let start: u64 = 0
+        let at: u64 = 0
+        while at < end && remaining > 0 {
+            if spec.byte(at) == ',' {
+                let value = parse_ordinal(spec[start..at].clone())?
+                if value >= 0 {
+                    let ordinal = value.to_u64()
+                    if candidates.contains(ordinal) && !matched.contains(ordinal) {
+                        matched.push(ordinal)
+                        remaining -= 1
+                    }
+                }
+                start = at + 1
+            }
+            at += 1
+        }
+        if remaining > 0 {
+            let value = parse_ordinal(spec[start..end].clone())?
+            if value >= 0 {
+                let ordinal = value.to_u64()
+                if candidates.contains(ordinal) && !matched.contains(ordinal) {
+                    matched.push(ordinal)
+                    remaining -= 1
+                }
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    for s in candidates {
+        if matched.contains(s) {
+            out.push(s)
+        }
+    }
+    move out
+}
+
+/// Strict standalone `_shards:` list syntax used by the nested count eligibility check: every
+/// ordinal is validated up front, with no target-dependent short-circuit. `None` leaves shard
+/// selection unrestricted; `Some` with no ordinals selects no shards. Follows OpenSearch's
+/// `_shards:` parsing: signed 32-bit decimals with `+` and leading zeros are accepted, negatives
+/// are validated then ignored, positives and zero are deduplicated, trailing empty comma tokens
+/// are dropped, and ordinals past the shard count stay for the caller to intersect.
+fn shard_preference(text: str) -> Option<Vec<u32>> fails { seeker_core.SeekerError } {
+    if text.is_empty() {
+        return .None
+    }
+    if text.byte(0) != '_' {
+        return .None
+    }
+    let colon = find_byte(text, ':', 0)
+    let kind = match colon {
+        .Some(at) => text[0..at].clone(),
+        .None => text.clone(),
+    }
+    if kind != "_shards" {
+        if known_preference(kind) {
+            return .None
+        }
+        fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "no Preference for [$kind]")
+    }
+    let .Some(start) = colon else {
+        fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "no Preference for [_shards]")
+    }
+    let pipe = find_byte(text, '|', start + 1)
+    let end = match pipe {
+        .Some(at) => at,
+        .None => text.len(),
+    }
+    let shards = parse_shard_list(text[start + 1..end].clone())?
+    if pipe is .Some(at) {
+        if at + 1 < text.len() {
+            check_trailing_preference(text[at + 1..text.len()].clone())?
+        }
+    }
+    .Some(move shards)
+}
+
+/// OpenSearch parses a chained preference after `|` only as a single non-shard preference.
+/// A second `_shards:` is rejected as an unknown type, and a custom or malformed tail as no
+/// preference; the two cases where Elasticsearch accepts the split follow OpenSearch here.
+priv fn check_trailing_preference(text: str) fails { seeker_core.SeekerError } {
+    let colon = find_byte(text, ':', 0)
+    let kind = match colon {
+        .Some(at) => text[0..at].clone(),
+        .None => text.clone(),
+    }
+    if kind == "_shards" {
+        fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "unknown preference [SHARDS]")
+    }
+    if known_preference(kind) {
+        return
+    }
+    fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "no Preference for [$kind]")
+}
+
+priv fn known_preference(kind: str) -> bool {
+    match kind {
+        "_prefer_nodes" | "_local" | "_primary" | "_replica" | "_primary_first" | "_primaryFirst"
+        | "_replica_first" | "_replicaFirst" | "_search_replica" | "_only_local" | "_onlyLocal" | "_only_nodes" => true,
+        _ => false,
+    }
+}
+
+priv fn parse_shard_list(spec: str) -> Vec<u32> fails { seeker_core.SeekerError } {
+    let end = spec.len()
+    while end > 0 && spec.byte(end - 1) == ',' {
+        end -= 1
+    }
+    let ordinals: Vec<u32> = []
+    if end == 0 {
+        return move ordinals
+    }
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < end {
+        if spec.byte(at) == ',' {
+            let ordinal = parse_ordinal(spec[start..at].clone())?
+            keep_ordinal(mut ordinals, ordinal)
+            start = at + 1
+        }
+        at += 1
+    }
+    let ordinal = parse_ordinal(spec[start..end].clone())?
+    keep_ordinal(mut ordinals, ordinal)
+    move ordinals
+}
+
+priv fn keep_ordinal(mut ordinals: Vec<u32>, value: i64) {
+    if value < 0 {
+        return
+    }
+    let ordinal = value.to_u32()
+    if !ordinals.contains(ordinal) {
+        ordinals.push(ordinal)
+    }
+}
+
+/// A strict Java `Integer.parseInt` decimal that fits signed 32 bits. The sign is kept so a
+/// negative ordinal can be ignored after validation; `-0` is zero.
+priv fn parse_ordinal(token: str) -> i64 fails { seeker_core.SeekerError } {
+    if token.is_empty() {
+        fail bad_ordinal(token)
+    }
+    let negative = token.byte(0) == '-'
+    let at: u64 = if negative || token.byte(0) == '+' { 1 } else { 0 }
+    if at == token.len() {
+        fail bad_ordinal(token)
+    }
+    let limit: u64 = if negative { 2147483648 } else { 2147483647 }
+    let value: u64 = 0
+    while at < token.len() {
+        let b = token.byte(at)
+        if b < '0' || b > '9' {
+            fail bad_ordinal(token)
+        }
+        let digit = (b - '0').to_u64()
+        if value > limit / 10 || (value == limit / 10 && digit > limit % 10) {
+            fail bad_ordinal(token)
+        }
+        value = value * 10 + digit
+        at += 1
+    }
+    if negative {
+        return -value.to_i64()
+    }
+    value.to_i64()
+}
+
+priv fn bad_ordinal(token: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "number_format_exception", "For input string: \"$token\"")
+}
+
+priv fn find_byte(text: str, needle: u8, from: u64) -> Option<u64> {
+    let at = from
+    while at < text.len() {
+        if text.byte(at) == needle {
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
