@@ -442,7 +442,7 @@ priv fn simple_options(v: seeker_core.JsonVal) -> () fails { seeker_core.SeekerE
     }
 }
 
-priv fn parse_simple(v: seeker_core.JsonVal, text: str) -> Query fails { seeker_core.SeekerError } {
+priv fn parse_simple_with_analyzer(v: seeker_core.JsonVal, text: str) -> (Query, str) fails { seeker_core.SeekerError } {
     simple_options(v)?
     let op = std.text.lower(opt_str(v, "default_operator", "or"))
     if op != "or" && op != "and" {
@@ -466,17 +466,17 @@ priv fn parse_simple(v: seeker_core.JsonVal, text: str) -> Query fails { seeker_
         to -= 1
     }
     if to == from + 1 && text.byte(from) == '*' {
-        return .MatchAll { boost: 1.0 }
+        return (.MatchAll { boost: 1.0 }, move analyzer)
     }
     let fields = boosted_fields(v.get("fields"))
     if fields.is_empty() {
         fields.push(("*", 1.0))
     }
-    let spec = SimpleSpec { text: text.clone(), fields: move fields, all: op == "and", flags, analyzer, prefix_length: opt_count(v, "fuzzy_prefix_length", 0), max_expansions: opt_count(v, "fuzzy_max_expansions", 50) }
+    let spec = SimpleSpec { text: text.clone(), fields: move fields, all: op == "and", flags, analyzer: analyzer.clone(), prefix_length: opt_count(v, "fuzzy_prefix_length", 0), max_expansions: opt_count(v, "fuzzy_max_expansions", 50) }
     let wraps: u64 = 0
     let found = simple_range(spec, 0, text.len(), 0, mut wraps)?
     if found.is_empty() {
-        return .MatchNone
+        return (.MatchNone, move analyzer)
     }
-    found[0].clone()
+    (found[0].clone(), move analyzer)
 }

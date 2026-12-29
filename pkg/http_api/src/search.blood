@@ -504,6 +504,9 @@ fn BloodseekerEngine.prepare_search_shards(mut e: BloodseekerEngine, i: u64, sel
 
 /// Parses query and post_filter so malformed DSL still fails when no shard is selected.
 fn check_search_dsl(req: seeker_core.SearchRequest) fails { seeker_core.SeekerError } {
+    if req.slice is .Some(_) && req.scroll_ttl_ms is .None && req.pit_id is .None {
+        fail bad("cannot use [slice] without [scroll] or [pit]")
+    }
     let _ = seeker_query.parse_query(req.query)?
     if req.post_filter is .Some(filter) {
         let _ = seeker_query.parse_query(filter)?
@@ -1105,6 +1108,9 @@ fn count_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.S
     let req = arm_nested_count_read(move search_request(body, q)?, body, q)
     if req.pit_id is .Some(_) {
         fail bad("point in time is only supported by _search")
+    }
+    if req.slice is .Some(_) {
+        fail bad("[slice] is not supported by _count")
     }
     // It returns no hits, and keeps the whole-request window check.
     req.read_view = false

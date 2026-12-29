@@ -143,9 +143,9 @@ priv fn object_score<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, te
     term_idf(r, field, term) * tf_norm(tf.to_f64(), ctx.k1, ctx.b, tokens.len().to_f64(), r.avg_field_length(field))
 }
 
-priv fn object_match_text<R: ?Discard + seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, field: str, text: str, require_all: bool, msm: str, fuzziness: str, analyzer: str, boost: f64, prefix_last_term: bool, mut ctx: Ctx) -> Option<f64> {
+priv fn object_match_text<R: ?Discard + seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, field: str, text: str, require_all: bool, msm: str, fuzziness: str, analyzer: str, boost: f64, prefix_last_term: bool, mut ctx: Ctx) -> Option<f64> fails { seeker_core.SeekerError } {
     let tokens = object_tokens(r, obj, field, mut ctx)
-    let groups = term_groups(r, field, text, analyzer)
+    let groups = term_groups(r, field, text, analyzer)?
     let matched: u64 = 0
     let score: f64 = 0.0
     for i in 0..groups.len() {
@@ -169,9 +169,9 @@ priv fn object_match_text<R: ?Discard + seeker_core.ShardReader>(r: R, obj: seek
     .Some(score * boost)
 }
 
-priv fn object_phrase<R: ?Discard + seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, field: str, text: str, slop: u64, analyzer: str, boost: f64, prefix: bool, mut ctx: Ctx) -> Option<f64> {
+priv fn object_phrase<R: ?Discard + seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, field: str, text: str, slop: u64, analyzer: str, boost: f64, prefix: bool, mut ctx: Ctx) -> Option<f64> fails { seeker_core.SeekerError } {
     let tokens = object_tokens(r, obj, field, mut ctx)
-    let groups = term_groups(r, field, text, analyzer)
+    let groups = term_groups(r, field, text, analyzer)?
     if groups.is_empty() {
         return .None
     }
@@ -305,15 +305,16 @@ priv fn object_match<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, obj:
         .GeoBoundingBox { field, boost, .. } | .GeoDistance { field, boost, .. } => object_values(r, q, obj, field, boost, mut ctx),
         .GeoPolygon { field, boost, .. } => object_values(r, q, obj, field, boost, mut ctx),
         .GeoShape { field, boost, .. } => object_values(r, q, obj, field, boost, mut ctx),
-        .Match { field, text, require_all, msm, fuzziness, analyzer, boost, .. } => object_match_text(r, obj, field, text, require_all, msm, fuzziness, analyzer, boost, false, mut ctx),
-        .MatchBoolPrefix { field, text, require_all, msm, boost } => object_match_text(r, obj, field, text, require_all, msm, "", "", boost, true, mut ctx),
-        .MatchPhrase { field, text, slop, analyzer, boost } => object_phrase(r, obj, field, text, slop, analyzer, boost, false, mut ctx),
-        .MatchPhrasePrefix { field, text, slop, boost, .. } => object_phrase(r, obj, field, text, slop, "", boost, true, mut ctx),
-        .MultiMatch { fields, text, require_all, msm, fuzziness, boost, .. } => {
+        .Match { field, text, require_all, msm, fuzziness, analyzer, boost, .. } => object_match_text(r, obj, field, text, require_all, msm, fuzziness, analyzer, boost, false, mut ctx)?,
+        .MatchBoolPrefix { field, text, require_all, msm, analyzer, boost } => object_match_text(r, obj, field, text, require_all, msm, "", analyzer, boost, true, mut ctx)?,
+        .MatchPhrase { field, text, slop, analyzer, boost } => object_phrase(r, obj, field, text, slop, analyzer, boost, false, mut ctx)?,
+        .MatchPhrasePrefix { field, text, slop, analyzer, boost, .. } => object_phrase(r, obj, field, text, slop, analyzer, boost, true, mut ctx)?,
+        .MultiMatch { fields, text, require_all, msm, fuzziness, analyzer, boost, .. } => {
+            check_analyzer(r, analyzer)?
             let best: Option<f64> = .None
             let targets = multi_fields(r, fields, mut ctx)
             for f in targets {
-                if object_match_text(r, obj, f.0, text, require_all, msm, fuzziness, "", f.1 * boost, false, mut ctx) is .Some(s) {
+                if object_match_text(r, obj, f.0, text, require_all, msm, fuzziness, analyzer, f.1 * boost, false, mut ctx)? is .Some(s) {
                     best = .Some(std.f64.max(best ?? 0.0, s))
                 }
             }
@@ -370,7 +371,12 @@ priv fn object_match<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, obj:
             let factor = if object_match(r, negative[0], obj, mut ctx)? is .Some(_) { negative_boost } else { 1.0 }
             .Some(s * factor * boost)
         },
-        .QueryString { inner, boost } | .SimpleQueryString { inner, boost } => {
+        .QueryString { inner, boost } => {
+            let .Some(s) = object_match(r, inner[0], obj, mut ctx)? else { return .None }
+            .Some(s * boost)
+        },
+        .SimpleQueryString { inner, analyzer, boost } => {
+            check_analyzer(r, analyzer)?
             let .Some(s) = object_match(r, inner[0], obj, mut ctx)? else { return .None }
             .Some(s * boost)
         },

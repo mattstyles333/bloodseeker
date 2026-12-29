@@ -36,6 +36,14 @@ priv fn need(v: seeker_core.JsonVal, key: str, kind: str) -> seeker_core.JsonVal
 
 priv fn boost_of(v: seeker_core.JsonVal) -> f64 { opt_num(v, "boost", 1.0) }
 
+priv fn opt_analyzer(v: seeker_core.JsonVal) -> str fails { seeker_core.SeekerError } {
+    match v.get("analyzer") {
+        .None => "",
+        .Some(.Str { val }) => val.clone(),
+        .Some(_) => fail bad("[analyzer] must be a string"),
+    }
+}
+
 priv fn require_all(v: seeker_core.JsonVal) -> bool {
     let op = opt_str(v, "operator", "or")
     op == "and" || op == "AND"
@@ -223,19 +231,19 @@ priv fn parse_kind(kind: str, v: seeker_core.JsonVal, depth: u64) -> Query fails
         },
         "match" => {
             let (field, body) = field_body(v, kind)?
-            .Match { field, text: scalar_text(leaf_value(body, "query")?), require_all: require_all(body), msm: opt_str(body, "minimum_should_match", ""), fuzziness: opt_str(body, "fuzziness", ""), prefix_length: opt_count(body, "prefix_length", 0), max_expansions: opt_count(body, "max_expansions", 50), analyzer: opt_str(body, "analyzer", ""), boost: boost_of(body) }
+            .Match { field, text: scalar_text(leaf_value(body, "query")?), require_all: require_all(body), msm: opt_str(body, "minimum_should_match", ""), fuzziness: opt_str(body, "fuzziness", ""), prefix_length: opt_count(body, "prefix_length", 0), max_expansions: opt_count(body, "max_expansions", 50), analyzer: opt_analyzer(body)?, boost: boost_of(body) }
         },
         "match_phrase" => {
             let (field, body) = field_body(v, kind)?
-            .MatchPhrase { field, text: scalar_text(leaf_value(body, "query")?), slop: opt_count(body, "slop", 0), analyzer: opt_str(body, "analyzer", ""), boost: boost_of(body) }
+            .MatchPhrase { field, text: scalar_text(leaf_value(body, "query")?), slop: opt_count(body, "slop", 0), analyzer: opt_analyzer(body)?, boost: boost_of(body) }
         },
         "match_phrase_prefix" => {
             let (field, body) = field_body(v, kind)?
-            .MatchPhrasePrefix { field, text: scalar_text(leaf_value(body, "query")?), slop: opt_count(body, "slop", 0), max_expansions: opt_count(body, "max_expansions", 50), boost: boost_of(body) }
+            .MatchPhrasePrefix { field, text: scalar_text(leaf_value(body, "query")?), slop: opt_count(body, "slop", 0), max_expansions: opt_count(body, "max_expansions", 50), analyzer: opt_analyzer(body)?, boost: boost_of(body) }
         },
         "match_bool_prefix" => {
             let (field, body) = field_body(v, kind)?
-            .MatchBoolPrefix { field, text: scalar_text(leaf_value(body, "query")?), require_all: require_all(body), msm: opt_str(body, "minimum_should_match", ""), boost: boost_of(body) }
+            .MatchBoolPrefix { field, text: scalar_text(leaf_value(body, "query")?), require_all: require_all(body), msm: opt_str(body, "minimum_should_match", ""), analyzer: opt_analyzer(body)?, boost: boost_of(body) }
         },
         "multi_match" | "combined_fields" => {
             let fields = boosted_fields(v.get("fields"))
@@ -243,7 +251,7 @@ priv fn parse_kind(kind: str, v: seeker_core.JsonVal, depth: u64) -> Query fails
                 fields.push(("*", 1.0))
             }
             let default_kind = if kind == "combined_fields" { "cross_fields" } else { "best_fields" }
-            .MultiMatch { fields: move fields, text: scalar_text(need(v, "query", kind)?), kind: opt_str(v, "type", default_kind), require_all: require_all(v), msm: opt_str(v, "minimum_should_match", ""), fuzziness: opt_str(v, "fuzziness", ""), prefix_length: opt_count(v, "prefix_length", 0), max_expansions: opt_count(v, "max_expansions", 50), tie_breaker: opt_num(v, "tie_breaker", 0.0), slop: opt_count(v, "slop", 0), boost }
+            .MultiMatch { fields: move fields, text: scalar_text(need(v, "query", kind)?), kind: opt_str(v, "type", default_kind), require_all: require_all(v), msm: opt_str(v, "minimum_should_match", ""), fuzziness: opt_str(v, "fuzziness", ""), prefix_length: opt_count(v, "prefix_length", 0), max_expansions: opt_count(v, "max_expansions", 50), tie_breaker: opt_num(v, "tie_breaker", 0.0), slop: opt_count(v, "slop", 0), analyzer: opt_analyzer(v)?, boost }
         },
         "query_string" => {
             let text = scalar_text(need(v, "query", kind)?)
@@ -256,7 +264,8 @@ priv fn parse_kind(kind: str, v: seeker_core.JsonVal, depth: u64) -> Query fails
         },
         "simple_query_string" => {
             let text = scalar_text(need(v, "query", kind)?)
-            .SimpleQueryString { inner: [parse_simple(v, text)?], boost }
+            let (inner_q, analyzer) = parse_simple_with_analyzer(v, text)?
+            .SimpleQueryString { inner: [move inner_q], analyzer, boost }
         },
         "intervals" => {
             let (field, body) = field_body(v, kind)?

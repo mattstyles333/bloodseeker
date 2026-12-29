@@ -55,6 +55,15 @@ fn Latency.render(h: Latency, mut out: str) {
     out.push("${name}_bucket{le=\"+Inf\"} ${h.count}\n${name}_sum ${h.sum_us / 1000000}.${micros[1..micros.len()]}\n${name}_count ${h.count}\n")
 }
 
+/// Whether a raw body sets `profile` to true (including `\u`-escaped keys).
+fn is_profile_true(raw: seeker_core.JsonVal) -> bool {
+    match raw.get("profile") {
+        .Some(.Bool { val }) => val,
+        .Some(.Str { val }) => val == "true",
+        _ => false,
+    }
+}
+
 /// Text whose answer depends on the clock or on chance.
 fn volatile_text(text: str) -> bool {
     text.contains("now") || text.contains("random_score") || text.contains("script_score") || text.contains("function_score") || text.contains("\"pit\"")
@@ -229,7 +238,7 @@ pub fn BloodseekerEngine.search_reply(mut e: BloodseekerEngine, expr: str, body:
         fail err
     }
     let target_expr = literal_expr(move targets, expr)
-    let key = e.cache_key("search", target_expr, body, q)
+    let key: Option<str> = if is_profile_true(raw) { .None } else { e.cache_key("search", target_expr, body, q) }
     if e.cached(key) is .Some(found) {
         e.search_total += 1
         let ns = std.sys.Clock.now() - started

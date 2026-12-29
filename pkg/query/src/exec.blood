@@ -428,7 +428,14 @@ priv fn fuzzy_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, valu
     combine(groups, 1, true, 0.0, 1.0)
 }
 
-priv fn analyze_query<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str, analyzer: str) -> Vec<seeker_core.Token> {
+priv fn check_analyzer<R: ?Discard + seeker_core.ShardReader>(r: R, analyzer: str) -> () fails { seeker_core.SeekerError } {
+    if !analyzer.is_empty() && !r.has_analyzer(analyzer) {
+        fail seeker_core.SeekerError.bad_request("failed to find analyzer [$analyzer]")
+    }
+}
+
+priv fn analyze_query<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str, analyzer: str) -> Vec<seeker_core.Token> fails { seeker_core.SeekerError } {
+    check_analyzer(r, analyzer)?
     if !analyzer.is_empty() {
         r.analyze_with(analyzer, text)
     } else {
@@ -449,8 +456,8 @@ priv fn group_tokens(tokens: Vec<seeker_core.Token>) -> Vec<(u64, Vec<str>)> {
 }
 
 /// Analyzed terms grouped by position, so synonyms share a group.
-priv fn term_groups<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str, analyzer: str) -> Vec<(u64, Vec<str>)> {
-    group_tokens(analyze_query(r, field, text, analyzer))
+priv fn term_groups<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str, analyzer: str) -> Vec<(u64, Vec<str>)> fails { seeker_core.SeekerError } {
+    group_tokens(analyze_query(r, field, text, analyzer)?)
 }
 
 priv fn has_graph(tokens: Vec<seeker_core.Token>) -> bool {
@@ -664,8 +671,8 @@ priv fn with_field(q: Query, field: str) -> Query {
     match q {
         .Match { text, require_all, msm, fuzziness, prefix_length, max_expansions, analyzer, boost, .. } => .Match { field: field.clone(), text: text.clone(), require_all, msm: msm.clone(), fuzziness: fuzziness.clone(), prefix_length, max_expansions, analyzer: analyzer.clone(), boost },
         .MatchPhrase { text, slop, analyzer, boost, .. } => .MatchPhrase { field: field.clone(), text: text.clone(), slop, analyzer: analyzer.clone(), boost },
-        .MatchPhrasePrefix { text, slop, max_expansions, boost, .. } => .MatchPhrasePrefix { field: field.clone(), text: text.clone(), slop, max_expansions, boost },
-        .MatchBoolPrefix { text, require_all, msm, boost, .. } => .MatchBoolPrefix { field: field.clone(), text: text.clone(), require_all, msm: msm.clone(), boost },
+        .MatchPhrasePrefix { text, slop, max_expansions, analyzer, boost, .. } => .MatchPhrasePrefix { field: field.clone(), text: text.clone(), slop, max_expansions, analyzer: analyzer.clone(), boost },
+        .MatchBoolPrefix { text, require_all, msm, analyzer, boost, .. } => .MatchBoolPrefix { field: field.clone(), text: text.clone(), require_all, msm: msm.clone(), analyzer: analyzer.clone(), boost },
         .Prefix { value, boost, ci, .. } => .Prefix { field: field.clone(), value: value.clone(), boost, ci },
         .Wildcard { value, boost, ci, .. } => .Wildcard { field: field.clone(), value: value.clone(), boost, ci },
         .Regexp { value, boost, ci, .. } => .Regexp { field: field.clone(), value: value.clone(), boost, ci },
@@ -689,14 +696,15 @@ priv fn pattern_field(q: Query) -> Option<str> {
     if name.contains("*") { .Some(move name) } else { .None }
 }
 
-priv fn match_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> {
+priv fn match_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let .Match { field, text, require_all, msm, fuzziness, prefix_length, max_expansions, analyzer, boost } = q else { return [] }
+    check_analyzer(r, analyzer)?
     let name = real_field(r, field, mut ctx)
     if field_type(r, name, mut ctx) is .Some(t) && is_value_type(t) {
         let term: Query = .Term { field: name.clone(), value: seeker_core.json_str(text), boost, ci: false }
         return scan_values(r, term, name, mut ctx, boost)
     }
-    let analyzed = analyze_query(r, name, text, analyzer)
+    let analyzed = analyze_query(r, name, text, analyzer)?
     if has_graph(analyzed) {
         // Each stretch is one clause; single-position stretches become synonym queries and
         // multi-position stretches sum their alternative path clauses.
@@ -819,8 +827,8 @@ priv fn graph_span_phrase_hits<R: ?Discard + seeker_core.ShardReader>(r: R, fiel
     span_scores(r, field, weight, final_spans, boost, mut ctx)
 }
 
-priv fn match_phrase_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str, slop: u64, analyzer: str, boost: f64, mut ctx: Ctx) -> Vec<Hit> {
-    let analyzed = analyze_query(r, field, text, analyzer)
+priv fn match_phrase_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str, slop: u64, analyzer: str, boost: f64, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let analyzed = analyze_query(r, field, text, analyzer)?
     if analyzed.is_empty() {
         return []
     }
@@ -855,8 +863,8 @@ priv fn match_phrase_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: st
     phrase_hits(r, field, groups, slop, boost, mut ctx)
 }
 
-priv fn bool_prefix_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str, require_all: bool, msm: str, boost: f64, mut ctx: Ctx) -> Vec<Hit> {
-    let tokens = term_groups(r, field, text, "")
+priv fn bool_prefix_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str, require_all: bool, msm: str, analyzer: str, boost: f64, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let tokens = term_groups(r, field, text, analyzer)?
     let groups: Vec<Vec<Hit>> = []
     for i in 0..tokens.len() {
         if i + 1 == tokens.len() && !tokens[i].1.is_empty() {
@@ -881,13 +889,14 @@ priv fn multi_fields<R: ?Discard + seeker_core.ShardReader>(r: R, fields: Vec<(s
 }
 
 priv fn multi_match<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
-    let .MultiMatch { fields, text, kind, require_all, msm, fuzziness, prefix_length, max_expansions, tie_breaker, slop, boost } = q else { return [] }
+    let .MultiMatch { fields, text, kind, require_all, msm, fuzziness, prefix_length, max_expansions, tie_breaker, slop, analyzer, boost } = q else { return [] }
+    check_analyzer(r, analyzer)?
     let targets = multi_fields(r, fields, mut ctx)
     if targets.is_empty() {
         return []
     }
     if kind == "cross_fields" {
-        let tokens = term_groups(r, targets[0].0, text, "")
+        let tokens = term_groups(r, targets[0].0, text, analyzer)?
         let groups: Vec<Vec<Hit>> = []
         for g in tokens {
             let per_field: Vec<Vec<Hit>> = []
@@ -904,13 +913,13 @@ priv fn multi_match<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut c
     for f in targets {
         let field = f.0.clone()
         let leaf: Query = if kind == "phrase" {
-            .MatchPhrase { field, text: text.clone(), slop, analyzer: "", boost: f.1 }
+            .MatchPhrase { field, text: text.clone(), slop, analyzer: analyzer.clone(), boost: f.1 }
         } else if kind == "phrase_prefix" {
-            .MatchPhrasePrefix { field, text: text.clone(), slop, max_expansions, boost: f.1 }
+            .MatchPhrasePrefix { field, text: text.clone(), slop, max_expansions, analyzer: analyzer.clone(), boost: f.1 }
         } else if kind == "bool_prefix" {
-            .MatchBoolPrefix { field, text: text.clone(), require_all, msm: msm.clone(), boost: f.1 }
+            .MatchBoolPrefix { field, text: text.clone(), require_all, msm: msm.clone(), analyzer: analyzer.clone(), boost: f.1 }
         } else {
-            .Match { field, text: text.clone(), require_all, msm: msm.clone(), fuzziness: fuzziness.clone(), prefix_length, max_expansions, analyzer: "", boost: f.1 }
+            .Match { field, text: text.clone(), require_all, msm: msm.clone(), fuzziness: fuzziness.clone(), prefix_length, max_expansions, analyzer: analyzer.clone(), boost: f.1 }
         }
         per_field.push(eval(r, leaf, mut ctx)?)
     }
@@ -1005,7 +1014,7 @@ priv fn interval_spans<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, 
     let ordered = opt_bool(body, "ordered", false)
     let spans: Vec<DocSpans> = []
     if kind == "match" {
-        let tokens = term_groups(r, field, opt_str(body, "query", ""), "")
+        let tokens = term_groups(r, field, opt_str(body, "query", ""), "")?
         let lists: Vec<Vec<DocSpans>> = []
         for g in tokens {
             lists.push(term_spans(r, field, g.1))
@@ -1367,6 +1376,11 @@ priv fn knn_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx:
 
 /// Runs one query: live matching documents, ordered by doc id.
 priv fn eval<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    match q {
+        .Match { analyzer, .. } | .MatchPhrase { analyzer, .. } => check_analyzer(r, analyzer)?,
+        .MatchPhrasePrefix { analyzer, .. } | .MatchBoolPrefix { analyzer, .. } => check_analyzer(r, analyzer)?,
+        _ => {},
+    }
     if pattern_field(q) is .Some(pattern) {
         let names = expand_fields(r, pattern, mut ctx)
         let groups: Vec<Vec<Hit>> = []
@@ -1475,17 +1489,22 @@ priv fn eval<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx
         },
         .Fuzzy { field, value, fuzziness, prefix_length, max_expansions, boost } => fuzzy_hits(r, real_field(r, field, mut ctx), value, fuzziness, prefix_length, max_expansions, boost, mut ctx),
         .Range { field, boost, .. } => scan_values(r, q, real_field(r, field, mut ctx), mut ctx, boost),
-        .Match { .. } => match_hits(r, q, mut ctx),
-        .MatchPhrase { field, text, slop, analyzer, boost } => match_phrase_hits(r, real_field(r, field, mut ctx), text, slop, analyzer, boost, mut ctx),
-        .MatchPhrasePrefix { field, text, slop, max_expansions, boost } => {
+        .Match { .. } => match_hits(r, q, mut ctx)?,
+        .MatchPhrase { field, text, slop, analyzer, boost } => match_phrase_hits(r, real_field(r, field, mut ctx), text, slop, analyzer, boost, mut ctx)?,
+        .MatchPhrasePrefix { field, text, slop, max_expansions, analyzer, boost } => {
             let name = real_field(r, field, mut ctx)
-            let groups = term_groups(r, name, text, "")
+            let groups = term_groups(r, name, text, analyzer)?
             prefix_last(r, name, mut groups, max_expansions)
             phrase_hits(r, name, groups, slop, boost, mut ctx)
         },
-        .MatchBoolPrefix { field, text, require_all, msm, boost } => bool_prefix_hits(r, real_field(r, field, mut ctx), text, require_all, msm, boost, mut ctx),
+        .MatchBoolPrefix { field, text, require_all, msm, analyzer, boost } => bool_prefix_hits(r, real_field(r, field, mut ctx), text, require_all, msm, analyzer, boost, mut ctx)?,
         .MultiMatch { .. } => multi_match(r, q, mut ctx)?,
-        .QueryString { inner, boost } | .SimpleQueryString { inner, boost } => {
+        .QueryString { inner, boost } => {
+            let groups: Vec<Vec<Hit>> = [eval(r, inner[0], mut ctx)?]
+            combine(groups, 1, false, 0.0, boost)
+        },
+        .SimpleQueryString { inner, analyzer, boost } => {
+            check_analyzer(r, analyzer)?
             let groups: Vec<Vec<Hit>> = [eval(r, inner[0], mut ctx)?]
             combine(groups, 1, false, 0.0, boost)
         },

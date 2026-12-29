@@ -1422,6 +1422,55 @@ priv fn select_docs<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_cor
         }
         hits = move kept
     }
+    if req.slice is .Some(slice) {
+        if req.scroll_ttl_ms is .None && req.pit_id is .None {
+            fail seeker_core.SeekerError.bad_request("cannot use [slice] without [scroll] or [pit]")
+        }
+        let sliced: Vec<Hit> = []
+        match slice.field {
+            .Some(raw_field) => {
+                let field = real_field(r, raw_field, mut ctx)
+                if r.field_mapping(field) is .Some(f) {
+                    if !f.doc_values {
+                        fail seeker_core.SeekerError.bad_request("field [$raw_field] does not have doc_values enabled for [slice]")
+                    }
+                    let supported = f.field_type == .Long || f.field_type == .Integer || f.field_type == .Short || f.field_type == .Byte || f.field_type == .Date
+                    if !supported {
+                        fail seeker_core.SeekerError.bad_request("field [$raw_field] is not a supported numeric field for [slice]")
+                    }
+                }
+                let m = slice.max.to_i64()
+                for h in hits {
+                    let matched = for dv in r.doc_values(field, h.doc) {
+                        if dv is .Int { val } {
+                            let rem = val % m
+                            if rem < 0 {
+                                rem += m
+                            }
+                            if rem.to_u64() == slice.id {
+                                break true
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                    if matched {
+                        sliced.push(h)
+                    }
+                }
+            },
+            .None => {
+                for h in hits {
+                    if r.external_id(h.doc) is .Some(id) {
+                        if seeker_core.xxh64(std.bytes.of_str(id), 0) % slice.max == slice.id {
+                            sliced.push(h)
+                        }
+                    }
+                }
+            },
+        }
+        hits = move sliced
+    }
     // `post_filter` runs first so that its `_name`s reach the hits.
     let allowed: Option<Vec<u64>> = .None
     if req.post_filter is .Some(filter) {
@@ -1729,7 +1778,7 @@ priv fn check_metadata_scroll_request(req: seeker_core.SearchRequest) -> () fail
     if req.highlight is .Some(_) || req.suggest is .Some(_) || req.suggest_only || req.post_filter is .Some(_) || req.collapse is .Some(_) {
         fail metadata_page_unsupported()
     }
-    if req.explain || req.knn is .Some(_) || req.hybrid is .Some(_) || req.rank is .Some(_) || req.nested_count_read {
+    if req.explain || req.knn is .Some(_) || req.hybrid is .Some(_) || req.rank is .Some(_) || req.nested_count_read || req.slice is .Some(_) {
         fail metadata_page_unsupported()
     }
     if !req.rescore.is_empty() {
