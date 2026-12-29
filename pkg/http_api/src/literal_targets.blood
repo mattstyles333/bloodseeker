@@ -1,0 +1,189 @@
+namespace seeker_http
+
+/// Classification of one ordinary read target expression against the exact engine or view
+/// state, for the literal `_search`, `_count` and `_msearch` options
+/// `ignore_unavailable` and `allow_no_indices`.
+///
+/// This helper is inert: nothing calls it yet, and it performs no lookup beyond the state
+/// handed to it, no request and no cache work. Its only job is to decide, ahead of any
+/// cache or shard work, whether a plain concrete/missing literal list may be handled by
+/// those options or must be left to the existing strict resolution unchanged.
+///
+/// Measured on both references (synthetic literal targets only):
+/// - defaults: a missing literal is 404 `index_not_found_exception`, a closed one is 400
+///   `index_closed_exception`, and `missing,closed` answers the missing error;
+/// - `ignore_unavailable=true`: missing and closed literals are filtered out, an open
+///   member keeps the request at 200, and with no open member the answer is an explicit
+///   empty result;
+/// - `ignore_unavailable=true&allow_no_indices=false`: with no open member the request is
+///   404 `index_not_found_exception` — naming the first missing literal when the list has
+///   missing literals only, and naming no index (`[null]` on OpenSearch, and on both
+///   references for a mixed missing+closed list) when a closed literal is present; a
+///   closed literal ahead of a missing one is unmeasured in every mode and defers;
+/// - `allow_no_indices` alone never excuses a literal missing or closed target.
+pub enum LiteralTargets {
+    /// The expression is not a plain concrete/missing literal list, or its unavailable
+    /// order is unmeasured. The whole request is skipped: no part of it is handled here,
+    /// so no new error is introduced for aliases, data streams, wildcards, exclusions or
+    /// unsupported expressions.
+    Defer,
+    /// The filtered open concrete names, in expression order without duplicates.
+    Open(Vec<str>),
+    /// `ignore_unavailable=true` filtered every literal away and `allow_no_indices` is
+    /// not false: the references answer an explicit empty result.
+    Empty,
+    /// 404 `index_not_found_exception` naming this first missing literal.
+    Missing(str),
+    /// 400 `index_closed_exception` naming this first closed literal.
+    Closed(str),
+    /// 404 `index_not_found_exception` naming no index, as measured for
+    /// `ignore_unavailable=true&allow_no_indices=false` when a closed literal is present
+    /// and no open member remains. How the absence is rendered is the caller's choice.
+    NoIndices,
+}
+
+/// The two literal-read options, grouped so a call site cannot transpose them.
+@derive(Copy)
+pub struct LiteralTargetOptions {
+    pub ignore_unavailable: bool,
+    pub allow_no_indices: bool,
+}
+
+/// Classifies `expr` against the engine's exact index, alias and stream state. Any part
+/// naming an alias or a data stream defers the whole expression, even when a concrete
+/// index shares the name; a data stream's backing indices are concrete names of their
+/// own and stay classified as indices.
+pub fn literal_targets_engine(e: BloodseekerEngine, expr: str, options: LiteralTargetOptions) -> LiteralTargets {
+    let concrete: Vec<(str, bool)> = []
+    for i in 0..e.indices.len() {
+        concrete.push((e.indices[i].name.clone(), e.indices[i].closed))
+    }
+    let nonconcrete: Vec<str> = []
+    for a in e.cm.cluster.aliases {
+        nonconcrete.push(a.alias.clone())
+    }
+    for d in e.cm.cluster.data_streams {
+        nonconcrete.push(d.name.clone())
+    }
+    classify_literal_targets(expr, options, concrete, nonconcrete)
+}
+
+/// Classifies `expr` against the published view's exact index, alias and stream state,
+/// for the split-server read paths that resolve through the view instead of the engine.
+pub fn literal_targets_view(v: View, expr: str, options: LiteralTargetOptions) -> LiteralTargets {
+    let concrete: Vec<(str, bool)> = []
+    for i in 0..v.indices.len() {
+        let name = ""
+        let closed = false
+        std.sync.Shared.with(v.indices[i], { x =>
+            name = x.name.clone()
+            closed = x.closed
+        })
+        concrete.push((name.clone(), closed))
+    }
+    let nonconcrete: Vec<str> = []
+    for a in v.cluster.aliases {
+        nonconcrete.push(a.alias.clone())
+    }
+    for d in v.cluster.data_streams {
+        nonconcrete.push(d.name.clone())
+    }
+    classify_literal_targets(expr, options, concrete, nonconcrete)
+}
+
+/// The core classification over a snapshot: `concrete` holds each index name and whether
+/// it is closed, `nonconcrete` the alias and data-stream names. Any part that is not a
+/// plain literal, or that names an alias or a data stream, defers the entire expression
+/// before any error below is produced.
+priv fn classify_literal_targets(expr: str, options: LiteralTargetOptions, concrete: Vec<(str, bool)>, nonconcrete: Vec<str>) -> LiteralTargets {
+    let LiteralTargetOptions { ignore_unavailable, allow_no_indices } = options
+    let open: Vec<str> = []
+    let first_missing: Option<str> = .None
+    let first_closed: Option<str> = .None
+    let has_closed_before_missing = false
+    let seen_closed = false
+    for raw in expr.split(",") {
+        let part = raw.trim().clone()
+        if !plain_literal(part, raw) {
+            return .Defer
+        }
+        if nonconcrete.contains(part.clone()) {
+            return .Defer
+        }
+        let found: Option<u64> = .None
+        for i in 0..concrete.len() {
+            if concrete[i].0 == part {
+                found = .Some(i)
+            }
+        }
+        match found {
+            .Some(i) => {
+                if concrete[i].1 {
+                    if first_closed is .None {
+                        first_closed = .Some(part.clone())
+                    }
+                    seen_closed = true
+                } else if !open.contains(part.clone()) {
+                    open.push(part.clone())
+                }
+            },
+            .None => {
+                if first_missing is .None {
+                    first_missing = .Some(part.clone())
+                    if seen_closed {
+                        has_closed_before_missing = true
+                    }
+                }
+            },
+        }
+    }
+    if ignore_unavailable {
+        if !open.is_empty() {
+            return .Open(move open)
+        }
+        if allow_no_indices {
+            return .Empty
+        }
+        if has_closed_before_missing {
+            // The reversed mixed order is unmeasured here too: only missing,closed was
+            // captured naming no index. Defer until it is measured.
+            return .Defer
+        }
+        if first_closed is .Some(_) {
+            return .NoIndices
+        }
+        let .Some(name) = first_missing else { return .Defer }
+        return .Missing(name)
+    }
+    if has_closed_before_missing {
+        // A closed literal ahead of a missing one is unmeasured: the references may
+        // report the closed error, or the missing one regardless of order. Defer the
+        // whole request until that order is measured.
+        return .Defer
+    }
+    if first_missing is .Some(name) {
+        return .Missing(name)
+    }
+    if first_closed is .Some(name) {
+        return .Closed(name)
+    }
+    .Open(move open)
+}
+
+/// Whether one comma part is a plain literal index name: exactly as written, with none
+/// of the expression features (wildcards, exclusions, prefixes, date maths, routing or
+/// shard syntax) that resolution would expand or interpret.
+priv fn plain_literal(part: str, raw: str) -> bool {
+    if part.is_empty() || part != raw || part.len() > 255 || part == "." || part == ".." {
+        return false
+    }
+    if part.starts_with("-") || part.starts_with("+") || part.starts_with("_") || part.starts_with("<") {
+        return false
+    }
+    for c in ["*", "?", ":", "<", ">", "[", "]", "{", "}", "/", "\\", " ", "\"", "#", "|"] {
+        if part.contains(c) {
+            return false
+        }
+    }
+    lower(part) == part
+}
