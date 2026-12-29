@@ -1,9 +1,26 @@
 namespace seeker_query
 
+/// The mapping the whole index's mapping gives a field, following a field alias once and
+/// refusing dangling or chained aliases, matching `effective_field`.
+priv fn index_field_mapping(mapping: seeker_core.IndexMapping, field: str) -> Option<(str, seeker_core.FieldMapping)> {
+    let .Some(found) = mapping.lookup_field(field) else { return .None }
+    if found.field_type == .Alias {
+        if found.alias_path.is_empty() {
+            return .None
+        }
+        let .Some(target) = mapping.lookup_field(found.alias_path) else { return .None }
+        if target.field_type == .Alias {
+            return .None
+        }
+        return .Some((found.alias_path.clone(), move target))
+    }
+    .Some((field.clone(), move found))
+}
+
 /// Rejects a key on a field with no mapping, unless `unmapped_type` (or, for a geo
 /// distance, `ignore_unmapped`) says to treat it as missing. A top-level field the index's
-/// preflight maps takes the effective mapping on a shard that lacks it.
-priv fn check_sort_field<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey, spec: seeker_core.JsonVal, mut ctx: Ctx, fields: SearchFields) -> () fails { seeker_core.SeekerError } {
+/// preflight or current index mapping maps takes that mapping on a shard that lacks it.
+priv fn check_sort_field<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey, spec: seeker_core.JsonVal, mapping: seeker_core.IndexMapping, mut ctx: Ctx, fields: SearchFields) -> () fails { seeker_core.SeekerError } {
     if k.kind != "field" && k.kind != "geo" {
         return
     }
@@ -29,6 +46,15 @@ priv fn check_sort_field<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey
     }
     if k.scopes.is_empty() {
         if effective_field(fields, k.field) is .Some((effective_name, effective)) {
+            if fielddata_rejection(effective, effective_name) is .Some(e) {
+                fail e.clone()
+            }
+            if option_rejection(.Some(effective.field_type), spec) is .Some(e) {
+                fail e.clone()
+            }
+            return
+        }
+        if index_field_mapping(mapping, k.field) is .Some((effective_name, effective)) {
             if fielddata_rejection(effective, effective_name) is .Some(e) {
                 fail e.clone()
             }

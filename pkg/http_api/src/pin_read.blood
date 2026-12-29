@@ -1,0 +1,255 @@
+namespace seeker_http
+
+/// Fail-closed 503 error when a disabled-refresh index's pinned snapshot cannot be used.
+fn pin_unavailable_error(name: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(503, "unavailable_shards_exception", "published snapshot of [$name] is unavailable").with_index(name)
+}
+
+/// Whether index `i` is an open single-node index configured with disabled refresh (`< 0`).
+fn BloodseekerEngine.is_pinned_open(e: BloodseekerEngine, i: u64) -> bool {
+    e.cm.raft.peers.is_empty() && !e.indices[i].closed && e.indices[i].settings.refresh_interval_ms < 0
+}
+
+/// Whether view entry `i` is an open single-node index configured with disabled refresh (`< 0`).
+fn view_index_is_pinned_open(v: View, i: u64) -> bool {
+    if v.has_peers {
+        return false
+    }
+    let pinned = false
+    std.sync.Shared.with(v.indices[i], { x =>
+        if !x.closed {
+            std.sync.Shared.with(x.settings, { s =>
+                pinned = s.refresh_interval_ms < 0
+            })
+        }
+    })
+    pinned
+}
+
+/// Whether `current` (disabled refresh) may read a snapshot frozen under `frozen`.
+/// Only `refresh_interval_ms` entering `< 0` plus read-time window and cache flags may differ.
+priv fn pin_settings_compatible(current: seeker_core.IndexSettings, frozen: seeker_core.IndexSettings) -> bool {
+    if current.refresh_interval_ms >= 0 {
+        return false
+    }
+    current.number_of_shards == frozen.number_of_shards
+        && current.number_of_replicas == frozen.number_of_replicas
+        && current.codec == frozen.codec
+        && current.bm25_k1 == frozen.bm25_k1
+        && current.bm25_b == frozen.bm25_b
+        && current.read_only == frozen.read_only
+        && current.write_blocked == frozen.write_blocked
+        && same_analysis(frozen.analysis, current.analysis)
+        && same_other_settings(frozen.extra, current.extra)
+}
+
+/// Whether a read with `current` mapping may safely run against a snapshot frozen under `frozen`.
+priv fn pin_mapping_compatible(frozen: seeker_core.IndexMapping, current: seeker_core.IndexMapping) -> bool {
+    let binding = mapping_binding(frozen, current)
+    binding == .Unchanged || binding == .AddedFields
+}
+
+priv fn same_shard_ids(a: [(u64, u64)], b: [(u64, u64)]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for s in 0..a.len() {
+        if a[s].0 != b[s].0 || a[s].1 != b[s].1 {
+            return false
+        }
+    }
+    true
+}
+
+/// O(shards) clone-free validation of a pinned snapshot via steady-state identities or a
+/// retained writer `PinTransitionProof`.
+priv fn pin_fast_valid(name: str, uuid: str, shard_count: u64, settings_id: u64, declared_id: u64, current_shards: Vec<(u64, u64)>, p: view PublishedIndex, proof: Option<std.sync.Shared<PinTransitionProof>>) -> bool {
+    if name.is_empty() || uuid.is_empty() || shard_count == 0 {
+        return false
+    }
+    if p.epoch == 0 || p.closed || p.uuid != uuid || p.shards.len() != shard_count || p.mapping_state == .Unproven || current_shards.len() != shard_count {
+        return false
+    }
+    // Fast path 1: steady state (unchanged settings and declared mapping identities, matching shard mappings).
+    if p.settings_id != 0 && p.settings_id == settings_id && p.declared_id != 0 && p.declared_id == declared_id {
+        let all_match = for s in 0..shard_count {
+            if current_shards[s].0 != s {
+                break false
+            }
+            let shard_ok = false
+            std.sync.Shared.with(p.shards[s], { h =>
+                shard_ok = h.snap.r_index_name() == name && h.snap.mapping_id() == current_shards[s].1
+            })
+            if !shard_ok {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_match {
+            return true
+        }
+    }
+    // Fast path 2: retained writer transition proof from entering disabled refresh.
+    if proof is .Some(h) {
+        let proved = false
+        std.sync.Shared.with(h, { t =>
+            proved = t.pin_epoch == p.epoch
+                && t.name == name
+                && t.uuid == uuid
+                && t.shard_count == shard_count
+                && t.post_settings_id == settings_id
+                && t.declared_id == declared_id
+                && same_shard_ids(t.shard_ids.view_of(), current_shards.view_of())
+        })
+        if proved {
+            return true
+        }
+    }
+    false
+}
+
+/// Full settings and mapping compatibility check when neither fast path proves the pin.
+priv fn pin_slow_valid(name: str, uuid: str, shard_count: u64, current_settings: seeker_core.IndexSettings, current_merged: seeker_core.IndexMapping, current_shard_mappings: Vec<seeker_core.IndexMapping>, p: view PublishedIndex) -> bool {
+    if name.is_empty() || uuid.is_empty() || shard_count == 0 {
+        return false
+    }
+    if p.epoch == 0 || p.closed || p.uuid != uuid || p.shards.len() != shard_count || p.mapping_state == .Unproven || current_shard_mappings.len() != shard_count {
+        return false
+    }
+    if current_settings.number_of_shards.to_u64() != shard_count {
+        return false
+    }
+    let settings_ok = false
+    std.sync.Shared.with(p.settings, { p_settings =>
+        settings_ok = p_settings.number_of_shards.to_u64() == shard_count && pin_settings_compatible(current_settings, p_settings)
+    })
+    if !settings_ok {
+        return false
+    }
+    if !pin_mapping_compatible(p.mapping, current_merged) {
+        return false
+    }
+    for s in 0..shard_count {
+        let shard_ok = false
+        std.sync.Shared.with(p.shards[s], { h =>
+            let frozen_settings = h.snap.r_settings()
+            let frozen_mapping = h.snap.r_mapping()
+            shard_ok = h.snap.r_index_name() == name
+                && pin_settings_compatible(current_settings, frozen_settings)
+                && pin_mapping_compatible(frozen_mapping, current_shard_mappings[s])
+        })
+        if !shard_ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates view entry `i` if it is an open single-node disabled-refresh index.
+/// Returns `.None` for live/closed/multi-node indices, `.Some((epoch, effective_mapping))` when
+/// valid, or fails closed with `503 unavailable_shards_exception`.
+fn view_pin_validate(v: View, i: u64) -> Option<(u64, seeker_core.IndexMapping)> fails { seeker_core.SeekerError } {
+    if !view_index_is_pinned_open(v, i) {
+        return .None
+    }
+    let out: Option<Result<(u64, seeker_core.IndexMapping), seeker_core.SeekerError>> = .None
+    std.sync.Shared.with(v.indices[i], { x =>
+        if x.name.is_empty() || x.uuid.is_empty() {
+            let err: Result<(u64, seeker_core.IndexMapping), seeker_core.SeekerError> = .Err(pin_unavailable_error(x.name))
+            out = .Some(move err)
+            return
+        }
+        let .Pinned(pin_h) = x.search else {
+            let err: Result<(u64, seeker_core.IndexMapping), seeker_core.SeekerError> = .Err(pin_unavailable_error(x.name))
+            out = .Some(move err)
+            return
+        }
+        let .Some(cap_h) = x.capture else {
+            let err: Result<(u64, seeker_core.IndexMapping), seeker_core.SeekerError> = .Err(pin_unavailable_error(x.name))
+            out = .Some(move err)
+            return
+        }
+        let valid: Result<(u64, seeker_core.IndexMapping), seeker_core.SeekerError> = std.sync.Shared.with(cap_h, { cap =>
+            if cap.witness.uuid != x.uuid {
+                return .Err(pin_unavailable_error(x.name))
+            }
+            let .Some(effective_mapping) = cap.merged.clone() else {
+                return .Err(pin_unavailable_error(x.name))
+            }
+            let shard_count = cap.shards.len()
+            let ok = false
+            let epoch: u64 = 0
+            std.sync.Shared.with(pin_h, { p =>
+                epoch = p.epoch
+                if pin_fast_valid(x.name, x.uuid, shard_count, cap.witness.settings_id, cap.witness.declared_id, cap.witness.shards.clone(), p, x.pin_transition) {
+                    ok = true
+                } else {
+                    ok = pin_slow_valid(x.name, x.uuid, shard_count, cap.settings.clone(), effective_mapping.clone(), cap.shards.clone(), p)
+                }
+            })
+            if ok {
+                .Ok((epoch, move effective_mapping))
+            } else {
+                .Err(pin_unavailable_error(x.name))
+            }
+        })
+        out = .Some(move valid)
+    })
+    let .Some(done) = std.mem.replace(mut out, .None) else {
+        fail seeker_core.SeekerError.internal("pin validation did not run")
+    }
+    match move done {
+        .Ok(pair) => .Some(move pair),
+        .Err(err) => fail err.clone(),
+    }
+}
+
+/// Validates engine index `i` if it is an open single-node disabled-refresh index.
+/// Returns `.None` for live/closed/multi-node indices, `.Some((epoch, effective_mapping))` when
+/// valid, or fails closed with `503 unavailable_shards_exception`.
+fn BloodseekerEngine.engine_pin_validate(e: BloodseekerEngine, i: u64) -> Option<(u64, seeker_core.IndexMapping)> fails { seeker_core.SeekerError } {
+    if !e.is_pinned_open(i) {
+        return .None
+    }
+    let shard_count = e.indices[i].shards.len()
+    if shard_count == 0 || e.indices[i].name.is_empty() || e.indices[i].uuid.is_empty() {
+        fail e.pin_unavailable(i)
+    }
+    if e.indices[i].settings.number_of_shards.to_u64() != shard_count {
+        fail e.pin_unavailable(i)
+    }
+    let .Some(pin_h) = e.indices[i].pin else {
+        fail e.pin_unavailable(i)
+    }
+    let current_shards: Vec<(u64, u64)> = []
+    let current_shard_mappings: Vec<seeker_core.IndexMapping> = []
+    let merged = e.indices[i].mapping.clone()
+    for s in 0..shard_count {
+        let st = e.indices[i].shards[s].shard.stats()
+        if st.index != e.indices[i].name || st.shard_id.to_u64() != s {
+            fail e.pin_unavailable(i)
+        }
+        let (mid, smap) = e.indices[i].shards[s].shard.mapping_state()
+        if try { seeker_core.IndexMapping.merge(mut merged, smap)? } is .Err(_) {
+            fail e.pin_unavailable(i)
+        }
+        current_shards.push((s, mid))
+        current_shard_mappings.push(move smap)
+    }
+    let ok = false
+    let epoch: u64 = 0
+    std.sync.Shared.with(pin_h, { p =>
+        epoch = p.epoch
+        if pin_fast_valid(e.indices[i].name, e.indices[i].uuid, shard_count, e.indices[i].settings_id, e.indices[i].declared_id, current_shards.clone(), p, e.indices[i].pin_transition) {
+            ok = true
+        } else {
+            ok = pin_slow_valid(e.indices[i].name, e.indices[i].uuid, shard_count, e.indices[i].settings.clone(), merged.clone(), current_shard_mappings.clone(), p)
+        }
+    })
+    if ok {
+        .Some((epoch, move merged))
+    } else {
+        fail e.pin_unavailable(i)
+    }
+}

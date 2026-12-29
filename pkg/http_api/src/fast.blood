@@ -192,8 +192,14 @@ fn refresh_wanted(hub: std.sync.Shared<std.sync.Mutex<Hub>>) -> bool needs { std
                 let asked = false
                 std.sync.Shared.with(x.wanted, { w => asked = w.load(std.sync.Ordering.Acquire) })
                 if asked && x.dirty && !x.closed {
-                    if x.cell is .Some(cell) {
-                        cells.push_linear(std.sync.Shared.share(cell))
+                    let pinned = false
+                    if !v.has_peers {
+                        std.sync.Shared.with(x.settings, { s => pinned = s.refresh_interval_ms < 0 })
+                    }
+                    if !pinned {
+                        if x.cell is .Some(cell) {
+                            cells.push_linear(std.sync.Shared.share(cell))
+                        }
                     }
                 }
             })
@@ -205,7 +211,7 @@ fn refresh_wanted(hub: std.sync.Shared<std.sync.Mutex<Hub>>) -> bool needs { std
     std.Vec.drain_with(move cells, { move cell =>
         if cell_checkout(cell, .Refresh) is .Some(writer) {
             // A failed refresh leaves it dirty, and the engine reports the fault.
-            if writer.indices.len() == 1 {
+            if writer.indices.len() == 1 && !writer.is_pinned_open(0) {
                 if try { writer.prepare(0)? } is .Err(_) {
                     failed = true
                 }

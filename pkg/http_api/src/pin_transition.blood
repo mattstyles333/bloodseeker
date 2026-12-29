@@ -11,7 +11,7 @@ namespace seeker_http
 /// mapping body to check the transition later. Analysis, declared and shard mappings, layout and
 /// every other setting are unchanged where a proof exists; every other outcome issues no proof.
 /// The proof is retired with its pin and is never reused for a replaced pin, a new epoch or
-/// changed settings or mapping identities. Nothing reads it yet: the pin stays inert.
+/// changed settings or mapping identities.
 pub struct PinTransitionProof {
     /// Process-unique identity of this proof, fresh at issue.
     pub id: u64,
@@ -43,25 +43,46 @@ fn PinTransitionProof.close(move p: PinTransitionProof) {
     unused_capture(.Some(move pre))
 }
 
-fn unused_proof(move slot: Option<PinTransitionProof>) {
+/// Drops one handle on a transition proof.
+fn release_pin_transition(move h: std.sync.Shared<PinTransitionProof>) {
+    std.sync.Shared.release_with(move h, { move p => PinTransitionProof.close(move p) })
+}
+
+fn unused_proof(move slot: Option<std.sync.Shared<PinTransitionProof>>) {
     match move slot {
-        .Some(p) => PinTransitionProof.close(move p),
+        .Some(p) => release_pin_transition(move p),
         .None => {},
+    }
+}
+
+/// Whether two optional proof handles name the same proof identity.
+fn same_pin_transition(a: Option<std.sync.Shared<PinTransitionProof>>, b: Option<std.sync.Shared<PinTransitionProof>>) -> bool {
+    match a {
+        .None => b is .None,
+        .Some(x) => {
+            let same = false
+            if b is .Some(y) {
+                let id: u64 = 0
+                std.sync.Shared.with(x, { p => id = p.id })
+                std.sync.Shared.with(y, { p => same = p.id == id })
+            }
+            same
+        },
     }
 }
 
 /// Drops any proof on index `i`, releasing its retained pre-state capture.
 fn BloodseekerEngine.retire_pin_transition(mut e: BloodseekerEngine, i: u64) {
     match std.mem.replace(mut e.indices[i].pin_transition, .None) {
-        .Some(p) => PinTransitionProof.close(move p),
+        .Some(p) => release_pin_transition(move p),
         .None => {},
     }
 }
 
 /// Replaces any proof on index `i` with `proof`, releasing the previous retained capture.
-fn BloodseekerEngine.set_pin_transition(mut e: BloodseekerEngine, i: u64, move proof: Option<PinTransitionProof>) {
+fn BloodseekerEngine.set_pin_transition(mut e: BloodseekerEngine, i: u64, move proof: Option<std.sync.Shared<PinTransitionProof>>) {
     match std.mem.replace(mut e.indices[i].pin_transition, move proof) {
-        .Some(p) => PinTransitionProof.close(move p),
+        .Some(p) => release_pin_transition(move p),
         .None => {},
     }
 }
@@ -138,7 +159,7 @@ priv fn transition_pin(p: view PublishedIndex, name: str, facts: view Transition
 /// analysis and every other compared setting unchanged; the declared mapping identity, layout and
 /// ordered shard mapping identities must still be the pre-change ones. Any failure releases `pre`
 /// and issues nothing.
-fn BloodseekerEngine.pin_transition(e: BloodseekerEngine, i: u64, move pre: std.sync.Shared<CapturedSchema>) -> Option<PinTransitionProof> {
+fn BloodseekerEngine.pin_transition(e: BloodseekerEngine, i: u64, move pre: std.sync.Shared<CapturedSchema>) -> Option<std.sync.Shared<PinTransitionProof>> {
     let facts: Option<TransitionPre> = .None
     std.sync.Shared.with(pre, { cap => facts = transition_pre(cap) })
     let .Some(facts) = move facts else {
@@ -165,7 +186,7 @@ fn BloodseekerEngine.pin_transition(e: BloodseekerEngine, i: u64, move pre: std.
             return .None
         }
     }
-    .Some(PinTransitionProof {
+    .Some(std.sync.Shared.new(PinTransitionProof {
         id: std.sync.next_unique_id(),
         pin_epoch: epoch,
         name: e.indices[i].name.clone(),
@@ -177,5 +198,5 @@ fn BloodseekerEngine.pin_transition(e: BloodseekerEngine, i: u64, move pre: std.
         post_settings_id: e.indices[i].settings_id,
         pre_witness_id: facts.witness_id,
         pre: move pre,
-    })
+    }))
 }
