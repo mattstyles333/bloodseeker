@@ -521,10 +521,33 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
     check_stored_fields(raw)?
     check_include_unmapped(raw)?
     check_search_url(expr, q)?
-    let key = view_cache_key(v, "search", expr, body, q)
+    let deferred = param(q, "scroll") is .Some(_) || raw.get("pit") is .Some(_)
+    let (targets, bool_err) = literal_targets_view_direct(v, expr, q, deferred)
+    if bool_err is .Some(_) || targets is .Empty || targets is .Missing(_) || targets is .Closed(_) || targets is .NoIndices {
+        let err = match move bool_err { .Some(e) => Option.Some(e), .None => literal_error(move targets) }
+        let parsed = drop_empty_inner_hits(raw)
+        check_window(parsed, q)?
+        check_search_flags(parsed, q)?
+        let req = single_search_request(parsed, q)?
+        check_search_dsl(req)?
+        let _ = seeker_agg.parse_aggs(req.aggs)?
+        let .Some(err) = err else {
+            let merged = literal_empty_search(req, v.cluster.master_node_id)?
+            let out = json_reply(seeker_core.SearchResponse.to_es_json_bytes(merged, req.track_total_hits >= 0))
+            let us = (std.sys.Clock.now() - started) / 1000
+            std.sync.Shared.with_mutex(ctx.aux, { mut a =>
+                a.search_total += 1
+                a.latency.record(us)
+            })
+            return .Some(move out)
+        }
+        fail err
+    }
+    let target_expr = literal_expr(move targets, expr)
+    let key = view_cache_key(v, "search", target_expr, body, q)
     if cached_read(ctx.aux, key) is .Some(found) {
         // A cached reply still respects a pending refresh.
-        if !readable(v, v.resolve(expr)?, ctx)? {
+        if !readable(v, v.resolve(target_expr)?, ctx)? {
             return .None
         }
         let ns = std.sys.Clock.now() - started
@@ -538,7 +561,7 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
     check_window(parsed, q)?
     check_search_flags(parsed, q)?
     let req = arm_nested_count_read(move single_search_request(parsed, q)?, parsed, q)
-    let .Some(resp) = view_run(v, ctx, expr, parsed, req)? else { return .None }
+    let .Some(resp) = view_run(v, ctx, target_expr, parsed, req)? else { return .None }
     let complete = resp.failures.is_empty()
     let out = json_reply(seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0))
     remember_read(ctx.aux, key, out.body, complete && !req.profile && req.size <= 1000)
@@ -548,15 +571,24 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
 }
 
 priv fn view_count_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
-    let key = view_cache_key(v, "count", expr, body, q)
+    let (targets, bool_err) = literal_targets_view_direct(v, expr, q, false)
+    if bool_err is .Some(_) || targets is .Empty || targets is .Missing(_) || targets is .Closed(_) || targets is .NoIndices {
+        let err = match move bool_err { .Some(e) => Option.Some(e), .None => literal_error(move targets) }
+        let req = count_request(parse_body(body)?, q)?
+        check_search_dsl(req)?
+        let .Some(err) = err else { return .Some(count_json(0, 0)) }
+        fail err
+    }
+    let target_expr = literal_expr(move targets, expr)
+    let key = view_cache_key(v, "count", target_expr, body, q)
     if cached_read(ctx.aux, key) is .Some(found) {
-        if !readable(v, v.resolve(expr)?, ctx)? {
+        if !readable(v, v.resolve(target_expr)?, ctx)? {
             return .None
         }
         return .Some(json_reply(move found))
     }
     let req = count_request(parse_body(body)?, q)?
-    let .Some(resp) = view_search(v, ctx, expr, req)? else { return .None }
+    let .Some(resp) = view_search(v, ctx, target_expr, req)? else { return .None }
     let out = count_json(resp.total_hits, resp.shards.total)
     remember_read(ctx.aux, key, out.body, true)
     .Some(move out)
