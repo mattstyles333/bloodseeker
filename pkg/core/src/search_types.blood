@@ -7,6 +7,13 @@ pub struct DocValueField {
     pub format: Option<str>,
 }
 
+/// Partitioning specification for sliced scroll / PIT reads.
+pub struct SliceSpec {
+    pub id: u64,
+    pub max: u64,
+    pub field: Option<str>,
+}
+
 /// A parsed `_search` request. `track_total_hits` is the counting cap: `std.i64.MAX` for
 /// exact counts, -1 when disabled, default 10000.
 pub struct SearchRequest {
@@ -36,6 +43,7 @@ pub struct SearchRequest {
     pub search_after: Vec<JsonVal>,
     pub pit_id: Option<str>,
     pub scroll_ttl_ms: Option<i64>,
+    pub slice: Option<SliceSpec>,
     pub explain: bool,
     pub profile: bool,
     pub track_scores: bool,
@@ -142,6 +150,7 @@ pub fn SearchRequest.new(move indices: Vec<str>) -> SearchRequest {
         search_after: [],
         pit_id: .None,
         scroll_ttl_ms: .None,
+        slice: .None,
         explain: false,
         profile: false,
         track_scores: false,
@@ -264,6 +273,43 @@ priv fn count_of(v: JsonVal, key: str, fallback: u64) -> u64 fails { SeekerError
     n.to_u64()
 }
 
+priv fn slice_of(body: JsonVal) -> Option<SliceSpec> fails { SeekerError } {
+    let .Some(v) = body.get("slice") else { return .None }
+    let .Some(entries) = v.as_object() else {
+        fail SeekerError.new(400, "x_content_parse_exception", "[slice] must be a JSON object")
+    }
+    for e in entries {
+        if e.0 != "id" && e.0 != "max" && e.0 != "field" {
+            fail SeekerError.new(400, "x_content_parse_exception", "[slice] unknown field [${e.0}]")
+        }
+    }
+    let id: i64 = match v.get("id") {
+        .Some(.Int { val }) => val,
+        _ => fail SeekerError.new(400, "x_content_parse_exception", "[slice] failed to parse field [id]"),
+    }
+    if id < 0 {
+        fail SeekerError.new(400, "x_content_parse_exception", "[slice] failed to parse field [id]")
+    }
+    let max_val: i64 = match v.get("max") {
+        .Some(.Int { val }) => val,
+        _ => fail SeekerError.new(400, "x_content_parse_exception", "[slice] failed to parse field [max]"),
+    }
+    if max_val < 2 || max_val > 2147483647 || id >= max_val {
+        fail SeekerError.new(400, "x_content_parse_exception", "[slice] failed to parse field [max]")
+    }
+    let field: Option<str> = match v.get("field") {
+        .None | .Some(.Null) => .None,
+        .Some(.Str { val }) => {
+            if val.is_empty() {
+                fail SeekerError.new(400, "x_content_parse_exception", "[slice] failed to parse field [field]")
+            }
+            .Some(val.clone())
+        },
+        _ => fail SeekerError.new(400, "x_content_parse_exception", "[slice] failed to parse field [field]"),
+    }
+    .Some(SliceSpec { id: id.to_u64(), max: max_val.to_u64(), field: move field })
+}
+
 /// Parses a `_search` body. URL-only options (`pit`, `scroll`, `routing`) are set by the caller,
 /// except `pit.id`.
 pub fn SearchRequest.from_json(move indices: Vec<str>, body: JsonVal) -> SearchRequest fails { SeekerError } {
@@ -315,6 +361,7 @@ pub fn SearchRequest.from_json(move indices: Vec<str>, body: JsonVal) -> SearchR
     if body.get_path("pit.id") is .Some(pit) {
         r.pit_id = pit.as_str()
     }
+    r.slice = slice_of(body)?
     r.explain = bool_of(body, "explain", false)
     r.profile = bool_of(body, "profile", false)
     r.track_scores = bool_of(body, "track_scores", false)
