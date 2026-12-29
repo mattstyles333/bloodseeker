@@ -62,12 +62,20 @@ fn is_hiragana(c: u32) -> bool {
 }
 
 fn is_emoji(c: u32) -> bool {
-    (c >= 0x231A && c <= 0x231B) || (c >= 0x23E9 && c <= 0x23F3) || (c >= 0x23F8 && c <= 0x23FA)
+    c == 0xA9 || c == 0xAE
+        || c == 0x203C || c == 0x2049 || c == 0x2122 || c == 0x2139
+        || (c >= 0x2194 && c <= 0x2199) || c == 0x21A9 || c == 0x21AA
+        || (c >= 0x231A && c <= 0x231B) || c == 0x2328 || c == 0x23CF || (c >= 0x23E9 && c <= 0x23F3) || (c >= 0x23F8 && c <= 0x23FA)
+        || c == 0x24C2
         || (c >= 0x25AA && c <= 0x25AB) || c == 0x25B6 || c == 0x25C0 || (c >= 0x25FB && c <= 0x25FE)
         || (c >= 0x2600 && c <= 0x27BF)
         || (c >= 0x2934 && c <= 0x2935) || (c >= 0x2B05 && c <= 0x2B07) || (c >= 0x2B1B && c <= 0x2B1C) || c == 0x2B50 || c == 0x2B55
         || c == 0x3030 || c == 0x303D || c == 0x3297 || c == 0x3299
         || (c >= 0x1F000 && c <= 0x1FAFF)
+}
+
+fn is_regional_indicator(c: u32) -> bool {
+    c >= 0x1F1E6 && c <= 0x1F1FF
 }
 
 fn is_word_part(c: u32) -> bool {
@@ -77,9 +85,9 @@ fn is_word_part(c: u32) -> bool {
 /// UAX #29 mid-word punctuation: kept when both neighbours are of the same class.
 fn joins(left: u32, mid: u32, right: u32) -> bool {
     if is_digit(left) && is_digit(right) {
-        return mid == '.' || mid == ',' || mid == '\'' || mid == ';' || mid == 0x2019
+        return mid == '.' || mid == ',' || mid == '\'' || mid == ';' || mid == 0x2018 || mid == 0x2019
     }
-    is_letter(left) && is_letter(right) && (mid == '.' || mid == '\'' || mid == ':' || mid == 0x2019 || mid == 0xB7)
+    is_letter(left) && is_letter(right) && (mid == '.' || mid == '\'' || mid == ':' || mid == 0x2018 || mid == 0x2019 || mid == 0xB7)
 }
 
 /// Appends the words of `text[from..to]`.
@@ -92,8 +100,15 @@ fn standard_words(text: str, from: u64, to: u64, max_len: u64, mut out: Vec<seek
         let c = cs[i].c
         if is_ideograph(c) || is_hiragana(c) || is_emoji(c) {
             let kind = if is_ideograph(c) { "<IDEOGRAPHIC>" } else if is_hiragana(c) { "<HIRAGANA>" } else { "<EMOJI>" }
-            push_slice(mut out, text, from + cs[i].at, from + cs[i].at + cs[i].len, kind)
-            i += 1
+            let next: u64 = if is_regional_indicator(c) && i + 1 < cs.len() && is_regional_indicator(cs[i + 1].c) {
+                i + 2
+            } else if is_emoji(c) && i + 1 < cs.len() && cs[i + 1].c == 0xFE0F {
+                i + 2
+            } else {
+                i + 1
+            }
+            push_slice(mut out, text, from + cs[i].at, from + byte_at(cs, next, total), kind)
+            i = next
             continue
         }
         if !is_word_part(c) {
