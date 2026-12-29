@@ -115,15 +115,25 @@ fn action_of(c: Call) -> (str, str) {
     ("manage", first)
 }
 
-/// Routes one decoded request.
-pub fn BloodseekerEngine.route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { seeker_core.SeekerError } {
-    e.route_planned(c, body, CheckedBulk.none())?
+/// A peer replay body the server parsed once, with an inner bulk plan when it has one.
+struct ReplayPlan {
+    pub parsed: Option<seeker_core.JsonVal>,
+    pub checked: CheckedBulk,
 }
 
-priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body: [u8], checked: CheckedBulk) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+fn ReplayPlan.none() -> ReplayPlan {
+    ReplayPlan { parsed: .None, checked: CheckedBulk.none() }
+}
+
+/// Routes one decoded request.
+pub fn BloodseekerEngine.route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    e.route_planned(c, body, CheckedBulk.none(), ReplayPlan.none())?
+}
+
+priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body: [u8], checked: CheckedBulk, move replay: ReplayPlan) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let first = seg(c, 0)
     if first == "_internal" {
-        return e.internal(c, body)?
+        return e.internal_planned(c, body, move replay)?
     }
     if e.sec.enabled {
         let (action, index) = action_of(c)
@@ -496,10 +506,18 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
 }
 
 pub fn BloodseekerEngine.internal(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    e.internal_planned(c, body, ReplayPlan.none())?
+}
+
+priv fn BloodseekerEngine.internal_planned(mut e: BloodseekerEngine, c: Call, body: [u8], move replay: ReplayPlan) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     if e.cm.raft.peers.is_empty() {
         fail seeker_core.SeekerError.forbidden("this node has no peers")
     }
-    let request = parse_body(body)?
+    let ReplayPlan { parsed, checked } = move replay
+    let request = match move parsed {
+        .Some(v) => move v,
+        .None => parse_body(body)?,
+    }
     let kind = "${seg(c, 1)}/${seg(c, 2)}"
     match kind {
         "raft/vote" => {
@@ -523,7 +541,7 @@ pub fn BloodseekerEngine.internal(mut e: BloodseekerEngine, c: Call, body: [u8])
             }
             e.replicate = false
             let data = std.bytes.of_str(sget(request, "body"))
-            let result: Result<HttpResponseData, seeker_core.SeekerError> = try e.index_or_cluster(inner, data.view_of())
+            let result: Result<HttpResponseData, seeker_core.SeekerError> = try e.index_or_cluster_planned(inner, data.view_of(), checked)
             e.replicate = true
             match result {
                 .Ok(r) => ok(jo([("status", ju(r.status.to_u64()))])),
@@ -543,9 +561,13 @@ pub fn BloodseekerEngine.internal(mut e: BloodseekerEngine, c: Call, body: [u8])
 
 /// Replays a replicated request, which is never an internal one.
 pub fn BloodseekerEngine.index_or_cluster(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    e.index_or_cluster_planned(c, body, CheckedBulk.none())?
+}
+
+priv fn BloodseekerEngine.index_or_cluster_planned(mut e: BloodseekerEngine, c: Call, body: [u8], checked: CheckedBulk) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let first = seg(c, 0)
     if !first.starts_with("_") {
-        return e.index_route(c, body)?
+        return e.index_route_planned(c, body, checked)?
     }
     if first == "_aliases" {
         e.alias_actions(parse_body(body)?)?
@@ -630,15 +652,15 @@ fn decode_request(method: str, path: str, query: str, headers: Vec<(str, str)>, 
 }
 
 /// Runs a decoded request against the engine, turning failures into Elasticsearch error bodies.
-fn BloodseekerEngine.execute(mut e: BloodseekerEngine, r: Inbound, body: [u8], checked: CheckedBulk) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn BloodseekerEngine.execute(mut e: BloodseekerEngine, r: Inbound, body: [u8], checked: CheckedBulk, move replay: ReplayPlan) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     e.request_total += 1
     if r.early is .Some(err) {
         return error_reply(err)
     }
     let result: Result<HttpResponseData, seeker_core.SeekerError> = if r.unpacked is .Some(bytes) {
-        try e.route_planned(r.call, bytes.view_of(), checked)
+        try e.route_planned(r.call, bytes.view_of(), checked, move replay)
     } else {
-        try e.route_planned(r.call, body, checked)
+        try e.route_planned(r.call, body, checked, move replay)
     }
     match move result {
         .Ok(out) => out,
@@ -649,7 +671,7 @@ fn BloodseekerEngine.execute(mut e: BloodseekerEngine, r: Inbound, body: [u8], c
 /// Handles one request and always answers.
 pub fn BloodseekerEngine.dispatch(mut e: BloodseekerEngine, method: str, path: str, query: str, headers: Vec<(str, str)>, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let request = decode_request(method, path, query, headers, body, e.config.max_body_bytes)
-    let out = e.execute(request, body, CheckedBulk.none())
+    let out = e.execute(request, body, CheckedBulk.none(), ReplayPlan.none())
     finish(mut out, request.call)
     out
 }

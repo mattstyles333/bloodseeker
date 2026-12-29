@@ -60,6 +60,8 @@ struct View {
     pub seq: u64,
     /// Indices live in writer cells.
     pub split: bool,
+    /// Raft has configured peers, so peer replay routes can run here.
+    pub has_peers: bool,
     pub cluster: seeker_core.ClusterState,
     pub alias_gen: u64,
     pub indices: Vec<std.sync.Shared<ViewIndex>>,
@@ -93,7 +95,7 @@ priv fn ViewIndex.close(move x: ViewIndex) {
 }
 
 priv fn View.close(move v: View) {
-    let View { seq: _, split: _, cluster: _, alias_gen: _, indices } = move v
+    let View { seq: _, split: _, has_peers: _, cluster: _, alias_gen: _, indices } = move v
     std.Vec.drain_with(move indices, { move x => std.sync.Shared.release_with(move x, { move i => ViewIndex.close(move i) }) })
 }
 
@@ -387,7 +389,7 @@ fn BloodseekerEngine.publish(mut e: BloodseekerEngine, hub: std.sync.Shared<std.
     // The first publish compares against an empty view.
     let old = match move hub_view(hub) {
         .Some(v) => move v,
-        .None => std.sync.Shared.new(View { seq: 0, split: e.split, cluster: e.cm.cluster.clone(), alias_gen: e.alias_gen, indices: Vec.new_linear() }),
+        .None => std.sync.Shared.new(View { seq: 0, split: e.split, has_peers: !e.cm.raft.peers.is_empty(), cluster: e.cm.cluster.clone(), alias_gen: e.alias_gen, indices: Vec.new_linear() }),
     }
     // An index a reader found stale is refreshed now, which bounds how stale it gets under load.
     std.sync.Shared.with(old, { v =>
@@ -418,7 +420,7 @@ fn BloodseekerEngine.publish(mut e: BloodseekerEngine, hub: std.sync.Shared<std.
     }
     let seq: u64 = 0
     std.sync.Shared.with(old, { v => seq = v.seq + 1 })
-    let next = std.sync.Shared.new(View { seq, split: e.split, cluster: e.cm.cluster.clone(), alias_gen: e.alias_gen, indices: move indices })
+    let next = std.sync.Shared.new(View { seq, split: e.split, has_peers: !e.cm.raft.peers.is_empty(), cluster: e.cm.cluster.clone(), alias_gen: e.alias_gen, indices: move indices })
     let gone = std.sync.Shared.with_mutex(hub, { mut h => std.mem.replace(mut h.view, .Some(move next)) })
     drop_view(move gone)
     release_view(move old)
@@ -465,7 +467,7 @@ fn BloodseekerEngine.publish_one(mut e: BloodseekerEngine, hub: std.sync.Shared<
                     indices.push_linear(std.sync.Shared.share(v.indices[k]))
                 }
             }
-            drop_view(std.mem.replace(mut built, Option.Some(std.sync.Shared.new(View { seq: v.seq + 1, split: true, cluster: v.cluster.clone(), alias_gen: v.alias_gen, indices: move indices }))))
+            drop_view(std.mem.replace(mut built, Option.Some(std.sync.Shared.new(View { seq: v.seq + 1, split: true, has_peers: v.has_peers, cluster: v.cluster.clone(), alias_gen: v.alias_gen, indices: move indices }))))
         })
         release_view(move base)
         let .Some(next) = move built else { break }
