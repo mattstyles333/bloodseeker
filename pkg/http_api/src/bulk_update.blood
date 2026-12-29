@@ -24,6 +24,25 @@ struct UpdateBodyFacts {
     pub term_ok: bool,
     pub dau_true: bool,
     pub upsert_obj: bool,
+    pub has_doc: bool,
+    pub has_script: bool,
+}
+
+priv fn json_token_name(kind: std.json.Kind) -> str {
+    match kind {
+        .Null => "VALUE_NULL",
+        .Bool => "VALUE_BOOLEAN",
+        .Number => "VALUE_NUMBER",
+        .Str => "VALUE_STRING",
+        .Array => "START_ARRAY",
+        .Object => "START_OBJECT",
+    }
+}
+
+priv fn record_type_err(mut type_err: Option<seeker_core.SeekerError>, msg: str) {
+    if type_err.is_none() {
+        type_err = .Some(seeker_core.SeekerError.new(400, "x_content_parse_exception", msg))
+    }
 }
 
 /// Whether the number token `raw` is a plain integer token: nonnegative, or positive
@@ -103,28 +122,25 @@ fn check_bulk_update_source(text: str, spans: [(u64, u64)], source_at: u64) -> U
         std.json.Bad { at, expected, found } => fail update_source_bad(0, at, expected, found),
     }
     if !(kind is .Object) {
-        let token: str = match kind {
-            .Null => "VALUE_NULL",
-            .Bool => "VALUE_BOOLEAN",
-            .Number => "VALUE_NUMBER",
-            .Str => "VALUE_STRING",
-            .Array => "START_ARRAY",
-            .Object => "START_OBJECT",
-        }
+        let token = json_token_name(kind)
         fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[1:1] [UpdateRequest] Expected START_OBJECT but was: $token")
     }
-    let facts = UpdateBodyFacts { seq_ok: false, term_ok: false, dau_true: false, upsert_obj: false }
-    scan_update_object(mut cur, 0, mut facts)?
+    let facts = UpdateBodyFacts { seq_ok: false, term_ok: false, dau_true: false, upsert_obj: false, has_doc: false, has_script: false }
+    let type_err: Option<seeker_core.SeekerError> = .None
+    scan_update_object(mut cur, 0, mut facts, mut type_err)?
+    if type_err is .Some(err) {
+        fail err.clone()
+    }
     facts
 }
 
 /// Scans one value for repeated keys, `depth` containers enclosing it. Nesting is bounded
 /// by `std.json.MAX_DEPTH`, enforced when an object or array is entered.
-priv fn scan_update_value(mut cur: std.json.Pull, depth: u64, mut facts: UpdateBodyFacts) -> () fails { seeker_core.SeekerError } {
+priv fn scan_update_value(mut cur: std.json.Pull, depth: u64, mut facts: UpdateBodyFacts, mut type_err: Option<seeker_core.SeekerError>) -> () fails { seeker_core.SeekerError } {
     try {
         match cur.peek_kind()? {
-            .Object => scan_update_object(mut cur, depth, mut facts)?,
-            .Array => scan_update_array(mut cur, depth, mut facts)?,
+            .Object => scan_update_object(mut cur, depth, mut facts, mut type_err)?,
+            .Array => scan_update_array(mut cur, depth, mut facts, mut type_err)?,
             _ => cur.skip_value()?,
         }
     } catch {
@@ -134,9 +150,10 @@ priv fn scan_update_value(mut cur: std.json.Pull, depth: u64, mut facts: UpdateB
 }
 
 /// Scans the object at `cur`, `depth` containers enclosing it: the outermost update object
-/// is depth 0, so its repeated keys are top-level. Only depth 0 gathers body facts:
-/// nested keys are document content, never guards or upserts.
-priv fn scan_update_object(mut cur: std.json.Pull, depth: u64, mut facts: UpdateBodyFacts) -> () fails { seeker_core.SeekerError } {
+/// is depth 0, so its repeated keys are top-level. Only depth 0 gathers body facts and
+/// records the first top-level field type error: nested keys are document content, never
+/// guards, upserts, or update metadata.
+priv fn scan_update_object(mut cur: std.json.Pull, depth: u64, mut facts: UpdateBodyFacts, mut type_err: Option<seeker_core.SeekerError>) -> () fails { seeker_core.SeekerError } {
     try {
         cur.enter_object()?
         let keys: Set<str> = Set.new()
@@ -153,6 +170,22 @@ priv fn scan_update_object(mut cur: std.json.Pull, depth: u64, mut facts: Update
             } else if depth == 0 && name == "if_primary_term" && (cur.peek_kind()? is .Number) {
                 facts.term_ok = guard_int_token(cur.read_raw()?, true)
                 handled = true
+            } else if depth == 0 && name == "doc" {
+                let kind = cur.peek_kind()?
+                if kind is .Object {
+                    facts.has_doc = true
+                } else {
+                    let token = json_token_name(kind)
+                    record_type_err(mut type_err, "[UpdateRequest] doc doesn't support values of type: $token")
+                }
+            } else if depth == 0 && name == "upsert" {
+                let kind = cur.peek_kind()?
+                if kind is .Object {
+                    facts.upsert_obj = true
+                } else {
+                    let token = json_token_name(kind)
+                    record_type_err(mut type_err, "[UpdateRequest] upsert doesn't support values of type: $token")
+                }
             } else if depth == 0 && name == "doc_as_upsert" {
                 let kind = cur.peek_kind()?
                 if kind is .Bool {
@@ -161,16 +194,37 @@ priv fn scan_update_object(mut cur: std.json.Pull, depth: u64, mut facts: Update
                     }
                     handled = true
                 } else if kind is .Str {
-                    if cur.read_str()? == "true" {
+                    let s = cur.read_str()?
+                    if s == "true" {
                         facts.dau_true = true
+                    } else if s != "false" {
+                        record_type_err(mut type_err, "[UpdateRequest] failed to parse field [doc_as_upsert]")
                     }
                     handled = true
+                } else {
+                    let token = json_token_name(kind)
+                    record_type_err(mut type_err, "[UpdateRequest] doc_as_upsert doesn't support values of type: $token")
                 }
-            } else if depth == 0 && name == "upsert" && (cur.peek_kind()? is .Object) {
-                facts.upsert_obj = true
+            } else if depth == 0 && name == "detect_noop" {
+                let kind = cur.peek_kind()?
+                if kind is .Bool {
+                    let _ = cur.read_bool()?
+                    handled = true
+                } else if kind is .Str {
+                    let s = cur.read_str()?
+                    if s != "true" && s != "false" {
+                        record_type_err(mut type_err, "[UpdateRequest] failed to parse field [detect_noop]")
+                    }
+                    handled = true
+                } else {
+                    let token = json_token_name(kind)
+                    record_type_err(mut type_err, "[UpdateRequest] detect_noop doesn't support values of type: $token")
+                }
+            } else if depth == 0 && name == "script" {
+                facts.has_script = true
             }
             if !handled {
-                scan_update_value(mut cur, depth + 1, mut facts)?
+                scan_update_value(mut cur, depth + 1, mut facts, mut type_err)?
             }
         }
     } catch {
@@ -180,11 +234,11 @@ priv fn scan_update_object(mut cur: std.json.Pull, depth: u64, mut facts: Update
 }
 
 /// Scans the array at `cur`, `depth` containers enclosing it.
-priv fn scan_update_array(mut cur: std.json.Pull, depth: u64, mut facts: UpdateBodyFacts) -> () fails { seeker_core.SeekerError } {
+priv fn scan_update_array(mut cur: std.json.Pull, depth: u64, mut facts: UpdateBodyFacts, mut type_err: Option<seeker_core.SeekerError>) -> () fails { seeker_core.SeekerError } {
     try {
         cur.enter_array()?
         while cur.next_elem_kind()? is .Some(_) {
-            scan_update_value(mut cur, depth + 1, mut facts)?
+            scan_update_value(mut cur, depth + 1, mut facts, mut type_err)?
         }
     } catch {
         std.json.Bad { at, expected, found } => fail update_source_bad(depth + 1, at, expected, found),
