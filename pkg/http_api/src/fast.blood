@@ -26,14 +26,28 @@ priv fn bulk_only_target(v: View, checked: CheckedBulk) -> Option<str> {
     .Some(move found)
 }
 
-/// Whether every document of an `<index>/_mget` is in that index.
-priv fn mget_only(body: [u8], index: str) -> bool {
-    let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try parse_body(body)
-    let .Ok(value) = parsed else { return false }
-    let specs: Result<Vec<seeker_core.JsonVal>, seeker_core.SeekerError> = try mget_specs(value)
-    let .Ok(wanted) = specs else { return false }
+/// Whether every document of an `<index>/_mget` is in that index. Transport refusals,
+/// URL-source bodies and duplicate-key bodies decline so the engine route answers them.
+priv fn mget_only(c: Call, body: [u8], index: str) -> bool {
+    let prepared: Result<MgetPrepared, seeker_core.SeekerError> = try mget_prepared(c, body, true)
+    let .Ok(prep) = prepared else { return false }
+    let .Ready { body: value, from_source, raw: _ } = prep else { return false }
+    if from_source {
+        return false
+    }
+    let specs: Result<Vec<seeker_core.JsonVal>, seeker_core.SeekerError> = try parse_mget_specs(value)
+    let .Ok(specs) = specs else { return false }
+    for spec in specs {
+        if spec.get("__mget_deferred") is .Some(_) {
+            return false
+        }
+    }
+    let params: Result<Vec<(str, str)>, seeker_core.SeekerError> = try mget_params(index, c.q, false)
+    let .Ok(_) = params else { return false }
+    let checked: Result<Vec<seeker_core.JsonVal>, seeker_core.SeekerError> = try validate_mget_specs(index, specs)
+    let .Ok(wanted) = checked else { return false }
     for w in wanted {
-        if meta_text(w, "_index", index) != index {
+        if mget_index(w, index) != index {
             return false
         }
     }
@@ -50,7 +64,13 @@ priv fn fast_name(v: View, c: Call, body: [u8], checked: CheckedBulk) -> str {
     let posted = c.method == "PUT" || c.method == "POST"
     // A document read the snapshot could not answer: the writer has the unrefreshed writes.
     if is_point_read(c) {
-        let single = (n == 3 && (c.segs[1] == "_doc" || c.segs[1] == "_source")) || (n == 2 && c.segs[1] == "_mget" && mget_only(body, c.segs[0]))
+        let mget = n == 2 && c.segs[1] == "_mget" && mget_only(c, body, c.segs[0])
+        if mget {
+            let resolved: Option<str> = try mget_resolve_target(v.cluster, c.segs[0])
+            let .Some(name) = resolved else { return "" }
+            return if v.find(name) is .Some(_) { name } else { "" }
+        }
+        let single = n == 3 && (c.segs[1] == "_doc" || c.segs[1] == "_source")
         if !single {
             return ""
         }

@@ -1,0 +1,134 @@
+namespace seeker_http
+
+/// URL keys `_mget` accepts: its own selectors and client options, the removed
+/// `fields` guard, and the parameters every REST request may carry. `source` and
+/// `source_content_type` are consumed only when the body is empty and URL source is used.
+priv fn mget_known_keys(from_source: bool) -> Vec<str> {
+    let keys: Vec<str> = [
+        "_source", "_source_includes", "_source_excludes", "stored_fields",
+        "routing", "preference", "realtime", "refresh", "index", "fields",
+        "pretty", "human", "error_trace", "filter_path", "format",
+    ]
+    if from_source {
+        keys.push("source")
+        keys.push("source_content_type")
+    }
+    keys
+}
+
+priv fn mget_url_key(key: str, from_source: bool) -> bool {
+    for known in mget_known_keys(from_source) {
+        if known == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a URL key is one of the selectors whose last occurrence replaces earlier ones.
+priv fn mget_last_selector(key: str) -> bool {
+    match key {
+        "_source" | "_source_includes" | "_source_excludes" | "stored_fields" => true,
+        _ => false,
+    }
+}
+
+priv fn mget_edit_distance(a: str, b: str) -> u64 {
+    let prev: Vec<u64> = []
+    for j in 0..=b.len() {
+        prev.push(j)
+    }
+    for i in 1..=a.len() {
+        let cur: Vec<u64> = []
+        cur.push(i)
+        for j in 1..=b.len() {
+            let cost: u64 = if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
+            let del = prev[j] + 1
+            let ins = cur[j - 1] + 1
+            let sub = prev[j - 1] + cost
+            let least = if del < ins { del } else { ins }
+            cur.push(if least < sub { least } else { sub })
+        }
+        prev = cur
+    }
+    prev[b.len()]
+}
+
+/// The closest accepted URL key within two edits, as the references suggest for one typo.
+priv fn mget_suggest(key: str, from_source: bool) -> Option<str> {
+    let best: Option<str> = .None
+    let best_distance: u64 = 3
+    for known in mget_known_keys(from_source) {
+        let distance = mget_edit_distance(key, known)
+        if distance < best_distance {
+            best_distance = distance
+            best = .Some(known.clone())
+        }
+    }
+    best
+}
+
+priv fn mget_url_bool(last: Map<str, str>, key: str) fails { seeker_core.SeekerError } {
+    let .Some(text) = last.lookup(key) else { return }
+    if text != "true" && text != "false" && !text.is_empty() {
+        fail bad_guard("Failed to parse value [$text] as only [true] or [false] are allowed.")
+    }
+}
+
+/// Validates the `_mget` URL parameters and returns the effective list: duplicate
+/// `_source*` and `stored_fields` selectors collapse to their last value, so
+/// `url_read_options` reads the reference value through its first-match `param`.
+/// Other accepted parameters, including routing and preference, pass through in order.
+fn mget_params(default_index: str, q: Vec<(str, str)>, from_source: bool) -> Vec<(str, str)> fails { seeker_core.SeekerError } {
+    check_mget_fields(q)?
+    let last: Map<str, str> = Map.new()
+    let unknown: Vec<str> = []
+    for p in q {
+        if !mget_url_key(p.0, from_source) && !last.lookup(p.0).is_some() {
+            unknown.push(p.0.clone())
+        }
+        last.insert(p.0.clone(), p.1.clone())
+    }
+    mget_url_bool(last, "refresh")?
+    mget_url_bool(last, "realtime")?
+    if !unknown.is_empty() {
+        unknown.sort_by({ a, b => a.cmp(b) })
+        let path: str = if default_index.is_empty() { "/_mget" } else { "/$default_index/_mget" }
+        let noun: str = if unknown.len() == 1 { "parameter" } else { "parameters" }
+        let hint: Option<str> = .None
+        if unknown.len() == 1 {
+            hint = mget_suggest(unknown[0], from_source)
+        }
+        let names: Vec<str> = []
+        for name in unknown {
+            names.push("[$name]")
+        }
+        let listed = std.text.join(names, ", ")
+        let reason = "request [$path] contains unrecognized $noun: $listed"
+        if hint is .Some(s) {
+            reason.push(" -> did you mean [$s]?")
+        }
+        fail bad_guard(reason)
+    }
+    let last_pos: Map<str, u64> = Map.new()
+    let pos: u64 = 0
+    for p in q {
+        if mget_last_selector(p.0) {
+            last_pos.insert(p.0.clone(), pos)
+        }
+        pos += 1
+    }
+    let out: Vec<(str, str)> = []
+    pos = 0
+    for p in q {
+        if mget_last_selector(p.0) {
+            if last_pos.lookup(p.0) is .Some(at) && at != pos {
+                pos += 1
+                continue
+            }
+        }
+        out.push((p.0.clone(), p.1.clone()))
+        pos += 1
+    }
+    out
+}

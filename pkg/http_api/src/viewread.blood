@@ -53,21 +53,25 @@ fn is_point_read(c: Call) -> bool {
     (n == 1 && c.segs[0] == "_stats") || (n == 2 && index && c.segs[1] == "_stats")
 }
 
-/// The concrete name, published mapping and latest copy of `_id`, as
+/// The concrete name, latest copy of `_id` and its projected stored fields, as
 /// `BloodseekerEngine.realtime_get` finds it. `None` when the snapshot has writes or a
 /// mapping change to catch up with, or the index is closed, so only the engine can tell.
-priv fn view_realtime_mapped(v: View, i: u64, id: str, routing: str, want_mapping: bool) -> Option<(str, Option<seeker_core.IndexMapping>, Option<seeker_index.RealtimeDoc>)> fails { seeker_core.SeekerError } {
-    let name = ""
-    let mapping: Option<seeker_core.IndexMapping> = .None
-    let out: Option<Result<Option<seeker_index.RealtimeDoc>, seeker_core.SeekerError>> = .None
+priv fn view_realtime_projected(v: View, i: u64, id: str, routing: str, stored: Option<Vec<str>>, project: bool) -> Option<(str, Option<seeker_index.RealtimeDoc>, Option<seeker_core.JsonVal>)> fails { seeker_core.SeekerError } {
+    let out: Option<Result<(str, Option<seeker_index.RealtimeDoc>, Option<seeker_core.JsonVal>), seeker_core.SeekerError>> = .None
     std.sync.Shared.with(v.indices[i], { x =>
         if !x.dirty && !x.closed {
             std.sync.Shared.with(x.published, { p =>
                 if p.schema == x.schema && !p.closed {
-                    name = x.name.clone()
-                    let done: Result<Option<seeker_index.RealtimeDoc>, seeker_core.SeekerError> = try published_get(p, id, routing)
-                    if want_mapping {
-                        mapping = .Some(p.mapping.clone())
+                    let done: Result<(str, Option<seeker_index.RealtimeDoc>, Option<seeker_core.JsonVal>), seeker_core.SeekerError> = try {
+                        let found = published_get(p, id, routing)?
+                        let fields: Option<seeker_core.JsonVal> = .None
+                        if project && found is .Some(_) {
+                            match stored {
+                                .Some(names) => fields = stored_fields_for(found, names, p.mapping)?,
+                                .None => {},
+                            }
+                        }
+                        (x.name.clone(), found, fields)
                     }
                     out = .Some(move done)
                 }
@@ -76,14 +80,14 @@ priv fn view_realtime_mapped(v: View, i: u64, id: str, routing: str, want_mappin
     })
     let .Some(done) = std.mem.replace(mut out, .None) else { return .None }
     match move done {
-        .Ok(found) => .Some((move name, move mapping, move found)),
+        .Ok(read) => .Some(move read),
         .Err(err) => fail err.clone(),
     }
 }
 
 priv fn view_realtime(v: View, i: u64, id: str, routing: str) -> Option<(str, Option<seeker_index.RealtimeDoc>)> fails { seeker_core.SeekerError } {
-    let .Some(read) = view_realtime_mapped(v, i, id, routing, false)? else { return .None }
-    let (name, _, found) = move read
+    let .Some(read) = view_realtime_projected(v, i, id, routing, .None, false)? else { return .None }
+    let (name, found, _) = move read
     .Some((move name, move found))
 }
 
@@ -94,6 +98,56 @@ priv fn shard_realtime(shard: std.sync.Shared<PublishedShard>, id: str) -> Optio
     })
     match move done {
         .Ok(found) => move found,
+        .Err(err) => fail err.clone(),
+    }
+}
+
+/// The latest published copy and the shard holding it, as `published_get` finds it. Mirrored
+/// for `_mget` so a version conflict names the actual owning shard.
+priv fn published_get_shard(p: PublishedIndex, id: str, routing: str) -> (Option<u32>, Option<seeker_index.RealtimeDoc>) fails { seeker_core.SeekerError } {
+    let count = p.shards.len()
+    let first = shard_at(count, id, routing)
+    let found = shard_realtime(p.shards[first], id)?
+    let shard: Option<u32> = if found is .Some(_) { .Some(first.to_u32()) } else { .None }
+    if found is .None && routing.is_empty() {
+        for s in 0..count {
+            if found is .None && s != first {
+                found = shard_realtime(p.shards[s], id)?
+                if found is .Some(_) {
+                    shard = .Some(s.to_u32())
+                }
+            }
+        }
+    }
+    (shard, found)
+}
+
+/// As `view_realtime_projected` for `_mget`, also returning the shard holding the hit.
+priv fn view_mget_projected(v: View, i: u64, id: str, routing: str, stored: Option<Vec<str>>, project: bool) -> Option<(str, str, Option<u32>, Option<seeker_index.RealtimeDoc>, Option<seeker_core.JsonVal>)> fails { seeker_core.SeekerError } {
+    let out: Option<Result<(str, str, Option<u32>, Option<seeker_index.RealtimeDoc>, Option<seeker_core.JsonVal>), seeker_core.SeekerError>> = .None
+    std.sync.Shared.with(v.indices[i], { x =>
+        if !x.dirty && !x.closed {
+            std.sync.Shared.with(x.published, { p =>
+                if p.schema == x.schema && !p.closed {
+                    let done: Result<(str, str, Option<u32>, Option<seeker_index.RealtimeDoc>, Option<seeker_core.JsonVal>), seeker_core.SeekerError> = try {
+                        let (shard, found) = published_get_shard(p, id, routing)?
+                        let fields: Option<seeker_core.JsonVal> = .None
+                        if project && found is .Some(_) {
+                            match stored {
+                                .Some(names) => fields = stored_fields_for(found, names, p.mapping)?,
+                                .None => {},
+                            }
+                        }
+                        (x.name.clone(), p.uuid.clone(), shard, found, fields)
+                    }
+                    out = .Some(move done)
+                }
+            })
+        }
+    })
+    let .Some(done) = std.mem.replace(mut out, .None) else { return .None }
+    match move done {
+        .Ok(read) => .Some(move read),
         .Err(err) => fail err.clone(),
     }
 }
@@ -134,29 +188,50 @@ priv fn view_doc(v: View, c: Call) -> Option<HttpResponseData> fails { seeker_co
         return .Some(source_get_reply(target, id, found, spec, c.method == "HEAD")?)
     }
     let options = doc_read_options(c.q)?
-    let want_mapping = c.method == "GET" && options.needs_mapping
-    let .Some(read) = view_realtime_mapped(v, i, id, param(c.q, "routing") ?? "", want_mapping)? else { return .None }
-    let (name, mapping, found) = move read
-    .Some(doc_get_reply(name, id, found, move options, move mapping, c.method == "HEAD")?)
+    let project = c.method == "GET" && options.needs_mapping
+    let .Some(read) = view_realtime_projected(v, i, id, param(c.q, "routing") ?? "", options.stored, project)? else { return .None }
+    let (name, found, fields) = move read
+    .Some(doc_fields_reply(name, id, found, options.source, fields, c.method == "HEAD")?)
 }
 
 /// One `_mget` result from the view. `None` when the engine is needed.
-priv fn view_mget_item(v: View, index: str, w: seeker_core.JsonVal, base: seeker_core.JsonVal) -> Option<std.bytes.Bytes> fails { seeker_core.SeekerError } {
-    let i = v.single(index)?
+priv fn view_mget_item(v: View, index: str, w: seeker_core.JsonVal, base: UrlReadOptions, selector: MgetVersion) -> Option<std.bytes.Bytes> fails { seeker_core.SeekerError } {
+    let options = mget_read_options(w, base)
+    mget_check_index(index)?
+    let target = mget_resolve_target(v.cluster, index)?
+    let i = v.need(target)?
     let id = sget(w, "_id")
-    let .Some(read) = view_realtime(v, i, id, sget(w, "routing"))? else { return .None }
-    let (name, found) = move read
-    .Some(mget_entry(name, id, found, w.get("_source") ?? base)?)
+    mget_check_id(id)?
+    // A versioned read checks the live version before projecting stored fields, as the engine
+    // does, so a conflict wins over a projection refusal on either path.
+    let versioned = selector.version is .Some(_)
+    let routing = mget_item_routing(w, base)
+    let .Some(read) = view_mget_projected(v, i, id, routing, options.stored, options.needs_mapping && !versioned)? else { return .None }
+    let (name, uuid, shard, found, fields) = move read
+    if versioned {
+        match mget_version_item(selector, name, id, uuid, shard, found) {
+            .Some(written) => return .Some(move written),
+            .None => {},
+        }
+        if options.needs_mapping && found is .Some(_) {
+            let .Some(projected) = view_mget_projected(v, i, id, routing, options.stored, true)? else { return .None }
+            let (_, _, _, _, deferred) = move projected
+            fields = move deferred
+        }
+    }
+    .Some(mget_entry(name, id, found, options.source, fields)?)
 }
 
-priv fn view_mget(v: View, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> Option<HttpResponseData> fails { seeker_core.SeekerError } {
-    check_mget_fields(q)?
-    let wanted = mget_specs(body)?
-    let base = read_source(q)?
+priv fn view_mget(v: View, default_index: str, body: seeker_core.JsonVal, raw: [u8], q: Vec<(str, str)>, from_source: bool) -> Option<HttpResponseData> fails { seeker_core.SeekerError } {
+    let parsed = parse_mget_specs(body)?
+    let selectors = mget_selectors(parsed, raw)?
+    let effective = mget_params(default_index, q, from_source)?
+    let base = url_read_options(effective)?
+    let wanted = validate_mget_specs(default_index, parsed)?
     let out = mget_open()
     for k in 0..wanted.len() {
-        let index = meta_text(wanted[k], "_index", default_index)
-        let item: Result<Option<std.bytes.Bytes>, seeker_core.SeekerError> = try view_mget_item(v, index, wanted[k], base)
+        let index = mget_index(wanted[k], default_index)
+        let item: Result<Option<std.bytes.Bytes>, seeker_core.SeekerError> = try view_mget_item(v, index, wanted[k], base, mget_selector_at(selectors, k))
         match move item {
             .Ok(found) => {
                 let .Some(written) = move found else { return .None }
@@ -235,7 +310,10 @@ priv fn point_route(v: View, c: Call, body: [u8]) -> Option<HttpResponseData> fa
     let n = c.segs.len()
     let index: str = if c.segs[0].starts_with("_") { "" } else { c.segs[0].clone() }
     if c.segs[n - 1] == "_mget" && n <= 2 {
-        return view_mget(v, index, parse_body(body)?, c.q)?
+        return match mget_prepared(c, body, true)? {
+            .Reply { out } => .Some(out),
+            .Ready { body: parsed, from_source, raw } => view_mget(v, index, parsed, raw.view_of(), c.q, from_source)?,
+        }
     }
     if c.segs[0] == "_cat" {
         return .Some(view_cat_indices(v, c)?)
