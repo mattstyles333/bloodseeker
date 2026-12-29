@@ -196,3 +196,131 @@ priv fn relate_spans(base: Vec<DocSpans>, other: Vec<DocSpans>, relation: str, p
     }
     out
 }
+
+/// Term spans for a single term without deduplicating identical positions.
+priv fn raw_term_spans<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, term: str) -> Vec<DocSpans> {
+    let out: Vec<DocSpans> = []
+    let posts = r.postings(field, term)
+    for p in posts {
+        if !r.is_live(p.doc_id) {
+            continue
+        }
+        let spans: Vec<Pos> = []
+        for at in p.positions {
+            spans.push(Pos { start: at.to_u64(), end: at.to_u64() + 1 })
+        }
+        if !spans.is_empty() {
+            out.push(DocSpans { doc: p.doc_id, spans: move spans })
+        }
+    }
+    out
+}
+
+/// Unions spans across branches preserving duplicates, sorted ascending by `(start, end)`.
+priv fn graph_or_spans(lists: Vec<Vec<DocSpans>>) -> Vec<DocSpans> {
+    let out: Vec<DocSpans> = []
+    let index: Map<u32, u64> = Map.new()
+    for list in lists {
+        for d in list {
+            if index.lookup(d.doc) is .Some(at) {
+                for p in d.spans {
+                    out[at].spans.push(p)
+                }
+            } else {
+                index.insert(d.doc, out.len())
+                out.push(DocSpans { doc: d.doc, spans: d.spans.clone() })
+            }
+        }
+    }
+    for i in 0..out.len() {
+        out[i].spans.sort_by { a, b =>
+            if a.start < b.start || (a.start == b.start && a.end < b.end) {
+                .Less
+            } else if a.start == b.start && a.end == b.end {
+                .Equal
+            } else {
+                .Greater
+            }
+        }
+    }
+    out
+}
+
+/// Exact ordered adjacent (`slop = 0`) span matching with monotonic cursors.
+/// Emits spans with non-decreasing `start`.
+priv fn graph_near_ordered_doc(clauses: Vec<Vec<Pos>>) -> Vec<Pos> {
+    let out: Vec<Pos> = []
+    let k = clauses.len()
+    if k == 0 {
+        return out
+    }
+    for i in 0..k {
+        if clauses[i].is_empty() {
+            return out
+        }
+    }
+    if k == 1 {
+        return clauses[0].clone()
+    }
+    let idx: Vec<u64> = []
+    for _ in 0..k {
+        idx.push(0)
+    }
+    while idx[0] < clauses[0].len() {
+        let prev_end = clauses[0][idx[0]].end
+        let gap: u64 = 0
+        let ok = for i in 1..k {
+            while idx[i] < clauses[i].len() && clauses[i][idx[i]].start < prev_end {
+                idx[i] += 1
+            }
+            if idx[i] >= clauses[i].len() {
+                break false
+            }
+            gap += clauses[i][idx[i]].start - prev_end
+            prev_end = clauses[i][idx[i]].end
+        } else {
+            true
+        }
+        if !ok {
+            break
+        }
+        if gap == 0 {
+            out.push(Pos { start: clauses[0][idx[0]].start, end: clauses[k - 1][idx[k - 1]].end })
+        }
+        idx[0] += 1
+    }
+    out
+}
+
+/// Documents where every clause occurs in order with zero gap.
+priv fn graph_near_ordered(lists: Vec<Vec<DocSpans>>) -> Vec<DocSpans> {
+    let out: Vec<DocSpans> = []
+    if lists.is_empty() {
+        return out
+    }
+    for i in 0..lists.len() {
+        if lists[i].is_empty() {
+            return out
+        }
+    }
+    let indexes: Vec<Map<u32, u64>> = []
+    for list in lists {
+        indexes.push(index_of(list))
+    }
+    for d in lists[0] {
+        let clauses: Vec<Vec<Pos>> = []
+        for i in 0..lists.len() {
+            if indexes[i].lookup(d.doc) is .Some(at) {
+                clauses.push(lists[i][at].spans.clone())
+            }
+        }
+        if clauses.len() != lists.len() {
+            continue
+        }
+        let found = graph_near_ordered_doc(clauses)
+        if !found.is_empty() {
+            out.push(DocSpans { doc: d.doc, spans: move found })
+        }
+    }
+    out
+}

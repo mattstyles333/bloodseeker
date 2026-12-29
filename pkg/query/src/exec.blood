@@ -138,9 +138,9 @@ priv fn term_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, term:
 
 /// Terms at one position score as one term, as Lucene's synonym query does: their
 /// frequencies add up and the most common of them sets the idf.
-priv fn synonym_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, terms: Vec<str>, mut ctx: Ctx) -> Vec<Hit> {
+priv fn synonym_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, terms: Vec<str>, boost: f64, mut ctx: Ctx) -> Vec<Hit> {
     if terms.len() == 1 {
-        return term_hits(r, field, terms[0], 1.0, mut ctx)
+        return term_hits(r, field, terms[0], boost, mut ctx)
     }
     let weight: Option<f64> = .None
     let index: Map<u32, u64> = Map.new()
@@ -169,7 +169,7 @@ priv fn synonym_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, te
     let n = norms(r, field, mut ctx)
     let out: Vec<Hit> = []
     for i in 0..docs.len() {
-        out.push(Hit { doc: docs[i], score: single((weight ?? 0.0) * bm25(r, n, field, docs[i], freqs[i].to_f64())) })
+        out.push(Hit { doc: docs[i], score: single(boost * (weight ?? 0.0) * bm25(r, n, field, docs[i], freqs[i].to_f64())) })
     }
     by_doc(mut out)
     out
@@ -428,23 +428,16 @@ priv fn fuzzy_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, valu
     combine(groups, 1, true, 0.0, 1.0)
 }
 
-/// Analyzed terms grouped by position, so synonyms share a group.
-priv fn term_groups<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str, analyzer: str) -> Vec<(u64, Vec<str>)> {
+priv fn analyze_query<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str, analyzer: str) -> Vec<seeker_core.Token> {
+    if !analyzer.is_empty() {
+        r.analyze_with(analyzer, text)
+    } else {
+        r.analyze_field(field, text, true)
+    }
+}
+
+priv fn group_tokens(tokens: Vec<seeker_core.Token>) -> Vec<(u64, Vec<str>)> {
     let out: Vec<(u64, Vec<str>)> = []
-    if analyzer == "keyword" {
-        out.push((0, [text.clone()]))
-        return out
-    }
-    if analyzer == "whitespace" {
-        let words = text.split(" ")
-        for w in words {
-            if !w.is_empty() {
-                out.push((out.len(), [w.clone()]))
-            }
-        }
-        return out
-    }
-    let tokens = r.analyze_field(field, text, true)
     for t in tokens {
         if !out.is_empty() && out[out.len() - 1].0 == t.position {
             out[out.len() - 1].1.push(t.term.clone())
@@ -455,20 +448,39 @@ priv fn term_groups<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, tex
     out
 }
 
-/// Most alternative spellings read from one stretch of a token graph.
-const GRAPH_PATHS: u64 = 32
+/// Analyzed terms grouped by position, so synonyms share a group.
+priv fn term_groups<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str, analyzer: str) -> Vec<(u64, Vec<str>)> {
+    group_tokens(analyze_query(r, field, text, analyzer))
+}
 
-/// Every way through a token graph from `at` to `end`, each a list of `(position, [term])`.
-priv fn graph_paths(tokens: Vec<seeker_core.Token>, at: u64, end: u64, mut path: Vec<(u64, str)>, mut out: Vec<Vec<(u64, Vec<str>)>>) {
-    if out.len() >= GRAPH_PATHS {
+priv fn has_graph(tokens: Vec<seeker_core.Token>) -> bool {
+    for t in tokens {
+        if t.position_length > 1 {
+            return true
+        }
+    }
+    false
+}
+
+/// Most alternative spellings read from one stretch of a token graph.
+const GRAPH_PATHS: u64 = 256
+
+/// Most whole-graph paths expanded for sloppy graph phrases.
+const GRAPH_PHRASE_PATHS: u64 = 1024
+
+/// Every way through a token graph from `at` to `end`, each a list of `(rel_position, [term])`.
+priv fn graph_paths(tokens: Vec<seeker_core.Token>, at: u64, end: u64, rel: u64, limit: u64, mut path: Vec<(u64, str)>, mut out: Vec<Vec<(u64, Vec<str>)>>) {
+    if out.len() >= limit {
         return
     }
     if at >= end {
-        let found: Vec<(u64, Vec<str>)> = []
-        for step in path {
-            found.push((step.0, [step.1.clone()]))
+        if !path.is_empty() {
+            let found: Vec<(u64, Vec<str>)> = []
+            for step in path {
+                found.push((step.0, [step.1.clone()]))
+            }
+            out.push(move found)
         }
-        out.push(move found)
         return
     }
     // A removed token leaves a hole; go on from the next position that has one.
@@ -479,21 +491,29 @@ priv fn graph_paths(tokens: Vec<seeker_core.Token>, at: u64, end: u64, mut path:
         }
     }
     if next >= end {
-        graph_paths(tokens, end, end, mut path, mut out)
+        if !path.is_empty() {
+            let found: Vec<(u64, Vec<str>)> = []
+            for step in path {
+                found.push((step.0, [step.1.clone()]))
+            }
+            out.push(move found)
+        }
         return
     }
+    let step_rel = rel + (next - at)
     for t in tokens {
         if t.position == next {
-            path.push((next, t.term.clone()))
-            graph_paths(tokens, next + std.num.max(t.position_length, 1), end, mut path, mut out)
+            path.push((step_rel, t.term.clone()))
+            graph_paths(tokens, next + std.num.max(t.position_length, 1), end, step_rel + 1, limit, mut path, mut out)
             let _ = path.pop() ?? (0, "")
         }
     }
 }
 
-/// Cuts a token graph where no token spans across; each stretch lists its alternative paths.
-priv fn graph_segments(tokens: Vec<seeker_core.Token>) -> Vec<Vec<Vec<(u64, Vec<str>)>>> {
-    let out: Vec<Vec<Vec<(u64, Vec<str>)>>> = []
+/// Cuts a token graph where no token spans across; each stretch reports whether it has a side
+/// path (`end > first + 1`) alongside its alternative paths.
+priv fn graph_segments(tokens: Vec<seeker_core.Token>) -> Vec<(bool, Vec<Vec<(u64, Vec<str>)>>)> {
+    let out: Vec<(bool, Vec<Vec<(u64, Vec<str>)>>)> = []
     let from: u64 = 0
     loop {
         let start: Option<u64> = .None
@@ -517,11 +537,34 @@ priv fn graph_segments(tokens: Vec<seeker_core.Token>) -> Vec<Vec<Vec<(u64, Vec<
         }
         let paths: Vec<Vec<(u64, Vec<str>)>> = []
         let path: Vec<(u64, str)> = []
-        graph_paths(tokens, first, end, mut path, mut paths)
-        out.push(move paths)
+        graph_paths(tokens, first, end, 0, GRAPH_PATHS, mut path, mut paths)
+        let has_side_path = end > first + 1
+        out.push((has_side_path, move paths))
         from = end
     }
     out
+}
+
+/// Enumerates complete finite paths across the whole token graph, bounded by `GRAPH_PHRASE_PATHS`.
+priv fn graph_all_paths(tokens: Vec<seeker_core.Token>) -> Vec<Vec<(u64, Vec<str>)>> {
+    if tokens.is_empty() {
+        return []
+    }
+    let first = tokens[0].position
+    let end = tokens[0].position + std.num.max(tokens[0].position_length, 1)
+    for t in tokens {
+        if t.position < first {
+            first = t.position
+        }
+        let reach = t.position + std.num.max(t.position_length, 1)
+        if reach > end {
+            end = reach
+        }
+    }
+    let paths: Vec<Vec<(u64, Vec<str>)>> = []
+    let path: Vec<(u64, str)> = []
+    graph_paths(tokens, first, end, 0, GRAPH_PHRASE_PATHS, mut path, mut paths)
+    paths
 }
 
 /// Sloppy phrase over term groups: every group within `slop` moves of its place.
@@ -533,9 +576,13 @@ priv fn phrase_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, gro
     let lists: Vec<Vec<DocSpans>> = []
     let weight: f64 = 0.0
     for g in groups {
-        lists.push(term_spans(r, field, g.1))
+        let spans = if g.1.len() == 1 { raw_term_spans(r, field, g.1[0]) } else { term_spans(r, field, g.1) }
+        lists.push(move spans)
         for t in g.1 {
-            weight += term_idf(r, field, t)
+            let stats = r.term_stats(field, t)
+            if stats.df > 0 {
+                weight += stats_idf(r, stats)
+            }
         }
     }
     let indexes: Vec<Map<u32, u64>> = []
@@ -616,7 +663,7 @@ priv fn msm_need(require_all: bool, msm: str, total: u64) -> u64 {
 priv fn with_field(q: Query, field: str) -> Query {
     match q {
         .Match { text, require_all, msm, fuzziness, prefix_length, max_expansions, analyzer, boost, .. } => .Match { field: field.clone(), text: text.clone(), require_all, msm: msm.clone(), fuzziness: fuzziness.clone(), prefix_length, max_expansions, analyzer: analyzer.clone(), boost },
-        .MatchPhrase { text, slop, boost, .. } => .MatchPhrase { field: field.clone(), text: text.clone(), slop, boost },
+        .MatchPhrase { text, slop, analyzer, boost, .. } => .MatchPhrase { field: field.clone(), text: text.clone(), slop, analyzer: analyzer.clone(), boost },
         .MatchPhrasePrefix { text, slop, max_expansions, boost, .. } => .MatchPhrasePrefix { field: field.clone(), text: text.clone(), slop, max_expansions, boost },
         .MatchBoolPrefix { text, require_all, msm, boost, .. } => .MatchBoolPrefix { field: field.clone(), text: text.clone(), require_all, msm: msm.clone(), boost },
         .Prefix { value, boost, ci, .. } => .Prefix { field: field.clone(), value: value.clone(), boost, ci },
@@ -649,19 +696,37 @@ priv fn match_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ct
         let term: Query = .Term { field: name.clone(), value: seeker_core.json_str(text), boost, ci: false }
         return scan_values(r, term, name, mut ctx, boost)
     }
-    if analyzer != "keyword" && analyzer != "whitespace" {
-        let analyzed = r.analyze_field(name, text, true)
-        let graph = false
-        for t in analyzed {
-            graph = graph || t.position_length > 1
-        }
-        if graph {
-            // Each stretch is one clause; a path of several tokens must match them as a phrase.
-            let segments = graph_segments(analyzed)
-            let clauses: Vec<Vec<Hit>> = []
-            for paths in segments {
+    let analyzed = analyze_query(r, name, text, analyzer)
+    if has_graph(analyzed) {
+        // Each stretch is one clause; single-position stretches become synonym queries and
+        // multi-position stretches sum their alternative path clauses.
+        let segments = graph_segments(analyzed)
+        let clauses: Vec<Vec<Hit>> = []
+        for seg in segments {
+            let has_side_path = seg.0
+            let paths = seg.1
+            if !has_side_path {
+                let terms: Vec<str> = []
+                for path in paths {
+                    if !path.is_empty() && !path[0].1.is_empty() {
+                        terms.push(path[0].1[0].clone())
+                    }
+                }
+                if fuzziness.is_empty() {
+                    clauses.push(synonym_hits(r, name, terms, 1.0, mut ctx))
+                } else {
+                    let alternatives: Vec<Vec<Hit>> = []
+                    for t in terms {
+                        alternatives.push(fuzzy_hits(r, name, t, fuzziness, prefix_length, max_expansions, 1.0, mut ctx))
+                    }
+                    clauses.push(combine(alternatives, 1, true, 0.0, 1.0))
+                }
+            } else {
                 let alternatives: Vec<Vec<Hit>> = []
                 for path in paths {
+                    if path.is_empty() {
+                        continue
+                    }
                     if path.len() != 1 {
                         alternatives.push(phrase_hits(r, name, path, 0, 1.0, mut ctx))
                     } else if fuzziness.is_empty() {
@@ -670,16 +735,16 @@ priv fn match_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ct
                         alternatives.push(fuzzy_hits(r, name, path[0].1[0], fuzziness, prefix_length, max_expansions, 1.0, mut ctx))
                     }
                 }
-                clauses.push(combine(alternatives, 1, true, 0.0, 1.0))
+                clauses.push(combine(alternatives, 1, false, 0.0, 1.0))
             }
-            return combine(clauses, msm_need(require_all, msm, segments.len()), false, 0.0, boost)
         }
+        return combine(clauses, msm_need(require_all, msm, segments.len()), false, 0.0, boost)
     }
-    let tokens = term_groups(r, name, text, analyzer)
+    let tokens = group_tokens(analyzed)
     let groups: Vec<Vec<Hit>> = []
     for g in tokens {
         if fuzziness.is_empty() {
-            groups.push(synonym_hits(r, name, g.1, mut ctx))
+            groups.push(synonym_hits(r, name, g.1, 1.0, mut ctx))
             continue
         }
         let alternatives: Vec<Vec<Hit>> = []
@@ -691,6 +756,105 @@ priv fn match_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ct
     combine(groups, msm_need(require_all, msm, tokens.len()), false, 0.0, boost)
 }
 
+priv fn graph_span_phrase_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, analyzed: Vec<seeker_core.Token>, boost: f64, mut ctx: Ctx) -> Vec<Hit> {
+    let segments = graph_segments(analyzed)
+    if segments.is_empty() {
+        return []
+    }
+    let seen: Set<str> = Set.new()
+    let unique_terms: Vec<str> = []
+    for seg in segments {
+        for path in seg.1 {
+            for step in path {
+                if step.1.is_empty() {
+                    continue
+                }
+                let term = step.1[0].clone()
+                if seen.insert(term.clone()) {
+                    unique_terms.push(move term)
+                }
+            }
+        }
+    }
+    let weight: f64 = 0.0
+    let cache: Map<str, Vec<DocSpans>> = Map.new()
+    for term in unique_terms {
+        let stats = r.term_stats(field, term)
+        if stats.df > 0 {
+            weight += stats_idf(r, stats)
+        }
+        cache.insert(term.clone(), raw_term_spans(r, field, term))
+    }
+    let seg_lists: Vec<Vec<DocSpans>> = []
+    for seg in segments {
+        let paths = seg.1
+        if paths.is_empty() {
+            return []
+        }
+        if paths.len() == 1 && paths[0].len() == 1 {
+            let spans = if paths[0][0].1.is_empty() { [] } else { cache.lookup(paths[0][0].1[0]) ?? [] }
+            seg_lists.push(move spans)
+        } else {
+            let alt_lists: Vec<Vec<DocSpans>> = []
+            for path in paths {
+                if path.is_empty() {
+                    continue
+                }
+                if path.len() == 1 {
+                    let spans = if path[0].1.is_empty() { [] } else { cache.lookup(path[0].1[0]) ?? [] }
+                    alt_lists.push(move spans)
+                } else {
+                    let sub: Vec<Vec<DocSpans>> = []
+                    for step in path {
+                        let spans = if step.1.is_empty() { [] } else { cache.lookup(step.1[0]) ?? [] }
+                        sub.push(move spans)
+                    }
+                    alt_lists.push(graph_near_ordered(sub))
+                }
+            }
+            seg_lists.push(graph_or_spans(alt_lists))
+        }
+    }
+    let final_spans = if seg_lists.len() == 1 { seg_lists[0].clone() } else { graph_near_ordered(seg_lists) }
+    span_scores(r, field, weight, final_spans, boost, mut ctx)
+}
+
+priv fn match_phrase_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str, slop: u64, analyzer: str, boost: f64, mut ctx: Ctx) -> Vec<Hit> {
+    let analyzed = analyze_query(r, field, text, analyzer)
+    if analyzed.is_empty() {
+        return []
+    }
+    if has_graph(analyzed) {
+        if slop == 0 {
+            return graph_span_phrase_hits(r, field, analyzed, boost, mut ctx)
+        }
+        let paths = graph_all_paths(analyzed)
+        let alternatives: Vec<Vec<Hit>> = []
+        for path in paths {
+            if path.is_empty() {
+                continue
+            }
+            if path.len() == 1 {
+                alternatives.push(term_hits(r, field, path[0].1[0], 1.0, mut ctx))
+            } else {
+                alternatives.push(phrase_hits(r, field, path, slop, 1.0, mut ctx))
+            }
+        }
+        return combine(alternatives, 1, false, 0.0, boost)
+    }
+    let groups = group_tokens(analyzed)
+    if groups.is_empty() {
+        return []
+    }
+    if groups.len() == 1 {
+        if groups[0].1.len() == 1 {
+            return term_hits(r, field, groups[0].1[0], boost, mut ctx)
+        }
+        return synonym_hits(r, field, groups[0].1, boost, mut ctx)
+    }
+    phrase_hits(r, field, groups, slop, boost, mut ctx)
+}
+
 priv fn bool_prefix_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, text: str, require_all: bool, msm: str, boost: f64, mut ctx: Ctx) -> Vec<Hit> {
     let tokens = term_groups(r, field, text, "")
     let groups: Vec<Vec<Hit>> = []
@@ -698,7 +862,7 @@ priv fn bool_prefix_hits<R: ?Discard + seeker_core.ShardReader>(r: R, field: str
         if i + 1 == tokens.len() && !tokens[i].1.is_empty() {
             groups.push(any_term(r, field, r.terms_with_prefix(field, tokens[i].1[0]), 1.0))
         } else {
-            groups.push(synonym_hits(r, field, tokens[i].1, mut ctx))
+            groups.push(synonym_hits(r, field, tokens[i].1, 1.0, mut ctx))
         }
     }
     combine(groups, msm_need(require_all, msm, tokens.len()), false, 0.0, boost)
@@ -740,7 +904,7 @@ priv fn multi_match<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut c
     for f in targets {
         let field = f.0.clone()
         let leaf: Query = if kind == "phrase" {
-            .MatchPhrase { field, text: text.clone(), slop, boost: f.1 }
+            .MatchPhrase { field, text: text.clone(), slop, analyzer: "", boost: f.1 }
         } else if kind == "phrase_prefix" {
             .MatchPhrasePrefix { field, text: text.clone(), slop, max_expansions, boost: f.1 }
         } else if kind == "bool_prefix" {
@@ -1312,10 +1476,7 @@ priv fn eval<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx
         .Fuzzy { field, value, fuzziness, prefix_length, max_expansions, boost } => fuzzy_hits(r, real_field(r, field, mut ctx), value, fuzziness, prefix_length, max_expansions, boost, mut ctx),
         .Range { field, boost, .. } => scan_values(r, q, real_field(r, field, mut ctx), mut ctx, boost),
         .Match { .. } => match_hits(r, q, mut ctx),
-        .MatchPhrase { field, text, slop, boost } => {
-            let name = real_field(r, field, mut ctx)
-            phrase_hits(r, name, term_groups(r, name, text, ""), slop, boost, mut ctx)
-        },
+        .MatchPhrase { field, text, slop, analyzer, boost } => match_phrase_hits(r, real_field(r, field, mut ctx), text, slop, analyzer, boost, mut ctx),
         .MatchPhrasePrefix { field, text, slop, max_expansions, boost } => {
             let name = real_field(r, field, mut ctx)
             let groups = term_groups(r, name, text, "")
