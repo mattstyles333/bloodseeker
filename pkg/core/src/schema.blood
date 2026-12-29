@@ -710,6 +710,31 @@ priv fn merge_fields(base: Vec<FieldMapping>, patch: Vec<FieldMapping>, fill: bo
     out
 }
 
+/// Fails when a mapping update would change an existing text field's effective `analyzer`,
+/// where an omitted analyzer means `default`. Not part of `merge`, which recovery also runs.
+pub fn IndexMapping.check_analyzers(m: IndexMapping, patch: IndexMapping) fails { SeekerError } {
+    check_field_analyzers(m.properties, patch.properties)?
+}
+
+priv fn check_field_analyzers(base: Vec<FieldMapping>, patch: Vec<FieldMapping>) fails { SeekerError } {
+    for f in patch {
+        for old in base {
+            // A type change is refused by `merge`.
+            if old.name != f.name || old.field_type != f.field_type {
+                continue
+            }
+            if old.field_type == .Text && !f.analyzer.is_empty() {
+                let from: str = if !old.analyzer.is_empty() { old.analyzer.clone() } else { "default" }
+                if f.analyzer != from {
+                    fail SeekerError.bad_request("Mapper for [${f.name}] conflicts with existing mapper:\n\tCannot update parameter [analyzer] from [$from] to [${f.analyzer}]")
+                }
+            }
+            check_field_analyzers(old.properties, f.properties)?
+            check_field_analyzers(old.sub_fields, f.sub_fields)?
+        }
+    }
+}
+
 /// Fails when a mapping update would change an existing text field's effective `term_vector`,
 /// where an omitted mode means `no`. Not part of `merge`, which recovery also runs.
 pub fn IndexMapping.check_term_vectors(m: IndexMapping, patch: IndexMapping) fails { SeekerError } {
