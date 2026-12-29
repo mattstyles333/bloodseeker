@@ -25,8 +25,18 @@ priv fn route_from_json(v: seeker_core.JsonVal) -> seeker_core.ShardRoute {
     seeker_core.ShardRoute { index: text_at(v, "index"), shard_id: u64_at(v, "shard_id").to_u32(), primary: flag_at(v, "primary", false), node_id: text_at(v, "node_id"), state: text_at(v, "state") }
 }
 
-priv fn alias_to_json(a: seeker_core.AliasDef) -> seeker_core.JsonVal {
-    let out: Vec<(str, seeker_core.JsonVal)> = [("alias", seeker_core.json_str(a.alias)), ("index", seeker_core.json_str(a.index)), ("is_write_index", seeker_core.json_bool(a.is_write_index))]
+priv fn alias_to_json(a: seeker_core.AliasDef, stored: bool) -> seeker_core.JsonVal {
+    let out: Vec<(str, seeker_core.JsonVal)> = [("alias", seeker_core.json_str(a.alias)), ("index", seeker_core.json_str(a.index))]
+    if stored {
+        out.push(("is_write_index", seeker_core.json_bool(a.is_write_index)))
+        if a.write_index_disabled {
+            out.push(("write_index_disabled", seeker_core.json_bool(true)))
+        }
+    } else if a.is_write_index {
+        out.push(("is_write_index", seeker_core.json_bool(true)))
+    } else if a.write_index_disabled {
+        out.push(("is_write_index", seeker_core.json_bool(false)))
+    }
     if a.filter is .Some(f) {
         out.push(("filter", f.clone()))
     }
@@ -41,13 +51,15 @@ priv fn alias_from_json(v: seeker_core.JsonVal) -> seeker_core.AliasDef {
         .Some(r) => r.as_str(),
         .None => .None,
     }
-    seeker_core.AliasDef { alias: text_at(v, "alias"), index: text_at(v, "index"), filter: v.get("filter"), routing, is_write_index: flag_at(v, "is_write_index", false) }
+    let is_write = flag_at(v, "is_write_index", false)
+    let disabled = !is_write && flag_at(v, "write_index_disabled", false)
+    seeker_core.AliasDef { alias: text_at(v, "alias"), index: text_at(v, "index"), filter: v.get("filter"), routing, is_write_index: is_write, write_index_disabled: disabled }
 }
 
-priv fn aliases_to_json(items: [seeker_core.AliasDef]) -> seeker_core.JsonVal {
+priv fn aliases_to_json(items: [seeker_core.AliasDef], stored: bool) -> seeker_core.JsonVal {
     let out: Vec<seeker_core.JsonVal> = []
     for a in items {
-        out.push(alias_to_json(a))
+        out.push(alias_to_json(a, stored))
     }
     seeker_core.json_arr(move out)
 }
@@ -76,7 +88,7 @@ priv fn index_template_to_json(t: seeker_core.IndexTemplateDef, stored: bool) ->
     let out: Vec<(str, seeker_core.JsonVal)> = [("name", seeker_core.json_str(t.name)), ("index_patterns", strings_json(t.index_patterns)), ("priority", seeker_core.json_int(t.priority)), ("composed_of", strings_json(t.composed_of))]
     push_settings(mut out, t.settings, stored)
     out.push(("mappings", seeker_core.IndexMapping.to_json(t.mapping)))
-    out.push(("aliases", aliases_to_json(t.aliases)))
+    out.push(("aliases", aliases_to_json(t.aliases, stored)))
     if stored {
         match t.kind {
             .Legacy => out.push(("legacy_template", seeker_core.json_bool(true))),
@@ -103,7 +115,7 @@ priv fn index_template_from_json(v: seeker_core.JsonVal) -> seeker_core.IndexTem
 }
 
 priv fn component_to_json(t: seeker_core.ComponentTemplateDef, stored: bool) -> seeker_core.JsonVal {
-    let out: Vec<(str, seeker_core.JsonVal)> = [("name", seeker_core.json_str(t.name)), ("aliases", aliases_to_json(t.aliases))]
+    let out: Vec<(str, seeker_core.JsonVal)> = [("name", seeker_core.json_str(t.name)), ("aliases", aliases_to_json(t.aliases, stored))]
     if t.settings is .Some(s) {
         push_settings(mut out, s, stored)
     }
@@ -173,7 +185,7 @@ priv fn encode_state(s: seeker_core.ClusterState, stored: bool) -> seeker_core.J
         ("nodes", seeker_core.json_arr(move nodes)),
         ("indices", strings_json(s.indices)),
         ("routing", seeker_core.json_arr(move routing)),
-        ("aliases", aliases_to_json(s.aliases)),
+        ("aliases", aliases_to_json(s.aliases, stored)),
         ("index_templates", seeker_core.json_arr(move templates)),
         ("component_templates", seeker_core.json_arr(move components)),
         ("pipelines", seeker_core.json_arr(move pipelines)),

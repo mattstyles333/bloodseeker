@@ -90,6 +90,36 @@ pub fn resolve_indices(state: seeker_core.ClusterState, pattern: str) -> Vec<str
     out
 }
 
+priv fn json_token_of(v: seeker_core.JsonVal) -> str {
+    match v {
+        .Null => "VALUE_NULL",
+        .Bool { .. } => "VALUE_BOOLEAN",
+        .Int { .. } => "VALUE_NUMBER",
+        .Float { .. } => "VALUE_NUMBER",
+        .Str { .. } => "VALUE_STRING",
+        .Array { .. } => "START_ARRAY",
+        .Object { .. } => "START_OBJECT",
+    }
+}
+
+/// Parses an optional `is_write_index` field into `(is_write_index, write_index_disabled)`.
+pub fn parse_write_index(config: seeker_core.JsonVal) -> (bool, bool) fails { seeker_core.SeekerError } {
+    match config.get("is_write_index") {
+        .None => (false, false),
+        .Some(.Bool { val }) => (val, !val),
+        .Some(.Str { val }) => {
+            if val == "true" {
+                (true, false)
+            } else if val == "false" {
+                (false, true)
+            } else {
+                fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[add] failed to parse field [is_write_index]")
+            }
+        },
+        .Some(other) => fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[add] is_write_index doesn't support values of type: ${json_token_of(other)}"),
+    }
+}
+
 /// The concrete index a write to `name` goes to; unknown names are returned unchanged.
 pub fn resolve_write_target(state: seeker_core.ClusterState, name: str) -> str fails { seeker_core.SeekerError } {
     if stream_at(state, name) is .Some(i) {
@@ -100,10 +130,14 @@ pub fn resolve_write_target(state: seeker_core.ClusterState, name: str) -> str f
         return state.data_streams[i].indices[count - 1].clone()
     }
     let targets: Vec<str> = []
+    let disabled = false
     for a in state.aliases {
         if a.alias == name {
             if a.is_write_index {
                 return a.index.clone()
+            }
+            if a.write_index_disabled {
+                disabled = true
             }
             targets.push(a.index.clone())
         }
@@ -111,7 +145,7 @@ pub fn resolve_write_target(state: seeker_core.ClusterState, name: str) -> str f
     if targets.is_empty() {
         return name.clone()
     }
-    if targets.len() == 1 {
+    if targets.len() == 1 && !disabled {
         return targets[0].clone()
     }
     fail bad("no write index is defined for alias [$name]. The write index may be explicitly disabled using is_write_index=false or the alias points to multiple indices without one being designated as a write index")
@@ -205,6 +239,7 @@ priv fn apply_one(mut state: seeker_core.ClusterState, kind: str, cfg: seeker_co
     if kind != "add" && kind != "remove" && kind != "remove_index" {
         fail bad("unknown alias action [$kind]")
     }
+    let write_idx: (bool, bool) = if kind == "add" { parse_write_index(cfg)? } else { (false, false) }
     let indices: Vec<str> = []
     if frozen is .Some(list) {
         indices = list.clone()
@@ -233,7 +268,8 @@ priv fn apply_one(mut state: seeker_core.ClusterState, kind: str, cfg: seeker_co
                     index: index.clone(),
                     filter: cfg.get("filter"),
                     routing: route,
-                    is_write_index: flag(cfg, "is_write_index", false),
+                    is_write_index: write_idx.0,
+                    write_index_disabled: write_idx.1,
                 }
                 let at = state.aliases.len()
                 for i in 0..state.aliases.len() {
