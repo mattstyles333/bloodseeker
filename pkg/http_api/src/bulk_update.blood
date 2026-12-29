@@ -1,0 +1,127 @@
+namespace seeker_http
+
+/// The error for a refused bulk update source. Input ending inside the value is
+/// `json_e_o_f_exception`; a fault in the outermost object is `json_parse_exception`;
+/// anything deeper is `x_content_parse_exception`. `depth` counts the containers
+/// enclosing the faulting value, so the outermost object is depth 1.
+priv fn update_source_bad(depth: u64, at: u64, expected: str, found: std.json.Token) -> seeker_core.SeekerError {
+    let kind: str = if found is .End {
+        "json_e_o_f_exception"
+    } else if depth <= 1 {
+        "json_parse_exception"
+    } else {
+        "x_content_parse_exception"
+    }
+    seeker_core.SeekerError.new(400, kind, "invalid JSON at byte $at: expected $expected")
+}
+
+/// Refuses an update whose first source value is not a complete object free of repeated
+/// decoded keys, or whose physical source line is blank. Only the first value is scanned:
+/// it stops at its closing brace, so a second value or trailing garbage is left to the
+/// execution parser, which may then fail the item where the references take the first
+/// object. Decoded names are compared as text, so an isolated-surrogate escape that
+/// decodes lossily to U+FFFD collides with a literal U+FFFD name: that lossy collision is
+/// the limit of comparing decoded keys.
+fn check_bulk_update_source(text: str, spans: [(u64, u64)], source_at: u64) -> () fails { seeker_core.SeekerError } {
+    if source_at == 0 || source_at >= spans.len() {
+        fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[1:0] [UpdateRequest] Expected START_OBJECT but was: null")
+    }
+    // The action's physical line ends at span end's next LF (CRLF keeps its CR in the
+    // source slice); the source is the physical line right after it, blank or not.
+    let from = spans[source_at - 1].1
+    let start: u64 = 0
+    let at = from
+    while at < text.len() {
+        if text.byte(at) == '\n' {
+            start = at + 1
+            break
+        }
+        at += 1
+    }
+    if start == 0 {
+        fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[1:0] [UpdateRequest] Expected START_OBJECT but was: null")
+    }
+    let end = start
+    while end < text.len() && text.byte(end) != '\n' {
+        end += 1
+    }
+    let .Some(line) = std.text.get_view(text, start, end) else {
+        fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[1:0] [UpdateRequest] Expected START_OBJECT but was: null")
+    }
+    let blank = true
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+            blank = false
+        }
+    }
+    if blank {
+        fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[1:0] [UpdateRequest] Expected START_OBJECT but was: null")
+    }
+    let cur = std.json.Pull.new(std.bytes.of_str(line))
+    let kind: std.json.Kind = try {
+        cur.peek_kind()?
+    } catch {
+        std.json.Bad { at, expected, found } => fail update_source_bad(0, at, expected, found),
+    }
+    if !(kind is .Object) {
+        let token: str = match kind {
+            .Null => "VALUE_NULL",
+            .Bool => "VALUE_BOOLEAN",
+            .Number => "VALUE_NUMBER",
+            .Str => "VALUE_STRING",
+            .Array => "START_ARRAY",
+            .Object => "START_OBJECT",
+        }
+        fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[1:1] [UpdateRequest] Expected START_OBJECT but was: $token")
+    }
+    scan_update_object(mut cur, 0)?
+}
+
+/// Scans one value for repeated keys, `depth` containers enclosing it. Nesting is bounded
+/// by `std.json.MAX_DEPTH`, enforced when an object or array is entered.
+priv fn scan_update_value(mut cur: std.json.Pull, depth: u64) -> () fails { seeker_core.SeekerError } {
+    try {
+        match cur.peek_kind()? {
+            .Object => scan_update_object(mut cur, depth)?,
+            .Array => scan_update_array(mut cur, depth)?,
+            _ => cur.skip_value()?,
+        }
+    } catch {
+        std.json.Bad { at, expected, found } => fail update_source_bad(depth, at, expected, found),
+        _ => ?,
+    }
+}
+
+/// Scans the object at `cur`, `depth` containers enclosing it: the outermost update object
+/// is depth 0, so its repeated keys are top-level.
+priv fn scan_update_object(mut cur: std.json.Pull, depth: u64) -> () fails { seeker_core.SeekerError } {
+    try {
+        cur.enter_object()?
+        let keys: Set<str> = Set.new()
+        while cur.next_field_key()? is .Some(raw) {
+            let name = std.json.key_str(raw)?
+            if !keys.insert(name.clone()) {
+                let kind: str = if depth == 0 { "json_parse_exception" } else { "x_content_parse_exception" }
+                fail seeker_core.SeekerError.new(400, kind, "Duplicate field '$name'")
+            }
+            scan_update_value(mut cur, depth + 1)?
+        }
+    } catch {
+        std.json.Bad { at, expected, found } => fail update_source_bad(depth + 1, at, expected, found),
+        _ => ?,
+    }
+}
+
+/// Scans the array at `cur`, `depth` containers enclosing it.
+priv fn scan_update_array(mut cur: std.json.Pull, depth: u64) -> () fails { seeker_core.SeekerError } {
+    try {
+        cur.enter_array()?
+        while cur.next_elem_kind()? is .Some(_) {
+            scan_update_value(mut cur, depth + 1)?
+        }
+    } catch {
+        std.json.Bad { at, expected, found } => fail update_source_bad(depth + 1, at, expected, found),
+        _ => ?,
+    }
+}
