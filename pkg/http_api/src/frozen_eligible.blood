@@ -1,0 +1,397 @@
+namespace seeker_http
+
+// Inert positive eligibility predicate for the first frozen-scroll cohort. It never raises
+// and never changes request validation order: a later caller runs it only after the existing
+// search and scroll validation has passed, and a false result keeps the ordinary path.
+
+priv fn eligible_numeric_type(t: seeker_core.FieldType) -> bool {
+    t == .Long || t == .Integer || t == .Short || t == .Byte || t == .Double || t == .Float
+}
+
+priv fn eligible_number(v: seeker_core.JsonVal) -> bool {
+    match v {
+        .Int { .. } => true,
+        .Float { val } => std.f64.is_finite(val),
+        _ => false,
+    }
+}
+
+priv fn empty_object(v: seeker_core.JsonVal) -> bool {
+    match v {
+        .Object { fields } => fields.is_empty(),
+        _ => false,
+    }
+}
+
+/// The literal target must be one open concrete index; excluded are expressions, aliases,
+/// data streams and their hidden backing indices.
+priv fn eligible_target(e: BloodseekerEngine, expr: str) -> Option<u64> {
+    if expr.is_empty() || expr == "_all" || expr.contains("*") || expr.contains(",") || expr.starts_with("-") {
+        return .None
+    }
+    if expr.starts_with(".ds-") {
+        return .None
+    }
+    let .Some(i) = e.find(expr) else { return .None }
+    if e.indices[i].name != expr || e.indices[i].closed || e.indices[i].shards.is_empty() {
+        return .None
+    }
+    if !e.indices[i].vec_fields.is_empty() {
+        return .None
+    }
+    for s in 0..e.indices[i].shards.len() {
+        if !e.indices[i].shards[s].graphs.is_empty() {
+            return .None
+        }
+    }
+    if !e.cm.cluster.indices.contains(expr) {
+        return .None
+    }
+    for a in e.cm.cluster.aliases {
+        if a.alias == expr {
+            return .None
+        }
+    }
+    for ds in e.cm.cluster.data_streams {
+        if ds.name == expr || ds.indices.contains(expr) {
+            return .None
+        }
+    }
+    .Some(i)
+}
+
+/// A plain numeric field mapped with the same numeric type on every shard of the index.
+/// Field aliases and metadata names are refused.
+priv fn eligible_numeric_field(e: BloodseekerEngine, i: u64, field: str) -> bool {
+    if field.is_empty() || field.starts_with("_") || field.contains("*") {
+        return false
+    }
+    let expected: Option<seeker_core.FieldType> = .None
+    for s in 0..e.indices[i].shards.len() {
+        let mapping = e.indices[i].shards[s].shard.current_mapping()
+        let .Some(found) = mapping.lookup_field(field) else { return false }
+        if !eligible_numeric_type(found.field_type) || !found.doc_values {
+            return false
+        }
+        if expected is .Some(previous) {
+            if found.field_type != previous {
+                return false
+            }
+        } else {
+            expected = .Some(found.field_type)
+        }
+    }
+    true
+}
+
+/// Raw query: omitted/default match_all, empty match_all or match_none, or one numeric range
+/// field with one or more finite numeric bounds. Constant-score and other wrappers are refused.
+priv fn eligible_query(v: seeker_core.JsonVal, e: BloodseekerEngine, i: u64) -> bool {
+    let .Some(entries) = v.as_object() else { return false }
+    if entries.len() != 1 {
+        return false
+    }
+    let kind = entries[0].0.clone()
+    let payload = entries[0].1.clone()
+    if kind == "match_all" || kind == "match_none" {
+        return empty_object(payload)
+    }
+    if kind == "range" {
+        let .Some(fields) = payload.as_object() else { return false }
+        if fields.len() != 1 {
+            return false
+        }
+        let field = fields[0].0.clone()
+        if !eligible_numeric_field(e, i, field) {
+            return false
+        }
+        let bounds_value = fields[0].1.clone()
+        let .Some(bounds) = bounds_value.as_object() else { return false }
+        if bounds.is_empty() {
+            return false
+        }
+        let seen: Set<str> = Set.new()
+        let count: u64 = 0
+        for bound in bounds {
+            if !seen.insert(bound.0.clone()) {
+                return false
+            }
+            if bound.0 != "gt" && bound.0 != "gte" && bound.0 != "lt" && bound.0 != "lte" {
+                return false
+            }
+            if !eligible_number(bound.1) {
+                return false
+            }
+            count += 1
+        }
+        return count > 0
+    }
+    false
+}
+
+/// Raw sort field: `_doc` or a plain numeric field, never a metadata or field alias name.
+priv fn eligible_sort_field(e: BloodseekerEngine, i: u64, field: str) -> bool {
+    if field == "_doc" {
+        return true
+    }
+    if field.is_empty() || field.starts_with("_") || field.contains("*") {
+        return false
+    }
+    eligible_numeric_field(e, i, field)
+}
+
+/// Raw sort element: a field string (default ascending) or a one-key object with a plain
+/// `asc`/`desc` string or an object containing only `order`.
+priv fn eligible_sort_element(spec: seeker_core.JsonVal, e: BloodseekerEngine, i: u64) -> bool {
+    if spec is .Str { val } {
+        return eligible_sort_field(e, i, val)
+    }
+    let .Some(entries) = spec.as_object() else { return false }
+    if entries.len() != 1 {
+        return false
+    }
+    let field = entries[0].0.clone()
+    if !eligible_sort_field(e, i, field) {
+        return false
+    }
+    let options = entries[0].1.clone()
+    if options is .Str { val } {
+        return val == "asc" || val == "desc"
+    }
+    let .Some(fields) = options.as_object() else { return false }
+    if fields.len() != 1 || fields[0].0 != "order" {
+        return false
+    }
+    let .Some(order_value) = fields[0].1.as_str() else { return false }
+    order_value == "asc" || order_value == "desc"
+}
+
+/// Raw body sort: absent, one element, or an empty or single-element array. No multi-key sort.
+priv fn eligible_body_sort(v: seeker_core.JsonVal, e: BloodseekerEngine, i: u64) -> bool {
+    let .Some(items) = v.as_array() else {
+        return eligible_sort_element(v, e, i)
+    }
+    if items.is_empty() {
+        return true
+    }
+    if items.len() != 1 {
+        return false
+    }
+    let one = items[0].clone()
+    eligible_sort_element(one, e, i)
+}
+
+priv fn eligible_page_size(v: seeker_core.JsonVal) -> bool {
+    match v {
+        .Int { val } => val > 0 && val <= MAX_FROZEN_PAGE_SIZE.to_i64(),
+        _ => false,
+    }
+}
+
+priv fn zero_raw_int(v: seeker_core.JsonVal) -> bool {
+    match v {
+        .Int { val } => val == 0,
+        _ => false,
+    }
+}
+
+priv fn eligible_raw_track(v: seeker_core.JsonVal) -> bool {
+    match v {
+        .Bool { val } => val,
+        .Str { val } => val == "true",
+        _ => false,
+    }
+}
+
+/// Raw body: only the simple query/sort/size/source/total fields, no duplicates or unknowns.
+/// In particular scripts, scoring wrappers, aggregations, post filters, PIT, names, partial
+/// results and other search options are not accepted.
+priv fn eligible_body(body: seeker_core.JsonVal, e: BloodseekerEngine, i: u64) -> bool {
+    let .Some(entries) = body.as_object() else { return false }
+    let seen: Set<str> = Set.new()
+    for entry in entries {
+        if !seen.insert(entry.0.clone()) {
+            return false
+        }
+        if entry.0 == "query" {
+            if !eligible_query(entry.1, e, i) {
+                return false
+            }
+        } else if entry.0 == "sort" {
+            if !eligible_body_sort(entry.1, e, i) {
+                return false
+            }
+        } else if entry.0 == "size" {
+            if !eligible_page_size(entry.1) {
+                return false
+            }
+        } else if entry.0 == "_source" {
+            if entry.1 is .Bool { val } {
+                if val {
+                    return false
+                }
+            } else {
+                return false
+            }
+        } else if entry.0 == "track_total_hits" {
+            if !eligible_raw_track(entry.1) {
+                return false
+            }
+        } else if entry.0 == "from" {
+            if !zero_raw_int(entry.1) {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Raw URL options: required scroll TTL plus only explicit false source, zero from, bounded
+/// positive size and true exact-total options, with no duplicate names or unknown options.
+priv fn eligible_q(q: Vec<(str, str)>) -> bool {
+    let seen: Set<str> = Set.new()
+    let has_scroll = false
+    for p in q {
+        if !seen.insert(p.0.clone()) {
+            return false
+        }
+        if p.0 == "scroll" {
+            if p.1.is_empty() {
+                return false
+            }
+            has_scroll = true
+        } else if p.0 == "_source" {
+            if p.1 != "false" {
+                return false
+            }
+        } else if p.0 == "from" {
+            if p.1 != "0" {
+                return false
+            }
+        } else if p.0 == "size" {
+            let parsed: Option<u64> = try std.num.parse_u64(p.1)
+            let .Some(n) = parsed else { return false }
+            if n == 0 || n > MAX_FROZEN_PAGE_SIZE {
+                return false
+            }
+        } else if p.0 == "track_total_hits" {
+            if p.1 != "true" {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    has_scroll
+}
+
+priv fn eligible_bound(v: Option<seeker_core.JsonVal>) -> bool {
+    match v {
+        .None => true,
+        .Some(x) => eligible_number(x),
+    }
+}
+
+/// Parsed query must be one of the allowed numeric-range or match-all/match-none forms, with
+/// no names, boosts, scripts, wrappers or other scoring clauses.
+priv fn eligible_parsed_query(q: seeker_query.Query, e: BloodseekerEngine, i: u64) -> bool {
+    match q {
+        .MatchAll { boost } => boost == 1.0,
+        .MatchNone => true,
+        .Range { field, gt, gte, lt, lte, boost } => {
+            if boost != 1.0 {
+                return false
+            }
+            if !eligible_numeric_field(e, i, field) {
+                return false
+            }
+            if gt.is_none() && gte.is_none() && lt.is_none() && lte.is_none() {
+                return false
+            }
+            eligible_bound(gt) && eligible_bound(gte) && eligible_bound(lt) && eligible_bound(lte)
+        },
+        _ => false,
+    }
+}
+
+/// Parsed request positive checks: shape fields only, exact totals, one of the plain sorts,
+/// explicit false source and no other search features; an explicit partial-results option was
+/// already refused by the raw checks.
+priv fn eligible_parsed(e: BloodseekerEngine, i: u64, req: seeker_core.SearchRequest) -> bool {
+    if req.pit_id is .Some(_) || req.knn is .Some(_) || req.hybrid is .Some(_) || req.rank is .Some(_) {
+        return false
+    }
+    if req.post_filter is .Some(_) || req.collapse is .Some(_) || req.highlight is .Some(_) || req.suggest is .Some(_) {
+        return false
+    }
+    if req.min_score is .Some(_) || req.timeout_ms is .Some(_) || req.routing is .Some(_) {
+        return false
+    }
+    if req.explain || req.profile || req.track_scores || req.version || req.seq_no_primary_term {
+        return false
+    }
+    if req.shard_select || req.shard_preference_text is .Some(_) || req.nested_count_read {
+        return false
+    }
+    if req.from != 0 || req.size == 0 || req.size > MAX_FROZEN_PAGE_SIZE || req.size > e.indices[i].settings.max_result_window {
+        return false
+    }
+    // Exact totals, or the plain parser default that scroll opening normalises to exact.
+    if req.track_total_hits != std.i64.MAX && req.track_total_hits != 10000 {
+        return false
+    }
+    if req.search_type != "query_then_fetch" {
+        return false
+    }
+    if !req.source_explicit {
+        return false
+    }
+    if req.source_filter is .Bool { val } {
+        if val {
+            return false
+        }
+    } else {
+        return false
+    }
+    if !empty_object(req.aggs) || !empty_object(req.script_fields) || !empty_object(req.runtime_mappings) {
+        return false
+    }
+    if !req.fields.is_empty() || !req.fields_include_unmapped.is_empty() {
+        return false
+    }
+    if !req.stored_fields.is_empty() || !req.docvalue_fields.is_empty() {
+        return false
+    }
+    if !req.search_after.is_empty() || !req.rescore.is_empty() {
+        return false
+    }
+    if req.sort.len() > 1 {
+        return false
+    }
+    for s in req.sort {
+        if !eligible_sort_element(s, e, i) {
+            return false
+        }
+    }
+    if !eligible_query(req.query, e, i) {
+        return false
+    }
+    let parsed: Option<seeker_query.Query> = try seeker_query.parse_query(req.query)
+    let .Some(q) = parsed else { return false }
+    eligible_parsed_query(q, e, i)
+}
+
+/// Whether this scroll opening is in the first positively qualified shape. Returns false
+/// whenever any raw or parsed check fails; performs no mutation and raises no error.
+fn BloodseekerEngine.frozen_eligible(e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, req: seeker_core.SearchRequest) -> bool {
+    let .Some(i) = eligible_target(e, expr) else { return false }
+    if !eligible_q(q) {
+        return false
+    }
+    if !eligible_body(body, e, i) {
+        return false
+    }
+    eligible_parsed(e, i, req)
+}

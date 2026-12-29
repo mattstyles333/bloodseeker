@@ -452,6 +452,29 @@ fn record_bytes(src: [u8], at: u64) -> Option<(u64, u64, u64, u64)> {
     .Some((data, id_len, routing_len, src_len))
 }
 
+/// Document metadata read without copying the stored compressed `_source`.
+struct RecordMeta {
+    pub doc_id: u32,
+    pub id: str,
+    pub routing: str,
+    pub version: u64,
+    pub seq_no: u64,
+    pub primary_term: u64,
+}
+
+/// The metadata in `slot`, read from the mapping without copying its source.
+/// `.None` when its checksum does not match.
+fn record_meta_at(src: [u8], at: u64) -> Option<RecordMeta> {
+    let .Some((data, id_len, routing_len, _)) = record_bytes(src, at) else { return .None }
+    let doc_id = le32(src, at)
+    let version = le64(src, at + 16)
+    let seq_no = le64(src, at + 24)
+    let primary_term = le64(src, at + 32)
+    let id = std.text.from_utf8_lossy(src[data..data + id_len])
+    let routing = std.text.from_utf8_lossy(src[data + id_len..data + id_len + routing_len])
+    .Some(RecordMeta { doc_id, id, routing, version, seq_no, primary_term })
+}
+
 /// The document in `slot`, read from the mapping. `.None` when its checksum does not match.
 fn record_at(src: [u8], at: u64) -> Option<StoredDoc> {
     let .Some((data, id_len, routing_len, src_len)) = record_bytes(src, at) else { return .None }
@@ -476,6 +499,13 @@ fn Segment.doc(g: Segment, slot: u64) -> StoredDoc {
         .Some(d) => move d,
         .None => StoredDoc { doc_id: 0, id: "", routing: "", version: 0, seq_no: 0, primary_term: 0, source: [] },
     }
+}
+
+/// The metadata of the document in `slot`, without copying its source; `.None` when the
+/// record checksum does not match.
+fn Segment.meta_at(g: Segment, slot: u64) -> Option<RecordMeta> {
+    let at = g.records_off + slot * RECORD
+    g.reading({ m => record_meta_at(m.view_of(), at) })
 }
 
 /// The id of the document in `slot`, without copying its source; a corrupt one traps.

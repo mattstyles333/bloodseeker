@@ -1,0 +1,162 @@
+namespace seeker_index
+
+@derive(Copy)
+enum CoverageOutcome {
+    Absent,
+    Rejected,
+    Valid { kind: u8 },
+}
+
+/// Whether a field descriptor is a direct homogeneous numeric doc-value column with the
+/// canonical on-disk shape: numeric `vals` only, no dictionary/offset/string bytes, and
+/// doc-value row spans aligned with the column count.
+fn coverage_layout(f: FieldRef) -> bool {
+    if f.dv.kind != COL_INTS && f.dv.kind != COL_FLOATS {
+        return false
+    }
+    if f.dv.dict_count != 0 || f.dv.offs.len != 0 || f.dv.bytes.len != 0 {
+        return false
+    }
+    if f.dv.count > std.u64.MAX / 8 || f.dv.vals.len != f.dv.count * 8 {
+        return false
+    }
+    if f.dv_doc.len != f.dv_start.len || f.dv_doc.len != f.dv_len.len {
+        return false
+    }
+    if f.dv_doc.len % 4 != 0 || f.dv_start.len % 4 != 0 || f.dv_len.len % 4 != 0 {
+        return false
+    }
+    true
+}
+
+/// Validates every doc-value row and proves each live document has a non-empty row.
+///
+/// Rows must name real segment documents in strictly ascending order, so duplicates are
+/// rejected rather than counted twice. Their `(start, len)` spans must be contiguous from
+/// zero and end exactly at the column count. Deleted documents may have rows (including
+/// empty ones) and are not required to be covered. A live multi-valued document is covered
+/// by any non-empty row; its values are not deduplicated or inspected. Any structural
+/// violation returns false. Only the row index arrays and the live bitmap are read.
+fn coverage_rows(f: FieldRef, src: [u8], ids: Vec<u32>, live: std.BitSet) -> bool {
+    let id_count = ids.len()
+    if live.len() > id_count {
+        return false
+    }
+    if id_count > 0 {
+        for i in 1..id_count {
+            if ids[i] <= ids[i - 1] {
+                return false
+            }
+        }
+    }
+    let rows = u32_count(f.dv_doc)
+    if u32_count(f.dv_start) != rows || u32_count(f.dv_len) != rows {
+        return false
+    }
+    let total = f.dv.count
+    let slot: u64 = 0
+    let next_at: u64 = 0
+    let covered: u64 = 0
+    let previous: u32 = 0
+    let any_row = false
+    for r in 0..rows {
+        let doc = u32_at(src, f.dv_doc, r)
+        if any_row && doc <= previous {
+            return false
+        }
+        any_row = true
+        previous = doc
+        while slot < id_count && ids[slot] < doc {
+            slot += 1
+        }
+        if slot >= id_count || ids[slot] != doc {
+            return false
+        }
+        let start = u32_at(src, f.dv_start, r).to_u64()
+        let len = u32_at(src, f.dv_len, r).to_u64()
+        if start != next_at || start > total || len > total - start {
+            return false
+        }
+        next_at = start + len
+        if live.get(doc.to_u64()) {
+            if len == 0 {
+                return false
+            }
+            covered += 1
+        }
+    }
+    if next_at != total {
+        return false
+    }
+    covered == live.len()
+}
+
+/// Inert bounded proof that every searchable live document has at least one numeric value
+/// in `field`'s direct homogeneous numeric doc-value column. Call after `prepare` has made
+/// writes searchable. Reads only `s.segments` and `s.seg_live`; pending segments and the
+/// write buffer are ignored, as in `frozen_admission_facts`.
+///
+/// Returns true only when at least one searchable segment holds a descriptor for `field`,
+/// every present descriptor is a direct homogeneous int or float column of the same kind
+/// (never mixed, ordinal, string, bool or empty), every column row layout is canonical, and
+/// every live document in every searchable segment has a row with at least one value.
+/// Missing descriptor in a segment with live documents, a mixed/unsupported layout, any
+/// corrupt row/span/order or an uncovered live document returns false. A segment with no
+/// live documents needs no descriptor, though a present descriptor must still be valid.
+///
+/// Limits: deleted documents and their values remain in the column and can make it mixed,
+/// but their rows are not required to be covered; multi-valued live documents pass if any
+/// row is non-empty and duplicate values are not inspected; duplicate document rows or
+/// non-ascending ids are rejected as corrupt. Work is linear in doc ids, live bits and
+/// doc-value rows with no heap allocation, source reads, payload/vector reads or CRC scan.
+pub fn Shard.frozen_numeric_coverage(s: Shard, field: str) -> bool {
+    let segment_count = s.segments.len_linear()
+    let seen = false
+    let kind: u8 = 0
+    for i in 0..segment_count {
+        let live_count = s.seg_live[i].len()
+        let outcome: CoverageOutcome = std.sync.Shared.with(s.segments[i], { g =>
+            match g.field_at.lookup(field) {
+                .None => CoverageOutcome.Absent,
+                .Some(k) => {
+                    let accepted = if k >= g.fields.len() {
+                        false
+                    } else if !coverage_layout(g.fields[k]) {
+                        false
+                    } else {
+                        g.reading({ m => coverage_rows(g.fields[k], m.view_of(), g.doc_ids, s.seg_live[i]) })
+                    }
+                    if accepted {
+                        CoverageOutcome.Valid { kind: g.fields[k].dv.kind }
+                    } else {
+                        CoverageOutcome.Rejected
+                    }
+                },
+            }
+        })
+        match outcome {
+            .Absent => {
+                if live_count > 0 {
+                    return false
+                }
+            },
+            .Rejected => { return false },
+            .Valid { kind: found } => {
+                if !seen {
+                    kind = found
+                    seen = true
+                } else if kind != found {
+                    return false
+                }
+            },
+        }
+    }
+    seen
+}
+
+/// The frozen numeric coverage of an immutable shard snapshot. A thin forwarding accessor so
+/// HTTP readers holding only a snapshot can check the same coverage against the snapshot's
+/// frozen segments and live bits without copying or loading anything.
+pub fn ShardSnapshot.frozen_numeric_coverage(s: ShardSnapshot, field: str) -> bool {
+    s.shard.frozen_numeric_coverage(field)
+}

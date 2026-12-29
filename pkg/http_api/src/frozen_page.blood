@@ -1,0 +1,112 @@
+namespace seeker_http
+
+// Inert page assembly for a frozen scroll context. It resolves only the requested global
+// rank window into `c.rows`, groups those rows by target slot and fetches each active shard
+// once on the frozen snapshots captured at open time, then interleaves the hits back into
+// the exact global order.
+
+priv fn frozen_page_error(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.internal(reason)
+}
+
+/// Builds the hits for the page starting at absolute global rank `offset` of `c.rows`.
+/// Returns an empty page at the end (or for a zero size). Each active slot is fetched once
+/// with metadata-only `fetch_scroll_meta` on its frozen shard at `c.created_ms`, preserving
+/// row scores, tie order, named matches, metadata and page order without decompressing
+/// `_source`. Unsupported requests or missing direct sort values fail closed; malformed
+/// alignments fail instead of trapping.
+fn frozen_page_hits(c: FrozenScroll, offset: u64, size: u64) -> Vec<seeker_core.SearchHit> fails { seeker_core.SeekerError } {
+    if c.requests.len() != c.indices.len() {
+        fail frozen_page_error("frozen scroll needs one request per index")
+    }
+    let total = c.rows.len()
+    if offset > total {
+        fail frozen_page_error("frozen scroll offset is past its rows")
+    }
+    if size == 0 || offset == total {
+        return []
+    }
+    let count = std.num.min(size, total - offset)
+    let active: Vec<(u32, u64, u64)> = []
+    let docs_by_slot: Map<u32, Vec<seeker_query.ScoredDoc>> = Map.new()
+    let positions_by_slot: Map<u32, Vec<u64>> = Map.new()
+    let page: Vec<Option<seeker_core.SearchHit>> = []
+    for _ in 0..count {
+        page.push(.None)
+    }
+    for rel in 0..count {
+        let rank = offset + rel
+        let .Some(row) = c.rows.get_cloned(rank) else {
+            fail frozen_page_error("frozen scroll row is out of range")
+        }
+        let slot = row.0
+        let .Some(target) = c.targets.get_cloned(slot.to_u64()) else {
+            fail frozen_page_error("frozen scroll row slot is out of range")
+        }
+        if target.0 >= c.indices.len() {
+            fail frozen_page_error("frozen scroll target index is out of range")
+        }
+        let shards: u64 = 0
+        std.sync.Shared.with(c.indices[target.0].frozen, { p => shards = p.shards.len() })
+        if target.1 >= shards {
+            fail frozen_page_error("frozen scroll target shard is out of range")
+        }
+        let matched: Vec<str> = c.names.lookup(rank) ?? []
+        let doc = seeker_query.ScoredDoc { doc_id: row.1, score: row.2, matched_queries: matched }
+        if !docs_by_slot.contains(slot) {
+            active.push((slot, target.0, target.1))
+        }
+        docs_by_slot.push_entry(slot, move doc)
+        positions_by_slot.push_entry(slot, rel)
+    }
+    for (slot, index_pos, shard) in active {
+        let .Some(docs) = docs_by_slot.shift_remove(slot) else {
+            fail frozen_page_error("frozen scroll slot documents are missing")
+        }
+        let .Some(positions) = positions_by_slot.shift_remove(slot) else {
+            fail frozen_page_error("frozen scroll slot positions are missing")
+        }
+        if docs.len() != positions.len() {
+            fail frozen_page_error("frozen scroll slot documents and positions are misaligned")
+        }
+        let expected = docs.len()
+        let done: Result<Vec<seeker_core.SearchHit>, seeker_core.SeekerError> = std.sync.Shared.with(c.indices[index_pos].frozen, { p =>
+            if shard >= p.shards.len() {
+                .Err(frozen_page_error("frozen scroll target shard is out of range"))
+            } else {
+                std.sync.Shared.with(p.shards[shard], { h =>
+                    let ran: Result<Vec<seeker_core.SearchHit>, seeker_core.SeekerError> = try seeker_query.fetch_scroll_meta(h, c.requests[index_pos], c.created_ms, docs)
+                    ran
+                })
+            }
+        })
+        match move done {
+            .Err(err) => fail err.clone(),
+            .Ok(found) => {
+                if found.len() != expected {
+                    fail frozen_page_error("frozen scroll fetched hits are misaligned with their documents")
+                }
+                let at: u64 = 0
+                for hit in move found {
+                    let .Some(pos) = positions.get_cloned(at) else {
+                        fail frozen_page_error("frozen scroll slot positions are misaligned")
+                    }
+                    if pos >= count {
+                        fail frozen_page_error("frozen scroll page position is out of range")
+                    }
+                    page[count - 1 - pos] = .Some(move hit)
+                    at += 1
+                }
+            },
+        }
+    }
+    let out: Vec<seeker_core.SearchHit> = []
+    while page.len() > 0 {
+        let item: Option<seeker_core.SearchHit> = page.pop() ?? .None
+        let .Some(hit) = item else {
+            fail frozen_page_error("frozen scroll page is incomplete")
+        }
+        out.push(move hit)
+    }
+    out
+}

@@ -1,0 +1,265 @@
+namespace seeker_index
+
+/// Bounded work for one requested field, summed over every searchable segment.
+@derive(Copy)
+pub struct FrozenFieldFacts {
+    /// True when at least one searchable segment holds a descriptor for the requested field.
+    pub present: bool,
+    /// Numeric doc-value entries in the field's doc-value column. Int, float and mixed columns
+    /// count every stored value, so multi-valued documents and values of deleted documents are
+    /// included; homogeneous string, ordinal, bool and empty columns contribute zero.
+    pub numeric_doc_values: u64,
+    /// Integer and float range points in the field's sorted range spans, deleted documents and
+    /// multi-valued entries included.
+    pub range_points: u64,
+}
+
+/// Cheap admission facts for the shard's searchable segments. Call after `prepare` has made
+/// writes searchable. Reads only `s.segments` and `s.seg_live` (committed or uncommitted but
+/// searchable segments), never pending segments or the write buffer. Allocation-free on
+/// success: segment metadata and fixed record headers are read under each segment's mapping
+/// claim, with no source copying, decompression, CRC scan, posting/term walk, doc-value or
+/// range point read, or returned payload.
+///
+/// A requested field missing from a segment contributes nothing; missing from every segment,
+/// it yields `present = false` with zero counts. An existing descriptor with empty columns is
+/// `present = true` with zero counts. Record header sizes are checked against the file and all
+/// totals use checked arithmetic; corrupt header spans or arithmetic overflow fail closed.
+/// Payload checksums are deliberately not verified, so these facts bound stored sizes and
+/// counts, not content validity.
+pub struct FrozenAdmissionFacts {
+    /// Number of searchable segments.
+    pub segments: u64,
+    /// Total mapped bytes of those segment files.
+    pub segment_bytes: u64,
+    /// Live root documents in those segments, matching `Shard.r_doc_count`.
+    pub live_docs: u64,
+    /// Root document records stored in those segments, live and deleted, before merging.
+    pub stored_docs: u64,
+    /// Exclusive upper bound of shard document ids (`Shard.next_doc_id`, same as
+    /// `Shard.r_max_doc_id`); includes ids of documents dropped before a refresh or merge.
+    pub high_water_doc_id: u32,
+    /// Field descriptors across all searchable segments; repeated field names count once per
+    /// segment occurrence.
+    pub field_descriptors: u64,
+    /// Nested table descriptors across all searchable segments.
+    pub table_descriptors: u64,
+    /// Nested table column descriptors across all searchable segments.
+    pub nested_column_descriptors: u64,
+    /// Total stored id bytes in segment record headers, deleted documents included.
+    pub stored_id_bytes: u64,
+    /// Total stored routing bytes in segment record headers, deleted documents included.
+    pub stored_routing_bytes: u64,
+    /// Total stored compressed source bytes in segment record headers, deleted documents
+    /// included.
+    pub stored_source_bytes: u64,
+    /// Largest stored id length in any searchable segment record header.
+    pub max_id_bytes: u32,
+    /// Largest stored routing length in any searchable segment record header.
+    pub max_routing_bytes: u32,
+    /// Largest stored compressed source length in any searchable segment record header.
+    pub max_source_bytes: u32,
+    /// Facts for the requested sort field name, or all zeros when none was supplied.
+    pub sort: FrozenFieldFacts,
+    /// Facts for the requested range field name, or all zeros when none was supplied.
+    pub range: FrozenFieldFacts,
+}
+
+@derive(Copy)
+struct RecordFacts {
+    pub id_bytes: u64,
+    pub routing_bytes: u64,
+    pub source_bytes: u64,
+    pub max_id_bytes: u32,
+    pub max_routing_bytes: u32,
+    pub max_source_bytes: u32,
+}
+
+@derive(Copy)
+enum FactsFailure {
+    Corrupt,
+    Overflow,
+}
+
+struct SegmentFacts {
+    pub stored_docs: u64,
+    pub size_bytes: u64,
+    pub field_descriptors: u64,
+    pub table_descriptors: u64,
+    pub nested_column_descriptors: u64,
+    pub records: RecordFacts,
+    pub sort: FrozenFieldFacts,
+    pub range: FrozenFieldFacts,
+}
+
+fn facts_sum(a: u64, b: u64) -> Option<u64> {
+    if b > std.u64.MAX - a { .None } else { .Some(a + b) }
+}
+
+fn facts_add(total: u64, part: u64) -> u64 fails { seeker_core.SeekerError } {
+    let .Some(sum) = facts_sum(total, part) else {
+        fail seeker_core.SeekerError.internal("frozen admission facts overflow")
+    }
+    sum
+}
+
+/// Bounds one field's doc-value and range-point spans without reading them.
+fn field_facts(g: Segment, name: Option<str>) -> Result<FrozenFieldFacts, FactsFailure> {
+    let .Some(wanted) = name else {
+        return .Ok(FrozenFieldFacts { present: false, numeric_doc_values: 0, range_points: 0 })
+    }
+    let .Some(k) = g.field_at.lookup(wanted) else {
+        return .Ok(FrozenFieldFacts { present: false, numeric_doc_values: 0, range_points: 0 })
+    }
+    let kind = g.fields[k].dv.kind
+    let numeric = if kind == COL_INTS || kind == COL_FLOATS || kind == COL_MIXED {
+        g.fields[k].dv.count
+    } else {
+        0
+    }
+    let ints = g.fields[k].ints.len / 12
+    let floats = g.fields[k].floats.len / 12
+    let .Some(points) = facts_sum(ints, floats) else { return .Err(.Overflow) }
+    .Ok(FrozenFieldFacts { present: true, numeric_doc_values: numeric, range_points: points })
+}
+
+/// Scans only the fixed 52-byte record headers of a segment.
+fn scan_records(g: Segment, src: [u8]) -> Result<RecordFacts, FactsFailure> {
+    let len = src.len()
+    let count = g.doc_ids.len()
+    if g.records_off > len || count > (len - g.records_off) / RECORD {
+        return .Err(.Corrupt)
+    }
+    let id_bytes: u64 = 0
+    let routing_bytes: u64 = 0
+    let source_bytes: u64 = 0
+    let max_id: u32 = 0
+    let max_routing: u32 = 0
+    let max_source: u32 = 0
+    for slot in 0..count {
+        let at = g.records_off + slot * RECORD
+        let id_len = le32(src, at + 4)
+        let routing_len = le32(src, at + 8)
+        let source_len = le32(src, at + 12)
+        let data = le64(src, at + 40)
+        let id_n = id_len.to_u64()
+        let routing_n = routing_len.to_u64()
+        let source_n = source_len.to_u64()
+        let .Some(halves) = facts_sum(id_n, routing_n) else { return .Err(.Overflow) }
+        let .Some(payload) = facts_sum(halves, source_n) else { return .Err(.Overflow) }
+        if data > len || payload > len - data {
+            return .Err(.Corrupt)
+        }
+        let .Some(next_id) = facts_sum(id_bytes, id_n) else { return .Err(.Overflow) }
+        let .Some(next_routing) = facts_sum(routing_bytes, routing_n) else { return .Err(.Overflow) }
+        let .Some(next_source) = facts_sum(source_bytes, source_n) else { return .Err(.Overflow) }
+        id_bytes = next_id
+        routing_bytes = next_routing
+        source_bytes = next_source
+        max_id = std.num.max(max_id, id_len)
+        max_routing = std.num.max(max_routing, routing_len)
+        max_source = std.num.max(max_source, source_len)
+    }
+    .Ok(RecordFacts { id_bytes, routing_bytes, source_bytes, max_id_bytes: max_id, max_routing_bytes: max_routing, max_source_bytes: max_source })
+}
+
+fn segment_facts(g: Segment, src: [u8], sort_field: Option<str>, range_field: Option<str>) -> Result<SegmentFacts, FactsFailure> {
+    let records = scan_records(g, src)?
+    let sort = field_facts(g, sort_field)?
+    let range = field_facts(g, range_field)?
+    let nested: u64 = 0
+    for t in g.tables {
+        let .Some(total) = facts_sum(nested, t.cols.len()) else { return .Err(.Overflow) }
+        nested = total
+    }
+    .Ok(SegmentFacts {
+        stored_docs: g.doc_ids.len(),
+        size_bytes: g.size_bytes,
+        field_descriptors: g.fields.len(),
+        table_descriptors: g.tables.len(),
+        nested_column_descriptors: nested,
+        records,
+        sort,
+        range,
+    })
+}
+
+fn max_u32(a: u32, b: u32) -> u32 { std.num.max(a, b) }
+
+fn merge_field_facts(total: FrozenFieldFacts, part: FrozenFieldFacts) -> FrozenFieldFacts fails { seeker_core.SeekerError } {
+    FrozenFieldFacts {
+        present: total.present || part.present,
+        numeric_doc_values: facts_add(total.numeric_doc_values, part.numeric_doc_values)?,
+        range_points: facts_add(total.range_points, part.range_points)?,
+    }
+}
+
+/// Bounds a shard's searchable state for frozen admission, using only segment metadata and
+/// fixed record headers. `sort_field` and `range_field`, when supplied, name the fields whose
+/// numeric doc-value and range-point counts are summed; each may be `.None` or absent.
+pub fn Shard.frozen_admission_facts(s: Shard, sort_field: Option<str>, range_field: Option<str>) -> FrozenAdmissionFacts fails { seeker_core.SeekerError } {
+    let segments = s.segments.len_linear()
+    let segment_bytes: u64 = 0
+    let live_docs: u64 = 0
+    let stored_docs: u64 = 0
+    let field_descriptors: u64 = 0
+    let table_descriptors: u64 = 0
+    let nested_column_descriptors: u64 = 0
+    let id_bytes: u64 = 0
+    let routing_bytes: u64 = 0
+    let source_bytes: u64 = 0
+    let max_id: u32 = 0
+    let max_routing: u32 = 0
+    let max_source: u32 = 0
+    let sort = FrozenFieldFacts { present: false, numeric_doc_values: 0, range_points: 0 }
+    let range = FrozenFieldFacts { present: false, numeric_doc_values: 0, range_points: 0 }
+    for i in 0..segments {
+        let live = s.seg_live[i].len()
+        let found: Result<SegmentFacts, FactsFailure> = std.sync.Shared.with(s.segments[i], { g =>
+            g.reading({ m => segment_facts(g, m.view_of(), sort_field, range_field) })
+        })
+        let part = match found {
+            .Ok(x) => x,
+            .Err(.Corrupt) => fail corrupt("segment records"),
+            .Err(.Overflow) => fail seeker_core.SeekerError.internal("frozen admission facts overflow"),
+        }
+        segment_bytes = facts_add(segment_bytes, part.size_bytes)?
+        live_docs = facts_add(live_docs, live)?
+        stored_docs = facts_add(stored_docs, part.stored_docs)?
+        field_descriptors = facts_add(field_descriptors, part.field_descriptors)?
+        table_descriptors = facts_add(table_descriptors, part.table_descriptors)?
+        nested_column_descriptors = facts_add(nested_column_descriptors, part.nested_column_descriptors)?
+        id_bytes = facts_add(id_bytes, part.records.id_bytes)?
+        routing_bytes = facts_add(routing_bytes, part.records.routing_bytes)?
+        source_bytes = facts_add(source_bytes, part.records.source_bytes)?
+        max_id = max_u32(max_id, part.records.max_id_bytes)
+        max_routing = max_u32(max_routing, part.records.max_routing_bytes)
+        max_source = max_u32(max_source, part.records.max_source_bytes)
+        sort = merge_field_facts(sort, part.sort)?
+        range = merge_field_facts(range, part.range)?
+    }
+    FrozenAdmissionFacts {
+        segments,
+        segment_bytes,
+        live_docs,
+        stored_docs,
+        high_water_doc_id: s.next_doc_id,
+        field_descriptors,
+        table_descriptors,
+        nested_column_descriptors,
+        stored_id_bytes: id_bytes,
+        stored_routing_bytes: routing_bytes,
+        stored_source_bytes: source_bytes,
+        max_id_bytes: max_id,
+        max_routing_bytes: max_routing,
+        max_source_bytes: max_source,
+        sort,
+        range,
+    }
+}
+
+/// The frozen admission facts of an immutable shard snapshot. A thin forwarding accessor so
+/// HTTP readers holding only a snapshot can inspect the same bounded facts.
+pub fn ShardSnapshot.frozen_admission_facts(s: ShardSnapshot, sort_field: Option<str>, range_field: Option<str>) -> FrozenAdmissionFacts fails { seeker_core.SeekerError } {
+    s.shard.frozen_admission_facts(sort_field, range_field)?
+}

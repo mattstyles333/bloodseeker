@@ -1,0 +1,72 @@
+namespace seeker_http
+
+/// Ranks one shard of a frozen published index for a scroll context. The same frozen reader
+/// runs both `rank_scroll` and the aggregations over its pre-post-filter matches; no hit is
+/// fetched or projected here. The returned `ScrollRank` keeps its rank rows and sort values,
+/// while transient `matched_docs` are cleared and `suggest` is transferred to `ShardOut`.
+/// The shard's response has exact totals and maximum score but no hits; a query failure or a
+/// fetch-dependent source block stays on `ShardOut.blocked` for the caller.
+priv fn frozen_rank_reader<R: ?Discard + seeker_core.ShardReader>(reader: R, shard: u32, mapping: seeker_core.IndexMapping, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> (ShardOut, seeker_query.ScrollRank) fails { seeker_core.SeekerError } {
+    let rank = seeker_query.rank_scroll(reader, local, now)?
+    let total = rank.docs.len()
+    let relation: str = "eq"
+    if local.track_total_hits >= 0 && total > local.track_total_hits.to_u64() {
+        total = local.track_total_hits.to_u64()
+        relation = "gte"
+    }
+    let aggs: Vec<seeker_agg.ShardAggState> = []
+    let failure: Option<seeker_core.SeekerError> = .None
+    if has_aggs {
+        let matched: Vec<(u32, f64)> = []
+        for d in rank.matched_docs {
+            matched.push((d.doc_id, d.score))
+        }
+        if source_checked(local) {
+            match seeker_agg.accumulate_search_outcome(reader, specs, matched.view_of(), now, local.read_view)? {
+                .Complete { state } => aggs.push(move state),
+                .SourceDisabled => failure = .Some(source_failure(reader.index_name())),
+                .ZeroHitWindow { error } => failure = .Some(move error),
+            }
+        } else {
+            aggs.push(seeker_agg.accumulate_shard_view(reader, specs, matched.view_of(), now, local.read_view)?)
+        }
+    }
+    let blocked: Option<BlockedShard> = if failure is .Some(_) || (!rank.docs.is_empty() && source_blocked(reader, local)) {
+        .Some(BlockedShard { index: reader.index_name(), shard, query: move failure })
+    } else {
+        .None
+    }
+    let resp = seeker_core.SearchResponse.new(1)
+    resp.total_hits = total
+    resp.total_relation = relation
+    resp.max_score = rank.max_score
+    let suggest: Option<seeker_core.JsonVal> = std.mem.replace(mut rank.suggest, .None)
+    let _ = std.mem.replace(mut rank.matched_docs, [])
+    let types: Vec<Option<str>> = if rank.docs.is_empty() { [] } else { shard_sort_types(reader, mapping, local.sort, now)? }
+    let out = ShardOut { response: move resp, collapse_keys: [], aggs: move aggs, suggest: move suggest, sort_types: move types, blocked: move blocked }
+    (move out, move rank)
+}
+
+/// Ranks `ordinal` of the frozen published index `p` in place, without page fetching or
+/// live wiring. Out-of-range ordinals fail before reading a shard.
+fn frozen_rank_shard(p: PublishedIndex, ordinal: u64, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> (ShardOut, seeker_query.ScrollRank) fails { seeker_core.SeekerError } {
+    if ordinal >= p.shards.len() {
+        fail seeker_core.SeekerError.internal("frozen rank shard ordinal is out of range")
+    }
+    if p.mapping_state == .Unproven {
+        fail seeker_core.SeekerError.internal("frozen scroll rank requires proven mapping")
+    }
+    let mapping = p.mapping.clone()
+    let out: Option<Result<(ShardOut, seeker_query.ScrollRank), seeker_core.SeekerError>> = .None
+    std.sync.Shared.with(p.shards[ordinal], { h =>
+        let ran: Result<(ShardOut, seeker_query.ScrollRank), seeker_core.SeekerError> = try frozen_rank_reader(h, ordinal.to_u32(), mapping, local, specs, has_aggs, now)
+        out = .Some(move ran)
+    })
+    let .Some(done) = std.mem.replace(mut out, .None) else {
+        fail seeker_core.SeekerError.internal("frozen rank shard did not run")
+    }
+    match move done {
+        .Ok(found) => move found,
+        .Err(err) => fail err.clone(),
+    }
+}
