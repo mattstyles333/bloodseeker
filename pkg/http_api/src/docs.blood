@@ -36,22 +36,28 @@ priv fn meta_text(meta: seeker_core.JsonVal, key: str, fallback: str) -> str {
 
 /// NDJSON bulk; a failing item is reported in place and the rest still run.
 pub fn BloodseekerEngine.bulk(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
-    // Refused whole: a replaced byte would be stored as something the client never sent.
-    let text = try {
-        std.text.from_utf8_slice(body)?
-    } catch {
-        std.Malformed { .. } => fail bad("request body is not valid UTF-8"),
+    e.bulk_planned(default_index, body, q, CheckedBulk.none())?
+}
+
+/// Bulk with an already checked plan when the server preflighted the request, otherwise
+/// checks the body before any counters, batching or write work.
+fn BloodseekerEngine.bulk_planned(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>, checked: CheckedBulk) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    if !checked.present {
+        let outcome: Result<CheckedBulk, BulkPreflightRefusal> = try check_bulk(default_index, body, q)
+        match outcome {
+            .Ok(plan) => return e.bulk_ready(default_index, q, plan)?,
+            .Err(refusal) => fail refusal.error.clone(),
+        }
     }
-    let lines = lines_of(text)
-    if lines.is_empty() {
-        fail bad("request body is required")
-    }
+    e.bulk_ready(default_index, q, checked)?
+}
+
+priv fn BloodseekerEngine.bulk_ready(mut e: BloodseekerEngine, default_index: str, q: Vec<(str, str)>, checked: CheckedBulk) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     e.bulk_total += 1
     e.batching = true
-    let done: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.bulk_lines(default_index, lines, q)
-    // Synced on failure too: a later step can fail after items were applied.
+    let reply = e.bulk_lines(checked)
+    // Synced before replying even when an item or a later step failed.
     e.end_batch()?
-    let reply = done?
     e.after_write(default_index, q)?
     move reply
 }
@@ -64,6 +70,93 @@ struct BulkOp {
     pub source_at: u64,
     /// Set when the action line was not JSON.
     pub broken: Option<seeker_core.SeekerError>,
+}
+
+/// A whole-request refusal from the pure bulk preflight, distinct from per-item errors.
+struct BulkPreflightRefusal {
+    pub error: seeker_core.SeekerError,
+}
+
+/// A bulk body checked before any work: strict UTF-8, line boundaries and every action.
+struct CheckedBulk {
+    pub present: bool,
+    pub text: str,
+    /// Byte spans of the non-blank trimmed lines of `text`.
+    pub lines: Vec<(u64, u64)>,
+    pub ops: Vec<BulkOp>,
+}
+
+fn CheckedBulk.none() -> CheckedBulk {
+    CheckedBulk { present: false, text: "", lines: [], ops: [] }
+}
+
+/// Byte spans of the non-blank trimmed lines, exactly as `lines_of` gives them.
+fn bulk_line_spans(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let base: u64 = 0
+    for raw in text.split_views("\n") {
+        let trimmed = std.text.trim_view(raw)
+        if !trimmed.is_empty() {
+            let left = raw.len() - std.text.trim_start_view(raw).len()
+            let end = base + std.text.trim_end_view(raw).len()
+            out.push((base + left, end))
+        }
+        base += raw.len() + 1
+    }
+    out
+}
+
+fn bulk_line_views(text: str, spans: Vec<(u64, u64)>) -> Vec<view str> {
+    let out: Vec<view str> = []
+    for span in spans {
+        if std.text.get_view(text, span.0, span.1) is .Some(line) {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// Whether this call is one of the bulk routes as routed: `POST`/`PUT` `/_bulk` or
+/// `/<non-reserved-index>/_bulk`.
+fn is_bulk_call(c: Call) -> bool {
+    if c.method != "POST" && c.method != "PUT" {
+        return false
+    }
+    let n = c.segs.len()
+    (n == 1 && c.segs[0] == "_bulk") || (n == 2 && !c.segs[0].starts_with("_") && c.segs[1] == "_bulk")
+}
+
+fn bulk_default_index(c: Call) -> Option<str> {
+    if !is_bulk_call(c) {
+        return .None
+    }
+    if c.segs.len() == 1 {
+        return .Some("")
+    }
+    .Some(c.segs[0].clone())
+}
+
+/// Whether this is the peer route whose body carries a replayed inner request.
+fn is_peer_write_call(c: Call) -> bool {
+    c.method == "POST" && c.segs.len() == 3 && c.segs[0] == "_internal" && c.segs[1] == "shard" && c.segs[2] == "write"
+}
+
+/// Decodes a peer `shard/write` body the way the engine does, once, and checks an inner bulk
+/// route before any writer runs. An unparseable outer body stays for the engine to refuse.
+fn replay_bulk_plan(body: [u8]) -> Result<ReplayPlan, BulkPreflightRefusal> {
+    let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try parse_body(body)
+    let .Ok(request) = parsed else { return .Ok(ReplayPlan.none()) }
+    let path = sget(request, "path")
+    let inner = Call { method: sget(request, "method"), path: path.clone(), segs: path_segments(path), q: parse_query_pairs(sget(request, "query")), headers: [] }
+    if inner.segs.len() >= 2 && !inner.segs[0].starts_with("_") && inner.segs[1] == "_bulk" {
+        let data = std.bytes.of_str(sget(request, "body"))
+        let outcome: Result<CheckedBulk, BulkPreflightRefusal> = try check_bulk(inner.segs[0].clone(), data.view_of(), inner.q)
+        match outcome {
+            .Ok(plan) => return .Ok(ReplayPlan { parsed: .Some(request), checked: move plan }),
+            .Err(refusal) => return .Err(refusal),
+        }
+    }
+    .Ok(ReplayPlan { parsed: .Some(request), checked: CheckedBulk.none() })
 }
 
 /// Replies gathered so far.
@@ -177,8 +270,53 @@ priv fn parse_actions(default_index: str, lines: Vec<view str>, q: Vec<(str, str
         if (verb == "index" || verb == "create") && a.id.len() > 512 {
             a.error = .Some(invalid_guard("_id is too long, must be no longer than 512 bytes"))
         }
+        // An update's own refusals only where URL and guard validation left no error: the
+        // long id first, then a positive retry against a compare-and-write pair.
+        if verb == "update" && a.error.is_none() {
+            if a.id.len() > 512 {
+                a.error = .Some(invalid_guard("_id is too long, must be no longer than 512 bytes"))
+            } else if a.if_seq_no.is_some() && a.if_primary_term.is_some() {
+                let retry = meta.get("retry_on_conflict")
+                if (retry_count(retry ?? seeker_core.json_null()) ?? 0) > 0 {
+                    a.error = .Some(invalid_guard("compare and write operations can not be retried"))
+                }
+            }
+        }
         ops.push(BulkOp { verb: verb.clone(), args: move a, source_at, broken: .None })
     }
+}
+
+/// The one pure bulk check every path uses: strict UTF-8, line splitting, all actions, then
+/// the ordered item-level request errors. Structural errors keep precedence over them.
+fn check_bulk(default_index: str, body: [u8], q: Vec<(str, str)>) -> CheckedBulk fails { BulkPreflightRefusal } {
+    // Refused whole: a replaced byte would be stored as something the client never sent.
+    let text = try {
+        std.text.from_utf8_slice(body)?
+    } catch {
+        std.Malformed { .. } => fail BulkPreflightRefusal { error: bad("request body is not valid UTF-8") },
+    }
+    let spans = bulk_line_spans(text)
+    if spans.is_empty() {
+        fail BulkPreflightRefusal { error: bad("request body is required") }
+    }
+    if body[body.len() - 1] != '\n' {
+        fail BulkPreflightRefusal { error: bad("The bulk request must be terminated by a newline [\n]") }
+    }
+    let ops: Vec<BulkOp> = []
+    let parsed: Result<(), seeker_core.SeekerError> = try parse_actions(default_index, bulk_line_views(text, spans), q, mut ops)
+    match parsed {
+        .Ok(_) => {},
+        .Err(err) => fail BulkPreflightRefusal { error: err.clone() },
+    }
+    for op in ops {
+        if op.broken is .Some(err) {
+            fail BulkPreflightRefusal { error: err.clone() }
+        }
+        if op.args.error is .Some(err) {
+            fail BulkPreflightRefusal { error: err.clone() }
+        }
+    }
+    CheckedBulk { present: true, text: move text, lines: move spans, ops: move ops }
 }
 
 priv fn add_item(mut out: BulkReply, op: BulkOp, move result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError>) {
@@ -341,41 +479,31 @@ priv fn BloodseekerEngine.commit_prepared(mut e: BloodseekerEngine, i: u64, s: u
 
 /// Applies every action in request order. A target with several documents has them prepared on
 /// every core, after its first one has had the chance to create the index and its fields.
-priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, default_index: str, lines: Vec<view str>, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
-    let ops: Vec<BulkOp> = []
-    parse_actions(default_index, lines, q, mut ops)?
-    // Every action line is checked before the first write.
-    for op in ops {
-        if op.broken is .Some(err) {
-            fail err.clone()
-        }
-        if op.args.error is .Some(err) {
-            fail err.clone()
-        }
-    }
+priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, checked: CheckedBulk) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let lines = bulk_line_views(checked.text, checked.lines)
     let out = BulkReply { items: [], errors: false }
     let slots: Vec<Option<Ready>> = std.mem.replace(mut e.ahead, [])
-    while slots.len() < ops.len() {
+    while slots.len() < checked.ops.len() {
         slots.push(.None)
     }
     let documents: Map<str, u64> = Map.new()
-    for k in 0..ops.len() {
-        if is_document(ops[k]) {
-            let seen = documents.lookup(ops[k].args.index) ?? 0
-            documents.insert(ops[k].args.index.clone(), seen + 1)
+    for k in 0..checked.ops.len() {
+        if is_document(checked.ops[k]) {
+            let seen = documents.lookup(checked.ops[k].args.index) ?? 0
+            documents.insert(checked.ops[k].args.index.clone(), seen + 1)
         }
     }
     let warmed: Set<str> = Set.new()
-    for k in 0..ops.len() {
+    for k in 0..checked.ops.len() {
         // A handful of documents is not worth handing to other threads.
-        let many = is_document(ops[k]) && (documents.lookup(ops[k].args.index) ?? 0) >= 4
+        let many = is_document(checked.ops[k]) && (documents.lookup(checked.ops[k].args.index) ?? 0) >= 4
         let done = false
         if many {
-            if e.bulk_target(ops[k]) is .Some(i) {
-                if e.usable(i, slots[k]) || warmed.contains(ops[k].args.index) {
+            if e.bulk_target(checked.ops[k]) is .Some(i) {
+                if e.usable(i, slots[k]) || warmed.contains(checked.ops[k].args.index) {
                     if std.mem.replace(mut slots[k], .None) is .Some(r) {
-                        if r.uuid == e.indices[i].uuid && r.schema == e.indices[i].schema && r.id.len() <= 512 && ops[k].args.id.len() <= 512 {
-                            e.apply_ready(i, ops[k], move r, lines[ops[k].source_at], mut out)
+                        if r.uuid == e.indices[i].uuid && r.schema == e.indices[i].schema && r.id.len() <= 512 && checked.ops[k].args.id.len() <= 512 {
+                            e.apply_ready(i, checked.ops[k], move r, lines[checked.ops[k].source_at], mut out)
                             done = true
                         }
                     }
@@ -383,12 +511,12 @@ priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, default_index: st
             }
         }
         if !done {
-            e.bulk_one(ops[k], lines, mut out)
+            e.bulk_one(checked.ops[k], lines, mut out)
         }
-        if many && !warmed.contains(ops[k].args.index) {
-            if e.bulk_target(ops[k]) is .Some(i) {
-                let _ = warmed.insert(ops[k].args.index.clone())
-                e.prepare_rest(i, ops, k, lines, mut slots)
+        if many && !warmed.contains(checked.ops[k].args.index) {
+            if e.bulk_target(checked.ops[k]) is .Some(i) {
+                let _ = warmed.insert(checked.ops[k].args.index.clone())
+                e.prepare_rest(i, checked.ops, k, lines, mut slots)
             }
         }
     }
