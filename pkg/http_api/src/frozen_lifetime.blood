@@ -1,8 +1,7 @@
 namespace seeker_http
 
-// Lifecycle wiring for frozen scroll contexts. Opening still uses only the legacy
-// ScrollStore; every helper here is inert until a caller inserts a frozen context.
-// Scroll continuations and clears run on the exclusive engine gate, so taking a
+// Lifecycle wiring for frozen scroll contexts. Scroll opening, continuations,
+// clears and member retirement run on the exclusive engine gate, so taking a
 // context out and returning or releasing it has no competing access.
 
 /// Whether the frozen store currently holds a context with `id`. Used only to pick the
@@ -53,14 +52,250 @@ fn BloodseekerEngine.admit_scroll(mut e: BloodseekerEngine, now: i64) fails { se
     }
 }
 
-/// Builds the next frozen scroll page at the context's exact offset. A successful page
-/// advances the offset and renews expiry from `now`; any page failure releases the taken
-/// context and its snapshots exactly once. `take` handles missing, expired and invalid
-/// keep-alive renewal without returning the context.
-fn BloodseekerEngine.frozen_page(mut e: BloodseekerEngine, id: str, keep: Option<i64>, now: i64) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
-    let c = e.frozen_scrolls.take(id, keep, now)?
-    let built: Result<Vec<seeker_core.SearchHit>, seeker_core.SeekerError> = try frozen_page_hits(c, c.next_offset, c.page_size)
-    let hits = match move built {
+priv fn close_opt_pit_indices(move indices: Vec<Option<PitIndex>>) {
+    std.Vec.drain_with(move indices, { move opt =>
+        match move opt {
+            .Some(i) => frozen_scroll_index_close(move i),
+            .None => {},
+        }
+    })
+}
+
+priv fn max_score_fold(current: Option<f64>, next: Option<f64>) -> Option<f64> {
+    match (current, next) {
+        (.Some(a), .Some(b)) => .Some(if b > a { b } else { a }),
+        (.None, .Some(b)) => .Some(b),
+        (prev, .None) => prev,
+    }
+}
+
+priv fn check_frozen_scroll_req(req: seeker_core.SearchRequest) fails { seeker_core.SeekerError } {
+    check_search_dsl(req)?
+    if req.collapse is .Some(_) {
+        fail bad("collapse is not supported in a scroll context")
+    }
+    if !req.search_after.is_empty() {
+        fail bad("`search_after` cannot be used in a scroll context.")
+    }
+}
+
+/// Opens a frozen scroll context on the exclusive engine gate, ranks every selected shard
+/// at one timestamp, orders compact `(slot, doc, score)` rows, admits the context into
+/// `FrozenScrollStore`, and returns Page 1.
+fn BloodseekerEngine.open_frozen_scroll(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, q: Vec<(str, str)>, keep: i64, now: i64) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let started = std.sys.Clock.now()
+    let (names, selection, nested_ok) = e.search_names(expr, req)?
+    let has_aggs = !fields_of(req.aggs).is_empty()
+    let specs = seeker_agg.parse_aggs(req.aggs)?
+    for name in names {
+        let i = e.need(name)?
+        if !e.indices[i].closed && !e.is_pinned_open(i) {
+            e.prepare_search_shards(i, selection)?
+        }
+    }
+    let (locals, targets, base_refusals, _, pinned_mappings, _) = e.search_targets(expr, req, names, specs.view_of(), selection, SearchTargetFlags { nested_ok, mapped: false })?
+    let refusals: Vec<Option<seeker_core.SeekerError>> = []
+    for k in 0..base_refusals.len() {
+        let refused = base_refusals[k].clone()
+        if refused is .None {
+            let name = locals[k].indices.get_cloned(0) ?? ""
+            let i = e.need(name)?
+            refused = scroll_batch_refusal(req.size, e.indices[i].settings.max_result_window)
+        }
+        refusals.push(refused.clone())
+    }
+    if targets.is_empty() {
+        check_frozen_scroll_req(req)?
+        let (merged, _) = finish_search(req, 0, specs, has_aggs, e.config.node_id, [])?
+        merged.took_ms = (std.sys.Clock.now() - started) / 1_000_000
+        e.search_total += 1
+        return move merged
+    }
+    let pre_blocked: Vec<Option<BlockedShard>> = []
+    let refused_shards: u64 = 0
+    for t in targets {
+        let req_pos = t.0
+        let index_i = t.1
+        let shard_ord = t.2
+        if refusals[req_pos] is .Some(err) {
+            refused_shards += 1
+            pre_blocked.push(.Some(BlockedShard { index: e.indices[index_i].name.clone(), shard: shard_ord.to_u32(), query: .Some(err.clone()) }))
+        } else {
+            pre_blocked.push(.None)
+        }
+    }
+    if refused_shards == targets.len() || (refused_shards > 0 && !req.allow_partial) {
+        fail query_refusal(pre_blocked.view_of(), e.config.node_id)
+    }
+    if req.size > MAX_FROZEN_PAGE_SIZE {
+        fail bad("[size] cannot exceed [$MAX_FROZEN_PAGE_SIZE] in a frozen scroll context")
+    }
+    check_frozen_scroll_req(req)?
+    check_keep_alive(keep)?
+    e.admit_scroll(now)?
+    let captured: Vec<Option<PitIndex>> = Vec.new_linear()
+    let eff_mappings: Vec<seeker_core.IndexMapping> = []
+    errdefer close_opt_pit_indices(move captured)
+    for k in 0..locals.len() {
+        let name = locals[k].indices.get_cloned(0) ?? ""
+        let i = e.need(name)?
+        let frozen = e.freeze_index(i)
+        let eff: seeker_core.IndexMapping = match pinned_mappings[k] {
+            .Some(m) => m.clone(),
+            .None => {
+                let got = seeker_core.IndexMapping.new()
+                std.sync.Shared.with(frozen, { p => got = p.mapping.clone() })
+                move got
+            },
+        }
+        eff_mappings.push(move eff)
+        captured.push_linear(.Some(PitIndex {
+            name: e.indices[i].name.clone(),
+            uuid: e.indices[i].uuid.clone(),
+            gen: e.indices[i].gen,
+            schema: e.indices[i].schema,
+            frozen: move frozen,
+        }))
+    }
+    let outs: Vec<ShardOut> = []
+    let ranks: Vec<seeker_query.ScrollRank> = []
+    for t in targets {
+        let req_pos = t.0
+        let index_i = t.1
+        let shard_ord = t.2
+        if refusals[req_pos] is .Some(refused) {
+            outs.push(ShardOut {
+                response: seeker_core.SearchResponse.new(1),
+                collapse_keys: [],
+                aggs: [],
+                suggest: .None,
+                sort_types: [],
+                blocked: .Some(BlockedShard { index: e.indices[index_i].name.clone(), shard: shard_ord.to_u32(), query: .Some(refused.clone()) }),
+            })
+            ranks.push(seeker_query.ScrollRank { docs: [], values: [], max_score: .None, matched_docs: [], suggest: .None })
+            continue
+        }
+        let .Some(idx) = captured[req_pos] else {
+            fail seeker_core.SeekerError.internal("frozen scroll captured index is missing")
+        }
+        let ran: Option<Result<(ShardOut, seeker_query.ScrollRank), seeker_core.SeekerError>> = .None
+        std.sync.Shared.with(idx.frozen, { p =>
+            let one: Result<(ShardOut, seeker_query.ScrollRank), seeker_core.SeekerError> = try frozen_rank_shard(p, shard_ord, eff_mappings[req_pos], locals[req_pos], specs, has_aggs, now)
+            ran = .Some(move one)
+        })
+        let .Some(done) = std.mem.replace(mut ran, .None) else {
+            fail seeker_core.SeekerError.internal("frozen scroll rank did not run")
+        }
+        let (out, rank) = match move done {
+            .Ok(found) => move found,
+            .Err(err) => fail err.clone(),
+        }
+        outs.push(move out)
+        ranks.push(move rank)
+    }
+    check_sort_types(req.sort, outs)?
+    let total_shards = outs.len().to_u32()
+    let blocked: Vec<Option<BlockedShard>> = []
+    let failed: Vec<bool> = []
+    let query_refused: u32 = 0
+    let any_blocked = false
+    for k in 0..outs.len() {
+        let is_query_refused = outs[k].blocked is .Some(part) && part.query is .Some(_)
+        if outs[k].blocked is .Some(_) {
+            any_blocked = true
+        }
+        if is_query_refused {
+            query_refused += 1
+        }
+        failed.push(outs[k].blocked is .Some(_))
+        blocked.push(outs[k].blocked.clone())
+    }
+    if query_refused > 0 && (query_refused == total_shards || !req.allow_partial) {
+        fail query_refusal(blocked.view_of(), e.config.node_id)
+    }
+    let (open_failed_shards, open_failures) = failed_entries(blocked.view_of(), failed.view_of(), e.config.node_id)
+    if open_failed_shards > 0 && (open_failed_shards == total_shards || (any_blocked && !req.allow_partial)) {
+        fail search_refusal(blocked.view_of(), failed.view_of(), "query", e.config.node_id)
+    }
+    let member_remap: Vec<Option<u64>> = []
+    for _ in 0..locals.len() {
+        member_remap.push(.None)
+    }
+    let surviving_indices: Vec<Option<PitIndex>> = Vec.new_linear()
+    let surviving_members: Vec<ScrollMember> = []
+    let surviving_mappings: Vec<seeker_core.IndexMapping> = []
+    let surviving_requests: Vec<seeker_core.SearchRequest> = []
+    let surviving_targets: Vec<(u64, u64)> = []
+    let surviving_ranks: Vec<seeker_query.ScrollRank> = []
+    let agg_states: Vec<seeker_agg.ShardAggState> = []
+    let page1_suggest: Option<seeker_core.JsonVal> = .None
+    let surviving_total: u64 = 0
+    let surviving_max_score: Option<f64> = .None
+    let surviving_shard_count: u64 = 0
+    errdefer close_opt_pit_indices(move surviving_indices)
+    for k in 0..targets.len() {
+        if outs[k].blocked is .Some(_) {
+            continue
+        }
+        let req_pos = targets[k].0
+        let index_i = targets[k].1
+        let shard_ord = targets[k].2
+        let m_pos: u64 = match member_remap[req_pos] {
+            .Some(existing) => existing,
+            .None => {
+                let assigned = surviving_indices.len()
+                member_remap[req_pos] = .Some(assigned)
+                let moved_idx = std.mem.replace(mut captured[req_pos], .None)
+                surviving_indices.push_linear(move moved_idx)
+                surviving_requests.push(locals[req_pos].clone())
+                surviving_mappings.push(eff_mappings[req_pos].clone())
+                surviving_members.push(ScrollMember {
+                    name: e.indices[index_i].name.clone(),
+                    uuid: e.indices[index_i].uuid.clone(),
+                    shards: 0,
+                    hits: 0,
+                    max_score: .None,
+                    lost: false,
+                })
+                assigned
+            },
+        }
+        surviving_members[m_pos].shards += 1
+        surviving_members[m_pos].hits += outs[k].response.total_hits
+        surviving_members[m_pos].max_score = max_score_fold(surviving_members[m_pos].max_score, outs[k].response.max_score)
+        surviving_total += outs[k].response.total_hits
+        surviving_max_score = max_score_fold(surviving_max_score, outs[k].response.max_score)
+        surviving_shard_count += 1
+        surviving_targets.push((m_pos, shard_ord))
+        surviving_ranks.push(std.mem.replace(mut ranks[k], seeker_query.ScrollRank { docs: [], values: [], max_score: .None, matched_docs: [], suggest: .None }))
+        agg_states.append_move(std.mem.replace(mut outs[k].aggs, []))
+        if page1_suggest is .None {
+            page1_suggest = outs[k].suggest.clone()
+        }
+    }
+    close_opt_pit_indices(std.mem.replace(mut captured, Vec.new_linear()))
+    let page1_aggs: Option<seeker_core.JsonVal> = if has_aggs {
+        .Some(seeker_agg.reduce_aggs(specs, agg_states)?)
+    } else {
+        .None
+    }
+    let (rows, names_map) = frozen_order(req.sort.view_of(), move surviving_ranks)?
+    let meta_only = false
+    if open_failed_shards == 0 && surviving_indices.len() == 1 {
+        if surviving_indices[0] is .Some(idx) {
+            std.sync.Shared.with(idx.frozen, { p =>
+                meta_only = frozen_meta_only_eligible(e, expr, body, q, req, p)
+            })
+        }
+    }
+    let header = seeker_core.SearchResponse.new(surviving_shard_count.to_u32())
+    header.total_hits = surviving_total
+    header.total_relation = "eq"
+    header.max_score = surviving_max_score
+    let scroll_id = e.frozen_scrolls.insert(move header, std.mem.replace(mut surviving_indices, Vec.new_linear()), move surviving_members, move surviving_mappings, move surviving_requests, move surviving_targets, move rows, move names_map, meta_only, req.size, 0, keep, now)?
+    let c = e.frozen_scrolls.take(scroll_id, .None, now)?
+    let built: Result<(Vec<seeker_core.SearchHit>, u64), seeker_core.SeekerError> = try frozen_page_slice(c, 0, req.size)
+    let (page1_hits, page1_next_offset) = match move built {
         .Ok(found) => move found,
         .Err(err) => {
             let failure = err.clone()
@@ -68,41 +303,111 @@ fn BloodseekerEngine.frozen_page(mut e: BloodseekerEngine, id: str, keep: Option
             fail failure
         },
     }
+    e.frozen_scrolls.return_after_page(move c, page1_next_offset, now)
+    close_opt_pit_indices(move captured)
+    close_opt_pit_indices(move surviving_indices)
+    let resp = seeker_core.SearchResponse.new(surviving_shard_count.to_u32())
+    resp.hits = move page1_hits
+    resp.total_hits = surviving_total
+    resp.total_relation = "eq"
+    resp.max_score = surviving_max_score
+    resp.aggregations = move page1_aggs
+    resp.suggest = move page1_suggest
+    resp.scroll_id = .Some(move scroll_id)
+    if open_failed_shards > 0 {
+        resp.shards = seeker_core.ShardSummary { total: total_shards, successful: surviving_shard_count.to_u32(), skipped: 0, failed: open_failed_shards }
+        resp.failures = move open_failures
+    }
+    resp.took_ms = (std.sys.Clock.now() - started) / 1_000_000
+    e.search_total += 1
+    move resp
+}
+
+/// Builds the next frozen scroll page at the context's exact offset. A successful page
+/// advances the offset and renews expiry from `now`; any page failure releases the taken
+/// context and its snapshots exactly once. `take` handles missing, expired and invalid
+/// keep-alive renewal without returning the context.
+fn BloodseekerEngine.frozen_page(mut e: BloodseekerEngine, id: str, keep: Option<i64>, now: i64) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
+    let c = e.frozen_scrolls.take(id, keep, now)?
+    let built: Result<(Vec<seeker_core.SearchHit>, u64), seeker_core.SeekerError> = try frozen_page_slice(c, c.next_offset, c.page_size)
+    let (hits, next_offset) = match move built {
+        .Ok(found) => move found,
+        .Err(err) => {
+            let failure = err.clone()
+            e.frozen_scrolls.release(move c)
+            fail failure
+        },
+    }
+    let total_hits: u64 = 0
+    let max_score: Option<f64> = .None
+    for m in c.members {
+        if !m.lost {
+            total_hits += m.hits
+            max_score = max_score_fold(max_score, m.max_score)
+        }
+    }
+    let surviving = c.surviving_shards()
+    let lost = c.lost_shards()
     let out = c.header.clone()
     out.hits = move hits
     out.scroll_id = .Some(c.id.clone())
-    e.frozen_scrolls.return_after_page(move c, now)
+    out.total_hits = total_hits
+    out.total_relation = "eq"
+    out.max_score = max_score
+    out.shards = seeker_core.ShardSummary { total: (surviving + lost).to_u32(), successful: surviving.to_u32(), skipped: 0, failed: lost.to_u32() }
+    if lost > 0 {
+        let failures: Vec<seeker_core.JsonVal> = []
+        for _ in 0..lost {
+            failures.push(jo([("shard", ji(-1)), ("index", seeker_core.json_null()), ("reason", jo([("type", js("search_context_missing_exception")), ("reason", js("No search context found for id [${c.id}]"))]))]))
+        }
+        out.failures = move failures
+    }
+    e.frozen_scrolls.return_after_page(move c, next_offset, now)
     move out
 }
 
-/// Eagerly retires single-index frozen contexts for the index identified by name and UUID
-/// when it is closed or deleted. Other members' contexts are left untouched; multi-index
-/// partial loss belongs to the later activation work.
+/// Retires an index member identified by name and UUID across all frozen scroll contexts
+/// (single- and multi-index). Releases the member snapshot immediately and removes the
+/// context once no surviving shards remain.
 fn BloodseekerEngine.retire_frozen_scroll_index(mut e: BloodseekerEngine, name: str, uuid: str) {
-    let ids: Vec<str> = []
-    for k in 0..e.frozen_scrolls.contexts.len() {
-        let c = e.frozen_scrolls.contexts[k]
-        if c.indices.len() == 1 && c.indices[0].name == name && c.indices[0].uuid == uuid {
-            ids.push(c.id.clone())
+    let k = e.frozen_scrolls.contexts.len()
+    while k > 0 {
+        k -= 1
+        for m in 0..e.frozen_scrolls.contexts[k].members.len() {
+            if !e.frozen_scrolls.contexts[k].members[m].lost && e.frozen_scrolls.contexts[k].members[m].name == name && e.frozen_scrolls.contexts[k].members[m].uuid == uuid {
+                e.frozen_scrolls.contexts[k].members[m].lost = true
+                let gone = std.mem.replace(mut e.frozen_scrolls.contexts[k].indices[m], .None)
+                match move gone {
+                    .Some(idx) => frozen_scroll_index_close(move idx),
+                    .None => {},
+                }
+            }
         }
-    }
-    for id in ids {
-        let _ = e.frozen_scrolls.clear(id)
+        if e.frozen_scrolls.contexts[k].surviving_shards() == 0 {
+            e.frozen_scrolls.remove_at(k)
+        }
     }
 }
 
-/// Eagerly retires single-index frozen contexts when a restore loads an index under their
-/// name. The restored index supersedes the old lifetime even if the snapshot repeats its
-/// UUID, so no stale snapshot contents outlive the restore.
+/// Retires an index member by name across all frozen scroll contexts when a restore loads
+/// an index under that name. Releases the member snapshot immediately and removes the
+/// context once no surviving shards remain.
 fn BloodseekerEngine.retire_frozen_scroll_name(mut e: BloodseekerEngine, name: str) {
-    let ids: Vec<str> = []
-    for k in 0..e.frozen_scrolls.contexts.len() {
-        let c = e.frozen_scrolls.contexts[k]
-        if c.indices.len() == 1 && c.indices[0].name == name {
-            ids.push(c.id.clone())
+    let k = e.frozen_scrolls.contexts.len()
+    while k > 0 {
+        k -= 1
+        for m in 0..e.frozen_scrolls.contexts[k].members.len() {
+            if !e.frozen_scrolls.contexts[k].members[m].lost && e.frozen_scrolls.contexts[k].members[m].name == name {
+                e.frozen_scrolls.contexts[k].members[m].lost = true
+                let gone = std.mem.replace(mut e.frozen_scrolls.contexts[k].indices[m], .None)
+                match move gone {
+                    .Some(idx) => frozen_scroll_index_close(move idx),
+                    .None => {},
+                }
+            }
         }
-    }
-    for id in ids {
-        let _ = e.frozen_scrolls.clear(id)
+        if e.frozen_scrolls.contexts[k].surviving_shards() == 0 {
+            e.frozen_scrolls.remove_at(k)
+        }
     }
 }
