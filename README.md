@@ -1,28 +1,52 @@
-# Bloodseeker
+<p align="center">
+  <img src="docs/logo.svg" alt="Bloodseeker" width="96" height="96">
+</p>
 
-A distributed search, analytics and vector engine with an Elasticsearch 8.x / OpenSearch 2.x style REST API, written from scratch in [Blood](https://github.com/anomalyco/blood) `0.0.26`.
+<h1 align="center">Bloodseeker</h1>
 
-**Benchmark:** On a Magento 2.4.9 catalogue workload, median search latency was **1.19 ms** — **84% lower than OpenSearch 2.19.2** and **79% lower than Elasticsearch 8.17.4** ([method and limits](docs/benchmarks.md)).
+<p align="center">
+  A distributed search, analytics and vector engine with an Elasticsearch 8.x / OpenSearch 2.x style REST API, written from scratch in <a href="https://github.com/anomalyco/blood">Blood</a> <code>0.0.26</code>.
+</p>
+
+**Benchmark (`02d1b27`, Blood `0.0.26`):** **31 ms** cold startup, **694 MiB** peak RSS (**5× lower** than OpenSearch 2.19.2), **2.8×–3.1×** faster indexing, **1.7×–6.8×** lower search/aggregation p50 latency, and exact totals across 12/12 catalogue queries with **1.000** BM25 score parity on all 11 matching queries ([full benchmark method, breakdown and limits](docs/benchmarks.md)).
 
 > **Status: young.** `v1.0.0` is tagged and `main` has moved on since. It is not a full drop-in replacement for OpenSearch or Elasticsearch: some routes and options differ or are missing, and Blood itself is young. Keep your source cluster and data until you have checked your own workload. Read [the destructive gaps](docs/api-compatibility.md#destructive-gaps-read-before-writing) and [the limits](docs/api-compatibility.md#known-limits) first.
-
-> **Data loss risk:** a `_delete_by_query` with a missing or misspelt query deletes every document in the target (up to 1,000,000), and `?max_docs=` on the URL is ignored.
 >
 > **Upgrading:** never run different binary generations on the same data after writes. [Copy the data and rebuild text indices](docs/api-compatibility.md#upgrading-bloodseeker).
 
 Bloodseeker is an independent project. It is not affiliated with or endorsed by Elastic or the OpenSearch project.
 
+## Capabilities
+
+In a single ~8.9 MiB native binary:
+
+- Query DSL with Lucene-parity BM25 and graph-aware `match` / `match_phrase` scoring, OpenSearch analyzer defaults and query-time overrides, highlighting, suggesters, and `_termvectors` / `_mtermvectors`.
+- Full metric, bucket, nested, and pipeline aggregations with shard-exact reduction and shared filter caching.
+- Native HNSW and SQ8 `dense_vector` k-NN search and hybrid RRF ranking.
+- Point-in-Time (`_pit` / `_search/point_in_time`), bounded frozen scroll contexts (>100k hits with explicit circuit-breaker bounds), and single-node disabled-refresh (`refresh_interval: -1`) pinned visibility.
+- Hardened document and bulk mutations (`_bulk`, `_mget`, `_msearch`, `_update` OCC guards, `_delete_by_query`, `_update_by_query`, `_reindex`, sequential wildcard filtered aliases, and Painless `ctx.op`).
+- SQL, PPL, and EQL query engines, ingest pipelines, templates, data streams, ILM/ISM policies, and built-in `/_ui` Dev Console + `/_prometheus/metrics`.
+- 3-node Raft clustering, snapshots, 465 proof checks, and 7 Tear model-checked invariants verified on both x86-64 and ARM64 in CI.
+
 ## Benchmarks
 
-| Engine | Search median (ms) | Search p95 (ms) | Full reindex (s) |
-| --- | ---: | ---: | ---: |
-| Bloodseeker | 1.19 | 15.04 | 168.0 |
-| OpenSearch 2.19.2 | 7.59 | 35.72 | 445.8 |
-| Elasticsearch 8.17.4 | 5.59 | 27.26 | 248.4 |
+Matched single-store catalogue benchmark (`02d1b27`, Blood `0.0.26`, 12,338 documents / 333,521 indexed incl. nested, 4 CPUs / 8 GiB RAM, 3 GiB JVM heaps):
 
-- Workload: 992 `POST /_search` requests per engine (811 size-zero) including 154 category listing pages, on 72,090 store-product records across nine views.
-- Result check: the 154 pages returned the same order, SQL-loaded IDs, facets and filter groups; across 108 searches ordered IDs, totals and facets matched, with score differences above a relative `1e-5` on 31 of 108.
-- Single run on shared x86-64 hardware; see [benchmark method, breakdown and limits](docs/benchmarks.md).
+| Metric | Bloodseeker `02d1b27` | OpenSearch `2.19.2` | Elasticsearch `8.17.4` |
+| --- | ---: | ---: | ---: |
+| Cold startup | **31.2 ms** | 11,040.7 ms | 22,741.1 ms |
+| Full indexing | **33.71 s** | 93.83 s | 103.01 s |
+| Peak RSS (`VmHWM`) | **694 MiB** | 3,460 MiB | —\* |
+| Faceted grid, 2 filters (p50 / p95 ms) | **6.45 / 13.00** | 25.18 / 30.83 | 21.49 / 31.12 |
+| Search without aggs (p50 / p95 ms) | **2.00 / 3.29** | 13.65 / 16.66 | 13.47 / 18.81 |
+| `_count` (p50 / p95 ms) | **1.06 / 1.45** | 6.77 / 8.28 | 6.48 / 10.05 |
+| Cached repeat (runs 2–5 ms) | **0.65–1.04** | 13.77–21.78 | 23.02–31.66 |
+| BM25 score parity (12 queries) | **1.000** (12/12 exact hits) | baseline | — |
+
+\* Launcher wrapper did not expose child JVM peak RSS; both Java engines used `3 GiB` heaps.
+
+- Earlier 28 December 2026 nine-view Magento 2.4.9 run (`222dab4`): full reindex in **168.0 s** (vs 445.8 s OpenSearch / 248.4 s Elasticsearch) and **1.19 ms** median across 992 `POST /_search` requests.
+- Single runs on shared x86-64 hardware; see [full benchmark method, breakdown and limits](docs/benchmarks.md).
 
 ## Architecture
 
