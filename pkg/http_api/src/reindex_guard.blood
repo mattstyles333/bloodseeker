@@ -2,7 +2,7 @@ namespace seeker_http
 
 /// Refuses a reindex request before selection, creation or mutation when its writer is not
 /// unambiguous, stable, and disjoint from every concrete source.
-priv fn reindex_refusal(reason: str) -> seeker_core.SeekerError {
+pub fn reindex_refusal(reason: str) -> seeker_core.SeekerError {
     seeker_core.SeekerError.new(400, "action_request_validation_exception", "Validation Failed: 1: $reason;")
 }
 
@@ -50,6 +50,19 @@ priv fn reindex_stream(state: seeker_core.ClusterState, name: str) -> Option<u64
     .None
 }
 
+/// An exact existing data stream is never a reindex destination, whatever op_type the
+/// request carries. Namespace collisions keep the writer guard's collision refusal.
+pub fn BloodseekerEngine.reindex_reject_stream_destination(e: BloodseekerEngine, dest: str) fails { seeker_core.SeekerError } {
+    let state = e.cm.cluster
+    if reindex_stream(state, dest).is_none() {
+        return
+    }
+    if state.indices.contains(dest) || reindex_alias_members(state, dest) > 0 {
+        return
+    }
+    fail reindex_refusal("destination [$dest] is an existing data stream")
+}
+
 priv fn reindex_index_known(e: BloodseekerEngine, name: str) -> bool {
     e.cm.cluster.indices.contains(name) && e.find(name).is_some()
 }
@@ -81,16 +94,7 @@ priv fn reindex_check_destination(e: BloodseekerEngine, dest: str) fails { seeke
             seen.push(a.index.clone())
         }
     } else if stream {
-        let .Some(at) = reindex_stream(state, dest) else { return }
-        let backings = state.data_streams[at].indices.clone()
-        if backings.is_empty() {
-            fail reindex_refusal("destination data stream [$dest] has no backing index")
-        }
-        for b in backings {
-            if b.is_empty() || !reindex_index_known(e, b) {
-                fail reindex_refusal("destination data stream [$dest] has unresolved backing index [$b]")
-            }
-        }
+        e.reindex_reject_stream_destination(dest)?
     } else if concrete && !reindex_index_known(e, dest) {
         fail reindex_refusal("destination index [$dest] is not loaded")
     }
