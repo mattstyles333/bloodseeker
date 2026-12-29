@@ -21,6 +21,12 @@ pub struct BloodseekerEngine {
     pub bulk_total: u64,
     /// Bumped when an index or alias appears, changes or goes.
     pub alias_gen: u64,
+    /// Set by one `execute` when an alias batch or a peer replay was refused before
+    /// anything was installed or attempted (decode, authorization, shape, envelope,
+    /// no-peer or bulk preflight); the server then publishes nothing for that request.
+    /// Cleared at the start of every `execute`, and never set once the effects of the
+    /// request have been attempted.
+    pub pre_effect_refused: bool,
     /// `_search` and `_count` replies, keyed by the request and the indices' generations.
     pub req_cache: cache.Cache<str, Vec<u8>>,
     pub cache_hits: u64,
@@ -46,7 +52,7 @@ pub struct HttpResponseData {
 
 /// Releases the engine and every shard it holds.
 pub fn BloodseekerEngine.close(move e: BloodseekerEngine) {
-    let BloodseekerEngine { config: _, cm: _, indices, pipes: _, snaps: _, sec: _, tasks: _, outbox: _, replicate: _, id_counter: _, request_total: _, indexed_total: _, batching: _, search_total: _, bulk_total: _, alias_gen: _, req_cache: _, cache_hits: _, cache_misses: _, latency: _, ahead: _, split: _, solo: _, pits } = move e
+    let BloodseekerEngine { config: _, cm: _, indices, pipes: _, snaps: _, sec: _, tasks: _, outbox: _, replicate: _, id_counter: _, request_total: _, indexed_total: _, batching: _, search_total: _, bulk_total: _, alias_gen: _, pre_effect_refused: _, req_cache: _, cache_hits: _, cache_misses: _, latency: _, ahead: _, split: _, solo: _, pits } = move e
     PitStore.close(move pits)
     std.Vec.drain_with(move indices, { move i => IndexState.close(move i) })
 }
@@ -90,6 +96,7 @@ pub fn BloodseekerEngine.open(config: seeker_core.NodeConfig) -> BloodseekerEngi
         search_total: 0,
         bulk_total: 0,
         alias_gen: 0,
+        pre_effect_refused: false,
         req_cache: move req_cache,
         cache_hits: 0,
         cache_misses: 0,

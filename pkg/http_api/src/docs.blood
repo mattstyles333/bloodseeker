@@ -46,7 +46,12 @@ fn BloodseekerEngine.bulk_planned(mut e: BloodseekerEngine, default_index: str, 
         let outcome: Result<CheckedBulk, BulkPreflightRefusal> = try check_bulk(default_index, body, q)
         match outcome {
             .Ok(plan) => return e.bulk_ready(default_index, q, plan)?,
-            .Err(refusal) => fail refusal.error.clone(),
+            .Err(refusal) => {
+                // Typed preflight refusal (X528), here reached without the server's plan:
+                // nothing was counted or attempted, so publish nothing.
+                e.pre_effect_refused = true
+                fail refusal.error.clone()
+            },
         }
     }
     e.bulk_ready(default_index, q, checked)?
@@ -171,22 +176,22 @@ fn is_peer_write_call(c: Call) -> bool {
     c.method == "POST" && c.segs.len() == 3 && c.segs[0] == "_internal" && c.segs[1] == "shard" && c.segs[2] == "write"
 }
 
-/// Decodes a peer `shard/write` body the way the engine does, once, and checks an inner bulk
-/// route before any writer runs. An unparseable outer body stays for the engine to refuse.
-fn replay_bulk_plan(body: [u8]) -> Result<ReplayPlan, BulkPreflightRefusal> {
-    let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try parse_body(body)
-    let .Ok(request) = parsed else { return .Ok(ReplayPlan.none()) }
+/// Checks an inner bulk route of an already validated peer envelope before any writer runs.
+/// The caller has run `checked_peer_operation` on the raw body, so the envelope is parsed
+/// exactly once and its fields are known unique strings; this plan carries that same parsed
+/// envelope into the engine instead of letting it parse again.
+fn replay_bulk_plan(move request: seeker_core.JsonVal) -> Result<ReplayPlan, BulkPreflightRefusal> {
     let path = sget(request, "path")
     let inner = Call { method: sget(request, "method"), path: path.clone(), segs: path_segments(path), q: parse_query_pairs(sget(request, "query")), headers: [] }
     if inner.segs.len() >= 2 && !inner.segs[0].starts_with("_") && inner.segs[1] == "_bulk" {
         let data = std.bytes.of_str(sget(request, "body"))
         let outcome: Result<CheckedBulk, BulkPreflightRefusal> = try check_bulk(inner.segs[0].clone(), data.view_of(), inner.q)
         match outcome {
-            .Ok(plan) => return .Ok(ReplayPlan { parsed: .Some(request), checked: move plan }),
+            .Ok(plan) => return .Ok(ReplayPlan { parsed: .Some(request), checked: move plan, alias: .None }),
             .Err(refusal) => return .Err(refusal),
         }
     }
-    .Ok(ReplayPlan { parsed: .Some(request), checked: CheckedBulk.none() })
+    .Ok(ReplayPlan { parsed: .Some(request), checked: CheckedBulk.none(), alias: .None })
 }
 
 /// Replies gathered so far.
