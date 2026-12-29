@@ -254,9 +254,9 @@ priv fn vectors_reply(fields: Vec<str>, index: str, doc: seeker_core.JsonVal, fl
 
 /// The terms of a field the mapping stores no vectors for, as the reply lists them: a `text`
 /// field is analyzed again from `_source`, so `copy_to` values are not in it.
-priv fn regenerated(slot: ShardSlot, field: str, texts: Vec<str>, flags: VectorFlags) -> Vec<(str, Vec<seeker_core.JsonVal>)> {
+priv fn regenerated<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, texts: Vec<str>, flags: VectorFlags) -> Vec<(str, Vec<seeker_core.JsonVal>)> {
     let out: Vec<(str, Vec<seeker_core.JsonVal>)> = []
-    for one in seen_in(slot, field, texts, flags) {
+    for one in seen_in(r, field, texts, flags) {
         out.push((one.term.clone(), one.tokens.clone()))
     }
     out
@@ -356,6 +356,76 @@ pub fn stored_vectors(slot: ShardSlot, shard_no: u64, id: str, body: seeker_core
                 counts = found.clone()
             } else {
                 counts = field_totals(slot, field)
+                totals.insert(key.clone(), counts.clone())
+            }
+        }
+        out.push((field.clone(), field_block(counts, move terms)))
+    }
+    .Some(jo([("_index", js(record.index)), ("_id", js(id)), ("_version", ju(record.version)), ("found", jb(true)), ("took", ju(0)), ("term_vectors", jo(java_field_order(out)))]))
+}
+
+/// `_termvectors` of a stored `_id` in a frozen published shard, with that shard's statistics;
+/// `.None` when `h` does not hold it.
+pub fn stored_vectors_published(h: PublishedShard, shard_no: u64, id: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, mut totals: Map<str, Vec<u64>>) -> Option<seeker_core.JsonVal> {
+    let .Some(doc_id) = h.snap.r_doc_id_for_external_id(id) else { return .None }
+    let .Some(record) = h.snap.r_doc_by_id(doc_id) else { return .None }
+    let flags = vector_flags(body, q)
+    let fields = named_fields(body, q)
+    let exact: Vec<str> = if has_wildcard(fields) { [] } else { fields.clone() }
+    let raw = h.snap.termvectors(id, exact.view_of())
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for block in fields_of(raw.get("term_vectors") ?? jobj0()) {
+        let field: str = block.0.clone()
+        if !fields.is_empty() && !field_selected(fields, field) {
+            continue
+        }
+        let mapping = h.field_mapping(field)
+        let mode: str = if mapping is .Some(m) { m.term_vector.clone() } else { "" }
+        let stored = !mode.is_empty() && mode != "no"
+        let texts: Vec<str> = []
+        if !stored {
+            if fields.is_empty() {
+                continue
+            }
+            texts = source_texts(h, record.source, field)
+            if texts.is_empty() {
+                continue
+            }
+        }
+        let entries = fields_of(block.1.get("terms") ?? jobj0())
+        entries.sort_by({ a, b => a.0.cmp(b.0) })
+        let terms: Vec<(str, seeker_core.JsonVal)> = []
+        let text_field = mapping is .Some(m) && m.field_type == .Text
+        let kept = if stored { stored_flags(flags, mode) } else { flags }
+        let found: Vec<(str, Vec<seeker_core.JsonVal>)> = if !stored && text_field {
+            regenerated(h, field, texts, flags)
+        } else {
+            indexed_tokens(entries)
+        }
+        for entry in found {
+            let df: u64 = 0
+            let ttf: u64 = 0
+            if flags.term_statistics {
+                let stats = h.term_stats(field, entry.0)
+                df = stats.df
+                ttf = stats.ttf
+            }
+            let tokens: Vec<seeker_core.JsonVal> = []
+            for token in entry.1 {
+                tokens.push(kept_token(token, kept))
+            }
+            terms.push((entry.0.clone(), term_entry(df, ttf, tokens)))
+        }
+        if terms.is_empty() {
+            continue
+        }
+        let counts: Vec<u64> = []
+        if flags.field_statistics {
+            let key = "${record.index}\x01$shard_no\x01$field"
+            if totals.lookup(key) is .Some(found) {
+                counts = found.clone()
+            } else {
+                counts = field_totals(h, field)
                 totals.insert(key.clone(), counts.clone())
             }
         }

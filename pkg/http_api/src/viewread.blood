@@ -248,42 +248,68 @@ priv fn view_cat_indices(v: View, c: Call) -> HttpResponseData fails { seeker_co
     let filter: str = if c.segs.len() > 2 { c.segs[2].clone() } else { "" }
     for name in v.resolve(filter)? {
         let i = v.need(name)?
+        let pinned_open = view_index_is_pinned_open(v, i)
         std.sync.Shared.with(v.indices[i], { x =>
-            std.sync.Shared.with(x.published, { p =>
-                let docs: u64 = 0
-                let deleted: u64 = 0
-                for k in 0..p.shards.len() {
-                    let part = std.sync.Shared.with(p.shards[k], { h => h.snap.stats_docs() })
-                    docs += part.0
-                    deleted += part.1
+            let docs: u64 = 0
+            let deleted: u64 = 0
+            if pinned_open {
+                if x.search is .Pinned(h) {
+                    std.sync.Shared.with(h, { p =>
+                        for k in 0..p.shards.len() {
+                            let part = std.sync.Shared.with(p.shards[k], { sh => sh.snap.stats_docs() })
+                            docs += part.0
+                            deleted += part.1
+                        }
+                    })
                 }
-                std.sync.Shared.with(x.settings, { s =>
-                    out.rows.push(cat_indices_row(x.health, x.closed, name, x.uuid, s, (docs, deleted, x.totals.2, x.totals.3)))
+            } else {
+                std.sync.Shared.with(x.published, { p =>
+                    for k in 0..p.shards.len() {
+                        let part = std.sync.Shared.with(p.shards[k], { sh => sh.snap.stats_docs() })
+                        docs += part.0
+                        deleted += part.1
+                    }
                 })
+            }
+            std.sync.Shared.with(x.settings, { s =>
+                out.rows.push(cat_indices_row(x.health, x.closed, name, x.uuid, s, (docs, deleted, x.totals.2, x.totals.3)))
             })
         })
     }
     render(out, c.q)
 }
 
-/// Document counts come from the published snapshot, so roots and nested rows agree with each
-/// other and publishing a write never walks the nested tables.
+/// Document counts come from the published snapshot (or held pin for disabled-refresh indices),
+/// so roots and nested rows agree with each other and publishing a write never walks the nested tables.
 priv fn view_stats(v: View, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let rows: Vec<IndexFigures> = []
     for name in v.resolve(expr)? {
         let i = v.need(name)?
+        let pinned_open = view_index_is_pinned_open(v, i)
         std.sync.Shared.with(v.indices[i], { x =>
             let shards = view_shard_count(x)
-            std.sync.Shared.with(x.published, { p =>
-                let docs: u64 = 0
-                let deleted: u64 = 0
-                for s in 0..p.shards.len() {
-                    let part = std.sync.Shared.with(p.shards[s], { h => h.snap.stats_docs() })
-                    docs += part.0
-                    deleted += part.1
+            let docs: u64 = 0
+            let deleted: u64 = 0
+            if pinned_open {
+                if x.search is .Pinned(h) {
+                    std.sync.Shared.with(h, { p =>
+                        for s in 0..p.shards.len() {
+                            let part = std.sync.Shared.with(p.shards[s], { sh => sh.snap.stats_docs() })
+                            docs += part.0
+                            deleted += part.1
+                        }
+                    })
                 }
-                rows.push(IndexFigures { name: name.clone(), uuid: x.uuid.clone(), shards, totals: (docs, deleted, x.totals.2, x.totals.3) })
-            })
+            } else {
+                std.sync.Shared.with(x.published, { p =>
+                    for s in 0..p.shards.len() {
+                        let part = std.sync.Shared.with(p.shards[s], { sh => sh.snap.stats_docs() })
+                        docs += part.0
+                        deleted += part.1
+                    }
+                })
+            }
+            rows.push(IndexFigures { name: name.clone(), uuid: x.uuid.clone(), shards, totals: (docs, deleted, x.totals.2, x.totals.3) })
         })
     }
     stats_body(rows)
@@ -338,6 +364,9 @@ priv fn readable(v: View, names: Vec<str>, ctx: ReadContext) -> bool fails { see
     let all_ok = true
     for name in names {
         let i = v.need(name)?
+        if view_index_is_pinned_open(v, i) {
+            continue
+        }
         std.sync.Shared.with(v.indices[i], { x =>
             if x.dirty && !x.closed {
                 let busy = ctx.busy
@@ -357,17 +386,32 @@ priv fn readable(v: View, names: Vec<str>, ctx: ReadContext) -> bool fails { see
     all_ok
 }
 
-priv fn view_shard(v: View, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>, fields: Option<seeker_query.SearchFields>) -> ShardOut fails { seeker_core.SeekerError } {
+priv fn view_shard(v: View, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>, fields: Option<seeker_query.SearchFields>, pinned_mapping: Option<seeker_core.IndexMapping>) -> ShardOut fails { seeker_core.SeekerError } {
     if refused is .Some(error) {
         return refused_shard(local, t.2.to_u32(), error)
     }
     let out: Option<Result<ShardOut, seeker_core.SeekerError>> = .None
     std.sync.Shared.with(v.indices[t.1], { x =>
-        std.sync.Shared.with(x.published, { p =>
-            let mapping = p.mapping.clone()
-            let done: Result<ShardOut, seeker_core.SeekerError> = try published_shard_search(p.shards[t.2], t.2.to_u32(), local, specs, has_aggs, now, mapping, fields)
-            out = .Some(move done)
-        })
+        match pinned_mapping {
+            .Some(m) => {
+                if x.search is .Pinned(h) {
+                    std.sync.Shared.with(h, { p =>
+                        let done: Result<ShardOut, seeker_core.SeekerError> = try published_shard_search(p.shards[t.2], t.2.to_u32(), local, specs, has_aggs, now, m, fields)
+                        out = .Some(move done)
+                    })
+                } else {
+                    let err: Result<ShardOut, seeker_core.SeekerError> = .Err(pin_unavailable_error(x.name))
+                    out = .Some(move err)
+                }
+            },
+            .None => {
+                std.sync.Shared.with(x.published, { p =>
+                    let mapping = p.mapping.clone()
+                    let done: Result<ShardOut, seeker_core.SeekerError> = try published_shard_search(p.shards[t.2], t.2.to_u32(), local, specs, has_aggs, now, mapping, fields)
+                    out = .Some(move done)
+                })
+            },
+        }
     })
     let .Some(done) = std.mem.replace(mut out, .None) else { fail seeker_core.SeekerError.internal("shard search did not run") }
     match move done {
@@ -429,11 +473,16 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
     let refusals: Vec<Option<seeker_core.SeekerError>> = []
     let pre_refusals: Vec<Option<seeker_core.SeekerError>> = []
     let fields: Vec<Option<seeker_query.SearchFields>> = []
+    let pinned_mappings: Vec<Option<seeker_core.IndexMapping>> = []
     let declined = false
     let fatal: Option<seeker_core.SeekerError> = .None
     let windows: Vec<u64> = []
     for name in names {
         let i = v.need(name)?
+        let pinned_mapping: Option<seeker_core.IndexMapping> = match view_pin_validate(v, i)? {
+            .Some((_, m)) => .Some(move m),
+            .None => .None,
+        }
         let shards: u64 = 0
         let max_window: u64 = 0
         let inner_window: u64 = 0
@@ -465,16 +514,29 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
             if refused is .None && !bounds.is_empty() {
                 let mappings: Vec<seeker_core.IndexMapping> = []
                 std.sync.Shared.with(v.indices[i], { x =>
-                    if x.capture is .Some(c) {
-                        std.sync.Shared.with(c, { cap =>
-                            for s in selected {
-                                if s < cap.shards.len() {
-                                    mappings.push(cap.shards[s].clone())
+                    if pinned_mapping is .Some(eff) {
+                        mappings.push(eff.clone())
+                        if x.search is .Pinned(h) {
+                            std.sync.Shared.with(h, { p =>
+                                for s in selected {
+                                    if s < p.shards.len() {
+                                        std.sync.Shared.with(p.shards[s], { sh => mappings.push(sh.mapping().clone()) })
+                                    }
                                 }
-                            }
-                        })
+                            })
+                        }
+                    } else {
+                        if x.capture is .Some(c) {
+                            std.sync.Shared.with(c, { cap =>
+                                for s in selected {
+                                    if s < cap.shards.len() {
+                                        mappings.push(cap.shards[s].clone())
+                                    }
+                                }
+                            })
+                        }
+                        std.sync.Shared.with(x.published, { p => mappings.push(p.mapping.clone()) })
                     }
-                    std.sync.Shared.with(x.published, { p => mappings.push(p.mapping.clone()) })
                 })
                 refused = bound_refusal(bounds.view_of(), mappings.view_of())
             }
@@ -488,7 +550,7 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
             // A filtered index alias rewrote this index's query; it leaves the cohort.
             declined = true
         } else if use_mapped && !local.sort.is_empty() {
-            let (found, rejection, eligible, deferred) = view_index_sort_preflight(v, i, local)?
+            let (found, rejection, eligible, deferred) = view_index_sort_preflight(v, i, local, pinned_mapping)?
             if deferred is .Some(error) && fatal is .None {
                 fatal = .Some(move error)
             }
@@ -504,6 +566,7 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
         if use_mapped {
             fields.push(move checked)
         }
+        pinned_mappings.push(move pinned_mapping)
         locals.push(move local)
     }
     if targets.is_empty() {
@@ -522,11 +585,23 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
             for t in targets {
                 let ok: bool = false
                 std.sync.Shared.with(v.indices[t.1], { x =>
-                    std.sync.Shared.with(x.published, { p =>
-                        std.sync.Shared.with(p.shards[t.2], { h =>
-                            ok = seeker_query.nested_counts_shard_ready(h, path, sort_fields.view_of())
+                    if pinned_mappings[t.0] is .Some(_) {
+                        if x.search is .Pinned(h) {
+                            std.sync.Shared.with(h, { p =>
+                                if t.2 < p.shards.len() {
+                                    std.sync.Shared.with(p.shards[t.2], { sh =>
+                                        ok = seeker_query.nested_counts_shard_ready(sh, path, sort_fields.view_of())
+                                    })
+                                }
+                            })
+                        }
+                    } else {
+                        std.sync.Shared.with(x.published, { p =>
+                            std.sync.Shared.with(p.shards[t.2], { h =>
+                                ok = seeker_query.nested_counts_shard_ready(h, path, sort_fields.view_of())
+                            })
                         })
-                    })
+                    }
                 })
                 if !ok {
                     ready = false
@@ -573,9 +648,9 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
     if targets.len() > 1 {
         let ran = std.tasks.par_map(targets.view_of(), { t =>
             let done: Result<ShardOut, seeker_core.SeekerError> = if use_mapped {
-                try view_shard(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0], fields[t.0])
+                try view_shard(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0], fields[t.0], pinned_mappings[t.0])
             } else {
-                try view_shard(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0], .None)
+                try view_shard(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0], .None, pinned_mappings[t.0])
             }
             let slot: Option<Result<ShardOut, seeker_core.SeekerError>> = .Some(move done)
             move slot
@@ -590,9 +665,9 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
     } else {
         for t in targets {
             let done: Result<ShardOut, seeker_core.SeekerError> = if use_mapped {
-                try view_shard(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0], fields[t.0])
+                try view_shard(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0], fields[t.0], pinned_mappings[t.0])
             } else {
-                try view_shard(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0], .None)
+                try view_shard(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0], .None, pinned_mappings[t.0])
             }
             outs.push(done?)
         }
@@ -629,40 +704,55 @@ priv fn view_cache_key(v: View, endpoint: str, expr: str, body: [u8], q: Vec<(st
     for name in names {
         let .Some(i) = v.find(name) else { return .None }
         let cacheable = true
-        let pin_epoch: Option<u64> = .None
-        std.sync.Shared.with(v.indices[i], { x =>
-            let shard_count = view_shard_count(x)
-            // Current limits: a dirty index's snapshot, and so its generation, can predate them.
-            let needs_pin = false
-            std.sync.Shared.with(x.settings, { s =>
-                key.push("^${s.max_result_window}/${s.inner_window()}")
-                needs_pin = !x.closed && s.refresh_interval_ms < 0
-            })
-            if needs_pin {
-                if x.search is .Pinned(h) {
-                    pin_epoch = pinned_epoch(h, x.uuid, shard_count)
-                }
-                if pin_epoch is .None {
-                    cacheable = false
-                }
-            }
-            std.sync.Shared.with(x.published, { p =>
-                // A snapshot taken mid-write does not stand for its generation.
-                if !p.clean {
-                    cacheable = false
-                }
-                std.sync.Shared.with(p.settings, { s =>
+        let pinned_open = view_index_is_pinned_open(v, i)
+        if pinned_open {
+            let validated: Result<Option<(u64, seeker_core.IndexMapping)>, seeker_core.SeekerError> = try view_pin_validate(v, i)
+            let .Ok(.Some((epoch, _))) = validated else { return .None }
+            std.sync.Shared.with(v.indices[i], { x =>
+                std.sync.Shared.with(x.settings, { s =>
                     if s.extra.get_path("requests.cache.enable") is .Some(on) {
-                        cacheable = cacheable && (on.as_str() ?? on.to_json()) != "false"
+                        if (on.as_str() ?? on.to_json()) == "false" {
+                            cacheable = false
+                        }
                     }
+                    key.push("^${s.max_result_window}/${s.inner_window()}")
                 })
                 cache_part(mut key, name)
-                key.push("@${p.gen}/${x.closed}")
-                if pin_epoch is .Some(epoch) {
-                    key.push("~$epoch")
+                key.push("@p${x.schema}/${x.closed}~$epoch:m")
+                if x.capture is .Some(c) {
+                    std.sync.Shared.with(c, { cap =>
+                        for s in 0..cap.witness.shards.len() {
+                            if s > 0 {
+                                key.push(",")
+                            }
+                            key.push("${cap.witness.shards[s].1}")
+                        }
+                    })
+                } else {
+                    cacheable = false
                 }
             })
-        })
+        } else {
+            std.sync.Shared.with(v.indices[i], { x =>
+                // Current limits: a dirty index's snapshot, and so its generation, can predate them.
+                std.sync.Shared.with(x.settings, { s =>
+                    if s.extra.get_path("requests.cache.enable") is .Some(on) {
+                        if (on.as_str() ?? on.to_json()) == "false" {
+                            cacheable = false
+                        }
+                    }
+                    key.push("^${s.max_result_window}/${s.inner_window()}")
+                })
+                std.sync.Shared.with(x.published, { p =>
+                    // A snapshot taken mid-write does not stand for its generation.
+                    if !p.clean {
+                        cacheable = false
+                    }
+                    cache_part(mut key, name)
+                    key.push("@${p.gen}/${x.closed}")
+                })
+            })
+        }
         if !cacheable {
             return .None
         }
@@ -839,6 +929,17 @@ priv fn view_analyze(v: View, target: str, body: seeker_core.JsonVal) -> Option<
 
 /// The snapshot's mapping plus the fields added by writes since.
 priv fn write_mapping(x: ViewIndex, p: PublishedIndex) -> seeker_core.IndexMapping {
+    if x.capture is .Some(c) {
+        let complete: Option<seeker_core.IndexMapping> = .None
+        std.sync.Shared.with(c, { cap =>
+            if cap.merged is .Some(m) {
+                complete = .Some(m.clone())
+            }
+        })
+        if complete is .Some(m) {
+            return move m
+        }
+    }
     let merged = p.mapping.clone()
     if x.capture is .Some(c) {
         std.sync.Shared.with(c, { cap =>
@@ -852,23 +953,54 @@ priv fn write_mapping(x: ViewIndex, p: PublishedIndex) -> seeker_core.IndexMappi
     merged
 }
 
-/// The term vectors of an inline document. `None` when the request reads a stored one.
+/// The term vectors of an inline document. `None` when the request reads a stored one or
+/// needs a realtime refresh of a dirty pinned index.
 priv fn view_vectors(v: View, ctx: ReadContext, target: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> Option<seeker_core.JsonVal> needs { std.sys.Clock } fails { seeker_core.SeekerError } {
     let .Some(doc) = body.get("doc") else { return .None }
     let started = std.sys.Clock.now()
     let i = v.single(target)?
     let name = ""
     let closed = false
+    let dirty = false
     std.sync.Shared.with(v.indices[i], { x =>
         name = x.name.clone()
         closed = x.closed
+        dirty = x.dirty
     })
     if closed {
         fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$name]")
     }
-    let names: Vec<str> = [name.clone()]
-    if !readable(v, names, ctx)? {
-        return .None
+    if view_index_is_pinned_open(v, i) {
+        if vector_realtime(body, q) {
+            if dirty {
+                return .None
+            }
+        } else {
+            let _ = view_pin_validate(v, i)?
+            let out = jobj0()
+            let shards: u64 = 0
+            let found = false
+            std.sync.Shared.with(v.indices[i], { x =>
+                if x.search is .Pinned(h) {
+                    std.sync.Shared.with(h, { p =>
+                        shards = p.shards.len()
+                        out = published_vectors(p.shards.view_of(), name, doc, body, q)
+                        found = true
+                    })
+                }
+            })
+            if !found {
+                fail pin_unavailable_error(name)
+            }
+            check_inline_routing(shards, vector_routing(body, q))?
+            out.set_field("took", ju(((std.sys.Clock.now() - started) / 1_000_000)))
+            return .Some(move out)
+        }
+    } else {
+        let names: Vec<str> = [name.clone()]
+        if !readable(v, names, ctx)? {
+            return .None
+        }
     }
     let out = jobj0()
     let shards: u64 = 0

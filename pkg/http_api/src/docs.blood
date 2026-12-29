@@ -13,9 +13,10 @@ fn lines_of(text: str) -> Vec<view str> {
 }
 
 /// Honors `?refresh`: the written index becomes searchable before the reply.
+/// Open single-node disabled-refresh indices are never auto-prepared by unrelated writes.
 pub fn BloodseekerEngine.after_write(mut e: BloodseekerEngine, target: str, q: Vec<(str, str)>) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     for i in 0..e.indices.len() {
-        if flag(q, "refresh") && !e.indices[i].closed {
+        if flag(q, "refresh") && !e.indices[i].closed && !e.is_pinned_open(i) {
             e.prepare(i)?
         }
         // Keep the translog bounded.
@@ -23,6 +24,42 @@ pub fn BloodseekerEngine.after_write(mut e: BloodseekerEngine, target: str, q: V
             if e.indices[i].shards[s].shard.stats().translog_ops > 50000 {
                 e.flush_index(i)?
                 break
+            }
+        }
+    }
+    let _ = target
+}
+
+/// Validates every `refresh` query parameter before a by-query or reindex write executes.
+fn check_by_query_refresh(q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
+    for p in q {
+        if p.0 == "refresh" && p.1 != "true" && p.1 != "false" && !p.1.is_empty() {
+            fail bad_boolean(p.1)
+        }
+    }
+}
+
+/// Honors `?refresh` after `_reindex`, `_update_by_query`, or `_delete_by_query`: prepares open
+/// live indices and refreshes all shards of touched open single-node disabled-refresh indices.
+fn BloodseekerEngine.after_by_query_write(mut e: BloodseekerEngine, target: str, q: Vec<(str, str)>) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let refresh = last_param(q, "refresh") ?? "false"
+    let wants_refresh = refresh == "true" || refresh.is_empty()
+    for i in 0..e.indices.len() {
+        if wants_refresh && !e.indices[i].closed && !e.is_pinned_open(i) {
+            e.prepare(i)?
+        }
+        // Keep the translog bounded.
+        for s in 0..e.indices[i].shards.len() {
+            if e.indices[i].shards[s].shard.stats().translog_ops > 50000 {
+                e.flush_index(i)?
+                break
+            }
+        }
+    }
+    if wants_refresh && e.cm.raft.peers.is_empty() {
+        for i in 0..e.indices.len() {
+            if e.is_pinned_open(i) && e.indices[i].touched.len() > 0 {
+                e.refresh_pin(i)?
             }
         }
     }
@@ -1179,6 +1216,50 @@ pub fn BloodseekerEngine.scroll(mut e: BloodseekerEngine, c: Call, body: [u8]) -
 
 pub fn BloodseekerEngine.explain(mut e: BloodseekerEngine, target: str, id: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let i = e.single(target)?
+    if e.is_pinned_open(i) {
+        let _ = e.engine_pin_validate(i)?
+        let query = seeker_query.parse_query(search_request(body, q)?.query)?
+        let name = e.indices[i].name.clone()
+        let now = now_ms()
+        let .Some(pin) = e.indices[i].pin else { fail e.pin_unavailable(i) }
+        let out: Option<Result<Option<seeker_core.JsonVal>, seeker_core.SeekerError>> = .None
+        std.sync.Shared.with(pin, { p =>
+            let found_reply: Result<Option<seeker_core.JsonVal>, seeker_core.SeekerError> = .Ok(.None)
+            for s in 0..p.shards.len() {
+                let done: Result<Option<seeker_core.JsonVal>, seeker_core.SeekerError> = std.sync.Shared.with(p.shards[s], { h =>
+                    let found = h.snap.r_doc_id_for_external_id(id)
+                    match found {
+                        .Some(doc) => {
+                            let ran: Result<seeker_core.Explanation, seeker_core.SeekerError> = try seeker_query.explain_doc(h, query, doc, now)
+                            match move ran {
+                                .Ok(why) => .Ok(.Some(jo([("_index", js(name)), ("_id", js(id)), ("matched", jb(why.value > 0.0)), ("explanation", seeker_core.Explanation.to_json(why))]))),
+                                .Err(err) => .Err(err.clone()),
+                            }
+                        },
+                        .None => .Ok(.None),
+                    }
+                })
+                match move done {
+                    .Ok(.Some(reply)) => {
+                        found_reply = .Ok(.Some(move reply))
+                        break
+                    },
+                    .Ok(.None) => {},
+                    .Err(err) => {
+                        found_reply = .Err(err.clone())
+                        break
+                    },
+                }
+            }
+            out = .Some(move found_reply)
+        })
+        let .Some(done) = std.mem.replace(mut out, .None) else { fail e.pin_unavailable(i) }
+        return match move done {
+            .Ok(.Some(reply)) => move reply,
+            .Ok(.None) => jo([("_index", js(name)), ("_id", js(id)), ("matched", jb(false))]),
+            .Err(err) => fail err.clone(),
+        }
+    }
     e.prepare(i)?
     let query = seeker_query.parse_query(search_request(body, q)?.query)?
     let name = e.indices[i].name.clone()
@@ -1213,6 +1294,54 @@ pub fn BloodseekerEngine.termvectors(mut e: BloodseekerEngine, target: str, id: 
 priv fn BloodseekerEngine.one_termvectors(mut e: BloodseekerEngine, target: str, id: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, mut totals: Map<str, Vec<u64>>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
     let i = e.single(target)?
+    if e.is_pinned_open(i) && !vector_realtime(body, q) {
+        let _ = e.engine_pin_validate(i)?
+        let routing = vector_routing(body, q)
+        let .Some(pin) = e.indices[i].pin else { fail e.pin_unavailable(i) }
+        if body.get("doc") is .Some(doc) {
+            let shards: u64 = 0
+            let out = jobj0()
+            std.sync.Shared.with(pin, { p =>
+                shards = p.shards.len()
+                out = published_vectors(p.shards.view_of(), e.indices[i].name, doc, body, q)
+            })
+            check_inline_routing(shards, routing)?
+            out.set_field("took", ju(((std.sys.Clock.now() - started) / 1_000_000)))
+            return out
+        }
+        let first = shard_of(e, i, id, routing)
+        let order: Vec<u64> = [first]
+        if routing.is_empty() {
+            for s in 0..e.indices[i].shards.len() {
+                if s != first {
+                    order.push(s)
+                }
+            }
+        }
+        let found: Option<seeker_core.JsonVal> = .None
+        std.sync.Shared.with(pin, { p =>
+            for s in order {
+                if s >= p.shards.len() {
+                    continue
+                }
+                let one = std.sync.Shared.with(p.shards[s], { h =>
+                    stored_vectors_published(h, s, id, body, q, mut totals)
+                })
+                if one is .Some(reply) {
+                    found = .Some(move reply)
+                    break
+                }
+            }
+        })
+        if found is .Some(reply) {
+            let out = reply.clone()
+            out.set_field("took", ju(((std.sys.Clock.now() - started) / 1_000_000)))
+            return out
+        }
+        let out = missing_vectors(e.indices[i].name, id)
+        out.set_field("took", ju(((std.sys.Clock.now() - started) / 1_000_000)))
+        return out
+    }
     e.prepare(i)?
     let routing = vector_routing(body, q)
     if body.get("doc") is .Some(doc) {

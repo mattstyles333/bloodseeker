@@ -123,19 +123,21 @@ fn BloodseekerEngine.cache_key(e: BloodseekerEngine, endpoint: str, expr: str, b
                 return .None
             }
         }
-        let pin_epoch: Option<u64> = .None
-        if !e.indices[i].closed && e.indices[i].settings.refresh_interval_ms < 0 {
-            if e.indices[i].pin is .Some(h) {
-                pin_epoch = pinned_epoch(h, e.indices[i].uuid, e.indices[i].shards.len())
+        key.push("^${e.indices[i].settings.max_result_window}/${e.indices[i].settings.inner_window()}")
+        if e.is_pinned_open(i) {
+            let validated: Result<Option<(u64, seeker_core.IndexMapping)>, seeker_core.SeekerError> = try e.engine_pin_validate(i)
+            let .Ok(.Some((epoch, _))) = validated else { return .None }
+            cache_part(mut key, name)
+            key.push("@p${e.indices[i].schema}/${e.indices[i].closed}~$epoch:m")
+            for s in 0..e.indices[i].shards.len() {
+                if s > 0 {
+                    key.push(",")
+                }
+                key.push("${e.indices[i].shards[s].shard.mapping_id()}")
             }
-            if pin_epoch is .None {
-                return .None
-            }
-        }
-        cache_part(mut key, name)
-        key.push("@${e.indices[i].gen}/${e.indices[i].closed}")
-        if pin_epoch is .Some(epoch) {
-            key.push("~$epoch")
+        } else {
+            cache_part(mut key, name)
+            key.push("@${e.indices[i].gen}/${e.indices[i].closed}")
         }
         if alias_filter(e.cm.cluster.aliases, expr, name) is .Some(f) {
             let filter = f.to_json()

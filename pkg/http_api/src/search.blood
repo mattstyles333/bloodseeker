@@ -280,10 +280,11 @@ struct SearchTargetFlags {
 }
 
 /// One request per open index with selected shards, every `(request, index, shard)` it has to
-/// search, for each request why its index refuses the window, and the preflighted sort fields
-/// when `flags.mapped`. The last result is false when any index declines the simple cohort: the
-/// whole request then runs strict, with its original refusals and no preflighted fields.
-fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest, names: Vec<str>, specs: [seeker_agg.AggSpec], selection: ShardSelection, flags: SearchTargetFlags) -> (Vec<seeker_core.SearchRequest>, Vec<(u64, u64, u64)>, Vec<Option<seeker_core.SeekerError>>, Vec<Option<seeker_query.SearchFields>>, bool) fails { seeker_core.SeekerError } {
+/// search, for each request why its index refuses the window, the preflighted sort fields when
+/// `flags.mapped`, and the validated pinned effective mapping for disabled-refresh indices. The
+/// last result is false when any index declines the simple cohort: the whole request then runs
+/// strict, with its original refusals and no preflighted fields.
+fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest, names: Vec<str>, specs: [seeker_agg.AggSpec], selection: ShardSelection, flags: SearchTargetFlags) -> (Vec<seeker_core.SearchRequest>, Vec<(u64, u64, u64)>, Vec<Option<seeker_core.SeekerError>>, Vec<Option<seeker_query.SearchFields>>, Vec<Option<seeker_core.IndexMapping>>, bool) fails { seeker_core.SeekerError } {
     let nested_ok = flags.nested_ok
     let mapped = flags.mapped
     let locals: Vec<seeker_core.SearchRequest> = []
@@ -291,12 +292,17 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
     let refusals: Vec<Option<seeker_core.SeekerError>> = []
     let pre_refusals: Vec<Option<seeker_core.SeekerError>> = []
     let all_fields: Vec<Option<seeker_query.SearchFields>> = []
+    let pinned_mappings: Vec<Option<seeker_core.IndexMapping>> = []
     let declined = false
     let fatal: Option<seeker_core.SeekerError> = .None
     for name in names {
         let i = e.need(name)?
         if e.indices[i].closed {
             continue
+        }
+        let pinned_mapping: Option<seeker_core.IndexMapping> = match e.engine_pin_validate(i)? {
+            .Some((_, m)) => .Some(move m),
+            .None => .None,
         }
         let shards = e.indices[i].shards.len()
         let selected = selected_shards(selection, shards)?
@@ -312,9 +318,23 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
             refused = index_inner_refusal(req, local, specs, e.indices[i].settings.inner_window())
             let bounds = seeker_query.malformed_range_bounds(local.query, local.post_filter)
             if refused is .None && !bounds.is_empty() {
-                let mappings: Vec<seeker_core.IndexMapping> = [e.indices[i].mapping.clone()]
-                for s in selected {
-                    mappings.push(e.indices[i].shards[s].shard.current_mapping())
+                let mappings: Vec<seeker_core.IndexMapping> = []
+                if pinned_mapping is .Some(eff) {
+                    mappings.push(eff.clone())
+                    if e.indices[i].pin is .Some(pin) {
+                        std.sync.Shared.with(pin, { p =>
+                            for s in selected {
+                                if s < p.shards.len() {
+                                    std.sync.Shared.with(p.shards[s], { h => mappings.push(h.mapping().clone()) })
+                                }
+                            }
+                        })
+                    }
+                } else {
+                    mappings.push(e.indices[i].mapping.clone())
+                    for s in selected {
+                        mappings.push(e.indices[i].shards[s].shard.current_mapping())
+                    }
                 }
                 refused = bound_refusal(bounds.view_of(), mappings.view_of())
             }
@@ -328,7 +348,21 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
             // A filtered index alias rewrote this index's query; it leaves the cohort.
             declined = true
         } else if mapped && !local.sort.is_empty() {
-            let (found, rejection, eligible, deferred) = engine_index_sort_preflight(e, i, local)
+            let preflight: (seeker_query.SearchFields, Option<seeker_core.SeekerError>, bool, Option<seeker_core.SeekerError>) = if pinned_mapping is .Some(eff) {
+                if e.indices[i].pin is .Some(pin) {
+                    let ran: Option<(seeker_query.SearchFields, Option<seeker_core.SeekerError>, bool, Option<seeker_core.SeekerError>)> = .None
+                    std.sync.Shared.with(pin, { p =>
+                        ran = .Some(published_index_sort_preflight(p, eff, local))
+                    })
+                    let .Some(done) = std.mem.replace(mut ran, .None) else { fail e.pin_unavailable(i) }
+                    move done
+                } else {
+                    fail e.pin_unavailable(i)
+                }
+            } else {
+                engine_index_sort_preflight(e, i, local)
+            }
+            let (found, rejection, eligible, deferred) = move preflight
             if deferred is .Some(error) && fatal is .None {
                 fatal = .Some(move error)
             }
@@ -344,6 +378,7 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
         if mapped {
             all_fields.push(move checked)
         }
+        pinned_mappings.push(move pinned_mapping)
         locals.push(move local)
     }
     if req.nested_count_read {
@@ -357,7 +392,21 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
                 sort_fields = found.1
             }
             for t in targets {
-                if !seeker_query.nested_counts_shard_ready(e.indices[t.1].shards[t.2], path, sort_fields.view_of()) {
+                let ok = false
+                if pinned_mappings[t.0] is .Some(_) {
+                    if e.indices[t.1].pin is .Some(pin) {
+                        std.sync.Shared.with(pin, { p =>
+                            if t.2 < p.shards.len() {
+                                std.sync.Shared.with(p.shards[t.2], { h =>
+                                    ok = seeker_query.nested_counts_shard_ready(h, path, sort_fields.view_of())
+                                })
+                            }
+                        })
+                    }
+                } else {
+                    ok = seeker_query.nested_counts_shard_ready(e.indices[t.1].shards[t.2], path, sort_fields.view_of())
+                }
+                if !ok {
                     ready = false
                     break
                 }
@@ -380,7 +429,7 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
             }
         }
     }
-    (move locals, move targets, move refusals, if effective { move all_fields } else { [] }, effective)
+    (move locals, move targets, move refusals, if effective { move all_fields } else { [] }, move pinned_mappings, effective)
 }
 
 /// Makes only the selected dirty shards of index `i` searchable.
@@ -431,9 +480,22 @@ struct ShardOut {
     pub blocked: Option<BlockedShard>,
 }
 
-fn BloodseekerEngine.search_shard(e: BloodseekerEngine, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>, fields: Option<seeker_query.SearchFields>) -> ShardOut fails { seeker_core.SeekerError } {
+fn BloodseekerEngine.search_shard(e: BloodseekerEngine, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>, fields: Option<seeker_query.SearchFields>, pinned_mapping: Option<seeker_core.IndexMapping>) -> ShardOut fails { seeker_core.SeekerError } {
     if refused is .Some(error) {
         return refused_shard(local, t.2.to_u32(), error)
+    }
+    if pinned_mapping is .Some(m) {
+        let .Some(pin) = e.indices[t.1].pin else { fail e.pin_unavailable(t.1) }
+        let out: Option<Result<ShardOut, seeker_core.SeekerError>> = .None
+        std.sync.Shared.with(pin, { p =>
+            let done: Result<ShardOut, seeker_core.SeekerError> = try published_shard_search(p.shards[t.2], t.2.to_u32(), local, specs, has_aggs, now, m, fields)
+            out = .Some(move done)
+        })
+        let .Some(done) = std.mem.replace(mut out, .None) else { fail e.pin_unavailable(t.1) }
+        return match move done {
+            .Ok(found) => found,
+            .Err(err) => fail err.clone(),
+        }
     }
     let mapping = e.merged_mapping(t.1)
     search_reader_optional(e.indices[t.1].shards[t.2], t.2.to_u32(), local, specs, has_aggs, now, mapping, fields)?
@@ -740,12 +802,12 @@ priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str,
     let specs = seeker_agg.parse_aggs(req.aggs)?
     for name in names {
         let i = e.need(name)?
-        if !e.indices[i].closed {
+        if !e.indices[i].closed && !e.is_pinned_open(i) {
             e.prepare_search_shards(i, selection)?
         }
     }
     let use_mapped = mapped && sort_mapped_read(req)
-    let (locals, targets, base_refusals, fields, effective_mapped) = e.search_targets(expr, req, names, specs.view_of(), selection, SearchTargetFlags { nested_ok, mapped: use_mapped })?
+    let (locals, targets, base_refusals, fields, pinned_mappings, effective_mapped) = e.search_targets(expr, req, names, specs.view_of(), selection, SearchTargetFlags { nested_ok, mapped: use_mapped })?
     let use_mapped = use_mapped && effective_mapped
     let refusals: Vec<Option<seeker_core.SeekerError>> = []
     for k in 0..base_refusals.len() {
@@ -782,9 +844,9 @@ priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str,
     let outs: Vec<ShardOut> = []
     for t in targets {
         let done: Result<ShardOut, seeker_core.SeekerError> = if use_mapped {
-            try e.search_shard(t, locals[t.0], specs, has_aggs, now, refusals[t.0], fields[t.0])
+            try e.search_shard(t, locals[t.0], specs, has_aggs, now, refusals[t.0], fields[t.0], pinned_mappings[t.0])
         } else {
-            try e.search_shard(t, locals[t.0], specs, has_aggs, now, refusals[t.0], .None)
+            try e.search_shard(t, locals[t.0], specs, has_aggs, now, refusals[t.0], .None, pinned_mappings[t.0])
         }
         outs.push(done?)
     }
@@ -800,7 +862,24 @@ priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str,
             let found: Vec<Vec<Vec<seeker_query.GroupHits>>> = []
             for k in 0..targets.len() {
                 let t = targets[k]
-                found.push(seeker_query.expand_groups(e.indices[t.1].shards[t.2], locals[t.0], collapse, keys.view_of(), active[k].view_of(), now, e.merged_mapping(t.1))?)
+                if pinned_mappings[t.0] is .Some(m) {
+                    let .Some(pin) = e.indices[t.1].pin else { fail e.pin_unavailable(t.1) }
+                    let expanded: Option<Result<Vec<Vec<seeker_query.GroupHits>>, seeker_core.SeekerError>> = .None
+                    std.sync.Shared.with(pin, { p =>
+                        let done: Result<Vec<Vec<seeker_query.GroupHits>>, seeker_core.SeekerError> = std.sync.Shared.with(p.shards[t.2], { h =>
+                            let ran: Result<Vec<Vec<seeker_query.GroupHits>>, seeker_core.SeekerError> = try seeker_query.expand_groups(h, locals[t.0], collapse, keys.view_of(), active[k].view_of(), now, m.clone())
+                            move ran
+                        })
+                        expanded = .Some(move done)
+                    })
+                    let .Some(done) = std.mem.replace(mut expanded, .None) else { fail e.pin_unavailable(t.1) }
+                    match move done {
+                        .Ok(groups) => found.push(move groups),
+                        .Err(err) => fail err.clone(),
+                    }
+                } else {
+                    found.push(seeker_query.expand_groups(e.indices[t.1].shards[t.2], locals[t.0], collapse, keys.view_of(), active[k].view_of(), now, e.merged_mapping(t.1))?)
+                }
             }
             add_expansions(mut merged, collapse, found, active)
         }

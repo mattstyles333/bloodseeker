@@ -83,13 +83,13 @@ fn engine_decline_seen(e: BloodseekerEngine, i: u64, local: seeker_core.SearchRe
 }
 
 /// The published snapshot's own decline traits, as `engine_decline_seen`.
-fn published_decline_seen(p: PublishedIndex, local: seeker_core.SearchRequest) -> bool {
+fn published_decline_seen(p: PublishedIndex, effective: seeker_core.IndexMapping, local: seeker_core.SearchRequest) -> bool {
     let at: u64 = 0
     for spec in local.sort {
         if field_sort_of(spec) is .Some(pair) {
             let field = pair.0.clone()
             let seen = false
-            if p.mapping.lookup_field(field) is .Some(def) {
+            if effective.lookup_field(field) is .Some(def) {
                 seen = true
                 if seeker_query.decline_trait(def, field) {
                     return true
@@ -163,14 +163,14 @@ fn engine_index_sort_preflight(e: BloodseekerEngine, i: u64, local: seeker_core.
 
 /// The preflighted sort fields of one index's request from a published snapshot's mapping
 /// and all of its shard snapshots, declined, refused and deferred exactly as the engine's.
-fn published_index_sort_preflight(p: PublishedIndex, local: seeker_core.SearchRequest) -> (seeker_query.SearchFields, Option<seeker_core.SeekerError>, bool, Option<seeker_core.SeekerError>) {
+fn published_index_sort_preflight(p: PublishedIndex, effective: seeker_core.IndexMapping, local: seeker_core.SearchRequest) -> (seeker_query.SearchFields, Option<seeker_core.SeekerError>, bool, Option<seeker_core.SeekerError>) {
     let fields = seeker_query.SearchFields.new(local)
     if !seeker_query.simple_sort_shape(local) {
         return (move fields, .None, false, .None)
     }
-    let added: Result<(), seeker_core.SeekerError> = try fields.add(p.mapping)
+    let added: Result<(), seeker_core.SeekerError> = try fields.add(effective)
     match move added {
-        .Err(err) => return if published_decline_seen(p, local) { (move fields, .None, false, .None) } else { (move fields, .None, true, .Some(move err)) },
+        .Err(err) => return if published_decline_seen(p, effective, local) { (move fields, .None, false, .None) } else { (move fields, .None, true, .Some(move err)) },
         .Ok(_) => {},
     }
     for s in 0..p.shards.len() {
@@ -180,7 +180,7 @@ fn published_index_sort_preflight(p: PublishedIndex, local: seeker_core.SearchRe
         })
         match move observed {
             .Ok(_) => {},
-            .Err(err) => return if published_decline_seen(p, local) { (move fields, .None, false, .None) } else { (move fields, .None, true, .Some(move err)) },
+            .Err(err) => return if published_decline_seen(p, effective, local) { (move fields, .None, false, .None) } else { (move fields, .None, true, .Some(move err)) },
         }
     }
     match fields.check_simple(local) {
@@ -190,14 +190,29 @@ fn published_index_sort_preflight(p: PublishedIndex, local: seeker_core.SearchRe
 }
 
 /// One index in the published view, preflighted inside the same published snapshot its
-/// shards belong to.
-fn view_index_sort_preflight(v: View, i: u64, local: seeker_core.SearchRequest) -> (seeker_query.SearchFields, Option<seeker_core.SeekerError>, bool, Option<seeker_core.SeekerError>) fails { seeker_core.SeekerError } {
+/// shards belong to. When `pinned_mapping` is provided, fails closed unless `x.search` is `.Pinned`.
+fn view_index_sort_preflight(v: View, i: u64, local: seeker_core.SearchRequest, pinned_mapping: Option<seeker_core.IndexMapping>) -> (seeker_query.SearchFields, Option<seeker_core.SeekerError>, bool, Option<seeker_core.SeekerError>) fails { seeker_core.SeekerError } {
     let out: Option<Result<(seeker_query.SearchFields, Option<seeker_core.SeekerError>, bool, Option<seeker_core.SeekerError>), seeker_core.SeekerError>> = .None
     std.sync.Shared.with(v.indices[i], { x =>
-        std.sync.Shared.with(x.published, { p =>
-            let ran: Result<(seeker_query.SearchFields, Option<seeker_core.SeekerError>, bool, Option<seeker_core.SeekerError>), seeker_core.SeekerError> = .Ok(published_index_sort_preflight(p, local))
-            out = .Some(move ran)
-        })
+        match pinned_mapping {
+            .Some(m) => {
+                if x.search is .Pinned(h) {
+                    std.sync.Shared.with(h, { p =>
+                        let ran: Result<(seeker_query.SearchFields, Option<seeker_core.SeekerError>, bool, Option<seeker_core.SeekerError>), seeker_core.SeekerError> = .Ok(published_index_sort_preflight(p, m, local))
+                        out = .Some(move ran)
+                    })
+                } else {
+                    let err: Result<(seeker_query.SearchFields, Option<seeker_core.SeekerError>, bool, Option<seeker_core.SeekerError>), seeker_core.SeekerError> = .Err(pin_unavailable_error(x.name))
+                    out = .Some(move err)
+                }
+            },
+            .None => {
+                std.sync.Shared.with(x.published, { p =>
+                    let ran: Result<(seeker_query.SearchFields, Option<seeker_core.SeekerError>, bool, Option<seeker_core.SeekerError>), seeker_core.SeekerError> = .Ok(published_index_sort_preflight(p, p.mapping, local))
+                    out = .Some(move ran)
+                })
+            },
+        }
     })
     let .Some(done) = std.mem.replace(mut out, .None) else { fail seeker_core.SeekerError.internal("sort preflight did not run") }
     match move done {

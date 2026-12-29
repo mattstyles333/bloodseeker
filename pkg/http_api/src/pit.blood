@@ -229,10 +229,17 @@ priv fn BloodseekerEngine.open_pit(mut e: BloodseekerEngine, expr: str, q: Vec<(
         fail seeker_core.SeekerError.new(429, "too_many_pit_contexts_exception", "too many open point in time contexts")
     }
     let names = e.resolve(expr)?
-    // Every index is refreshed before any is captured, so a failure leaves nothing to release.
+    // Validate every disabled-refresh index before preparing any live sibling.
     for name in names {
         let i = e.need(name)?
         if !e.indices[i].closed {
+            let _ = e.engine_pin_validate(i)?
+        }
+    }
+    // Every live index is refreshed before any is captured, so a failure leaves nothing to release.
+    for name in names {
+        let i = e.need(name)?
+        if !e.indices[i].closed && !e.is_pinned_open(i) {
             e.prepare(i)?
         }
     }
@@ -266,8 +273,14 @@ priv fn BloodseekerEngine.open_pit(mut e: BloodseekerEngine, expr: str, q: Vec<(
     (move id, shards, now)
 }
 
-/// The index's snapshot, shared with an open context that saw the same contents.
+/// The index's snapshot, shared with an open context that saw the same contents, or the
+/// index's held pin for an open single-node disabled-refresh index.
 priv fn BloodseekerEngine.freeze_index(e: BloodseekerEngine, i: u64) -> std.sync.Shared<PublishedIndex> {
+    if e.is_pinned_open(i) {
+        if e.indices[i].pin is .Some(h) {
+            return std.sync.Shared.share(h)
+        }
+    }
     for k in 0..e.pits.contexts.len() {
         for n in 0..e.pits.contexts[k].indices.len() {
             // A restored index can repeat another's uuid, gen and schema, so the name and slot stamps must match too.
@@ -365,8 +378,30 @@ fn BloodseekerEngine.close_pit(mut e: BloodseekerEngine, body: [u8]) -> HttpResp
     coded(if freed == 0 { 404 } else { 200 }, jo([("succeeded", jb(true)), ("num_freed", ju(freed))]))
 }
 
+/// A `_search` carrying `pit` from a split-server concurrent read, borrowing the live view
+/// for current mapping resolution when detached.
+fn BloodseekerEngine.pit_search_with_hub(e: BloodseekerEngine, hub: std.sync.Shared<std.sync.Mutex<Hub>>, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, q: Vec<(str, str)>) -> seeker_core.SearchResponse needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    let live_view: Option<std.sync.Shared<View>> = if e.split { hub_view(hub) } else { .None }
+    let ran: Result<seeker_core.SearchResponse, seeker_core.SeekerError> = try e.pit_search_with_view(expr, body, req, q, live_view)
+    drop_view(move live_view)
+    match move ran {
+        .Ok(resp) => move resp,
+        .Err(err) => fail err.clone(),
+    }
+}
+
 /// A `_search` carrying `pit`. It reads only the frozen snapshots, never the live shards.
 fn BloodseekerEngine.pit_search(e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, q: Vec<(str, str)>) -> seeker_core.SearchResponse needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    let none_view: Option<std.sync.Shared<View>> = .None
+    let ran: Result<seeker_core.SearchResponse, seeker_core.SeekerError> = try e.pit_search_with_view(expr, body, req, q, none_view)
+    drop_view(move none_view)
+    match move ran {
+        .Ok(resp) => move resp,
+        .Err(err) => fail err.clone(),
+    }
+}
+
+priv fn BloodseekerEngine.pit_search_with_view(e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, q: Vec<(str, str)>, live_view: Option<std.sync.Shared<View>>) -> seeker_core.SearchResponse needs { std.sys.Clock } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
     let now = now_ms()
     let .Some(id) = req.pit_id else { fail seeker_core.SeekerError.internal("search has no point in time") }
@@ -410,19 +445,67 @@ fn BloodseekerEngine.pit_search(e: BloodseekerEngine, expr: str, body: seeker_co
         let plan = rrf_plan(body, req, rank)
         let lists: Vec<Vec<seeker_core.SearchHit>> = []
         for one in plan.requests {
-            let found = e.frozen_search(k, one, now)?
+            let found = e.frozen_search(k, one, now, live_view)?
             lists.push(found.hits.clone())
         }
         resp = rrf_reply(req, plan, lists)
     } else {
-        resp = e.frozen_search(k, req, now)?
+        resp = e.frozen_search(k, req, now, live_view)?
     }
     resp.pit_id = .Some(id.clone())
     resp.took_ms = (std.sys.Clock.now() - started) / 1_000_000
     resp
 }
 
-priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, req: seeker_core.SearchRequest, now: i64) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
+/// Resolves the current index mapping for a PIT context entry. When detached in a split server,
+/// prefers the matching live view capture's complete merged mapping, falling back to merging
+/// declared and per-shard mappings onto `p_mapping` without failing on conflicts.
+priv fn pit_current_mapping(e: BloodseekerEngine, i: u64, p_mapping: seeker_core.IndexMapping, live_view: Option<std.sync.Shared<View>>) -> seeker_core.IndexMapping {
+    if !e.indices[i].shards.is_empty() {
+        return e.merged_mapping(i)
+    }
+    let resolved: Option<seeker_core.IndexMapping> = .None
+    if live_view is .Some(vh) {
+        std.sync.Shared.with(vh, { v =>
+            if v.find(e.indices[i].name) is .Some(at) {
+                std.sync.Shared.with(v.indices[at], { x =>
+                    if x.uuid == e.indices[i].uuid {
+                        if x.capture is .Some(c) {
+                            std.sync.Shared.with(c, { cap =>
+                                if cap.merged is .Some(m) {
+                                    resolved = .Some(m.clone())
+                                } else {
+                                    let merged = p_mapping.clone()
+                                    if try { seeker_core.IndexMapping.merge(mut merged, e.indices[i].mapping)? } is .Err(_) {
+                                        // keep base mapping on conflict
+                                    }
+                                    for s in 0..cap.shards.len() {
+                                        if try { seeker_core.IndexMapping.merge(mut merged, cap.shards[s])? } is .Err(_) {
+                                            continue
+                                        }
+                                    }
+                                    resolved = .Some(move merged)
+                                }
+                            })
+                        }
+                    }
+                })
+            }
+        })
+    }
+    match move resolved {
+        .Some(m) => move m,
+        .None => {
+            let merged = p_mapping.clone()
+            if try { seeker_core.IndexMapping.merge(mut merged, e.indices[i].mapping)? } is .Err(_) {
+                // keep base mapping on conflict
+            }
+            move merged
+        },
+    }
+}
+
+priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, req: seeker_core.SearchRequest, now: i64, live_view: Option<std.sync.Shared<View>>) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
     let has_aggs = !fields_of(req.aggs).is_empty()
     let specs = seeker_agg.parse_aggs(req.aggs)?
     let count = e.pits.contexts[k].indices.len()
@@ -441,25 +524,30 @@ priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, req: seeke
         }
     }
     let locals: Vec<seeker_core.SearchRequest> = []
+    let current_mappings: Vec<seeker_core.IndexMapping> = []
     let outs: Vec<ShardOut> = []
     for n in 0..count {
         let name = e.pits.contexts[k].indices[n].name.clone()
+        let i = e.need(name)?
         let local = local_request(e.pits.contexts[k].aliases, e.pits.contexts[k].expr, name, req)
         // The current limits, not those of the open-time clone. `pit_lost_index` has made sure
         // the name is still the same index.
+        let current_window = e.indices[i].settings.max_result_window
         let refused: Option<seeker_core.SeekerError> = .None
-        let max_window: u64 = 0
         if source_checked(req) {
-            let i = e.need(name)?
-            max_window = e.indices[i].settings.max_result_window
             refused = index_inner_refusal(req, local, specs.view_of(), e.indices[i].settings.inner_window())
         }
         if expands && shards > 1 {
             defer_expansion(mut local)
         }
+        let p_mapping: Option<seeker_core.IndexMapping> = .None
+        std.sync.Shared.with(e.pits.contexts[k].indices[n].frozen, { p => p_mapping = .Some(p.mapping.clone()) })
+        let .Some(base_mapping) = move p_mapping else { fail seeker_core.SeekerError.internal("missing frozen mapping") }
+        let current_mapping = pit_current_mapping(e, i, base_mapping, live_view)
+        current_mappings.push(current_mapping.clone())
         let done: Option<Result<Vec<ShardOut>, seeker_core.SeekerError>> = .None
         std.sync.Shared.with(e.pits.contexts[k].indices[n].frozen, { p =>
-            let ran: Result<Vec<ShardOut>, seeker_core.SeekerError> = try frozen_shards(p, req, local, specs, has_aggs, now, refused, max_window)
+            let ran: Result<Vec<ShardOut>, seeker_core.SeekerError> = try frozen_shards(p, req, local, specs, has_aggs, now, refused, current_window, current_mapping)
             done = .Some(move ran)
         })
         let .Some(ran) = std.mem.replace(mut done, .None) else { fail seeker_core.SeekerError.internal("shard search did not run") }
@@ -477,7 +565,7 @@ priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, req: seeke
             for n in 0..count {
                 let done: Option<Result<(), seeker_core.SeekerError>> = .None
                 std.sync.Shared.with(e.pits.contexts[k].indices[n].frozen, { p =>
-                    let ran: Result<(), seeker_core.SeekerError> = try frozen_expand(p, locals[n], collapse, keys.view_of(), active.view_of(), now, mut found)
+                    let ran: Result<(), seeker_core.SeekerError> = try frozen_expand(p, locals[n], collapse, keys.view_of(), active.view_of(), now, current_mappings[n], mut found)
                     done = .Some(move ran)
                 })
                 let .Some(ran) = std.mem.replace(mut done, .None) else { fail seeker_core.SeekerError.internal("shard expansion did not run") }
@@ -492,11 +580,11 @@ priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, req: seeke
 }
 
 /// Appends each of `p`'s shards' groups to `found`, whose length is the next target's position.
-priv fn frozen_expand(p: PublishedIndex, local: seeker_core.SearchRequest, collapse: seeker_core.JsonVal, keys: [str], active: [Vec<bool>], now: i64, mut found: Vec<Vec<Vec<seeker_query.GroupHits>>>) -> () fails { seeker_core.SeekerError } {
+priv fn frozen_expand(p: PublishedIndex, local: seeker_core.SearchRequest, collapse: seeker_core.JsonVal, keys: [str], active: [Vec<bool>], now: i64, current_mapping: seeker_core.IndexMapping, mut found: Vec<Vec<Vec<seeker_query.GroupHits>>>) -> () fails { seeker_core.SeekerError } {
     for s in 0..p.shards.len() {
         let target = found.len()
         let done: Result<Vec<Vec<seeker_query.GroupHits>>, seeker_core.SeekerError> = std.sync.Shared.with(p.shards[s], { h =>
-            let ran: Result<Vec<Vec<seeker_query.GroupHits>>, seeker_core.SeekerError> = try seeker_query.expand_groups(h, local, collapse, keys, active[target].view_of(), now, p.mapping.clone())
+            let ran: Result<Vec<Vec<seeker_query.GroupHits>>, seeker_core.SeekerError> = try seeker_query.expand_groups(h, local, collapse, keys, active[target].view_of(), now, current_mapping.clone())
             move ran
         })
         match move done {
@@ -506,17 +594,15 @@ priv fn frozen_expand(p: PublishedIndex, local: seeker_core.SearchRequest, colla
     }
 }
 
-priv fn frozen_shards(p: PublishedIndex, req: seeker_core.SearchRequest, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>, max_window: u64) -> Vec<ShardOut> fails { seeker_core.SeekerError } {
-    let window: u64 = 0
-    std.sync.Shared.with(p.settings, { s => window = s.max_result_window })
-    if !source_checked(req) && (req.from > window || req.size > window - req.from) {
-        fail bad("Result window is too large, from + size must be less than or equal to: [$window]")
+priv fn frozen_shards(p: PublishedIndex, req: seeker_core.SearchRequest, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>, current_window: u64, current_mapping: seeker_core.IndexMapping) -> Vec<ShardOut> fails { seeker_core.SeekerError } {
+    if !source_checked(req) && (req.from > current_window || req.size > current_window - req.from) {
+        fail bad("Result window is too large, from + size must be less than or equal to: [$current_window]")
     }
     let refusal = refused.clone()
     if source_checked(req) && refusal is .None {
         let bounds = seeker_query.malformed_range_bounds(local.query, local.post_filter)
         if !bounds.is_empty() {
-            let mappings: Vec<seeker_core.IndexMapping> = [p.mapping.clone()]
+            let mappings: Vec<seeker_core.IndexMapping> = [current_mapping.clone()]
             for s in 0..p.shards.len() {
                 std.sync.Shared.with(p.shards[s], { h => mappings.push(h.mapping().clone()) })
             }
@@ -524,16 +610,15 @@ priv fn frozen_shards(p: PublishedIndex, req: seeker_core.SearchRequest, local: 
         }
     }
     if source_checked(req) && refusal is .None {
-        refusal = index_root_refusal(req, max_window)
+        refusal = index_root_refusal(req, current_window)
     }
     let outs: Vec<ShardOut> = []
-    let mapping = p.mapping.clone()
     for s in 0..p.shards.len() {
         if refusal is .Some(error) {
             outs.push(refused_shard(local, s.to_u32(), error))
             continue
         }
-        outs.push(published_shard_search(p.shards[s], s.to_u32(), local, specs, has_aggs, now, mapping, .None)?)
+        outs.push(published_shard_search(p.shards[s], s.to_u32(), local, specs, has_aggs, now, current_mapping, .None)?)
     }
     move outs
 }

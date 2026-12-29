@@ -24,6 +24,9 @@ struct PublishedIndex {
     pub created_ms: i64,
     pub settings: std.sync.Shared<seeker_core.IndexSettings>,
     pub mapping: seeker_core.IndexMapping,
+    /// Process-unique identity of the settings this snapshot was assembled against, or `0`
+    /// when a partial pin mixed settings and cannot prove steady-state identity.
+    pub settings_id: u64,
     /// Process-unique identity of the declared mapping this snapshot was assembled against, or
     /// `0` when a partial pin mixed declared mappings and cannot prove its mapping.
     pub declared_id: u64,
@@ -70,9 +73,11 @@ struct ViewIndex {
     pub cell: Option<std.sync.Shared<std.sync.Mutex<Cell>>>,
     pub published: std.sync.Shared<PublishedIndex>,
     /// Coherent writer schema facts this entry was published from, or `None` when the writer
-    /// could not prove them. Nothing reads it yet.
+    /// could not prove them.
     pub capture: Option<std.sync.Shared<CapturedSchema>>,
     pub search: SearchState,
+    /// Shared writer proof that a pinned snapshot was captured while entering disabled refresh.
+    pub pin_transition: Option<std.sync.Shared<PinTransitionProof>>,
 }
 
 /// Number of shards the writer state held, from its capture when proved and from the published
@@ -122,15 +127,16 @@ priv fn PublishedShard.close(move s: PublishedShard) {
 }
 
 priv fn PublishedIndex.close(move p: PublishedIndex) {
-    let PublishedIndex { epoch: _, uuid: _, gen: _, schema: _, closed: _, clean: _, created_ms: _, settings, mapping: _, declared_id: _, mapping_state: _, analyzer, shards } = move p
+    let PublishedIndex { epoch: _, uuid: _, gen: _, schema: _, closed: _, clean: _, created_ms: _, settings, mapping: _, settings_id: _, declared_id: _, mapping_state: _, analyzer, shards } = move p
     std.sync.Shared.release(move settings)
     std.sync.Shared.release(move analyzer)
     std.Vec.drain_with(move shards, { move s => std.sync.Shared.release_with(move s, { move x => PublishedShard.close(move x) }) })
 }
 
 priv fn ViewIndex.close(move x: ViewIndex) {
-    let ViewIndex { name: _, uuid: _, gen: _, schema: _, closed: _, dirty: _, plain: _, window: _, wanted, piped: _, health: _, totals: _, settings, cell, published, capture, search } = move x
+    let ViewIndex { name: _, uuid: _, gen: _, schema: _, closed: _, dirty: _, plain: _, window: _, wanted, piped: _, health: _, totals: _, settings, cell, published, capture, search, pin_transition } = move x
     SearchState.close(move search)
+    unused_proof(move pin_transition)
     std.sync.Shared.release(move settings)
     std.sync.Shared.release_atomic(move wanted)
     drop_cell(move cell)
@@ -278,7 +284,7 @@ priv fn capture_shard(e: BloodseekerEngine, i: u64, s: u64, analyzer: std.sync.S
 }
 
 /// The snapshot of index `i` holding `shards` with the already decided mapping and provenance.
-priv fn assemble_published_with(e: BloodseekerEngine, i: u64, move analyzer: std.sync.Shared<seeker_analysis.AnalyzerRegistry>, move settings: std.sync.Shared<seeker_core.IndexSettings>, clean: bool, move shards: Vec<std.sync.Shared<PublishedShard>>, move mapping: seeker_core.IndexMapping, declared_id: u64, mapping_state: PinMappingState) -> PublishedIndex {
+priv fn assemble_published_with(e: BloodseekerEngine, i: u64, move analyzer: std.sync.Shared<seeker_analysis.AnalyzerRegistry>, move settings: std.sync.Shared<seeker_core.IndexSettings>, clean: bool, move shards: Vec<std.sync.Shared<PublishedShard>>, move mapping: seeker_core.IndexMapping, settings_id: u64, declared_id: u64, mapping_state: PinMappingState) -> PublishedIndex {
     PublishedIndex {
         epoch: std.sync.next_unique_id(),
         uuid: e.indices[i].uuid.clone(),
@@ -289,6 +295,7 @@ priv fn assemble_published_with(e: BloodseekerEngine, i: u64, move analyzer: std
         created_ms: e.indices[i].created_ms,
         settings: move settings,
         mapping: move mapping,
+        settings_id,
         declared_id,
         mapping_state,
         analyzer: move analyzer,
@@ -299,8 +306,9 @@ priv fn assemble_published_with(e: BloodseekerEngine, i: u64, move analyzer: std
 /// The snapshot of index `i` holding the already taken `shards`.
 priv fn assemble_published(e: BloodseekerEngine, i: u64, move analyzer: std.sync.Shared<seeker_analysis.AnalyzerRegistry>, move settings: std.sync.Shared<seeker_core.IndexSettings>, clean: bool, move shards: Vec<std.sync.Shared<PublishedShard>>) -> PublishedIndex {
     let mapping = e.merged_mapping(i)
+    let settings_id = e.indices[i].settings_id
     let declared_id = e.indices[i].declared_id
-    assemble_published_with(e, i, move analyzer, move settings, clean, move shards, move mapping, declared_id, .Published)
+    assemble_published_with(e, i, move analyzer, move settings, clean, move shards, move mapping, settings_id, declared_id, .Published)
 }
 
 /// A new snapshot of index `i`. A clean, open one shares with `prior` the shards unchanged since.
@@ -329,10 +337,12 @@ fn republished_of(e: BloodseekerEngine, i: u64, prior: std.sync.Shared<Published
     let analyzer = std.sync.Shared.new(e.indices[i].analyzer.clone())
     let settings = std.sync.Shared.new(e.indices[i].settings.clone())
     let shards: Vec<std.sync.Shared<PublishedShard>> = Vec.new_linear()
+    let prior_settings_id: u64 = 0
     let prior_declared: u64 = 0
     let prior_state: PinMappingState = .Published
     let prior_count: u64 = 0
     std.sync.Shared.with(prior, { p =>
+        prior_settings_id = p.settings_id
         prior_declared = p.declared_id
         prior_state = p.mapping_state
         prior_count = p.shards.len()
@@ -359,6 +369,7 @@ fn republished_of(e: BloodseekerEngine, i: u64, prior: std.sync.Shared<Published
     }
     let current_declared = e.indices[i].declared_id
     let same_layout = prior_count == e.indices[i].shards.len()
+    let next_settings_id: u64 = if same_layout && prior_settings_id != 0 && prior_settings_id == e.indices[i].settings_id { e.indices[i].settings_id } else { 0 }
     let declared_matches = same_layout && prior_declared != 0 && prior_declared == current_declared
     let reusable = prior_state != .Unproven
     let derived: Option<seeker_core.IndexMapping> = .None
@@ -389,7 +400,7 @@ fn republished_of(e: BloodseekerEngine, i: u64, prior: std.sync.Shared<Published
             e.indices[i].mapping.clone()
         },
     }
-    let next = assemble_published_with(e, i, move analyzer, move settings, false, move shards, move mapping, next_declared, state)
+    let next = assemble_published_with(e, i, move analyzer, move settings, false, move shards, move mapping, next_settings_id, next_declared, state)
     next.clean = stamps_match(e, i, next)
     std.sync.Shared.new(move next)
 }
@@ -498,6 +509,28 @@ priv fn SearchState.same(a: SearchState, b: SearchState) -> bool {
     }
 }
 
+/// The shared transition proof of index `i`. A split server's stub holds no proof of its own,
+/// so it preserves what `v` holds for the same UUID.
+priv fn pin_transition_of(e: BloodseekerEngine, i: u64, v: View) -> Option<std.sync.Shared<PinTransitionProof>> {
+    if e.indices[i].shards.is_empty() {
+        let held: Option<std.sync.Shared<PinTransitionProof>> = .None
+        if v.find(e.indices[i].name) is .Some(at) {
+            std.sync.Shared.with(v.indices[at], { x =>
+                if x.uuid == e.indices[i].uuid {
+                    if x.pin_transition is .Some(t) {
+                        unused_proof(std.mem.replace(mut held, .Some(std.sync.Shared.share(t))))
+                    }
+                }
+            })
+        }
+        return move held
+    }
+    if e.indices[i].pin_transition is .Some(t) {
+        return .Some(std.sync.Shared.share(t))
+    }
+    .None
+}
+
 /// The entry for index `i`, sharing everything unchanged since `old`.
 priv fn entry_of(e: BloodseekerEngine, i: u64, v: View, move cell: Option<std.sync.Shared<std.sync.Mutex<Cell>>>) -> std.sync.Shared<ViewIndex> {
     let health = e.cm.health_status(.Some(e.indices[i].name.clone()))
@@ -508,6 +541,7 @@ priv fn entry_of(e: BloodseekerEngine, i: u64, v: View, move cell: Option<std.sy
     let closed = e.indices[i].closed
     let totals = e.totals(i)
     let search = search_state_of(e, i, v)
+    let pin_transition = pin_transition_of(e, i, v)
     let kept: Option<std.sync.Shared<ViewIndex>> = .None
     let published: Option<std.sync.Shared<PublishedIndex>> = .None
     let prior: Option<std.sync.Shared<PublishedIndex>> = .None
@@ -545,7 +579,7 @@ priv fn entry_of(e: BloodseekerEngine, i: u64, v: View, move cell: Option<std.sy
                 if !dirty {
                     std.sync.Shared.with(x.published, { p => fresh = stamps_match(e, i, p) })
                 }
-                if fresh && witness_same && x.gen == gen && x.dirty == dirty && x.closed == closed && x.schema == schema && x.health == health && x.totals.0 == totals.0 && x.totals.1 == totals.1 && x.totals.2 == totals.2 && x.totals.3 == totals.3 && SearchState.same(x.search, search) {
+                if fresh && witness_same && x.gen == gen && x.dirty == dirty && x.closed == closed && x.schema == schema && x.health == health && x.totals.0 == totals.0 && x.totals.1 == totals.1 && x.totals.2 == totals.2 && x.totals.3 == totals.3 && SearchState.same(x.search, search) && same_pin_transition(x.pin_transition, pin_transition) {
                     unused_view(std.mem.replace(mut kept, .Some(std.sync.Shared.share(v.indices[at]))))
                 } else {
                     unused_flag(std.mem.replace(mut wanted, .Some(std.sync.Shared.share(x.wanted))))
@@ -575,6 +609,7 @@ priv fn entry_of(e: BloodseekerEngine, i: u64, v: View, move cell: Option<std.sy
             unused_capture(move capture)
             drop_cell(move cell)
             SearchState.close(move search)
+            unused_proof(move pin_transition)
             return move same
         },
         .None => {},
@@ -624,6 +659,7 @@ priv fn entry_of(e: BloodseekerEngine, i: u64, v: View, move cell: Option<std.sy
         published: move snapshot,
         capture: move capture,
         search: move search,
+        pin_transition: move pin_transition,
     })
 }
 
@@ -651,7 +687,7 @@ fn BloodseekerEngine.publish(mut e: BloodseekerEngine, hub: std.sync.Shared<std.
                     })
                 })
                 if !name.is_empty() {
-                    if e.find(name) is .Some(i) {
+                    if e.find(name) is .Some(i) && !e.is_pinned_open(i) {
                         // A failed refresh leaves it dirty, and the next search reports the fault.
                         if try { e.prepare(i)? } is .Err(_) {
                             continue
@@ -689,7 +725,7 @@ fn BloodseekerEngine.publish_one(mut e: BloodseekerEngine, hub: std.sync.Shared<
             })
         }
     })
-    if asked && !e.indices[0].closed {
+    if asked && !e.indices[0].closed && !e.is_pinned_open(0) {
         // A failed refresh leaves it dirty, and the next search reports the fault.
         if try { e.prepare(0)? } is .Err(_) {
             asked = false

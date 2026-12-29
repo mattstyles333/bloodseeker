@@ -12,6 +12,18 @@ fn cat_indices_row(health: str, closed: bool, name: str, uuid: str, settings: se
 priv fn BloodseekerEngine.cat_docs(e: BloodseekerEngine, i: u64) -> (u64, u64) {
     let docs: u64 = 0
     let deleted: u64 = 0
+    if e.is_pinned_open(i) {
+        if e.indices[i].pin is .Some(pin) {
+            std.sync.Shared.with(pin, { p =>
+                for s in 0..p.shards.len() {
+                    let part = std.sync.Shared.with(p.shards[s], { h => h.snap.stats_docs() })
+                    docs += part.0
+                    deleted += part.1
+                }
+            })
+        }
+        return (docs, deleted)
+    }
     for s in 0..e.indices[i].shards.len() {
         let part = e.indices[i].shards[s].shard.stats_docs()
         docs += part.0
@@ -50,6 +62,15 @@ pub fn BloodseekerEngine.cat(e: BloodseekerEngine, c: Call) -> HttpResponseData 
                 if e.find(r.index) is .Some(i) {
                     let st = e.indices[i].shards[r.shard_id.to_u64()].shard.stats()
                     let docs = e.indices[i].shards[r.shard_id.to_u64()].shard.stats_docs()
+                    if e.is_pinned_open(i) {
+                        if e.indices[i].pin is .Some(pin) {
+                            std.sync.Shared.with(pin, { p =>
+                                if r.shard_id.to_u64() < p.shards.len() {
+                                    docs = std.sync.Shared.with(p.shards[r.shard_id.to_u64()], { h => h.snap.stats_docs() })
+                                }
+                            })
+                        }
+                    }
                     out.rows.push([r.index.clone(), "${r.shard_id}", if r.primary { "p" } else { "r" }, r.state.clone(), "${docs.0}", "${st.store_bytes}", r.node_id.clone()])
                 }
             }
@@ -84,7 +105,18 @@ pub fn BloodseekerEngine.cat(e: BloodseekerEngine, c: Call) -> HttpResponseData 
         "count" => {
             let total: u64 = 0
             for name in e.resolve(filter)? {
-                total += e.totals(e.need(name)?).0
+                let i = e.need(name)?
+                if e.is_pinned_open(i) {
+                    if e.indices[i].pin is .Some(pin) {
+                        std.sync.Shared.with(pin, { p =>
+                            for s in 0..p.shards.len() {
+                                total += std.sync.Shared.with(p.shards[s], { h => h.snap.doc_count() })
+                            }
+                        })
+                    }
+                } else {
+                    total += e.totals(i).0
+                }
             }
             let now = now_secs()
             out = table("epoch count")
