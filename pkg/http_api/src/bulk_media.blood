@@ -1,0 +1,191 @@
+namespace seeker_http
+
+/// Parsed single media-type header with its raw unquoted-semicolon parameter segments.
+struct MediaHeader {
+    pub media: str,
+    pub params: Vec<str>,
+}
+
+priv fn is_ows(c: u8) -> bool {
+    c == ' ' || c == '\t'
+}
+
+priv fn trim_ows(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && is_ows(s.byte(start)) {
+        start += 1
+    }
+    while end > start && is_ows(s.byte(end - 1)) {
+        end -= 1
+    }
+    if start >= end {
+        return ""
+    }
+    s[start..end].clone()
+}
+
+priv fn trim_end_ows(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && is_ows(s.byte(end - 1)) {
+        end -= 1
+    }
+    if end == 0 {
+        return ""
+    }
+    s[0..end].clone()
+}
+
+priv fn not_acceptable(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(406, "illegal_argument_exception", reason)
+}
+
+/// Parses a single `Content-Type` or `Accept` header using a quote-aware linear scan.
+/// Rejects empty values, unclosed quotes, dangling escapes, and unquoted `,` separators.
+/// Semicolons inside quoted parameter values do not split parameters.
+fn parse_media_header(raw: str) -> MediaHeader fails { seeker_core.SeekerError } {
+    let trimmed = trim_ows(raw)
+    if trimmed.is_empty() {
+        fail bad("Content-Type/Accept header must not be empty")
+    }
+    let segments: Vec<str> = []
+    let start: u64 = 0
+    let in_quote = false
+    let escaped = false
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        if in_quote {
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                in_quote = false
+            }
+        } else if c == '"' {
+            in_quote = true
+        } else if c == ',' {
+            fail bad("Content-Type/Accept header must contain a single media type")
+        } else if c == ';' {
+            segments.push(trimmed[start..i].clone())
+            start = i + 1
+        }
+    }
+    if in_quote || escaped {
+        fail bad("Content-Type/Accept header has an unclosed quote or escape")
+    }
+    segments.push(trimmed[start..trimmed.len()].clone())
+    let media = lower(trim_ows(segments[0]))
+    if media.is_empty() || media.contains("\"") {
+        fail bad("Content-Type/Accept header has an invalid media type")
+    }
+    let params: Vec<str> = []
+    for i in 1..segments.len() {
+        params.push(segments[i].clone())
+    }
+    MediaHeader { media: move media, params: move params }
+}
+
+/// Validates parameters of an Elasticsearch vendor header and extracts `compatible-with`.
+fn parse_es_compat(params: Vec<str>) -> Option<str> fails { seeker_core.SeekerError } {
+    let compat: Option<str> = .None
+    for part in params {
+        let seg = trim_ows(part)
+        if seg.is_empty() {
+            continue
+        }
+        let eq: Option<u64> = .None
+        for i in 0..seg.len() {
+            let c = seg.byte(i)
+            if c == '"' {
+                break
+            }
+            if c == '=' {
+                eq = .Some(i)
+                break
+            }
+        }
+        let .Some(at) = eq else {
+            fail bad("Content-Type/Accept header has an invalid parameter")
+        }
+        let k_raw: str = seg[0..at].clone()
+        let v_raw: str = seg[at + 1..seg.len()].clone()
+        if lower(trim_ows(k_raw)) == "compatible-with" {
+            if k_raw.len() > 0 && is_ows(k_raw.byte(k_raw.len() - 1)) {
+                fail bad("Content-Type/Accept header compatible-with parameter must not have whitespace around '='")
+            }
+            if v_raw.len() > 0 && is_ows(v_raw.byte(0)) {
+                fail bad("Content-Type/Accept header compatible-with parameter must not have whitespace around '='")
+            }
+            if compat is .Some(_) {
+                fail bad("Content-Type/Accept header must not repeat compatible-with parameter")
+            }
+            let v = trim_end_ows(v_raw)
+            if v != "7" && v != "8" {
+                fail bad("Content-Type/Accept header compatible-with value [$v] is not supported")
+            }
+            compat = .Some(v)
+        }
+    }
+    compat
+}
+
+/// Validates external HTTP `/_bulk` `Content-Type` and paired Elasticsearch `Accept` headers.
+fn check_bulk_media(headers: Vec<(str, str)>) fails { seeker_core.SeekerError } {
+    let ct_headers: Vec<str> = []
+    for h in headers {
+        if lower(h.0) == "content-type" {
+            ct_headers.push(h.1.clone())
+        }
+    }
+    if ct_headers.is_empty() {
+        fail not_acceptable("Content-Type header is required")
+    }
+    if ct_headers.len() > 1 {
+        fail bad("Content-Type header must not be repeated")
+    }
+    let raw_ct = ct_headers[0].clone()
+    let ct = parse_media_header(raw_ct)?
+    match ct.media {
+        "application/smile" => {
+            fail bad("Content-Type header [$raw_ct] is not supported")
+        },
+        "application/json" | "application/x-ndjson" => {
+            return
+        },
+        "application/vnd.opensearch+json" | "application/vnd.opensearch+x-ndjson" => {
+            return
+        },
+        "application/vnd.elasticsearch+json" | "application/vnd.elasticsearch+x-ndjson" => {
+            let ct_compat = parse_es_compat(ct.params)?
+            let accept_headers: Vec<str> = []
+            for h in headers {
+                if lower(h.0) == "accept" {
+                    accept_headers.push(h.1.clone())
+                }
+            }
+            if accept_headers.len() != 1 {
+                fail bad("Accept header must be present exactly once for Elasticsearch vendor Content-Type")
+            }
+            let acc = parse_media_header(accept_headers[0])?
+            if acc.media != "application/vnd.elasticsearch+json" {
+                fail bad("Accept header [${accept_headers[0]}] is not compatible with Content-Type [$raw_ct]")
+            }
+            let acc_compat = parse_es_compat(acc.params)?
+            if (ct_compat ?? "") != (acc_compat ?? "") {
+                fail bad("Accept header compatible-with does not match Content-Type")
+            }
+            return
+        },
+        _ => {
+            fail not_acceptable("Content-Type header [$raw_ct] is not supported")
+        },
+    }
+}
+
+/// Whether a peer-replay inner path targets a root or index bulk route (any method or suffix).
+/// Returns `false` for document routes such as `/{index}/_doc/_bulk`.
+fn peer_bulk_route(path: str) -> bool {
+    let segs = path_segments(path)
+    (segs.len() >= 1 && segs[0] == "_bulk") || (segs.len() >= 2 && !segs[0].starts_with("_") && segs[1] == "_bulk")
+}
