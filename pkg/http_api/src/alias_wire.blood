@@ -304,6 +304,23 @@ fn is_alias_write_call(c: Call) -> bool {
     (c.method == "PUT" || c.method == "POST") && c.segs.len() == 1 && c.segs[0] == "_aliases"
 }
 
+/// Whether this outer call can reach an alias batch or a peer replay, so a refusal before
+/// routing effects (decode, authorization, shape or the envelope) is a pre-effect
+/// alias/peer refusal and must publish nothing. Segments mirror dispatch, which ignores
+/// the method for `_internal`, rather than the shape list.
+fn pre_effect_alias_call(c: Call) -> bool {
+    if is_alias_write_call(c) {
+        return true
+    }
+    if c.segs.len() == 3 && c.segs[0] == "_internal" && c.segs[1] == "shard" && c.segs[2] == "write" {
+        return true
+    }
+    if c.segs.len() != 3 || (c.segs[1] != "_alias" && c.segs[1] != "_aliases") {
+        return false
+    }
+    writes(c.method) || c.method == "DELETE"
+}
+
 /// The pure pre-effect check for one destructive-capable alias request: raw duplicate keys first,
 /// then the parsed structural guard. Malformed JSON keeps the shared parser's error.
 fn check_alias_request(body: [u8]) fails { seeker_core.SeekerError } {

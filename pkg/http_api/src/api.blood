@@ -139,7 +139,16 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
     }
     if e.sec.enabled {
         let (action, index) = action_of(c)
-        let _ = e.sec.check(header_of(c.headers, "authorization"), action, index, now_ms())?
+        let authorized: Result<seeker_cluster.Principal, seeker_core.SeekerError> = try e.sec.check(header_of(c.headers, "authorization"), action, index, now_ms())
+        match authorized {
+            .Ok(_) => {},
+            .Err(err) => {
+                if pre_effect_alias_call(c) {
+                    e.pre_effect_refused = true
+                }
+                fail err.clone()
+            },
+        }
     }
     if c.segs.is_empty() {
         if c.method == "GET" || c.method == "HEAD" {
@@ -147,7 +156,16 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
         }
         fail not_allowed()
     }
-    check_shape(c)?
+    let shaped: Result<(), seeker_core.SeekerError> = try check_shape(c)
+    match shaped {
+        .Ok(_) => {},
+        .Err(err) => {
+            if pre_effect_alias_call(c) {
+                e.pre_effect_refused = true
+            }
+            fail err.clone()
+        },
+    }
     if !first.starts_with("_") || is_all_settings(c) {
         return e.index_route_planned(c, body, checked)?
     }
@@ -488,7 +506,15 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
         },
         "_alias" | "_aliases" => {
             if writes(c.method) {
-                let spec = parse_body(body)?
+                let parsed_spec: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try parse_body(body)
+                let spec = match parsed_spec {
+                    .Ok(v) => v,
+                    .Err(err) => {
+                        // Decoded before anything was applied: publish nothing.
+                        e.pre_effect_refused = true
+                        fail err.clone()
+                    },
+                }
                 spec.set_field("index", js(target))
                 spec.set_field("alias", js(id))
                 e.alias_actions(jo([("actions", ja([jo([("add", move spec)])]))]))?
@@ -513,6 +539,9 @@ pub fn BloodseekerEngine.internal(mut e: BloodseekerEngine, c: Call, body: [u8])
 
 priv fn BloodseekerEngine.internal_planned(mut e: BloodseekerEngine, c: Call, body: [u8], move replay: ReplayPlan) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     if e.cm.raft.peers.is_empty() {
+        if pre_effect_alias_call(c) {
+            e.pre_effect_refused = true
+        }
         fail seeker_core.SeekerError.forbidden("this node has no peers")
     }
     let ReplayPlan { parsed, checked, alias } = move replay
@@ -705,6 +734,9 @@ fn BloodseekerEngine.execute(mut e: BloodseekerEngine, r: Inbound, body: [u8], c
     e.request_total += 1
     e.pre_effect_refused = false
     if r.early is .Some(err) {
+        if pre_effect_alias_call(r.call) {
+            e.pre_effect_refused = true
+        }
         return error_reply(err)
     }
     let result: Result<HttpResponseData, seeker_core.SeekerError> = if r.unpacked is .Some(bytes) {
