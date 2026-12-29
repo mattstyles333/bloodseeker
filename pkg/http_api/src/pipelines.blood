@@ -328,6 +328,25 @@ pub fn BloodseekerEngine.rollover(mut e: BloodseekerEngine, target: str, new_nam
     let out = seeker_ingest.rollover_target(mut next, target, wanted, body, totals.0, totals.2, age, dry)?
     if !dry && ((out.get("rolled_over") ?? jb(false)).as_bool() ?? false) {
         let fresh = sget(out, "new_index")
+        let is_stream = false
+        for d in e.cm.cluster.data_streams {
+            if d.name == target {
+                is_stream = true
+            }
+        }
+        if !is_stream {
+            let resolved = seeker_ingest.resolve_templates(template_name(fresh), e.cm.cluster.index_templates, e.cm.cluster.component_templates)
+            for a in resolved.2 {
+                if a.alias == target {
+                    fail bad("Rollover alias [$target] can point to multiple indices, found duplicated alias [[$target]] in index template")
+                }
+            }
+            for a in fields_of(body.get("aliases") ?? jobj0()) {
+                if a.0 == target {
+                    fail bad("Rollover alias [$target] can point to multiple indices, found duplicated alias [[$target]] in rollover request")
+                }
+            }
+        }
         if e.find(fresh) is .None {
             e.create_index(fresh, body)?
         }
