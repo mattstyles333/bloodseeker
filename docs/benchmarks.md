@@ -1,10 +1,68 @@
 # Benchmarks
 
-> **Read first:** Bloodseeker is not yet a full drop-in replacement for OpenSearch or Elasticsearch. Before writing or migrating, read [the destructive gaps](api-compatibility.md#destructive-gaps-read-before-writing), [the limits](api-compatibility.md#known-limits) and [upgrading Bloodseeker](api-compatibility.md#upgrading-bloodseeker). A missing or misspelt query in `_delete_by_query` can delete every document in the target (up to 1,000,000), URL `?max_docs=` is ignored, and different binary generations must never share data after writes. Keep your source cluster and data until you have checked your own workload.
+> **Read first:** Bloodseeker is still young and is not yet a full drop-in replacement for OpenSearch or Elasticsearch. Before writing or migrating, read [the destructive gaps](api-compatibility.md#destructive-gaps-read-before-writing) (positive `refresh_interval` values and multi-node clusters do not pin unrefreshed writes), [the limits](api-compatibility.md#known-limits), and [upgrading Bloodseeker](api-compatibility.md#upgrading-bloodseeker) (never share a data directory across binary generations after writes). Keep your source cluster and data until you have checked your own workload.
 
-These are measured results from 28 December 2026 for one Magento 2.4.9 catalogue workload with patched ElasticSuite 2.12.3.1, covering 72,090 store-product records across nine views. They are single runs on shared x86-64 hardware and not a general claim for every query, dataset or deployment.
+Two dated, single-run benchmark sets are recorded below. They are kept in separate sections so numbers from different commits and workloads are never conflated.
 
-## Summary
+## 29 December 2026: Matched single-store catalogue benchmark & BM25 score parity (`02d1b27`, Blood `0.0.26`)
+
+A matched three-engine comparison between Bloodseeker [`02d1b27`](https://github.com/mattstyles333/bloodseeker/commit/02d1b27eed90df3482c3698e48e93c77f3ae52ac), OpenSearch `2.19.2`, and Elasticsearch `8.17.4` on a 12,338-document single-shard catalogue (`333,521` indexed documents including nested objects). Each engine ran pinned to 4 logical CPUs / 8 GiB RAM / 0 swap on shared AMD EPYC 7451 x86-64 hardware, with `3 GiB` JVM heaps for OpenSearch and Elasticsearch.
+
+### Binary & footprint
+
+- **Commit:** [`02d1b27`](https://github.com/mattstyles333/bloodseeker/commit/02d1b27eed90df3482c3698e48e93c77f3ae52ac) (tree `21d87505da5e008e3ce3135a6eedda216684c676`)
+- **Toolchain:** Blood `0.0.26` release build
+- **Artifact:** `8.9 MiB` (`9,336,256` bytes) single binary, SHA-256 `19521385214c5ec4834fc1329dd2ed9016089285db0a893025a806b7615d25e8`
+
+### Startup, indexing & memory
+
+| Metric | Bloodseeker `02d1b27` | OpenSearch `2.19.2` | Elasticsearch `8.17.4` |
+| --- | ---: | ---: | ---: |
+| Cold startup | **31.2 ms** | 11,040.7 ms (354× slower) | 22,741.1 ms (729× slower) |
+| Full indexing (`_bulk` + `_refresh` + `_forcemerge` + `_flush`) | **33.71 s** | 93.83 s (2.78× slower) | 103.01 s (3.06× slower) |
+| — `_bulk` | 27.91 s | 88.36 s | 95.82 s |
+| — `_refresh` | 623 ms | 5.13 s | 6.69 s |
+| — `_forcemerge` | 5.15 s | 134 ms | 207 ms |
+| — `_flush` | 7.6 ms | 7.2 ms | 8.9 ms |
+| Peak RSS (`VmHWM`) | **694 MiB** (`711,076 KiB`) | 3,460 MiB (`3,542,700 KiB`) | —\* |
+
+Bloodseeker used **5.0× lower** peak RSS (`79.9%` less memory) than OpenSearch `2.19.2`.
+
+\* The Elasticsearch launcher wrapper did not expose child JVM peak RSS; both OpenSearch and Elasticsearch were configured with `3 GiB` JVM heaps.
+
+### Query & analytics latency
+
+All timings are `p50 / p95` in milliseconds unless noted otherwise.
+
+| Query pattern | Bloodseeker `02d1b27` | OpenSearch `2.19.2` | Elasticsearch `8.17.4` |
+| --- | ---: | ---: | ---: |
+| Base category grid (`3,654` hits) | **12.80 / 19.45** | 23.12 / 34.97 | 23.61 / 36.72 |
+| 1 facet filter (`2,200` hits) | **12.52 / 18.81** | 23.66 / 37.62 | 22.48 / 45.26 |
+| 2 facet filters (`843` hits) | **6.45 / 13.00** | 25.18 / 30.83 | 21.49 / 31.12 |
+| 3 facet filters (`519` hits) | **7.93 / 11.66** | 25.58 / 31.59 | 24.62 / 44.26 |
+| Facets only (`size: 0`, 2 filters) | **7.95 / 11.51** | 15.15 / 22.85 | 18.26 / 31.70 |
+| Search without aggregations (`843` hits) | **2.00 / 3.29** | 13.65 / 16.66 | 13.47 / 18.81 |
+| `_count` (`843` hits) | **1.06 / 1.45** | 6.77 / 8.28 | 6.48 / 10.05 |
+| Repeated category grid (cached runs 2–5 range) | **0.65–1.04** | 13.77–21.78 | 23.02–31.66 |
+| Unseen nested range filter (first / repeat p50) | **11.42 / 9.21** | 31.70 / 31.47 | 24.87 / 24.92 |
+| 2 facet filters + nested range (first / repeat p50) | **16.13 / 6.04** | 27.57 / 28.39 | 30.05 / 27.60 |
+| Post-index `_mtermvectors` (warm p50 / p95) | **0.86 / 2.10** | 2.68 / 3.50 | 3.93 / 6.43 |
+| Post-index `_stats` | **0.65** | 25.70 | 23.73 |
+
+### Result & BM25 score parity (`02d1b27` vs OpenSearch `2.19.2`)
+
+- **Direct raw comparisons:** all `14` checks (hit counts, requested aggregation buckets, and hit order) matched exactly across Bloodseeker, OpenSearch, and Elasticsearch; `_mtermvectors` term details matched identically across all three engines.
+- **Full-text BM25 scoring:** across `12` full-text catalogue queries spanning `13` scored fields (`156` per-field queries, `0` errors):
+  - `12 / 12` exact total hit counts (`11` matching queries, `1` zero-hit query).
+  - On all `11 / 11` matching queries: **100% top-10 overlap**, **100% identical page positions** (`24/24` on all 10 multi-hit queries and `1/1` on the single-hit query), BM25 score ratio **`min = 1.0 / median = 1.0 / max = 1.0`**, and **`0.0` field-sum score error**.
+- **Analysed field tokenization:** across all `16` analysed fields (`15` test strings each): `0` term diffs, `0` position diffs, `0` `positionLength` diffs, and `0` offset diffs.
+- **Stored token streams:** across reference leader documents (`41` docs across 13 fields, `37` docs across 3 whitespace fields): `0` absent docs, `0` term/position/offset diffs, and `0/0` token-count delta.
+
+## 28 December 2026: Nine-view Magento 2.4.9 full reindex & 992-search run (`222dab4`)
+
+Earlier measured results for one Magento 2.4.9 catalogue workload with patched ElasticSuite 2.12.3.1, covering 72,090 store-product records across nine views.
+
+### Summary
 
 Median search latency fell **84.37% versus OpenSearch 2.19.2** and **78.79% versus Elasticsearch 8.17.4** — to **1.19 ms**, from 7.59 ms and 5.59 ms. Reference-to-Bloodseeker median latency ratios were 6.40× and 4.71×. A full search reindex took **168.0 s**, versus 445.8 s and 248.4 s (62.3% and 32.4% shorter).
 
@@ -16,9 +74,9 @@ Median search latency fell **84.37% versus OpenSearch 2.19.2** and **78.79% vers
 
 Search figures are over all 992 `POST /_search` requests per engine. p95 is nearest-rank.
 
-## Request breakdown
+### Request breakdown
 
-The workload covers 72,090 store-product records across nine views. Timing starts at the HTTP proxy before the request body is read and ends when the full upstream response arrives. It excludes returning data to PHP and page rendering. All 992 `POST /_search` requests per engine returned HTTP 200 with the same sequence of query, filter, sort, offset and size fingerprints. Excluded from timing: 17 `HEAD` requests and the readiness `GET`.
+Timing starts at the HTTP proxy before the request body is read and ends when the full upstream response arrives. It excludes returning data to PHP and page rendering. All 992 `POST /_search` requests per engine returned HTTP 200 with the same sequence of query, filter, sort, offset and size fingerprints. Excluded from timing: 17 `HEAD` requests and the readiness `GET`.
 
 The 992 searches were:
 
@@ -33,7 +91,7 @@ The 992 searches were:
 
 Elasticsearch had the lower p95 on the size-zero subset (10.13 ms versus 10.50 ms for Bloodseeker); Bloodseeker's median on that subset was 0.97 ms versus 5.01 ms.
 
-## Full reindex
+### Full reindex
 
 The full reindex runs the complete Magento CLI command:
 
@@ -43,19 +101,22 @@ bin/magento indexer:reindex catalogsearch_fulltext
 
 The reindex ran with 3 Magento workers × 2 handles, bulk batches of 1,000 and 145 bulk requests per engine; all bulk requests completed without item errors. Wall time runs from the start of the command through the final merge and includes Magento, PHP, database and engine work: 168.0 s for Bloodseeker `222dab4`, 445.8 s for OpenSearch 2.19.2 and 248.4 s for Elasticsearch 8.17.4. All nine views finished with identical ID and source fingerprints across the three engines.
 
-## Result checks
+### Result checks
 
 - **154 category listing pages**: identical result order, SQL-loaded IDs, facets and filter groups on all three engines.
 - **108-search check**: all three engines agreed on ordered IDs, totals and facets; 31 queries had score differences above a relative `1e-5`.
 - **Full reindex**: identical nine-view ID and source fingerprints on all three engines.
 - **Content, not write metadata**: equal IDs and sources do not imply identical write semantics. The Java engines increment versions on the initial missing deletes, leaving documents at version 2 on OpenSearch and Elasticsearch versus version 1 on Bloodseeker.
 
-## Method and limits
+### Provenance (`222dab4`)
 
 - **Measured code:** Bloodseeker commit [`222dab4`](https://github.com/mattstyles333/bloodseeker/commit/222dab409c8db40eba4c2fc0bfc712de267b9186) ([#119](https://github.com/mattstyles333/bloodseeker/pull/119)); tree `4d52d82554d94a3adca30cca26e9aca78047318c`; binary SHA-256 `eeb6f55cf3f1df69c6d89c163e77abe70a3359c277c3dad901af50ef1a673580`. Compared with OpenSearch 2.19.2 and Elasticsearch 8.17.4.
-- **Hardware:** shared AMD EPYC 7451 x86-64 host. The whole stack was pinned together to four logical CPUs; engine limit 8 GiB with no swap; JVM heaps 3 GiB.
-- **Procedure:** per-engine data copies were reopened before the listing run; one fresh PHP process per store, in order; no discarded warm-up. All timings are single runs, so small differences may not repeat.
-- **Search scope:** timing covers the proxy-to-engine request and excludes returning data to PHP and page rendering. It is not end-to-end storefront page time, and it does not measure concurrency or throughput.
-- **Reindex scope:** the full CLI command includes Magento, PHP, database and engine work through the final merge.
-- **Data and tooling:** the test catalogue and benchmark tooling are private; only aggregate measurements are published here. No product data, shop identifiers or fixture details are included.
-- **Architecture:** no ARM64 timing was measured.
+
+## Method and limits
+
+- **Hardware:** shared AMD EPYC 7451 x86-64 host. On the 29 December run, each engine ran pinned to 4 logical CPUs (`8 GiB` RAM, no swap, `3 GiB` JVM heaps); on the 28 December nine-view Magento run, the whole stack was pinned together to 4 logical CPUs (`8 GiB` engine limit, no swap, `3 GiB` JVM heaps).
+- **Procedure:** all timings are single runs on shared hardware, so small differences may not repeat. For the 28 December 2026 run, per-engine data copies were reopened before the listing run with one fresh PHP process per store in order and no discarded warm-up.
+- **Search scope:** timings cover HTTP request/response latency and exclude storefront page rendering. They do not claim concurrency, high-throughput saturation, or general behaviour for every query or dataset.
+- **Reindex scope (28 December 2026):** the full CLI command includes Magento, PHP, database and engine work through the final merge.
+- **Data and tooling:** the test catalogue and benchmark tooling are private; only aggregate measurements are published here. No product data, shop identifiers, or fixture details are included.
+- **Architecture:** ARM64 builds and passes the full proof suite in CI, with no ARM64 latency timing measured yet.
