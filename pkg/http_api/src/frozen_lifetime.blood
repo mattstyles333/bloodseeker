@@ -1,0 +1,108 @@
+namespace seeker_http
+
+// Lifecycle wiring for frozen scroll contexts. Opening still uses only the legacy
+// ScrollStore; every helper here is inert until a caller inserts a frozen context.
+// Scroll continuations and clears run on the exclusive engine gate, so taking a
+// context out and returning or releasing it has no competing access.
+
+/// Whether the frozen store currently holds a context with `id`. Used only to pick the
+/// owning store for exclusive dispatch; an absent id falls back to the legacy store.
+fn BloodseekerEngine.has_frozen_scroll(e: BloodseekerEngine, id: str) -> bool {
+    for k in 0..e.frozen_scrolls.contexts.len() {
+        if e.frozen_scrolls.contexts[k].id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Continues the scroll cursor `id` from whichever store owns it. With no frozen contexts
+/// this is exactly the legacy `ScrollStore.next` path, including missing and expired ids.
+fn BloodseekerEngine.scroll_page(mut e: BloodseekerEngine, id: str, keep: Option<i64>, now: i64) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
+    if e.has_frozen_scroll(id) {
+        e.frozen_page(id, keep, now)?
+    } else {
+        e.cm.scroll_next(id, keep, now)?
+    }
+}
+
+/// Clears `id`, or every scroll context for `_all`, from either store. `_all` always
+/// reports one freed context and clears both stores, as OpenSearch does on this node.
+fn BloodseekerEngine.clear_scroll(mut e: BloodseekerEngine, id: str) -> u64 {
+    if id == "_all" {
+        let _ = e.cm.scroll_clear_count("_all")
+        let _ = e.frozen_scrolls.clear_count("_all")
+        return 1
+    }
+    if e.has_frozen_scroll(id) {
+        e.frozen_scrolls.clear_count(id)
+    } else {
+        e.cm.scroll_clear_count(id)
+    }
+}
+
+/// Sweeps expired scroll contexts in both stores and enforces the shared limit of
+/// `MAX_FROZEN_SCROLLS` contexts before admitting a new one. Inert until opening
+/// checks it before creating either kind of context.
+fn BloodseekerEngine.admit_scroll(mut e: BloodseekerEngine, now: i64) fails { seeker_core.SeekerError } {
+    let _ = e.cm.scroll_sweep_expired(now)
+    let _ = e.frozen_scrolls.sweep_expired(now)
+    let total = e.cm.scroll_context_count() + e.frozen_scrolls.context_count()
+    if total >= MAX_FROZEN_SCROLLS {
+        fail seeker_core.SeekerError.new(429, "too_many_scroll_contexts_exception", "too many open scroll contexts")
+    }
+}
+
+/// Builds the next frozen scroll page at the context's exact offset. A successful page
+/// advances the offset and renews expiry from `now`; any page failure releases the taken
+/// context and its snapshots exactly once. `take` handles missing, expired and invalid
+/// keep-alive renewal without returning the context.
+fn BloodseekerEngine.frozen_page(mut e: BloodseekerEngine, id: str, keep: Option<i64>, now: i64) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
+    let c = e.frozen_scrolls.take(id, keep, now)?
+    let built: Result<Vec<seeker_core.SearchHit>, seeker_core.SeekerError> = try frozen_page_hits(c, c.next_offset, c.page_size)
+    let hits = match move built {
+        .Ok(found) => move found,
+        .Err(err) => {
+            let failure = err.clone()
+            e.frozen_scrolls.release(move c)
+            fail failure
+        },
+    }
+    let out = c.header.clone()
+    out.hits = move hits
+    out.scroll_id = .Some(c.id.clone())
+    e.frozen_scrolls.return_after_page(move c, now)
+    move out
+}
+
+/// Eagerly retires single-index frozen contexts for the index identified by name and UUID
+/// when it is closed or deleted. Other members' contexts are left untouched; multi-index
+/// partial loss belongs to the later activation work.
+fn BloodseekerEngine.retire_frozen_scroll_index(mut e: BloodseekerEngine, name: str, uuid: str) {
+    let ids: Vec<str> = []
+    for k in 0..e.frozen_scrolls.contexts.len() {
+        let c = e.frozen_scrolls.contexts[k]
+        if c.indices.len() == 1 && c.indices[0].name == name && c.indices[0].uuid == uuid {
+            ids.push(c.id.clone())
+        }
+    }
+    for id in ids {
+        let _ = e.frozen_scrolls.clear(id)
+    }
+}
+
+/// Eagerly retires single-index frozen contexts when a restore loads an index under their
+/// name. The restored index supersedes the old lifetime even if the snapshot repeats its
+/// UUID, so no stale snapshot contents outlive the restore.
+fn BloodseekerEngine.retire_frozen_scroll_name(mut e: BloodseekerEngine, name: str) {
+    let ids: Vec<str> = []
+    for k in 0..e.frozen_scrolls.contexts.len() {
+        let c = e.frozen_scrolls.contexts[k]
+        if c.indices.len() == 1 && c.indices[0].name == name {
+            ids.push(c.id.clone())
+        }
+    }
+    for id in ids {
+        let _ = e.frozen_scrolls.clear(id)
+    }
+}

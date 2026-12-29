@@ -1,0 +1,66 @@
+namespace seeker_http
+
+// Inert assembly of frozen scroll rows from per-shard ranks. Only the compact
+// `(slot, doc, score)` tuples and sparse named matches kept by `FrozenScroll` are produced;
+// no hits, sources or other payloads are retained. No reader or scroll route is activated.
+
+/// Orders the ranks of the surviving shard slots together and returns the compact frozen
+/// scroll rows in global rank order plus sparse named matches keyed by absolute global rank.
+/// `ranks[slot]` is the rank of the surviving shard at `slot`: there is one entry per
+/// surviving shard slot, and every shard's `docs` and `values` must be aligned. Sorting reuses
+/// `seeker_cluster.scroll_order`, so keys, directions, missing placement and the slot/position
+/// tiebreak match ordinary merged search hits. Fails before allocating merge inputs or sorting
+/// when rows are misaligned or the retained row limit would be exceeded; it never truncates.
+fn frozen_order(sort: [seeker_core.JsonVal], move ranks: Vec<seeker_query.ScrollRank>) -> (Vec<(u32, u32, f64)>, Map<u64, Vec<str>>) fails { seeker_core.SeekerError } {
+    if ranks.len() > std.u32.MAX.to_u64() + 1 {
+        fail seeker_core.SeekerError.internal("frozen order shard slot count overflows u32")
+    }
+    let total: u64 = 0
+    for slot in 0..ranks.len() {
+        let count = ranks[slot].docs.len()
+        if ranks[slot].values.len() != count {
+            fail seeker_core.SeekerError.internal("frozen order shard $slot docs and values rows differ")
+        }
+        if count > std.u64.MAX - total {
+            fail seeker_core.SeekerError.internal("frozen order row count overflows u64")
+        }
+        total += count
+        if total > MAX_FROZEN_SCROLL_ROWS {
+            fail seeker_core.SeekerError.new(429, "circuit_breaking_exception", "frozen scroll rows would exceed the retained row limit [$MAX_FROZEN_SCROLL_ROWS]")
+        }
+    }
+    let slots = ranks.len()
+    let docs: Vec<Vec<seeker_query.ScoredDoc>> = Vec.with_capacity(slots)
+    let scores: Vec<Vec<f64>> = Vec.with_capacity(slots)
+    let values: Vec<Vec<Vec<seeker_core.JsonVal>>> = Vec.with_capacity(slots)
+    for rank in move ranks {
+        let seeker_query.ScrollRank { docs: shard_docs, values: shard_values, max_score: _, matched_docs: _, suggest: _ } = move rank
+        let shard_scores: Vec<f64> = Vec.with_capacity(shard_docs.len())
+        for d in shard_docs {
+            shard_scores.push(d.score)
+        }
+        docs.push(move shard_docs)
+        scores.push(move shard_scores)
+        values.push(move shard_values)
+    }
+    let order = seeker_cluster.scroll_order(sort, scores.view_of(), values.view_of())?
+    if order.len() != total {
+        fail seeker_core.SeekerError.internal("frozen order returned $order.len() rows for $total ranked documents")
+    }
+    let rows: Vec<(u32, u32, f64)> = Vec.with_capacity(order.len())
+    let names: Map<u64, Vec<str>> = Map.new()
+    for rank in 0..order.len() {
+        let slot = order[rank].0
+        let pos = order[rank].1
+        if slot >= slots || pos >= docs[slot].len() {
+            fail seeker_core.SeekerError.internal("frozen order row is out of range")
+        }
+        let doc_id = docs[slot][pos].doc_id
+        let score = docs[slot][pos].score
+        rows.push((slot.to_u32(), doc_id, score))
+        if !docs[slot][pos].matched_queries.is_empty() {
+            names.insert(rank, docs[slot][pos].matched_queries.clone())
+        }
+    }
+    (move rows, move names)
+}

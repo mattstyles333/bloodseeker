@@ -1298,12 +1298,118 @@ priv fn fill_hit<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.S
     }
 }
 
-/// The parsed query, its hits, and the documents `post_filter` lets through.
-priv fn select_docs<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, mut ctx: Ctx) -> (Query, Vec<Hit>, Option<Vec<u64>>) fails { seeker_core.SeekerError } {
+/// How a request's hits show their source, fixed once per request.
+@derive(Copy)
+priv struct HitStyle {
+    scoring: bool
+    show_source: bool
+    want_raw: bool
+    can_use_raw: bool
+}
+
+priv fn hit_style(req: seeker_core.SearchRequest, inner: Vec<Query>, scoring: bool, collapse_empty: bool) -> HitStyle {
+    // Plain hits take the stored `_source` bytes and never parse them.
+    let show_source = req.stored_fields.is_empty() || req.stored_fields.contains("_source")
+    let want_raw = req.source_filter is .Bool { val } && val
+    let plain_stored = req.stored_fields.is_empty() || (req.stored_fields.len() == 1 && show_source)
+    let can_use_raw = req.source_filter is .Bool { .. } && plain_stored && req.highlight is .None && inner.is_empty() && collapse_empty && req.fields.is_empty() && (req.script_fields.as_object() ?? []).is_empty()
+    HitStyle { scoring, show_source, want_raw, can_use_raw }
+}
+
+/// Projects one hit: stored raw source when it serves, else the record with its fields,
+/// highlight and root inner hits. Root inner hits are added to `extra`.
+priv fn project_hit<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, query: Query, inner: Vec<Query>, style: HitStyle, row: Row, now_ms: i64, mut extra: seeker_core.JsonVal, mut ctx: Ctx) -> Option<seeker_core.SearchHit> fails { seeker_core.SeekerError } {
+    let doc_id = row.doc.doc_id
+    if style.can_use_raw && !ctx.records.contains(doc_id) && r.doc_raw(doc_id) is .Some(found) {
+        // `.None` bytes under `want_raw` mean the mapping filters `_source`.
+        if !style.want_raw || found.1 is .Some(_) {
+            let hit = seeker_core.SearchHit.new(r.index_name(), found.0.id)
+            hit.hide_id = hit_hides_id(req)
+            hit.routing = hit_routing(req, found.0.routing)
+            if style.want_raw {
+                hit.raw_source = std.mem.replace(mut found.1, .None)
+            }
+            // Only `docvalue_fields` can be asked for here, which need no `_source`.
+            hit.fields = hit_fields(r, req, row.doc, seeker_core.json_null(), seeker_core.json_null(), mut ctx)?
+            fill_hit(r, req, query, row, style.scoring, found.0.version, found.0.seq_no, found.0.primary_term, now_ms, mut hit)?
+            return .Some(move hit)
+        }
+    }
+    let .Some((record, view)) = output_record(r, doc_id, req.read_view, mut ctx) else { return .None }
+    let hit = seeker_core.SearchHit.new(r.index_name(), record.id)
+    hit.hide_id = hit_hides_id(req)
+    hit.routing = hit_routing(req, record.routing)
+    if style.show_source {
+        hit.source = shown_source(record.source, view, req.source_filter)
+    }
+    let visible: seeker_core.JsonVal = match view {
+        .Same => record.source.clone(),
+        .Filtered(shown) => shown.clone(),
+        .Disabled => seeker_core.json_obj([]),
+    }
+    hit.fields = hit_fields(r, req, row.doc, record.source, visible, mut ctx)?
+    fill_hit(r, req, query, row, style.scoring, record.version, record.seq_no, record.primary_term, now_ms, mut hit)?
+    if req.highlight is .Some(config) {
+        let marked = highlight_source(r, query, record.source, config)
+        if !marked.is_empty() {
+            hit.highlight = .Some(move marked)
+        }
+    }
+    for q in inner {
+        nested_inner_hits(r, q, record.id, doc_id, record.source, "", [], mut ctx, mut extra)?
+    }
+    .Some(move hit)
+}
+
+/// The parsed query of a search request, with a hybrid query override.
+priv fn request_query(req: seeker_core.SearchRequest) -> Query fails { seeker_core.SeekerError } {
     let query = parse_query(req.query)?
     if req.hybrid is .Some(hybrid) {
         query = parse_query(seeker_core.json_obj([("hybrid", hybrid.clone())]))?
     }
+    query
+}
+
+/// The request's sort keys, parsed and validated against the mapping.
+priv fn request_sort_keys<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, mapping: seeker_core.IndexMapping, fields: SearchFields, mut ctx: Ctx) -> Vec<SortKey> fails { seeker_core.SeekerError } {
+    let keys: Vec<SortKey> = []
+    for s in req.sort {
+        let k = sort_key(s)?
+        check_sort_field(r, k, s, mapping, mut ctx, fields)?
+        type_missing(r, mut k, mapping, fields, mut ctx)
+        k.as_double = sorts_as_double(r, k, mapping, fields, mut ctx)
+        k.as_long = sorts_as_long(r, k, mapping, fields, mut ctx)
+        keys.push(move k)
+    }
+    keys
+}
+
+/// Whether hits carry `_score` and whether the order is sole descending `_score`.
+priv fn score_style(keys: Vec<SortKey>, req: seeker_core.SearchRequest) -> (bool, bool) {
+    let scoring = keys.is_empty() || req.track_scores
+    for k in keys {
+        if k.kind == "score" {
+            scoring = true
+        }
+    }
+    let by_relevance = keys.len() == 1 && keys[0].kind == "score" && keys[0].desc
+    (scoring, by_relevance)
+}
+
+/// The response `max_score` for the selected documents under the request's reporting rules.
+priv fn max_score_of(req: seeker_core.SearchRequest, keys: Vec<SortKey>, by_relevance: bool, docs: Vec<ScoredDoc>) -> Option<f64> {
+    let out: Option<f64> = .None
+    if (keys.is_empty() || by_relevance || req.track_scores) && req.size > 0 {
+        for d in docs {
+            out = .Some(std.f64.max(out ?? d.score, d.score))
+        }
+    }
+    out
+}
+
+/// The parsed query, its hits, and the documents `post_filter` lets through.
+priv fn select_docs<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, mut ctx: Ctx) -> (Query, Vec<Hit>, Option<Vec<u64>>) fails { seeker_core.SeekerError } {
+    let query = request_query(req)?
     let only_knn = req.knn is .Some(_) && req.hybrid is .None && query is .MatchAll { .. }
     let found: Vec<Hit> = if only_knn { [] } else { eval(r, query, mut ctx)? }
     let hits = add_knn(r, req, found, only_knn, mut ctx)?
@@ -1372,31 +1478,12 @@ priv fn run_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core
         total = req.track_total_hits.to_u64()
         relation = "gte"
     }
-    let keys: Vec<SortKey> = []
-    for s in req.sort {
-        let k = sort_key(s)?
-        check_sort_field(r, k, s, mapping, mut ctx, fields)?
-        type_missing(r, mut k, mapping, fields, mut ctx)
-        k.as_double = sorts_as_double(r, k, mapping, fields, mut ctx)
-        k.as_long = sorts_as_long(r, k, mapping, fields, mut ctx)
-        keys.push(move k)
-    }
+    let keys = request_sort_keys(r, req, mapping, fields, mut ctx)?
     let after = after_values(r, keys, req, mapping, fields, mut ctx)?
-    let scoring = keys.is_empty() || req.track_scores
-    for k in keys {
-        if k.kind == "score" {
-            scoring = true
-        }
-    }
+    let (scoring, by_relevance) = score_style(keys, req)
     // A sole descending `_score` is relevance order. Under any other sort the maximum is
     // reported only with `track_scores`.
-    let by_relevance = keys.len() == 1 && keys[0].kind == "score" && keys[0].desc
-    let max_score: Option<f64> = .None
-    if (keys.is_empty() || by_relevance || req.track_scores) && req.size > 0 {
-        for d in selected {
-            max_score = .Some(std.f64.max(max_score ?? d.score, d.score))
-        }
-    }
+    let max_score = max_score_of(req, keys, by_relevance, selected)
     // Relevance order reports no `sort`; a `search_after` request still needs its values.
     if by_relevance && after.is_empty() {
         keys = []
@@ -1439,11 +1526,7 @@ priv fn run_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core
     if req.post_filter is .Some(filter) {
         root_inner(parse_query(filter)?, "", mut inner)
     }
-    // Plain hits take the stored `_source` bytes and never parse them.
-    let show_source = req.stored_fields.is_empty() || req.stored_fields.contains("_source")
-    let want_raw = req.source_filter is .Bool { val } && val
-    let plain_stored = req.stored_fields.is_empty() || (req.stored_fields.len() == 1 && show_source)
-    let can_use_raw = req.source_filter is .Bool { .. } && plain_stored && req.highlight is .None && inner.is_empty() && collapse_field.is_empty() && req.fields.is_empty() && (req.script_fields.as_object() ?? []).is_empty()
+    let style = hit_style(req, inner, scoring, collapse_field.is_empty())
     let out: Vec<seeker_core.SearchHit> = []
     let out_keys: Vec<str> = []
     let skipped: u64 = 0
@@ -1459,48 +1542,11 @@ priv fn run_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core
             skipped += 1
             continue
         }
-        let doc_id = rows[at].doc.doc_id
-        if can_use_raw && !ctx.records.contains(doc_id) && r.doc_raw(doc_id) is .Some(found) {
-            // `.None` bytes under `want_raw` mean the mapping filters `_source`.
-            if !want_raw || found.1 is .Some(_) {
-                let hit = seeker_core.SearchHit.new(r.index_name(), found.0.id)
-                hit.hide_id = hit_hides_id(req)
-                hit.routing = hit_routing(req, found.0.routing)
-                if want_raw {
-                    hit.raw_source = std.mem.replace(mut found.1, .None)
-                }
-                // Only `docvalue_fields` can be asked for here, which need no `_source`.
-                hit.fields = hit_fields(r, req, rows[at].doc, seeker_core.json_null(), seeker_core.json_null(), mut ctx)?
-                fill_hit(r, req, query, rows[at], scoring, found.0.version, found.0.seq_no, found.0.primary_term, now_ms, mut hit)?
-                out.push(move hit)
-                continue
-            }
-        }
-        let .Some((record, view)) = output_record(r, doc_id, req.read_view, mut ctx) else { continue }
-        let hit = seeker_core.SearchHit.new(r.index_name(), record.id)
-        hit.hide_id = hit_hides_id(req)
-        hit.routing = hit_routing(req, record.routing)
-        if show_source {
-            hit.source = shown_source(record.source, view, req.source_filter)
-        }
-        let visible: seeker_core.JsonVal = match view {
-            .Same => record.source.clone(),
-            .Filtered(shown) => shown.clone(),
-            .Disabled => seeker_core.json_obj([]),
-        }
-        hit.fields = hit_fields(r, req, rows[at].doc, record.source, visible, mut ctx)?
-        fill_hit(r, req, query, rows[at], scoring, record.version, record.seq_no, record.primary_term, now_ms, mut hit)?
-        if req.highlight is .Some(config) {
-            let marked = highlight_source(r, query, record.source, config)
-            if !marked.is_empty() {
-                hit.highlight = .Some(move marked)
-            }
-        }
-        let extra = seeker_core.json_obj([])
-        for q in inner {
-            nested_inner_hits(r, q, record.id, doc_id, record.source, "", [], mut ctx, mut extra)?
-        }
+        let extra: seeker_core.JsonVal = if inner.is_empty() && collapse_field.is_empty() { seeker_core.json_null() } else { seeker_core.json_obj([]) }
+        let projected = project_hit(r, req, query, inner, style, rows[at], now_ms, mut extra, mut ctx)?
+        let .Some(hit) = projected else { continue }
         if !collapse_field.is_empty() {
+            let doc_id = rows[at].doc.doc_id
             let group = members.lookup(group_keys[position]) ?? []
             if req.collapse is .Some(spec) {
                 collapse_inner(r, spec, rows, group, req.read_view, mapping, fields, mut ctx, mut extra)?
@@ -1525,4 +1571,266 @@ priv fn run_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core
         suggest = .Some(run_suggesters(r, spec, ctx.now_ms))
     }
     ShardSearchOutput { total_hits: total, total_relation: move relation, max_score, hits: move out, collapse_keys: move out_keys, matched_docs: move matched, suggest: move suggest }
+}
+
+/// One frozen shard's scroll ranking: every selected document in local rank order, with its
+/// sort values aligned, and the metadata a scroll response reports.
+pub struct ScrollRank {
+    pub docs: Vec<ScoredDoc>,
+    pub values: Vec<Vec<seeker_core.JsonVal>>,
+    pub max_score: Option<f64>,
+    /// Matches before `post_filter`, for aggregations; empty when the request has none.
+    pub matched_docs: Vec<ScoredDoc>,
+    pub suggest: Option<seeker_core.JsonVal>,
+}
+
+/// Rejects request options the frozen scroll helpers do not support.
+priv fn check_scroll_options(req: seeker_core.SearchRequest) -> () fails { seeker_core.SeekerError } {
+    if req.from != 0 {
+        fail seeker_core.SeekerError.bad_request("from is not supported in a scroll context")
+    }
+    if !req.search_after.is_empty() {
+        fail seeker_core.SeekerError.bad_request("`search_after` cannot be used in a scroll context.")
+    }
+    if req.collapse is .Some(_) {
+        fail seeker_core.SeekerError.bad_request("collapse is not supported in a scroll context")
+    }
+    if req.rank is .Some(_) {
+        fail seeker_core.SeekerError.bad_request("rank is not supported in a scroll context")
+    }
+    if !req.rescore.is_empty() {
+        fail seeker_core.SeekerError.bad_request("rescore is not supported in a scroll context")
+    }
+}
+
+/// Ranks every selected document on one frozen shard: no page cap and no hit fetch.
+pub fn rank_scroll<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, now_ms: i64) -> ScrollRank fails { seeker_core.SeekerError } {
+    check_scroll_options(req)?
+    let ctx = new_ctx(r, now_ms)
+    ctx.nested_count_read = req.nested_count_read
+    check_docvalue_formats(r, req, mut ctx)?
+    let (_, hits, allowed) = select_docs(r, req, mut ctx)?
+    // Aggregations run over the matches before `post_filter`.
+    let matched: Vec<ScoredDoc> = []
+    if !(req.aggs.as_object() ?? []).is_empty() {
+        matched = scored(hits, ctx.names)
+    }
+    let selected: Vec<ScoredDoc> = []
+    for h in hits {
+        if allowed is .Some(bits) && !bitset_contains(bits, h.doc) {
+            continue
+        }
+        selected.push(ScoredDoc { doc_id: h.doc, score: h.score, matched_queries: matched_names(ctx.names, h.doc) })
+    }
+    let mapping = seeker_core.IndexMapping.new()
+    let fields = empty_fields()
+    let keys = request_sort_keys(r, req, mapping, fields, mut ctx)?
+    let (_, by_relevance) = score_style(keys, req)
+    let max_score = max_score_of(req, keys, by_relevance, selected)
+    if by_relevance {
+        keys = []
+    }
+    let rows = rows_of_in_index(r, keys, selected, selected.len(), mapping, fields, mut ctx)?
+    let docs: Vec<ScoredDoc> = []
+    let values: Vec<Vec<seeker_core.JsonVal>> = []
+    for row in move rows {
+        docs.push(move row.doc)
+        values.push(move row.values)
+    }
+    let suggest: Option<seeker_core.JsonVal> = .None
+    if req.suggest is .Some(spec) {
+        suggest = .Some(run_suggesters(r, spec, ctx.now_ms))
+    }
+    ScrollRank { docs: move docs, values: move values, max_score, matched_docs: move matched, suggest: move suggest }
+}
+
+/// Projects an already ordered page of documents from one frozen shard into hits, in exactly
+/// the supplied order, recomputing their sort values on the same reader.
+pub fn fetch_scroll<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, now_ms: i64, docs: Vec<ScoredDoc>) -> Vec<seeker_core.SearchHit> fails { seeker_core.SeekerError } {
+    check_scroll_options(req)?
+    let ctx = new_ctx(r, now_ms)
+    ctx.nested_count_read = req.nested_count_read
+    check_docvalue_formats(r, req, mut ctx)?
+    let query = request_query(req)?
+    let post: Option<Query> = .None
+    if req.post_filter is .Some(filter) {
+        post = .Some(parse_query(filter)?)
+    }
+    let mapping = seeker_core.IndexMapping.new()
+    let fields = empty_fields()
+    let keys = request_sort_keys(r, req, mapping, fields, mut ctx)?
+    let (scoring, by_relevance) = score_style(keys, req)
+    if by_relevance {
+        keys = []
+    }
+    let inner: Vec<Query> = []
+    root_inner(query, "", mut inner)
+    if post is .Some(filter) {
+        root_inner(filter, "", mut inner)
+    }
+    let style = hit_style(req, inner, scoring, true)
+    let out: Vec<seeker_core.SearchHit> = []
+    for doc in docs {
+        let values: Vec<seeker_core.JsonVal> = []
+        for k in keys {
+            let found: Option<seeker_core.JsonVal> = if k.kind == "field" && k.scopes.is_empty() && never_present(r, real_field(r, k.field, mut ctx), mut ctx) {
+                .None
+            } else {
+                sort_value(r, k, doc, mut ctx)?
+            }
+            let value = match found {
+                .Some(v) => {
+                    if k.as_double {
+                        double_value(v)
+                    } else if k.as_long {
+                        long_value(v)
+                    } else {
+                        move v
+                    }
+                },
+                .None => missing_value(k),
+            }
+            values.push(move value)
+        }
+        let row = Row { doc: ScoredDoc { doc_id: doc.doc_id, score: doc.score, matched_queries: doc.matched_queries.clone() }, values: move values }
+        let extra: seeker_core.JsonVal = if inner.is_empty() { seeker_core.json_null() } else { seeker_core.json_obj([]) }
+        let projected = project_hit(r, req, query, inner, style, row, now_ms, mut extra, mut ctx)?
+        let .Some(hit) = projected else { continue }
+        if !(extra.as_object() ?? []).is_empty() {
+            hit.inner_hits = .Some(move extra)
+        }
+        out.push(move hit)
+    }
+    out
+}
+
+/// Rejects a request a metadata-only scroll page cannot project without `_source`, `_source`
+/// fields, scripts, highlighting, inner hits or other source-backed output.
+priv fn metadata_page_unsupported() -> seeker_core.SeekerError {
+    seeker_core.SeekerError.bad_request("request is not supported by a metadata-only scroll page")
+}
+
+priv fn metadata_page_failed(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.internal(reason)
+}
+
+priv fn check_metadata_scroll_request(req: seeker_core.SearchRequest) -> () fails { seeker_core.SeekerError } {
+    let source_disabled = match req.source_filter {
+        .Bool { val } => !val,
+        _ => false,
+    }
+    if !req.source_explicit || !source_disabled {
+        fail metadata_page_unsupported()
+    }
+    if !req.fields.is_empty() || !req.fields_include_unmapped.is_empty() || !req.stored_fields.is_empty() || !req.docvalue_fields.is_empty() {
+        fail metadata_page_unsupported()
+    }
+    if !(req.script_fields.as_object() ?? []).is_empty() || !(req.aggs.as_object() ?? []).is_empty() || !(req.runtime_mappings.as_object() ?? []).is_empty() {
+        fail metadata_page_unsupported()
+    }
+    if req.highlight is .Some(_) || req.suggest is .Some(_) || req.post_filter is .Some(_) || req.collapse is .Some(_) {
+        fail metadata_page_unsupported()
+    }
+    if req.explain || req.knn is .Some(_) || req.hybrid is .Some(_) || req.rank is .Some(_) || req.nested_count_read {
+        fail metadata_page_unsupported()
+    }
+    if !req.rescore.is_empty() {
+        fail metadata_page_unsupported()
+    }
+}
+
+/// A sort key whose page values can be read without `_source`: score, `_doc`, or a direct
+/// plain numeric field with doc values.
+priv fn metadata_numeric_sort_field(f: seeker_core.FieldMapping) -> bool {
+    if !f.doc_values {
+        return false
+    }
+    f.field_type == .Long || f.field_type == .Integer || f.field_type == .Short || f.field_type == .Byte || f.field_type == .Double || f.field_type == .Float
+}
+
+priv fn check_metadata_sort_key<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey, mut ctx: Ctx) -> () fails { seeker_core.SeekerError } {
+    if k.kind == "score" || k.kind == "doc" {
+        return
+    }
+    if k.kind != "field" || !k.scopes.is_empty() || !k.numeric_type.is_empty() {
+        fail metadata_page_unsupported()
+    }
+    let .Some(f) = field_of(r, k.field, mut ctx) else { fail metadata_page_unsupported() }
+    if !metadata_numeric_sort_field(f) {
+        fail metadata_page_unsupported()
+    }
+}
+
+/// One document's sort value without `_source`: fail closed when the direct numeric column
+/// has no value instead of falling back to the stored source.
+priv fn metadata_sort_value<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey, doc: ScoredDoc, mut ctx: Ctx) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    if k.kind == "score" {
+        return seeker_core.json_float(doc.score)
+    }
+    if k.kind == "doc" {
+        return seeker_core.json_int(doc.doc_id.to_i64())
+    }
+    let name = real_field(r, k.field, mut ctx)
+    let values: Vec<seeker_core.JsonVal> = []
+    for v in r.doc_values(name, doc.doc_id) {
+        match v {
+            .Int { val } => values.push(seeker_core.json_int(val)),
+            .Float { val } => values.push(seeker_core.json_float(val)),
+            _ => fail metadata_page_failed("frozen metadata scroll sort requires direct numeric values for [${k.field}]"),
+        }
+    }
+    if values.is_empty() {
+        fail metadata_page_failed("frozen metadata scroll sort requires direct numeric values for [${k.field}]")
+    }
+    match reduce_field(r, k.mode, k.field, values, mut ctx) {
+        .Some(v) => move v,
+        .None => missing_value(k),
+    }
+}
+
+/// Metadata-only variant of `fetch_scroll` for frozen pages: uses `doc_meta` for hit metadata
+/// with the same checksum and live lookup, never calls `doc_raw` or `doc_by_id`, and computes
+/// sort values only from direct numeric doc values. Requests that need source output, source
+/// fields, scripts, highlighting, inner hits or a source-backed sort fallback fail closed.
+/// External preconditions before activation: the request stays within the frozen cohort shape
+/// and every searchable document has a direct numeric value for any field sort (coverage is
+/// proved separately; ranking and range evaluation on open are not covered by this helper).
+pub fn fetch_scroll_meta<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, now_ms: i64, docs: Vec<ScoredDoc>) -> Vec<seeker_core.SearchHit> fails { seeker_core.SeekerError } {
+    check_scroll_options(req)?
+    check_metadata_scroll_request(req)?
+    let ctx = new_ctx(r, now_ms)
+    check_docvalue_formats(r, req, mut ctx)?
+    let query = request_query(req)?
+    let mapping = seeker_core.IndexMapping.new()
+    let fields = empty_fields()
+    let keys = request_sort_keys(r, req, mapping, fields, mut ctx)?
+    let (scoring, by_relevance) = score_style(keys, req)
+    if by_relevance {
+        keys = []
+    }
+    let inner: Vec<Query> = []
+    root_inner(query, "", mut inner)
+    if !inner.is_empty() {
+        fail metadata_page_unsupported()
+    }
+    for k in keys {
+        check_metadata_sort_key(r, k, mut ctx)?
+    }
+    let out: Vec<seeker_core.SearchHit> = []
+    for doc in docs {
+        let values: Vec<seeker_core.JsonVal> = []
+        for k in keys {
+            values.push(metadata_sort_value(r, k, doc, mut ctx)?)
+        }
+        let .Some(meta) = r.doc_meta(doc.doc_id) else {
+            fail metadata_page_failed("frozen metadata scroll document is missing or its record checksum failed")
+        }
+        let hit = seeker_core.SearchHit.new(r.index_name(), meta.id)
+        hit.hide_id = hit_hides_id(req)
+        hit.routing = hit_routing(req, meta.routing)
+        let row = Row { doc: ScoredDoc { doc_id: doc.doc_id, score: doc.score, matched_queries: doc.matched_queries.clone() }, values: move values }
+        fill_hit(r, req, query, row, scoring, meta.version, meta.seq_no, meta.primary_term, now_ms, mut hit)?
+        out.push(move hit)
+    }
+    move out
 }

@@ -1,0 +1,239 @@
+namespace seeker_http
+
+// Inert pre-prepare admission for a prospective frozen scroll context. It prepares,
+// refreshes, captures and mutates nothing, and no caller is wired to it yet. A later
+// caller runs it on the exclusive engine gate, before any prepare or snapshot capture,
+// after the existing search/scroll validation (for example `frozen_eligible`) has passed
+// for the same target. The only allocations are small target tables and one cloned field
+// mapping per donor shard in the field proof; no snapshot or whole mapping is cloned.
+// `Unsupported` keeps the ordinary path unchanged; it is not a fallback claim.
+// `OverBudget` separates a proven-eligible shape that exceeds a retained or transient
+// ceiling (a future caller maps row/byte/transient excess to 429
+// `circuit_breaking_exception`, and the shared context-count ceiling to the existing
+// 429 `too_many_scroll_contexts_exception` after sweeping, as `admit_scroll` does).
+//
+// Reuse-only cohort: admission requires an existing open-PIT snapshot that `freeze_index`
+// itself would reuse for this index - same name, UUID, generation and schema, clean and
+// open, with every shard stamp still matching the live slot. A matching stamp proves the
+// snapshot holds exactly what the clean live slots hold now, with no capture in between.
+// The donor search runs before any field proof, so a target with no reusable donor costs
+// no mapping work. Expired-but-unswept donor contexts are not excluded on lifetime alone:
+// the identity and stamp proof, not donor liveness, is what equates their contents with
+// the current index, and sharing only adds one handle (the donor's own reap releases
+// only its handle). Fresh captures are declined outright:
+// `frozen_admission_lower_bound` is a lower bound (and charges mapped segment bytes that
+// `reader_copy` shares rather than copies), so it cannot certify the true marginal cost
+// of a fresh capture - the cloned live bitmaps, committed/settings/string clones and
+// segment handle shares have no proven upper bound here. Remaining bounds before any
+// fresh-capture cohort: prove that marginal upper bound per shard, and decide whether
+// frozen-scroll-held snapshots join the donor search (this helper mirrors `freeze_index`
+// and searches open PIT contexts only).
+//
+// Retained accounting is a charged-state invariant, checked on every admission: the
+// store ledger's context/row/byte charges, plus the lower-bound snapshot charge of every
+// snapshot already retained by an open frozen context, plus the candidate's full
+// lower-bound snapshot charge (in full even though shared) and worst-case context rows,
+// must stay within `MAX_FROZEN_SCROLL_BYTES`. Shared snapshots are charged once per
+// holding context, which is conservative. Facts scans are allocation-free and linear in
+// stored documents, so the existing-context charge costs one metadata pass per retained
+// context. This bounds charged state, not physical bytes: actual snapshot size can
+// exceed its lower-bound charge. Reuse itself allocates no new snapshot copy, and a
+// context taken out of the store mid-page is outside this count - admission is only
+// sound on the exclusive gate, where no page is in flight and taken contexts are
+// returned or released before the next opening is admitted.
+
+/// Outcome of inert pre-prepare frozen admission. `Unsupported` shapes keep the ordinary
+/// path; `OverBudget` is a proven-eligible shape over a ceiling (future 429).
+@derive(Copy)
+enum FrozenAdmission {
+    Unsupported,
+    Eligible,
+    OverBudget,
+}
+
+/// The open-PIT snapshot `freeze_index` would reuse for index `i`, as `(context, index)`
+/// positions, or `.None` when no donor proves current. Identity (name, UUID, generation,
+/// schema), a clean open published index, matching per-shard stamps and empty vector
+/// graphs on every published shard must all hold; any doubt is `.None`.
+priv fn BloodseekerEngine.frozen_reuse_candidate(e: BloodseekerEngine, i: u64) -> Option<(u64, u64)> {
+    for k in 0..e.pits.contexts.len() {
+        for n in 0..e.pits.contexts[k].indices.len() {
+            let held = e.pits.contexts[k].indices[n]
+            if held.name == e.indices[i].name && held.uuid == e.indices[i].uuid && held.gen == e.indices[i].gen && held.schema == e.indices[i].schema {
+                let reusable = false
+                std.sync.Shared.with(held.frozen, { p =>
+                    if p.clean && !p.closed && p.mapping_state != .Unproven && p.uuid == e.indices[i].uuid && p.gen == e.indices[i].gen && p.schema == e.indices[i].schema && stamps_match(e, i, p) {
+                        reusable = true
+                        for s in 0..p.shards.len() {
+                            let has_graphs = false
+                            std.sync.Shared.with(p.shards[s], { h => has_graphs = !h.graphs.is_empty() })
+                            if has_graphs {
+                                reusable = false
+                            }
+                        }
+                    }
+                })
+                if reusable {
+                    return .Some((k, n))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Whether every shard of the donor snapshot at `(k, n)` maps `field` as one plain
+/// numeric doc-values field (same numeric type on every shard) and carries direct
+/// homogeneous numeric coverage of it: one column kind across segments, canonical row
+/// spans, and at least one value for every live document. Unknown, metadata, aliased and
+/// non-numeric names, mixed/string/ordinal/bool/empty layouts, a missing descriptor on a
+/// shard with live documents, corrupt rows and uncovered live documents all fail. The
+/// proof runs on the snapshot that would be admitted, never on live mappings. Work is
+/// linear in doc ids, live bits and doc-value rows with no payload allocation.
+priv fn BloodseekerEngine.frozen_field_proven(e: BloodseekerEngine, k: u64, n: u64, field: str) -> bool {
+    if field.is_empty() || field.starts_with("_") || field.contains("*") {
+        return false
+    }
+    let proven = false
+    let expected: Option<seeker_core.FieldType> = .None
+    std.sync.Shared.with(e.pits.contexts[k].indices[n].frozen, { p =>
+        proven = p.shards.len() > 0
+        for s in 0..p.shards.len() {
+            let one = false
+            std.sync.Shared.with(p.shards[s], { h =>
+                match h.snap.r_field_mapping(field) {
+                    .Some(fm) => {
+                        if eligible_numeric_type(fm.field_type) && fm.doc_values && h.snap.frozen_numeric_coverage(field) {
+                            one = true
+                            match expected {
+                                .Some(previous) => {
+                                    if fm.field_type != previous {
+                                        one = false
+                                    }
+                                },
+                                .None => {
+                                    expected = .Some(fm.field_type)
+                                },
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            })
+            if !one {
+                proven = false
+            }
+        }
+    })
+    proven
+}
+
+/// Checked sum of the lower-bound snapshot charges of every snapshot retained by the
+/// frozen contexts currently in the store. The store ledger excludes snapshots, so this
+/// is what keeps successive admissions from stacking uncharged snapshots past the byte
+/// ceiling. Fails closed on corrupt facts or overflow.
+priv fn BloodseekerEngine.frozen_existing_snapshot_charge(e: BloodseekerEngine) -> u64 fails { seeker_core.SeekerError } {
+    let total: u64 = 0
+    for c in 0..e.frozen_scrolls.contexts.len() {
+        let targets: Vec<(u64, u64)> = []
+        for n in 0..e.frozen_scrolls.contexts[c].indices.len() {
+            let held = e.frozen_scrolls.contexts[c].indices[n]
+            let shard_count: u64 = 0
+            std.sync.Shared.with(held.frozen, { p => shard_count = p.shards.len() })
+            for s in 0..shard_count {
+                targets.push((n, s))
+            }
+        }
+        let built: Result<FrozenCostLowerBound, seeker_core.SeekerError> = try frozen_admission_lower_bound(e.frozen_scrolls.contexts[c].indices, targets, 1, .None, .None)
+        let facts = built?
+        total = frozen_cost_add(total, facts.snapshot_retained_bytes)?
+    }
+    total
+}
+
+/// Inert pre-prepare admission for one literal clean target. `sort_field`/`range_field`
+/// are the already-validated numeric sort/range fields (`.None` for `_doc`/no range); the
+/// `_doc` sort needs no field proof. The target must be one open concrete index (never an
+/// alias, expression, closed index or data-stream backing index), not dirty - any shard
+/// awaiting refresh is `Unsupported` before coverage or facts are read, since both ignore
+/// pending and buffered writes - and within the page-size and result-window limits.
+/// Budget checks charge the candidate's full lower-bound retained snapshot plus
+/// worst-case context rows, on top of the store ledger and every existing frozen
+/// context's snapshot charge, against the retained row/byte ceilings, and the combined
+/// pre-rank transient against the transient ceiling; the shared context-count ceiling is
+/// checked without a sweep, so expired-unswept contexts count against it conservatively
+/// (a future caller sweeps first, as `admit_scroll` does). Fact corruption or overflow
+/// fails closed as `Unsupported`. Nothing is prepared, captured, shared out or mutated
+/// on any outcome.
+fn BloodseekerEngine.frozen_admission(e: BloodseekerEngine, expr: str, sort_field: Option<str>, range_field: Option<str>, page_size: u64) -> FrozenAdmission {
+    if page_size == 0 || page_size > MAX_FROZEN_PAGE_SIZE {
+        return .Unsupported
+    }
+    let .Some(i) = eligible_target(e, expr) else { return .Unsupported }
+    if page_size > e.indices[i].settings.max_result_window {
+        return .Unsupported
+    }
+    if index_dirty(e, i) {
+        return .Unsupported
+    }
+    let .Some(donor) = e.frozen_reuse_candidate(i) else { return .Unsupported }
+    let k = donor.0
+    let n = donor.1
+    match sort_field {
+        .Some(f) => {
+            if f != "_doc" && !e.frozen_field_proven(k, n, f) {
+                return .Unsupported
+            }
+        },
+        .None => {},
+    }
+    match range_field {
+        .Some(f) => {
+            if !e.frozen_field_proven(k, n, f) {
+                return .Unsupported
+            }
+        },
+        .None => {},
+    }
+    if e.cm.scroll_context_count() + e.frozen_scrolls.context_count() >= MAX_FROZEN_SCROLLS {
+        return .OverBudget
+    }
+    let existing: Result<u64, seeker_core.SeekerError> = try e.frozen_existing_snapshot_charge()
+    let existing_bytes = match move existing {
+        .Ok(found) => found,
+        .Err(_) => return .Unsupported,
+    }
+    let shard_count: u64 = 0
+    std.sync.Shared.with(e.pits.contexts[k].indices[n].frozen, { p => shard_count = p.shards.len() })
+    let targets: Vec<(u64, u64)> = []
+    for s in 0..shard_count {
+        targets.push((n, s))
+    }
+    let built: Result<FrozenCostLowerBound, seeker_core.SeekerError> = try frozen_admission_lower_bound(e.pits.contexts[k].indices, targets, page_size, sort_field, range_field)
+    let cost = match move built {
+        .Ok(found) => found,
+        .Err(_) => return .Unsupported,
+    }
+    let retained_rows = e.frozen_scrolls.retained_rows()
+    if retained_rows > MAX_FROZEN_SCROLL_ROWS || cost.live_docs > MAX_FROZEN_SCROLL_ROWS - retained_rows {
+        return .OverBudget
+    }
+    let retained_bytes = e.frozen_scrolls.retained_bytes()
+    let inner: Result<u64, seeker_core.SeekerError> = try frozen_cost_add(retained_bytes, existing_bytes)
+    let base = match move inner {
+        .Ok(found) => found,
+        .Err(_) => return .OverBudget,
+    }
+    let summed: Result<u64, seeker_core.SeekerError> = try frozen_cost_add(base, cost.retained_bytes)
+    let charged = match move summed {
+        .Ok(found) => found,
+        .Err(_) => return .OverBudget,
+    }
+    if charged > MAX_FROZEN_SCROLL_BYTES {
+        return .OverBudget
+    }
+    if cost.pre_rank_bytes > MAX_FROZEN_RANK_TRANSIENT_BYTES {
+        return .OverBudget
+    }
+    .Eligible
+}

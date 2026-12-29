@@ -1,0 +1,311 @@
+namespace seeker_http
+
+// Inert pre-rank budget guard for one frozen scroll context. It only inspects the selected
+// frozen snapshots and the store's retained-state accounting: it allocates nothing and
+// changes no state. Callers use it before ranking or materialising rows. The admitted shape
+// is deliberately narrow: no named-query matches (sparse names are not reserved here) and at
+// most one plain numeric sort or `_doc` sort, so a conservative 1 KiB per live row covers the
+// transient rank/order materialisation. Complex or multi-key sorts, scripts, named queries
+// and partial-result shapes stay excluded and are not covered by this reserve. Retained row,
+// context, target and byte capacity is shared with every open context in `store`; the
+// transient rank ceiling applies to each admission call and remains a conservative bound
+// under the 8 GiB process budget.
+
+/// Conservative transient rank reservation per worst-case live row, before ranking allocates.
+priv const FROZEN_RANK_TRANSIENT_ROW_BYTES: u64 = 1024
+/// 512 MiB ceiling on the transient rank allocation for one admitted context.
+priv const MAX_FROZEN_RANK_TRANSIENT_BYTES: u64 = 536870912
+
+/// Validates every target slot against the selected frozen snapshots and rejects, before any
+/// ranking allocation, an overflow or an admission whose worst-case live rows would exceed
+/// either the store's remaining retained rows/bytes or the separate conservative transient
+/// rank ceiling. Worst-case rows are the sum of live counts across the targeted shards, so a
+/// query that matches every live document still fits without silent truncation.
+fn frozen_rank_budget(store: FrozenScrollStore, indices: Vec<PitIndex>, targets: Vec<(u64, u64)>) fails { seeker_core.SeekerError } {
+    if targets.len() > std.u32.MAX.to_u64() + 1 {
+        fail seeker_core.SeekerError.internal("frozen rank shard slot count overflows u32")
+    }
+    let worst_rows: u64 = 0
+    for slot in 0..targets.len() {
+        let at = targets[slot].0
+        let ordinal = targets[slot].1
+        if at >= indices.len() {
+            fail seeker_core.SeekerError.internal("frozen rank target index is out of range")
+        }
+        let live: u64 = 0
+        let found = false
+        std.sync.Shared.with(indices[at].frozen, { p =>
+            if ordinal < p.shards.len() {
+                std.sync.Shared.with(p.shards[ordinal], { h => live = h.snap.r_doc_count() })
+                found = true
+            }
+        })
+        if !found {
+            fail seeker_core.SeekerError.internal("frozen rank target shard is out of range")
+        }
+        if live > std.u64.MAX - worst_rows {
+            fail seeker_core.SeekerError.internal("frozen rank live row count overflows u64")
+        }
+        worst_rows += live
+    }
+    let retained_rows = store.retained_rows()
+    if retained_rows > MAX_FROZEN_SCROLL_ROWS || worst_rows > MAX_FROZEN_SCROLL_ROWS - retained_rows {
+        fail seeker_core.SeekerError.new(429, "circuit_breaking_exception", "frozen scroll rows would exceed the retained row limit [$MAX_FROZEN_SCROLL_ROWS]")
+    }
+    let retained_bytes = store.retained_bytes()
+    if retained_bytes > MAX_FROZEN_SCROLL_BYTES {
+        fail seeker_core.SeekerError.new(429, "circuit_breaking_exception", "frozen scroll state would exceed the retained byte limit [$MAX_FROZEN_SCROLL_BYTES]")
+    }
+    let reserved_bytes = FROZEN_SCROLL_CONTEXT_BYTES + targets.len() * FROZEN_SCROLL_TARGET_BYTES + worst_rows * FROZEN_SCROLL_ROW_BYTES
+    if reserved_bytes > MAX_FROZEN_SCROLL_BYTES || retained_bytes > MAX_FROZEN_SCROLL_BYTES - reserved_bytes {
+        fail seeker_core.SeekerError.new(429, "circuit_breaking_exception", "frozen scroll state would exceed the retained byte limit [$MAX_FROZEN_SCROLL_BYTES]")
+    }
+    if worst_rows > MAX_FROZEN_RANK_TRANSIENT_BYTES / FROZEN_RANK_TRANSIENT_ROW_BYTES {
+        fail seeker_core.SeekerError.new(429, "circuit_breaking_exception", "frozen scroll ranking would exceed the transient rank limit [$MAX_FROZEN_RANK_TRANSIENT_BYTES]")
+    }
+}
+
+/// Header of one dense live/deletion bitmap (`Vec` header plus alignment slack).
+priv const FROZEN_BITSET_HEADER_BYTES: u64 = 24
+/// One dense bitmap word holds 64 document bits in eight bytes. Capacity doubles on growth.
+priv const FROZEN_BITSET_WORD_BITS: u64 = 64
+priv const FROZEN_BITSET_WORD_BYTES: u64 = 8
+/// Fixed lower-bound charge for one mapped field descriptor, including its vector slot,
+/// map entry and name; table and nested-column descriptors are smaller.
+priv const FROZEN_FIELD_DESCRIPTOR_BYTES: u64 = 1024
+priv const FROZEN_TABLE_DESCRIPTOR_BYTES: u64 = 1024
+priv const FROZEN_NESTED_COLUMN_DESCRIPTOR_BYTES: u64 = 512
+/// Per-segment handle, bloom and descriptor vector overhead beyond the mapped file bytes.
+priv const FROZEN_SEGMENT_METADATA_BYTES: u64 = 512
+/// One stored doc id in the segment's ascending id vector, with geometric capacity headroom.
+priv const FROZEN_DOC_ID_INDEX_BYTES: u64 = 8
+/// One numeric doc-value or range-point entry buffered for ranking, with vector growth.
+priv const FROZEN_VALUE_ENTRY_BYTES: u64 = 32
+/// Checked upper bound on transient storage for one numeric range value examined by an
+/// ordinary range leaf: the raw doc-value vector and the cloned JSON-value vector each hold
+/// up to twice their length, at 32 bytes per entry. Multi-valued documents and duplicate
+/// values repeat this per stored value.
+priv const FROZEN_RANGE_VALUE_BYTES: u64 = 128
+/// Per-live-document transient envelope for one range scan: live id output and dedupe
+/// vector growth, output hit vector growth and per-document value-vector headers with slack.
+priv const FROZEN_RANGE_DOC_BYTES: u64 = 64
+/// Per-stored-document scratch for the live id scan: `r_live_doc_ids` clones every segment's
+/// full doc-id vector, including deleted documents, before filtering, at 4 bytes per id with
+/// geometric growth headroom.
+priv const FROZEN_RANGE_STORED_ID_BYTES: u64 = 8
+/// Fixed transient envelope for one range leaf evaluation.
+priv const FROZEN_RANGE_LEAF_BYTES: u64 = 1024
+/// Fixed per-hit envelope for one fetched page row before its stored id/routing/source bytes.
+priv const FROZEN_PAGE_HIT_BYTES: u64 = 512
+
+/// Checked cost accounting for one prospective frozen context, computed only from the inert
+/// shard admission facts. It is deliberately separate from `frozen_rank_budget` and every
+/// admission path until numeric coverage, schema binding and fresh snapshot accounting are
+/// complete. All costs are conservative lower bounds on the state a context would retain or
+/// allocate; arithmetic is checked and fails closed before any allocation.
+struct FrozenCostLowerBound {
+    /// Sum of live live root documents across the selected target shards.
+    pub live_docs: u64,
+    /// Mapped segment file bytes across the selected target shards.
+    pub segment_bytes: u64,
+    /// Dense live/deletion bitmaps copied into each snapshot: one per segment, bounded by the
+    /// shard high-water document id, with per-segment header and growth headroom.
+    pub deletion_bitset_bytes: u64,
+    /// Field, table and nested-column descriptors plus segment metadata overhead.
+    pub descriptor_bytes: u64,
+    /// In-memory segment doc-id vectors for stored (including deleted) documents.
+    pub doc_id_index_bytes: u64,
+    /// Retained snapshot lower bound (segments, bitsets, descriptors and id vectors). Shared
+    /// snapshots are not deduplicated yet; this is a conservative per-candidate charge.
+    pub snapshot_retained_bytes: u64,
+    /// Retained context lower bound using the existing context, target and worst-case row
+    /// charges; sparse named matches are not reserved and remain excluded.
+    pub context_retained_bytes: u64,
+    /// Combined retained lower bound for one context with worst-case rows.
+    pub retained_bytes: u64,
+    /// Numeric doc-value and range-point entries, including multi-valued and deleted entries,
+    /// as a transient rank buffer lower bound. The indexed range-point charge is preserved
+    /// here unchanged.
+    pub multivalue_bytes: u64,
+    /// Checked upper bound on transient working memory for range value evaluation beyond the
+    /// existing indexed-point charge: per range leaf, per live document envelope and every
+    /// numeric doc-value entry scanned, including `index:false` fields where no indexed range
+    /// points exist, multi-valued documents, duplicate values and deleted values. Transient
+    /// per evaluation only; never retained in the store ledger.
+    pub range_doc_value_bytes: u64,
+    /// Checked upper bound on numeric doc-value entries examined by range evaluation.
+    pub range_value_work: u64,
+    /// Worst-case ranking transient lower bound: one 1 KiB rank row per live document plus
+    /// the multivalue entry buffers and the checked range doc-value scan upper bound.
+    pub rank_transient_bytes: u64,
+    /// One worst-case page payload bound from the largest stored record lengths and the page
+    /// size. Compressed source bytes are included as stored, without assuming decompression.
+    pub page_payload_bytes: u64,
+    /// Combined working-memory lower bound for ranking and one page fetch.
+    pub pre_rank_bytes: u64,
+}
+
+priv fn frozen_cost_add(a: u64, b: u64) -> u64 fails { seeker_core.SeekerError } {
+    if b > std.u64.MAX - a {
+        fail seeker_core.SeekerError.internal("frozen cost lower bound overflows u64")
+    }
+    a + b
+}
+
+priv fn frozen_cost_mul(a: u64, b: u64) -> u64 fails { seeker_core.SeekerError } {
+    if a != 0 && b > std.u64.MAX / a {
+        fail seeker_core.SeekerError.internal("frozen cost lower bound overflows u64")
+    }
+    a * b
+}
+
+priv fn frozen_cost_sum3(a: u64, b: u64, c: u64) -> u64 fails { seeker_core.SeekerError } {
+    frozen_cost_add(frozen_cost_add(a, b)?, c)?
+}
+
+/// Checked upper bound for numeric range value work on one field. `indexed_point_bytes`
+/// preserves the existing `range_points` charge at the same per-entry rate; `doc_value_bytes`
+/// is the additional transient upper bound for scanning doc values, including the stored
+/// document-id clone scratched by `r_live_doc_ids` for every segment (deleted documents
+/// included), and `value_visits` is the bound on stored values examined across `range_clauses`
+/// range leaves. `index:false` fields have no range points and are covered through
+/// `numeric_doc_values`; multi-valued documents, duplicate values and deleted entries are
+/// included in that counted total. Every product and sum is checked and fails closed on
+/// overflow. Remaining limits: admission facts count only direct numeric columns
+/// (non-numeric/mixed layouts must stay refused), and a live document without numeric doc
+/// values falls back to loading and parsing `_source`, whose transient allocation is not
+/// bounded here; a coverage proof on the frozen snapshot is still required before activation.
+/// Only one field's facts are supplied, so callers must sum separately for multiple distinct
+/// range fields and supply the range clause multiplicity.
+@derive(Copy)
+struct FrozenRangeValueBound {
+    pub indexed_point_bytes: u64,
+    pub doc_value_bytes: u64,
+    pub value_visits: u64,
+    pub total_bytes: u64,
+}
+
+fn frozen_range_value_upper_bound(live_docs: u64, stored_docs: u64, numeric_doc_values: u64, indexed_points: u64, range_clauses: u64) -> FrozenRangeValueBound fails { seeker_core.SeekerError } {
+    if range_clauses == 0 {
+        return FrozenRangeValueBound { indexed_point_bytes: 0, doc_value_bytes: 0, value_visits: 0, total_bytes: 0 }
+    }
+    let indexed_point_bytes = frozen_cost_mul(indexed_points, FROZEN_VALUE_ENTRY_BYTES)?
+    let value_visits = frozen_cost_mul(numeric_doc_values, range_clauses)?
+    let values_bytes = frozen_cost_mul(value_visits, FROZEN_RANGE_VALUE_BYTES)?
+    let live_visits = frozen_cost_mul(live_docs, range_clauses)?
+    let doc_bytes = frozen_cost_mul(live_visits, FROZEN_RANGE_DOC_BYTES)?
+    let stored_visits = frozen_cost_mul(stored_docs, range_clauses)?
+    let stored_bytes = frozen_cost_mul(stored_visits, FROZEN_RANGE_STORED_ID_BYTES)?
+    let leaves_bytes = frozen_cost_mul(range_clauses, FROZEN_RANGE_LEAF_BYTES)?
+    let doc_value_bytes = frozen_cost_add(frozen_cost_add(frozen_cost_add(values_bytes, doc_bytes)?, stored_bytes)?, leaves_bytes)?
+    let total_bytes = frozen_cost_add(doc_value_bytes, indexed_point_bytes)?
+    FrozenRangeValueBound { indexed_point_bytes, doc_value_bytes, value_visits, total_bytes }
+}
+
+/// Bounds a shard's dense live bitmaps by its segment count and high-water document id:
+/// each segment allocates up to the high-water bit range, rounds to 64-bit words, allows for
+/// a doubling vector and adds one fixed bitmap header.
+priv fn frozen_bitset_bytes(segments: u64, high_water_doc_id: u32) -> u64 fails { seeker_core.SeekerError } {
+    let bits = high_water_doc_id.to_u64()
+    let words = if bits == 0 {
+        0
+    } else {
+        frozen_cost_add((bits - 1) / FROZEN_BITSET_WORD_BITS, 1)?
+    }
+    let raw = frozen_cost_mul(words, FROZEN_BITSET_WORD_BYTES)?
+    let grown = frozen_cost_mul(raw, 2)?
+    let per_segment = frozen_cost_add(FROZEN_BITSET_HEADER_BYTES, grown)?
+    frozen_cost_mul(segments, per_segment)?
+}
+
+/// Computes checked conservative retained and transient lower bounds for a prospective frozen
+/// scroll context from the selected snapshots' admission facts. The selected targets and the
+/// requested sort/range fields are supplied by the future validated cohort; this helper does
+/// not admit, open, cache or mutate anything. It sums each selected target's full snapshot
+/// facts without deduplicating snapshots shared with open PITs or other contexts, so callers
+/// must keep it separate from admission accounting until fresh snapshot accounting exists.
+fn frozen_admission_lower_bound(indices: Vec<PitIndex>, targets: Vec<(u64, u64)>, page_size: u64, sort_field: Option<str>, range_field: Option<str>) -> FrozenCostLowerBound fails { seeker_core.SeekerError } {
+    if targets.len() > std.u32.MAX.to_u64() + 1 {
+        fail seeker_core.SeekerError.internal("frozen cost target count overflows u32")
+    }
+    let live_docs: u64 = 0
+    let stored_docs: u64 = 0
+    let segment_bytes: u64 = 0
+    let deletion_bitset_bytes: u64 = 0
+    let descriptor_bytes: u64 = 0
+    let doc_id_index_bytes: u64 = 0
+    let numeric_doc_values: u64 = 0
+    let range_points: u64 = 0
+    let range_doc_values: u64 = 0
+    let max_id_bytes: u64 = 0
+    let max_routing_bytes: u64 = 0
+    let max_source_bytes: u64 = 0
+    for slot in 0..targets.len() {
+        let at = targets[slot].0
+        let ordinal = targets[slot].1
+        if at >= indices.len() {
+            fail seeker_core.SeekerError.internal("frozen cost target index is out of range")
+        }
+        let got: Result<seeker_index.FrozenAdmissionFacts, seeker_core.SeekerError> = std.sync.Shared.with(indices[at].frozen, { p =>
+            if ordinal >= p.shards.len() {
+                .Err(seeker_core.SeekerError.internal("frozen cost target shard is out of range"))
+            } else {
+                std.sync.Shared.with(p.shards[ordinal], { h =>
+                    let ran: Result<seeker_index.FrozenAdmissionFacts, seeker_core.SeekerError> = try h.snap.frozen_admission_facts(sort_field, range_field)
+                    ran
+                })
+            }
+        })
+        let facts = got?
+        live_docs = frozen_cost_add(live_docs, facts.live_docs)?
+        stored_docs = frozen_cost_add(stored_docs, facts.stored_docs)?
+        segment_bytes = frozen_cost_add(segment_bytes, facts.segment_bytes)?
+        deletion_bitset_bytes = frozen_cost_add(deletion_bitset_bytes, frozen_bitset_bytes(facts.segments, facts.high_water_doc_id)?)?
+        let field_descriptors = frozen_cost_mul(facts.field_descriptors, FROZEN_FIELD_DESCRIPTOR_BYTES)?
+        let table_descriptors = frozen_cost_mul(facts.table_descriptors, FROZEN_TABLE_DESCRIPTOR_BYTES)?
+        let nested_columns = frozen_cost_mul(facts.nested_column_descriptors, FROZEN_NESTED_COLUMN_DESCRIPTOR_BYTES)?
+        let segment_meta = frozen_cost_mul(facts.segments, FROZEN_SEGMENT_METADATA_BYTES)?
+        let shard_descriptors = frozen_cost_add(frozen_cost_sum3(field_descriptors, table_descriptors, nested_columns)?, segment_meta)?
+        descriptor_bytes = frozen_cost_add(descriptor_bytes, shard_descriptors)?
+        doc_id_index_bytes = frozen_cost_add(doc_id_index_bytes, frozen_cost_mul(facts.stored_docs, FROZEN_DOC_ID_INDEX_BYTES)?)?
+        numeric_doc_values = frozen_cost_add(numeric_doc_values, facts.sort.numeric_doc_values)?
+        range_points = frozen_cost_add(range_points, facts.range.range_points)?
+        range_doc_values = frozen_cost_add(range_doc_values, facts.range.numeric_doc_values)?
+        max_id_bytes = std.num.max(max_id_bytes, facts.max_id_bytes.to_u64())
+        max_routing_bytes = std.num.max(max_routing_bytes, facts.max_routing_bytes.to_u64())
+        max_source_bytes = std.num.max(max_source_bytes, facts.max_source_bytes.to_u64())
+    }
+    let snapshot_retained_bytes = frozen_cost_add(frozen_cost_add(frozen_cost_add(segment_bytes, deletion_bitset_bytes)?, descriptor_bytes)?, doc_id_index_bytes)?
+    let context_meta = frozen_cost_add(FROZEN_SCROLL_CONTEXT_BYTES, frozen_cost_mul(targets.len(), FROZEN_SCROLL_TARGET_BYTES)?)?
+    let context_rows = frozen_cost_mul(live_docs, FROZEN_SCROLL_ROW_BYTES)?
+    let context_retained_bytes = frozen_cost_add(context_meta, context_rows)?
+    let retained_bytes = frozen_cost_add(snapshot_retained_bytes, context_retained_bytes)?
+    let multivalue_entries = frozen_cost_add(numeric_doc_values, range_points)?
+    let multivalue_bytes = frozen_cost_mul(multivalue_entries, FROZEN_VALUE_ENTRY_BYTES)?
+    let range_clauses = if range_field is .Some(_) { 1 } else { 0 }
+    let range_bound = frozen_range_value_upper_bound(live_docs, stored_docs, range_doc_values, range_points, range_clauses)?
+    let range_doc_value_bytes = range_bound.doc_value_bytes
+    let range_value_work = range_bound.value_visits
+    let rank_transient_bytes = frozen_cost_add(frozen_cost_add(frozen_cost_mul(live_docs, FROZEN_RANK_TRANSIENT_ROW_BYTES)?, multivalue_bytes)?, range_doc_value_bytes)?
+    let hit_record = frozen_cost_sum3(FROZEN_PAGE_HIT_BYTES, max_id_bytes, max_routing_bytes)?
+    let per_hit = frozen_cost_add(hit_record, max_source_bytes)?
+    let page_hits = std.num.min(page_size, live_docs)
+    let page_payload_bytes = frozen_cost_mul(page_hits, per_hit)?
+    let pre_rank_bytes = frozen_cost_add(rank_transient_bytes, page_payload_bytes)?
+    FrozenCostLowerBound {
+        live_docs,
+        segment_bytes,
+        deletion_bitset_bytes,
+        descriptor_bytes,
+        doc_id_index_bytes,
+        snapshot_retained_bytes,
+        context_retained_bytes,
+        retained_bytes,
+        multivalue_bytes,
+        range_doc_value_bytes,
+        range_value_work,
+        rank_transient_bytes,
+        page_payload_bytes,
+        pre_rank_bytes,
+    }
+}
