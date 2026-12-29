@@ -13,6 +13,9 @@ const BUFFER_DOCS: u64 = 1000
 /// The highest version a caller may supply; one below `i64::MAX`, so it can still be deleted.
 const MAX_EXTERNAL_VERSION: u64 = 9223372036854775806
 
+/// The highest sequence number a signed `_seq_no` can represent.
+const MAX_SEQ_NO: u64 = 9223372036854775807
+
 struct BufferedDoc {
     pub doc: StoredDoc,
     /// Missing for documents recovered from the translog and not yet analyzed.
@@ -582,6 +585,35 @@ pub fn Shard.delete_versioned(mut s: Shard, id: str, if_seq_no: Option<u64>, if_
     s.apply(op, .None)
     let result = if live { "deleted" } else { "not_found" }
     WriteOutcome { created: false, result: result.clone(), id: id.clone(), version: op.version, seq_no: op.seq_no, primary_term: op.primary_term, doc_id }
+}
+
+/// Opt-in unconditional internal delete of a missing document: unlike `delete_doc`, it
+/// records a durable kind-2 tombstone, consuming one sequence number and the next version
+/// (`next_version`, under the `MAX_EXTERNAL_VERSION` ceiling), exactly as deleting a live
+/// document does. A live document is refused; existing callers keep `delete_doc` semantics.
+/// The signed sequence bound and its increment are checked before anything is logged, and
+/// no document id is allocated.
+pub fn Shard.delete_missing_tombstone(mut s: Shard, id: str) -> WriteOutcome needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    s.check_writable()?
+    if s.settings.read_only || s.settings.write_blocked {
+        fail seeker_core.SeekerError.cluster_block("index [${s.index_name}] is blocked for writes")
+    }
+    if id.is_empty() {
+        fail seeker_core.SeekerError.bad_request("_id must not be empty")
+    }
+    let current = s.current(id)
+    if current is .Some(c) && c.live {
+        fail s.conflict(id, "document exists; missing-delete requires a missing document")
+    }
+    let version = s.next_version(id, current, .None, "internal")?
+    let seq_no = s.next_seq_no
+    if seq_no > MAX_SEQ_NO || seq_no == std.u64.MAX {
+        fail seeker_core.SeekerError.internal("shard is out of sequence numbers; reindex it")
+    }
+    let op = WalOp { delete: true, doc_id: 0, id: id.clone(), routing: "", version, seq_no, primary_term: s.primary_term, source: "" }
+    s.log(op)?
+    s.apply(op, .None)
+    WriteOutcome { created: false, result: "not_found", id: id.clone(), version, seq_no, primary_term: op.primary_term, doc_id: 0 }
 }
 
 /// The JSON of a stored document.
