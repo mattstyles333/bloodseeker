@@ -8,7 +8,7 @@
   A distributed search, analytics and vector engine with an Elasticsearch 8.x / OpenSearch 2.x style REST API, written from scratch in <a href="https://github.com/anomalyco/blood">Blood</a> <code>0.0.28</code>.
 </p>
 
-**Benchmark (`09ac117`, Blood `0.0.28`):** **33 ms** cold startup, **643 MiB** peak RSS (**5.4× lower** than OpenSearch 2.19.2), **2.7×–3.5×** faster indexing, **1.6×–5.8×** lower search/aggregation p50 latency, and exact totals across 12/12 catalogue queries with **1.000** BM25 score parity on all 11 matching queries ([full benchmark method, breakdown and limits](docs/benchmarks.md)).
+**Benchmark (`09ac117`, Blood `0.0.28`):** **33 ms** cold startup, **643 MiB** peak RSS (**5.4× lower** than OpenSearch 2.19.2), **2.7×–3.5×** faster indexing, **1.6×–5.8×** lower search/aggregation p50 latency across the published query patterns, and exact totals across 12/12 catalogue queries with **1.000** BM25 score parity on all 11 matching queries ([full benchmark method, breakdown and limits](docs/benchmarks.md)).
 
 > **Status: young.** `v1.0.0` is tagged and `main` has moved on since. It is not a full drop-in replacement for OpenSearch or Elasticsearch: some routes and options differ or are missing, and Blood itself is young. Keep your source cluster and data until you have checked your own workload. Read [the destructive gaps](docs/api-compatibility.md#destructive-gaps-read-before-writing) and [the limits](docs/api-compatibility.md#known-limits) first.
 >

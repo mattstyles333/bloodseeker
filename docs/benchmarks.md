@@ -47,9 +47,11 @@ All timings are `p50 / p95` in milliseconds unless noted otherwise.
 | Unseen nested range filter (first / repeat p50) | **9.23 / 8.98** | 34.08 / 22.51 | 24.07 / 24.86 |
 | 2 facet filters + nested range (first / repeat p50) | **13.72 / 6.86** | 21.68 / 26.42 | 23.10 / 24.29 |
 | Post-index `_mtermvectors` (warm p50 / p95) | **0.82 / 1.86** | 2.76 / 4.46 | 3.86 / 6.00 |
-| Post-index `_stats` | **0.68** | 15.34 | 30.57 |
+| Post-index `_stats` (single request) | **0.68** | 15.34 | 30.57 |
 
 ### Result & BM25 score parity (`09ac117` vs OpenSearch `2.19.2`)
+
+The separate BM25 score-parity run indexed the same `12,338` root catalogue documents (`333,527` indexed documents including nested objects, vs `333,521` in the three-engine timing run above).
 
 - **Direct raw comparisons:** all `14` checks (hit counts, requested aggregation buckets, and hit order) matched exactly across Bloodseeker, OpenSearch, and Elasticsearch; `_mtermvectors` term details matched identically across all three engines.
 - **Full-text BM25 scoring:** across `12` full-text catalogue queries spanning `13` scored fields (`156` per-field queries, `0` errors):
