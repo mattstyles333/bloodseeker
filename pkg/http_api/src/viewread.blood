@@ -191,11 +191,12 @@ priv fn view_doc(v: View, c: Call) -> Option<HttpResponseData> fails { seeker_co
             d_closed = x.closed
             std.sync.Shared.with(x.settings, { s => d_read_blocked = s.read_blocked })
         })
+        let routing = seeker_ingest.resolve_alias_index_routing(v.cluster, target, d_name, param(c.q, "routing") ?? "")?
         if d_closed {
             fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$d_name]")
         }
         check_read_blocked(d_name, d_read_blocked)?
-        let .Some(read) = view_realtime(v, i, id, param(c.q, "routing") ?? "")? else { return .None }
+        let .Some(read) = view_realtime(v, i, id, routing)? else { return .None }
         let (_, found) = move read
         return .Some(source_get_reply(target, id, found, spec, c.method == "HEAD")?)
     }
@@ -208,12 +209,13 @@ priv fn view_doc(v: View, c: Call) -> Option<HttpResponseData> fails { seeker_co
         d_closed = x.closed
         std.sync.Shared.with(x.settings, { s => d_read_blocked = s.read_blocked })
     })
+    let routing = seeker_ingest.resolve_alias_index_routing(v.cluster, target, d_name, param(c.q, "routing") ?? "")?
     if d_closed {
         fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$d_name]")
     }
     check_read_blocked(d_name, d_read_blocked)?
     let project = c.method == "GET" && options.needs_mapping
-    let .Some(read) = view_realtime_projected(v, i, id, param(c.q, "routing") ?? "", options.stored, project)? else { return .None }
+    let .Some(read) = view_realtime_projected(v, i, id, routing, options.stored, project)? else { return .None }
     let (name, found, fields) = move read
     .Some(doc_fields_reply(name, id, found, options.source, fields, c.method == "HEAD")?)
 }
@@ -234,6 +236,7 @@ priv fn view_mget_item(v: View, index: str, w: seeker_core.JsonVal, base: UrlRea
         m_closed = x.closed
         std.sync.Shared.with(x.settings, { s => m_read_blocked = s.read_blocked })
     })
+    let routing = seeker_ingest.resolve_alias_index_routing(v.cluster, index, m_name, mget_item_routing(w, base))?
     if m_closed {
         fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$m_name]")
     }
@@ -241,7 +244,6 @@ priv fn view_mget_item(v: View, index: str, w: seeker_core.JsonVal, base: UrlRea
     // A versioned read checks the live version before projecting stored fields, as the engine
     // does, so a conflict wins over a projection refusal on either path.
     let versioned = selector.version is .Some(_)
-    let routing = mget_item_routing(w, base)
     let .Some(read) = view_mget_projected(v, i, id, routing, options.stored, options.needs_mapping && !versioned)? else { return .None }
     let (name, uuid, shard, found, fields) = move read
     if versioned {
@@ -552,7 +554,8 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, in_req: seeker_core.Se
         if !closed {
             check_read_blocked(name, read_blocked)?
         }
-        let active = selected_shards(selection, shards)?
+        let eff_sel = effective_shard_selection(selection, v.cluster.aliases, v.cluster.data_streams, expr, name)
+        let active = selected_shards(eff_sel, shards)?
         if active.is_empty() {
             continue
         }
@@ -604,7 +607,8 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, in_req: seeker_core.Se
         if shards == 0 {
             continue
         }
-        let selected = selected_shards(selection, shards)?
+        let eff_sel = effective_shard_selection(selection, v.cluster.aliases, v.cluster.data_streams, expr, name)
+        let selected = selected_shards(eff_sel, shards)?
         if selected.is_empty() {
             continue
         }

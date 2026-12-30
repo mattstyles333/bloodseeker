@@ -120,6 +120,64 @@ pub fn parse_write_index(config: seeker_core.JsonVal) -> (bool, bool) fails { se
     }
 }
 
+priv fn parse_routing_field(cfg: seeker_core.JsonVal, key: str) -> Option<str> fails { seeker_core.SeekerError } {
+    let .Some(v) = cfg.get(key) else { return .None }
+    match v {
+        .Str { val } => .Some(val.clone()),
+        .Int { .. } | .Float { .. } | .Bool { .. } => .Some(v.to_json()),
+        other => fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[add] $key doesn't support values of type: ${json_token_of(other)}"),
+    }
+}
+
+priv fn parse_routing_raw(cfg: seeker_core.JsonVal) -> (Option<str>, Option<str>) fails { seeker_core.SeekerError } {
+    let base_r = parse_routing_field(cfg, "routing")?
+    let idx_r = parse_routing_field(cfg, "index_routing")?
+    let srch_r = parse_routing_field(cfg, "search_routing")?
+    let idx_raw: Option<str> = match idx_r {
+        .Some(s) => .Some(s),
+        .None => base_r.clone(),
+    }
+    let srch_raw: Option<str> = match srch_r {
+        .Some(s) => .Some(s),
+        .None => base_r,
+    }
+    (idx_raw, srch_raw)
+}
+
+priv fn normalize_routing(r: Option<str>) -> Option<str> {
+    match r {
+        .Some(s) if !s.is_empty() => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// Parses `routing`, `index_routing`, and `search_routing` for an alias definition.
+pub fn parse_alias_routing(alias_name: str, config: seeker_core.JsonVal) -> (Option<str>, Option<str>) fails { seeker_core.SeekerError } {
+    let (idx_raw, srch_raw) = parse_routing_raw(config)?
+    if idx_raw is .Some(r) && r.contains(",") {
+        fail bad("alias [$alias_name] has several index routing values associated with it")
+    }
+    (normalize_routing(idx_raw), normalize_routing(srch_raw))
+}
+
+/// Resolves effective index routing for a write, update, delete, or point read targeting `requested`.
+pub fn resolve_alias_index_routing(state: seeker_core.ClusterState, requested: str, target_index: str, provided_routing: str) -> str fails { seeker_core.SeekerError } {
+    if requested == target_index {
+        return provided_routing.clone()
+    }
+    for a in state.aliases {
+        if a.alias == requested && a.index == target_index {
+            if a.index_routing is .Some(alias_r) && !alias_r.is_empty() {
+                if provided_routing.is_empty() || provided_routing == alias_r {
+                    return alias_r.clone()
+                }
+                fail bad("Alias [$requested] has index routing associated with it [$alias_r], and was provided with routing value [$provided_routing], rejecting operation")
+            }
+        }
+    }
+    provided_routing.clone()
+}
+
 /// The concrete index a write to `name` goes to; unknown names are returned unchanged.
 pub fn resolve_write_target(state: seeker_core.ClusterState, name: str) -> str fails { seeker_core.SeekerError } {
     if stream_at(state, name) is .Some(i) {
@@ -248,6 +306,7 @@ priv fn apply_one(mut state: seeker_core.ClusterState, kind: str, cfg: seeker_co
         fail bad("unknown alias action [$kind]")
     }
     let write_idx: (bool, bool) = if kind == "add" { parse_write_index(cfg)? } else { (false, false) }
+    let parsed_routing: (Option<str>, Option<str>) = if kind == "add" { parse_routing_raw(cfg)? } else { (.None, .None) }
     let indices: Vec<str> = []
     if frozen is .Some(list) {
         indices = list.clone()
@@ -262,20 +321,24 @@ priv fn apply_one(mut state: seeker_core.ClusterState, kind: str, cfg: seeker_co
     }
     let names = both(cfg, "alias", "aliases")?
     if kind == "add" {
+        let index_routing = normalize_routing(parsed_routing.0)
+        let search_routing = normalize_routing(parsed_routing.1)
         for name in names {
             check_name(name, "alias")?
             if stream_at(state, name).is_some() {
                 fail bad("alias [$name] clashes with a data stream")
             }
+            if parsed_routing.0 is .Some(r) && r.contains(",") {
+                fail bad("alias [$name] has several index routing values associated with it")
+            }
             add_unique(mut touched, name)
             for index in indices {
-                let routing = opt_str(cfg, "index_routing") ?? str_or(cfg, "routing", "")
-                let route: Option<str> = if routing.is_empty() { .None } else { .Some(routing.clone()) }
                 let def = seeker_core.AliasDef {
                     alias: name.clone(),
                     index: index.clone(),
                     filter: cfg.get("filter"),
-                    routing: route,
+                    index_routing: index_routing.clone(),
+                    search_routing: search_routing.clone(),
                     is_write_index: write_idx.0,
                     write_index_disabled: write_idx.1,
                 }

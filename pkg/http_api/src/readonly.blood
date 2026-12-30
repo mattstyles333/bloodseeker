@@ -126,7 +126,8 @@ priv fn BloodseekerEngine.route_read(e: BloodseekerEngine, aux: std.sync.Shared<
             }
             let i = e.single(target)?
             let options = doc_read_options(c.q)?
-            let found = e.realtime_get(i, third, param(c.q, "routing") ?? "")?
+            let routing = seeker_ingest.resolve_alias_index_routing(e.cm.cluster, target, e.indices[i].name, param(c.q, "routing") ?? "")?
+            let found = e.realtime_get(i, third, routing)?
             let mapping: Option<seeker_core.IndexMapping> = .None
             if c.method == "GET" && options.needs_mapping && found is .Some(_) {
                 mapping = .Some(e.merged_mapping(i))
@@ -137,7 +138,8 @@ priv fn BloodseekerEngine.route_read(e: BloodseekerEngine, aux: std.sync.Shared<
             check_source_fields(c.q, c.path)?
             let i = e.single(target)?
             let spec = endpoint_source(c.q)?
-            let found = e.realtime_get(i, third, param(c.q, "routing") ?? "")?
+            let routing = seeker_ingest.resolve_alias_index_routing(e.cm.cluster, target, e.indices[i].name, param(c.q, "routing") ?? "")?
+            let found = e.realtime_get(i, third, routing)?
             source_get_reply(target, third, found, spec, c.method == "HEAD")?
         },
         "_mapping" | "_mappings" => ok(e.mapping_json(target)?),
@@ -165,14 +167,15 @@ fn BloodseekerEngine.search_readonly(e: BloodseekerEngine, aux: std.sync.Shared<
             continue
         }
         let shards = e.indices[i].shards.len()
-        let selected = selected_shards(selection, shards)?
+        let eff_sel = effective_shard_selection(selection, e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name)
+        let selected = selected_shards(eff_sel, shards)?
         for s in selected {
             if e.indices[i].shards[s].dirty {
                 return .None
             }
         }
     }
-    let req = if has_open_selected_shards(e, names.view_of(), selection)? {
+    let req = if has_open_selected_shards(e, expr, names.view_of(), selection)? {
         resolve_search_request_scripts(in_req, e.cm.cluster.stored_scripts.view_of())?
     } else {
         let r = in_req.clone()

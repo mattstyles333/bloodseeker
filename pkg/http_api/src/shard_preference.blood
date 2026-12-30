@@ -44,6 +44,57 @@ fn routing_tokens(routing: Option<str>) -> Option<Vec<str>> {
     .Some(move tokens)
 }
 
+/// Combines request `?routing=` tokens with alias `search_routing` tokens following
+/// OpenSearch `Metadata.resolveSearchRouting`:
+/// - `None` + `None` -> `None` (all shards)
+/// - `Some(req)` + `None` -> `Some(req)` (preserves `Some([])` for empty `?routing=`)
+/// - `None` + `Some(alias)` -> `Some(alias)`
+/// - `Some(req)` + `Some(alias)`: empty `req` -> `Some([])`; non-empty intersection -> `Some(inter)`;
+///   disjoint non-empty sets -> `None` (falls back to all shards).
+fn combine_search_routing(req_routing: Option<Vec<str>>, alias_routing: Option<Vec<str>>) -> Option<Vec<str>> {
+    match (req_routing, alias_routing) {
+        (.None, .None) => .None,
+        (.Some(req_t), .None) => .Some(req_t.clone()),
+        (.None, .Some(alias_t)) => .Some(alias_t.clone()),
+        (.Some(req_t), .Some(alias_t)) => {
+            if req_t.is_empty() {
+                return .Some([])
+            }
+            let inter: Vec<str> = []
+            for t in req_t {
+                if alias_t.contains(t) && !inter.contains(t) {
+                    inter.push(t.clone())
+                }
+            }
+            if inter.is_empty() { .None } else { .Some(move inter) }
+        },
+    }
+}
+
+/// Computes the effective per-index `ShardSelection` by combining request routing with any
+/// `search_routing` defined on matching aliases for `index`.
+fn effective_shard_selection(base: ShardSelection, aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_core.DataStreamDef>, expr: str, index: str) -> ShardSelection {
+    let alias_r = alias_search_routing(aliases, data_streams, expr, index)
+    let opt_in = base.opt_in || alias_r is .Some(_)
+    ShardSelection {
+        opt_in,
+        preference: base.preference.clone(),
+        routing: combine_search_routing(base.routing, alias_r),
+    }
+}
+
+/// Computes the shard ordinals selected for a PIT context entry from alias `search_routing`.
+fn pit_selected_shards(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_core.DataStreamDef>, expr: str, index: str, shards: u64) -> Vec<u64> fails { seeker_core.SeekerError } {
+    if alias_search_routing(aliases, data_streams, expr, index) is .Some(tokens) {
+        return selected_shards(ShardSelection { opt_in: true, preference: .None, routing: .Some(move tokens) }, shards)?
+    }
+    let out: Vec<u64> = []
+    for s in 0..shards {
+        out.push(s)
+    }
+    move out
+}
+
 /// The selected ordinals of one concrete `shards`-shard index. Routing places each token once
 /// per index and unions those shards first; the preference ordinals then filter those routed
 /// targets, stopping before any trailing text once every target matched. Chained preferences are

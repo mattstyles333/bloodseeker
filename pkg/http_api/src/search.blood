@@ -294,6 +294,90 @@ fn alias_filter(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_cor
     if !included || unfiltered || filters.is_empty() { .None } else { .Some(jo([("bool", jo([("should", ja(move filters)), ("minimum_should_match", ji(1))]))])) }
 }
 
+priv fn expr_matches_routing(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_core.DataStreamDef>, part: str, index: str) -> (bool, bool, Vec<str>) {
+    let is_wild = part == "_all" || part.contains("*")
+    let pattern = if part == "_all" { "*" } else { part.clone() }
+    let hidden = pattern.starts_with(".")
+    let included = false
+    let unrouted = false
+    let tokens: Vec<str> = []
+    if if is_wild { star_glob(pattern, index) && (hidden || !index.starts_with(".")) } else { part == index } {
+        included = true
+        unrouted = true
+    }
+    for s in data_streams {
+        if s.indices.contains(index) && (if is_wild { star_glob(pattern, s.name) } else { part == s.name }) {
+            included = true
+            unrouted = true
+        }
+    }
+    for a in aliases {
+        if a.index == index && (if is_wild { star_glob(pattern, a.alias) && (hidden || !a.alias.starts_with(".")) } else { part == a.alias }) {
+            included = true
+            match a.search_routing {
+                .None => {
+                    unrouted = true
+                    tokens.clear()
+                },
+                .Some(sr) => {
+                    let added: u64 = 0
+                    for tok in sr.split(",") {
+                        if !tok.is_empty() {
+                            added += 1
+                            if !unrouted && !tokens.contains(tok) {
+                                tokens.push(tok.clone())
+                            }
+                        }
+                    }
+                    if added == 0 {
+                        unrouted = true
+                        tokens.clear()
+                    }
+                },
+            }
+        }
+    }
+    (included, unrouted, move tokens)
+}
+
+fn alias_search_routing(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_core.DataStreamDef>, expr: str, index: str) -> Option<Vec<str>> {
+    let raw_expr = if expr.is_empty() { "_all" } else { expr.clone() }
+    let included = false
+    let unrouted = false
+    let tokens: Vec<str> = []
+    for raw in raw_expr.split(",") {
+        let part = raw.trim().clone()
+        if part.is_empty() {
+            continue
+        }
+        if part.starts_with("-") {
+            let excl = part[1..part.len()].clone()
+            let (matched, _, _) = expr_matches_routing(aliases, data_streams, excl, index)
+            if matched {
+                included = false
+                unrouted = false
+                tokens.clear()
+            }
+            continue
+        }
+        let (matched, is_unrouted, part_tokens) = expr_matches_routing(aliases, data_streams, part, index)
+        if matched {
+            included = true
+            if is_unrouted {
+                unrouted = true
+                tokens.clear()
+            } else if !unrouted {
+                for tok in part_tokens {
+                    if !tokens.contains(tok) {
+                        tokens.push(tok.clone())
+                    }
+                }
+            }
+        }
+    }
+    if !included || unrouted || tokens.is_empty() { .None } else { .Some(move tokens) }
+}
+
 /// The indices behind `expr` with at least one selected shard, the parsed selection, and whether
 /// their pre-selection resolved open targets are exact literal concrete targets for a nested count.
 /// Each active index must accept the requested window. An HTTP search is checked per index
@@ -319,7 +403,8 @@ fn BloodseekerEngine.search_names(e: BloodseekerEngine, expr: str, req: seeker_c
             check_read_block(name, e.indices[i].settings)?
         }
         let shards = e.indices[i].shards.len()
-        let active = selected_shards(selection, shards)?
+        let eff_sel = effective_shard_selection(selection, e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name)
+        let active = selected_shards(eff_sel, shards)?
         if active.is_empty() {
             continue
         }
@@ -365,7 +450,8 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
             .None => .None,
         }
         let shards = e.indices[i].shards.len()
-        let selected = selected_shards(selection, shards)?
+        let eff_sel = effective_shard_selection(selection, e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name)
+        let selected = selected_shards(eff_sel, shards)?
         if selected.is_empty() {
             continue
         }
@@ -507,13 +593,14 @@ fn BloodseekerEngine.prepare_search_shards(mut e: BloodseekerEngine, i: u64, sel
 }
 
 /// Whether any index in `names` is open and has at least one shard selected.
-fn has_open_selected_shards(e: BloodseekerEngine, names: [str], selection: ShardSelection) -> bool fails { seeker_core.SeekerError } {
+fn has_open_selected_shards(e: BloodseekerEngine, expr: str, names: [str], selection: ShardSelection) -> bool fails { seeker_core.SeekerError } {
     for name in names {
         let i = e.need(name)?
         if e.indices[i].closed {
             continue
         }
-        if !selected_shards(selection, e.indices[i].shards.len())?.is_empty() {
+        let eff_sel = effective_shard_selection(selection, e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name)
+        if !selected_shards(eff_sel, e.indices[i].shards.len())?.is_empty() {
             return true
         }
     }
@@ -911,7 +998,7 @@ priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str,
     let started = std.sys.Clock.now()
     let now = now_ms()
     let (names, selection, nested_ok) = e.search_names(expr, in_req)?
-    let req = if has_open_selected_shards(e, names.view_of(), selection)? {
+    let req = if has_open_selected_shards(e, expr, names.view_of(), selection)? {
         resolve_search_request_scripts(in_req, e.cm.cluster.stored_scripts.view_of())?
     } else {
         let r = in_req.clone()
@@ -923,7 +1010,8 @@ priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str,
     for name in names {
         let i = e.need(name)?
         if !e.indices[i].closed && !e.is_pinned_open(i) {
-            e.prepare_search_shards(i, selection)?
+            let eff_sel = effective_shard_selection(selection, e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name)
+            e.prepare_search_shards(i, eff_sel)?
         }
     }
     let use_mapped = mapped && sort_mapped_read(req)

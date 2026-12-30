@@ -886,7 +886,9 @@ fn prepare_ahead(view: std.sync.Shared<View>, checked: CheckedBulk) -> Vec<Optio
                         if target != x.name {
                             continue
                         }
-                        let shard = if shards > 1 { shard_at(shards, a.id, a.routing) } else { 0 }
+                        let eff_r: Option<str> = try seeker_ingest.resolve_alias_index_routing(v.cluster, a.index, target, a.routing)
+                        let .Some(eff_routing) = eff_r else { continue }
+                        let shard = if shards > 1 { shard_at(shards, a.id, eff_routing) } else { 0 }
                         todo.push(Todo { op: k, shard, id: a.id.clone(), source: std.bytes.of_str(lines[checked.ops[k].source_at]) })
                     }
                     if todo.len() >= 4 {
@@ -895,7 +897,7 @@ fn prepare_ahead(view: std.sync.Shared<View>, checked: CheckedBulk) -> Vec<Optio
                             if p.schema == x.schema {
                                 if x.capture is .Some(c) {
                                     std.sync.Shared.with(c, { cap =>
-                                        std.sync.Shared.with(p.analyzer, { a => prepare_all(cap.shards, a, x.uuid, x.schema, todo, mut slots) })
+                                        std.sync.Shared.with(p.analyzer, { a => prepare_all(cap.shards, a, x.uuid, x.schema, v.alias_gen, todo, mut slots) })
                                     })
                                     budget -= dispatched
                                 }
