@@ -9,6 +9,7 @@ linear struct SegWriter {
     pub buf: std.bytes.Bytes,
     /// Bytes written or buffered: the file offset of the next one.
     pub len: u64,
+    pub lz4_sc: lz4.CompressScratch,
 }
 
 /// What the table of contents keeps about the documents written so far.
@@ -32,7 +33,7 @@ fn SegWriter.create(path: str) -> SegWriter needs { std.sys.Fs } fails { seeker_
     } catch {
         std.sys.IoError { .. } => fail io_fail("create $temp"),
     }
-    let w = SegWriter { fd, buf: std.bytes.Bytes.with_capacity(WRITE_BUFFER), len: 0 }
+    let w = SegWriter { fd, buf: std.bytes.Bytes.with_capacity(WRITE_BUFFER), len: 0, lz4_sc: lz4.CompressScratch.new() }
     let magic: Result<(), seeker_core.SeekerError> = try { w.put_str("BSK6")? }
     if magic is .Err(e) {
         SegWriter.discard(move w)
@@ -43,7 +44,7 @@ fn SegWriter.create(path: str) -> SegWriter needs { std.sys.Fs } fails { seeker_
 
 /// Gives up on the file; the temporary stays until the next write or shard open.
 fn SegWriter.discard(move w: SegWriter) needs { std.sys.Fs } {
-    let SegWriter { fd, buf: _, len: _ } = move w
+    let SegWriter { fd, buf: _, len: _, lz4_sc: _ } = move w
     std.sys.Fs.close_quiet(move fd)
 }
 
@@ -87,7 +88,7 @@ fn SegWriter.publish(move w: SegWriter, dir: str, path: str, durable: bool) need
         SegWriter.discard(move out)
         fail e.clone()
     }
-    let SegWriter { fd, buf: _, len: _ } = move out
+    let SegWriter { fd, buf: _, len: _, lz4_sc: _ } = move out
     try {
         std.sys.Fs.close(move fd)?
         std.sys.Fs.rename(temp_path(path), path)?
@@ -276,7 +277,7 @@ fn SegWriter.field_with_buf(mut w: SegWriter, f: FieldIndex, mut b: std.bytes.By
     out.terms_blocked = out.term_count >= TERM_BLOCK
     out.posts_blocked = out.posts_raw_len >= POST_MIN
     if out.terms_blocked {
-        put_term_blocks(mut b, base, f, mut out)
+        put_term_blocks(mut b, base, f, mut out, mut w.lz4_sc)
     } else {
         out.term_bytes = put_raw(mut b, base, f.term_bytes.view_of())
         out.term_off = put_u32s(mut b, base, f.term_off)
@@ -284,7 +285,7 @@ fn SegWriter.field_with_buf(mut w: SegWriter, f: FieldIndex, mut b: std.bytes.By
         out.term_start = put_u32s(mut b, base, f.term_start)
     }
     if out.posts_blocked {
-        put_post_blocks(mut b, base, f.posts.view_of(), mut out)
+        put_post_blocks(mut b, base, f.posts.view_of(), mut out, mut w.lz4_sc)
     } else {
         out.posts = put_raw(mut b, base, f.posts.view_of())
     }
