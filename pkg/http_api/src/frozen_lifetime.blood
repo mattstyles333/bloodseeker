@@ -171,20 +171,29 @@ fn BloodseekerEngine.open_frozen_scroll(mut e: BloodseekerEngine, expr: str, bod
                 suggest: .None,
                 sort_types: [],
                 blocked: .Some(BlockedShard { index: e.indices[index_i].name.clone(), shard: shard_ord.to_u32(), query: .Some(refused.clone()) }),
+                profile: .None,
             })
-            ranks.push(seeker_query.ScrollRank { docs: [], values: [], max_score: .None, matched_docs: [], suggest: .None })
+            ranks.push(seeker_query.ScrollRank { docs: [], values: [], max_score: .None, matched_docs: [], matched_count: 0, suggest: .None })
             continue
         }
         let .Some(idx) = captured[req_pos] else {
             fail seeker_core.SeekerError.internal("frozen scroll captured index is missing")
         }
-        let ran: Option<Result<(ShardOut, seeker_query.ScrollRank), seeker_core.SeekerError>> = .None
-        std.sync.Shared.with(idx.frozen, { p =>
-            let one: Result<(ShardOut, seeker_query.ScrollRank), seeker_core.SeekerError> = try frozen_rank_shard(p, shard_ord, eff_mappings[req_pos], locals[req_pos], specs, has_aggs, now)
-            ran = .Some(move one)
-        })
-        let .Some(done) = std.mem.replace(mut ran, .None) else {
-            fail seeker_core.SeekerError.internal("frozen scroll rank did not run")
+        let done: Result<(ShardOut, seeker_query.ScrollRank), seeker_core.SeekerError> = if req.profile {
+            let frozen_shared: std.sync.Shared<PublishedIndex> = std.sync.Shared.share(idx.frozen)
+            let res: Result<(ShardOut, seeker_query.ScrollRank), seeker_core.SeekerError> = try profiled_frozen_rank_shard(frozen_shared, shard_ord, eff_mappings[req_pos], locals[req_pos], specs, has_aggs, now)
+            published_release(move frozen_shared)
+            move res
+        } else {
+            let ran: Option<Result<(ShardOut, seeker_query.ScrollRank), seeker_core.SeekerError>> = .None
+            std.sync.Shared.with(idx.frozen, { p =>
+                let one: Result<(ShardOut, seeker_query.ScrollRank), seeker_core.SeekerError> = try frozen_rank_shard(p, shard_ord, eff_mappings[req_pos], locals[req_pos], specs, has_aggs, now)
+                ran = .Some(move one)
+            })
+            let .Some(inner) = std.mem.replace(mut ran, .None) else {
+                fail seeker_core.SeekerError.internal("frozen scroll rank did not run")
+            }
+            move inner
         }
         let (out, rank) = match move done {
             .Ok(found) => move found,
@@ -228,6 +237,7 @@ fn BloodseekerEngine.open_frozen_scroll(mut e: BloodseekerEngine, expr: str, bod
     let surviving_targets: Vec<(u64, u64)> = []
     let surviving_ranks: Vec<seeker_query.ScrollRank> = []
     let agg_states: Vec<seeker_agg.ShardAggState> = []
+    let page1_profiles: Vec<ShardProfile> = []
     let page1_suggest: Option<seeker_core.JsonVal> = .None
     let surviving_total: u64 = 0
     let surviving_max_score: Option<f64> = .None
@@ -267,8 +277,11 @@ fn BloodseekerEngine.open_frozen_scroll(mut e: BloodseekerEngine, expr: str, bod
         surviving_max_score = max_score_fold(surviving_max_score, outs[k].response.max_score)
         surviving_shard_count += 1
         surviving_targets.push((m_pos, shard_ord))
-        surviving_ranks.push(std.mem.replace(mut ranks[k], seeker_query.ScrollRank { docs: [], values: [], max_score: .None, matched_docs: [], suggest: .None }))
+        surviving_ranks.push(std.mem.replace(mut ranks[k], seeker_query.ScrollRank { docs: [], values: [], max_score: .None, matched_docs: [], matched_count: 0, suggest: .None }))
         agg_states.append_move(std.mem.replace(mut outs[k].aggs, []))
+        if std.mem.replace(mut outs[k].profile, .None) is .Some(prof) {
+            page1_profiles.push(move prof)
+        }
         if page1_suggest is .None {
             page1_suggest = outs[k].suggest.clone()
         }
@@ -314,6 +327,9 @@ fn BloodseekerEngine.open_frozen_scroll(mut e: BloodseekerEngine, expr: str, bod
     resp.aggregations = move page1_aggs
     resp.suggest = move page1_suggest
     resp.scroll_id = .Some(move scroll_id)
+    if req.profile && !page1_profiles.is_empty() {
+        resp.profile = .Some(build_profile_json(e.config.node_id, page1_profiles))
+    }
     if open_failed_shards > 0 {
         resp.shards = seeker_core.ShardSummary { total: total_shards, successful: surviving_shard_count.to_u32(), skipped: 0, failed: open_failed_shards }
         resp.failures = move open_failures

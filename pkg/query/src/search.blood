@@ -1504,11 +1504,72 @@ pub fn execute_search_mapped<R: ?Discard + seeker_core.ShardReader>(r: R, req: s
     run_search(r, req, now_ms, mapping, fields)?
 }
 
+/// Unwraps outer `Named` and `Wrapper` nodes to reveal the effective query clause.
+priv fn unwrap_query(q: Query) -> Query {
+    match q {
+        .Named { inner, .. } => if !inner.is_empty() { unwrap_query(inner[0].clone()) } else { q.clone() },
+        .Wrapper { inner } => if !inner.is_empty() { unwrap_query(inner[0].clone()) } else { q.clone() },
+        _ => q.clone(),
+    }
+}
+
+/// Pure query type and description for search profiling (zero clock/IO effects).
+pub fn describe_query(req: seeker_core.SearchRequest) -> (str, str) {
+    if req.hybrid is .Some(hybrid) {
+        return ("HybridQuery", hybrid.to_json())
+    }
+    let parsed: Result<Query, seeker_core.SeekerError> = try request_query(req)
+    let .Ok(raw_q) = parsed else {
+        return ("Query", req.query.to_json())
+    }
+    let q = unwrap_query(raw_q)
+    if req.knn is .Some(knn) && q is .MatchAll { .. } {
+        let clause: seeker_core.JsonVal = match knn {
+            .Array { items } => if !items.is_empty() { items[0].clone() } else { knn.clone() },
+            _ => knn.clone(),
+        }
+        if clause.get("field") is .Some(.Str { val }) {
+            return ("KnnVectorQuery", val.clone())
+        }
+        if clause.as_object() is .Some(fields) {
+            if !fields.is_empty() && fields[0].1 is .Object { .. } {
+                return ("KnnVectorQuery", fields[0].0.clone())
+            }
+        }
+        return ("KnnVectorQuery", clause.to_json())
+    }
+    match q {
+        .MatchAll { .. } => ("MatchAllDocsQuery", "*:*"),
+        .MatchNone => ("MatchNoDocsQuery", ""),
+        .Term { field, value, .. } => ("TermQuery", "$field:${value.to_json()}"),
+        .Terms { field, values, .. } => ("TermInSetQuery", "$field:${seeker_core.json_arr(values.clone()).to_json()}"),
+        .Range { field, .. } => ("PointRangeQuery", "$field:${req.query.to_json()}"),
+        .Match { field, text, .. } => ("MatchQuery", "$field:$text"),
+        .MatchPhrase { field, text, .. } => ("PhraseQuery", "$field:\"$text\""),
+        .MultiMatch { text, .. } => ("MultiMatchQuery", "$text"),
+        .Bool { .. } => ("BooleanQuery", req.query.to_json()),
+        .Prefix { field, value, .. } => ("PrefixQuery", "$field:$value*"),
+        .Wildcard { field, value, .. } => ("WildcardQuery", "$field:$value"),
+        .Regexp { field, value, .. } => ("RegexpQuery", "$field:/$value/"),
+        .Fuzzy { field, value, .. } => ("FuzzyQuery", "$field:$value~"),
+        .Exists { field, .. } => ("FieldExistsQuery", "$field"),
+        .Ids { .. } => ("IdsQuery", "ids"),
+        .ConstantScore { .. } => ("ConstantScoreQuery", req.query.to_json()),
+        .DisMax { .. } => ("DisjunctionMaxQuery", req.query.to_json()),
+        .Nested { path, .. } => ("ToParentBlockJoinQuery", "$path"),
+        .QueryString { .. } => ("QueryStringQuery", req.query.to_json()),
+        .SimpleQueryString { .. } => ("SimpleQueryStringQuery", req.query.to_json()),
+        .Knn { field, .. } => ("KnnVectorQuery", "$field"),
+        _ => ("Query", req.query.to_json()),
+    }
+}
+
 priv fn run_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, now_ms: i64, mapping: seeker_core.IndexMapping, fields: SearchFields) -> ShardSearchOutput fails { seeker_core.SeekerError } {
     let ctx = new_ctx(r, now_ms)
     ctx.nested_count_read = req.nested_count_read
     check_docvalue_formats(r, req, mut ctx)?
     let (query, hits, allowed) = select_docs(r, req, mut ctx)?
+    let matched_count: u64 = hits.len()
     // Aggregations run over the matches before `post_filter`; nothing else reads them.
     let matched: Vec<ScoredDoc> = []
     if !(req.aggs.as_object() ?? []).is_empty() {
@@ -1619,7 +1680,7 @@ priv fn run_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core
     if req.suggest is .Some(spec) {
         suggest = .Some(run_suggesters(r, spec, ctx.now_ms))
     }
-    ShardSearchOutput { total_hits: total, total_relation: move relation, max_score, hits: move out, collapse_keys: move out_keys, matched_docs: move matched, suggest: move suggest }
+    ShardSearchOutput { total_hits: total, total_relation: move relation, max_score, hits: move out, collapse_keys: move out_keys, matched_docs: move matched, matched_count, suggest: move suggest }
 }
 
 /// One frozen shard's scroll ranking: every selected document in local rank order, with its
@@ -1630,6 +1691,8 @@ pub struct ScrollRank {
     pub max_score: Option<f64>,
     /// Matches before `post_filter`, for aggregations; empty when the request has none.
     pub matched_docs: Vec<ScoredDoc>,
+    /// Exact count of matches before `post_filter` (always populated, even without aggs).
+    pub matched_count: u64,
     pub suggest: Option<seeker_core.JsonVal>,
 }
 
@@ -1659,6 +1722,7 @@ pub fn rank_scroll<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core
     ctx.nested_count_read = req.nested_count_read
     check_docvalue_formats(r, req, mut ctx)?
     let (_, hits, allowed) = select_docs(r, req, mut ctx)?
+    let matched_count: u64 = hits.len()
     // Aggregations run over the matches before `post_filter`.
     let matched: Vec<ScoredDoc> = []
     if !(req.aggs.as_object() ?? []).is_empty() {
@@ -1689,7 +1753,7 @@ pub fn rank_scroll<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core
     if req.suggest is .Some(spec) {
         suggest = .Some(run_suggesters(r, spec, ctx.now_ms))
     }
-    ScrollRank { docs: move docs, values: move values, max_score, matched_docs: move matched, suggest: move suggest }
+    ScrollRank { docs: move docs, values: move values, max_score, matched_docs: move matched, matched_count, suggest: move suggest }
 }
 
 /// Projects an already ordered page of documents from one frozen shard into hits, in exactly

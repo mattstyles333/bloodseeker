@@ -265,6 +265,24 @@ priv fn json_value_token(v: JsonVal) -> str {
     }
 }
 
+priv fn profile_of(body: JsonVal) -> bool fails { SeekerError } {
+    let .Some(v) = body.get("profile") else { return false }
+    match v {
+        .Bool { val } => val,
+        .Str { val } => {
+            if val == "true" {
+                true
+            } else if val == "false" {
+                false
+            } else {
+                fail SeekerError.bad_request("Failed to parse value [$val] as only [true] or [false] are allowed.")
+            }
+        },
+        .Null => fail SeekerError.parse_error("Unknown key for a VALUE_NULL in [profile]."),
+        _ => fail SeekerError.parse_error("[profile] doesn't support values of type: ${json_value_token(v)}"),
+    }
+}
+
 priv fn count_of(v: JsonVal, key: str, fallback: u64) -> u64 fails { SeekerError } {
     let n = number_of(v, key, fallback.to_f64())?
     if n < 0.0 {
@@ -363,7 +381,7 @@ pub fn SearchRequest.from_json(move indices: Vec<str>, body: JsonVal) -> SearchR
     }
     r.slice = slice_of(body)?
     r.explain = bool_of(body, "explain", false)
-    r.profile = bool_of(body, "profile", false)
+    r.profile = profile_of(body)?
     r.track_scores = bool_of(body, "track_scores", false)
     if body.get("track_total_hits") is .Some(track) {
         r.track_total_hits = match track {

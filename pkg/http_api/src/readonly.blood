@@ -200,7 +200,7 @@ fn BloodseekerEngine.search_readonly(e: BloodseekerEngine, aux: std.sync.Shared<
         }
     }
     let outs: Vec<ShardOut> = []
-    if targets.len() > 1 {
+    if targets.len() > 1 && !req.profile {
         let ran = std.tasks.par_map(targets.view_of(), { t =>
             let done: Result<ShardOut, seeker_core.SeekerError> = if use_mapped {
                 try e.search_shard(t, locals[t.0], specs, has_aggs, now, refusals[t.0], fields[t.0], pinned_mappings[t.0])
@@ -219,10 +219,11 @@ fn BloodseekerEngine.search_readonly(e: BloodseekerEngine, aux: std.sync.Shared<
         }
     } else {
         for t in targets {
-            let done: Result<ShardOut, seeker_core.SeekerError> = if use_mapped {
-                try e.search_shard(t, locals[t.0], specs, has_aggs, now, refusals[t.0], fields[t.0], pinned_mappings[t.0])
+            let f_opt: Option<seeker_query.SearchFields> = if use_mapped { fields[t.0].clone() } else { .None }
+            let done: Result<ShardOut, seeker_core.SeekerError> = if req.profile {
+                try e.search_shard_profiled(t, locals[t.0], specs, has_aggs, now, refusals[t.0], f_opt, pinned_mappings[t.0])
             } else {
-                try e.search_shard(t, locals[t.0], specs, has_aggs, now, refusals[t.0], .None, pinned_mappings[t.0])
+                try e.search_shard(t, locals[t.0], specs, has_aggs, now, refusals[t.0], f_opt, pinned_mappings[t.0])
             }
             outs.push(done?)
         }
@@ -245,11 +246,13 @@ priv fn BloodseekerEngine.run_search_read(e: BloodseekerEngine, aux: std.sync.Sh
     let .Some(rank) = req.rank else { return e.search_readonly(aux, expr, req, mapped)? }
     let plan = rrf_plan(body, req, rank)
     let lists: Vec<Vec<seeker_core.SearchHit>> = []
+    let sub_profiles: Vec<Option<seeker_core.JsonVal>> = []
     for one in plan.requests {
         let .Some(found) = e.search_readonly(aux, expr, one, false)? else { return .None }
         lists.push(found.hits.clone())
+        sub_profiles.push(found.profile.clone())
     }
-    .Some(rrf_reply(req, plan, lists))
+    .Some(rrf_reply(req, plan, lists, sub_profiles))
 }
 
 fn cached_read(aux: std.sync.Shared<std.sync.Mutex<AuxState>>, key: Option<str>) -> Option<Vec<u8>> {

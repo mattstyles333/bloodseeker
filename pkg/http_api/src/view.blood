@@ -99,6 +99,7 @@ struct View {
     pub has_peers: bool,
     pub cluster: seeker_core.ClusterState,
     pub alias_gen: u64,
+    pub node_id: str,
     pub indices: Vec<std.sync.Shared<ViewIndex>>,
 }
 
@@ -116,6 +117,80 @@ fn published_shard_search(shard: std.sync.Shared<PublishedShard>, shard_id: u32,
     match move done {
         .Ok(found) => found,
         .Err(err) => fail err.clone(),
+    }
+}
+
+/// Pure query + sort-type + source-block check on one published shard, used by profiled reads
+/// so `std.sys.Clock.now()` runs outside `std.sync.Shared.with`.
+fn published_shard_query_only(shard: std.sync.Shared<PublishedShard>, local: seeker_core.SearchRequest, now: i64, mapping: seeker_core.IndexMapping, fields: Option<seeker_query.SearchFields>) -> (seeker_query.ShardSearchOutput, Vec<Option<str>>, bool, str) fails { seeker_core.SeekerError } {
+    let done: Result<(seeker_query.ShardSearchOutput, Vec<Option<str>>, bool, str), seeker_core.SeekerError> = std.sync.Shared.with(shard, { h =>
+        let ran: Result<(seeker_query.ShardSearchOutput, Vec<Option<str>>, bool, str), seeker_core.SeekerError> = try {
+            let mapped_types: Vec<Option<str>> = []
+            let out: seeker_query.ShardSearchOutput = if fields is .Some(f) {
+                mapped_types = seeker_query.mapped_sort_types(f, local.sort)?
+                seeker_query.execute_search_mapped(h, local, now, mapping, f)?
+            } else {
+                seeker_query.execute_search_with_mapping(h, local, now, mapping)?
+            }
+            let types: Vec<Option<str>> = if out.hits.is_empty() {
+                []
+            } else if !mapped_types.is_empty() {
+                mapped_types
+            } else {
+                shard_sort_types(h, mapping, local.sort, now)?
+            }
+            let blocked = !out.hits.is_empty() && source_blocked(h, local)
+            let index_name = h.index_name()
+            (move out, move types, blocked, move index_name)
+        }
+        move ran
+    })
+    match move done {
+        .Ok(found) => move found,
+        .Err(err) => fail err.clone(),
+    }
+}
+
+/// Pure aggregation mapping check on one published shard.
+fn published_shard_check_aggs(shard: std.sync.Shared<PublishedShard>, specs: Vec<seeker_agg.AggSpec>) fails { seeker_core.SeekerError } {
+    let done: Result<(), seeker_core.SeekerError> = std.sync.Shared.with(shard, { h =>
+        let ran: Result<(), seeker_core.SeekerError> = try seeker_agg.check_agg_mappings(h, specs.view_of())
+        move ran
+    })
+    if done is .Err(err) {
+        fail err.clone()
+    }
+}
+
+/// Pure single-aggregation execution on one published shard.
+priv fn published_shard_agg_one(shard: std.sync.Shared<PublishedShard>, spec: seeker_agg.AggSpec, matched: Vec<(u32, f64)>, now: i64, read_view: bool, check_source: bool) -> seeker_agg.ShardAggOutcome fails { seeker_core.SeekerError } {
+    let done: Result<seeker_agg.ShardAggOutcome, seeker_core.SeekerError> = std.sync.Shared.with(shard, { h =>
+        let ran: Result<seeker_agg.ShardAggOutcome, seeker_core.SeekerError> = if check_source {
+            try seeker_agg.accumulate_search_outcome(h, [spec.clone()], matched.view_of(), now, read_view)
+        } else {
+            let st: Result<seeker_agg.ShardAggState, seeker_core.SeekerError> = try seeker_agg.accumulate_shard_view(h, [spec.clone()], matched.view_of(), now, read_view)
+            match move st {
+                .Ok(state) => .Ok(.Complete { state: move state }),
+                .Err(err) => .Err(err),
+            }
+        }
+        move ran
+    })
+    match move done {
+        .Ok(found) => move found,
+        .Err(err) => fail err.clone(),
+    }
+}
+
+/// Drops one handle on a published shard.
+fn published_shard_release(move s: std.sync.Shared<PublishedShard>) {
+    std.sync.Shared.release_with(move s, { move x => PublishedShard.close(move x) })
+}
+
+priv fn unused_published_shard(move slot: Option<std.sync.Shared<PublishedShard>>) {
+    match move slot {
+        .Some(s) => published_shard_release(move s),
+        .None => {},
     }
 }
 
@@ -160,7 +235,7 @@ priv fn unused_search(move slot: Option<SearchState>) {
 }
 
 priv fn View.close(move v: View) {
-    let View { seq: _, split: _, has_peers: _, cluster: _, alias_gen: _, indices } = move v
+    let View { seq: _, split: _, has_peers: _, cluster: _, alias_gen: _, node_id: _, indices } = move v
     std.Vec.drain_with(move indices, { move x => std.sync.Shared.release_with(move x, { move i => ViewIndex.close(move i) }) })
 }
 
@@ -673,7 +748,7 @@ fn BloodseekerEngine.publish(mut e: BloodseekerEngine, hub: std.sync.Shared<std.
     // The first publish compares against an empty view.
     let old = match move hub_view(hub) {
         .Some(v) => move v,
-        .None => std.sync.Shared.new(View { seq: 0, split: e.split, has_peers: !e.cm.raft.peers.is_empty(), cluster: e.cm.cluster.clone(), alias_gen: e.alias_gen, indices: Vec.new_linear() }),
+        .None => std.sync.Shared.new(View { seq: 0, split: e.split, has_peers: !e.cm.raft.peers.is_empty(), cluster: e.cm.cluster.clone(), alias_gen: e.alias_gen, node_id: e.config.node_id.clone(), indices: Vec.new_linear() }),
     }
     // An index a reader found stale is refreshed now, which bounds how stale it gets under load.
     std.sync.Shared.with(old, { v =>
@@ -704,7 +779,7 @@ fn BloodseekerEngine.publish(mut e: BloodseekerEngine, hub: std.sync.Shared<std.
     }
     let seq: u64 = 0
     std.sync.Shared.with(old, { v => seq = v.seq + 1 })
-    let next = std.sync.Shared.new(View { seq, split: e.split, has_peers: !e.cm.raft.peers.is_empty(), cluster: e.cm.cluster.clone(), alias_gen: e.alias_gen, indices: move indices })
+    let next = std.sync.Shared.new(View { seq, split: e.split, has_peers: !e.cm.raft.peers.is_empty(), cluster: e.cm.cluster.clone(), alias_gen: e.alias_gen, node_id: e.config.node_id.clone(), indices: move indices })
     let gone = std.sync.Shared.with_mutex(hub, { mut h => std.mem.replace(mut h.view, .Some(move next)) })
     drop_view(move gone)
     release_view(move old)
@@ -751,7 +826,7 @@ fn BloodseekerEngine.publish_one(mut e: BloodseekerEngine, hub: std.sync.Shared<
                     indices.push_linear(std.sync.Shared.share(v.indices[k]))
                 }
             }
-            drop_view(std.mem.replace(mut built, Option.Some(std.sync.Shared.new(View { seq: v.seq + 1, split: true, has_peers: v.has_peers, cluster: v.cluster.clone(), alias_gen: v.alias_gen, indices: move indices }))))
+            drop_view(std.mem.replace(mut built, Option.Some(std.sync.Shared.new(View { seq: v.seq + 1, split: true, has_peers: v.has_peers, cluster: v.cluster.clone(), alias_gen: v.alias_gen, node_id: v.node_id.clone(), indices: move indices }))))
         })
         release_view(move base)
         let .Some(next) = move built else { break }

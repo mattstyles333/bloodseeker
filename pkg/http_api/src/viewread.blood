@@ -420,6 +420,52 @@ priv fn view_shard(v: View, t: (u64, u64, u64), local: seeker_core.SearchRequest
     }
 }
 
+/// Sequential profiled counterpart to `view_shard`. Kept separate so `view_shard`
+/// remains pure for `std.tasks.par_map`.
+priv fn view_shard_profiled(v: View, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>, fields: Option<seeker_query.SearchFields>, pinned_mapping: Option<seeker_core.IndexMapping>) -> ShardOut needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    if refused is .Some(error) {
+        return refused_shard(local, t.2.to_u32(), error)
+    }
+    let shard_opt: Option<std.sync.Shared<PublishedShard>> = .None
+    let mapping_opt: Option<seeker_core.IndexMapping> = .None
+    let pin_err: Option<seeker_core.SeekerError> = .None
+    std.sync.Shared.with(v.indices[t.1], { x =>
+        match pinned_mapping {
+            .Some(m) => {
+                if x.search is .Pinned(h) {
+                    std.sync.Shared.with(h, { p =>
+                        unused_published_shard(std.mem.replace(mut shard_opt, .Some(std.sync.Shared.share(p.shards[t.2]))))
+                        mapping_opt = .Some(m.clone())
+                    })
+                } else {
+                    pin_err = .Some(pin_unavailable_error(x.name))
+                }
+            },
+            .None => {
+                std.sync.Shared.with(x.published, { p =>
+                    unused_published_shard(std.mem.replace(mut shard_opt, .Some(std.sync.Shared.share(p.shards[t.2]))))
+                    mapping_opt = .Some(p.mapping.clone())
+                })
+            },
+        }
+    })
+    if pin_err is .Some(err) {
+        unused_published_shard(move shard_opt)
+        fail err.clone()
+    }
+    let .Some(shard) = move shard_opt else { fail seeker_core.SeekerError.internal("shard search did not run") }
+    let .Some(mapping) = move mapping_opt else {
+        published_shard_release(move shard)
+        fail seeker_core.SeekerError.internal("shard mapping missing")
+    }
+    let ran: Result<ShardOut, seeker_core.SeekerError> = try profiled_published_shard_search(shard, t.2.to_u32(), local, specs, has_aggs, now, mapping, fields)
+    published_shard_release(move shard)
+    match move ran {
+        .Ok(found) => found,
+        .Err(err) => fail err.clone(),
+    }
+}
+
 /// One search over the snapshots, every shard in parallel. `None` when the engine is needed.
 /// `mapped` allows an ordinary HTTP read to preflight its per-index simple sorts and run
 /// accepted indices with the preflighted fields; if any index declines, the whole request
@@ -633,7 +679,7 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
     }
     if use_mapped && refusal_before_run(req, targets.view_of(), refusals.view_of()) {
         let early_outs = preflight_outs(locals.view_of(), targets.view_of(), refusals.view_of())
-        let early: Result<(seeker_core.SearchResponse, Vec<str>), seeker_core.SeekerError> = try finish_search(req, names.len(), specs, has_aggs, v.cluster.master_node_id, move early_outs)
+        let early: Result<(seeker_core.SearchResponse, Vec<str>), seeker_core.SeekerError> = try finish_search(req, names.len(), specs, has_aggs, v.node_id, move early_outs)
         match move early {
             .Err(err) => fail err.clone(),
             .Ok(found) => {
@@ -645,7 +691,7 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
         }
     }
     let outs: Vec<ShardOut> = []
-    if targets.len() > 1 {
+    if targets.len() > 1 && !req.profile {
         let ran = std.tasks.par_map(targets.view_of(), { t =>
             let done: Result<ShardOut, seeker_core.SeekerError> = if use_mapped {
                 try view_shard(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0], fields[t.0], pinned_mappings[t.0])
@@ -664,15 +710,16 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
         }
     } else {
         for t in targets {
-            let done: Result<ShardOut, seeker_core.SeekerError> = if use_mapped {
-                try view_shard(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0], fields[t.0], pinned_mappings[t.0])
+            let f_opt: Option<seeker_query.SearchFields> = if use_mapped { fields[t.0].clone() } else { .None }
+            let done: Result<ShardOut, seeker_core.SeekerError> = if req.profile {
+                try view_shard_profiled(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0], f_opt, pinned_mappings[t.0])
             } else {
-                try view_shard(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0], .None, pinned_mappings[t.0])
+                try view_shard(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0], f_opt, pinned_mappings[t.0])
             }
             outs.push(done?)
         }
     }
-    let (merged, _) = finish_search(req, names.len(), specs, has_aggs, v.cluster.master_node_id, move outs)?
+    let (merged, _) = finish_search(req, names.len(), specs, has_aggs, v.node_id, move outs)?
     merged.took_ms = (std.sys.Clock.now() - started) / 1_000_000
     std.sync.Shared.with_mutex(ctx.aux, { mut a => a.search_total += 1 })
     .Some(move merged)
@@ -687,11 +734,13 @@ priv fn view_run(v: View, ctx: ReadContext, expr: str, body: seeker_core.JsonVal
     let .Some(rank) = req.rank else { return view_search(v, ctx, expr, req, mapped)? }
     let plan = rrf_plan(body, req, rank)
     let lists: Vec<Vec<seeker_core.SearchHit>> = []
+    let sub_profiles: Vec<Option<seeker_core.JsonVal>> = []
     for one in plan.requests {
         let .Some(found) = view_search(v, ctx, expr, one, false)? else { return .None }
         lists.push(found.hits.clone())
+        sub_profiles.push(found.profile.clone())
     }
-    .Some(rrf_reply(req, plan, lists))
+    .Some(rrf_reply(req, plan, lists, sub_profiles))
 }
 
 /// The same key `BloodseekerEngine.cache_key` builds, from the snapshots' generations.
@@ -785,7 +834,7 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
         check_search_dsl(req)?
         let _ = seeker_agg.parse_aggs(req.aggs)?
         let .Some(err) = err else {
-            let merged = literal_empty_search(req, v.cluster.master_node_id)?
+            let merged = literal_empty_search(req, v.node_id)?
             let out = json_reply(seeker_core.SearchResponse.to_es_json_bytes(merged, req.track_total_hits >= 0))
             let us = (std.sys.Clock.now() - started) / 1000
             std.sync.Shared.with_mutex(ctx.aux, { mut a =>
@@ -861,7 +910,7 @@ priv fn view_one_search(v: View, ctx: ReadContext, target: MsearchTarget, text: 
             let req = search_request(body, q)?
             check_search_dsl(req)?
             let _ = seeker_agg.parse_aggs(req.aggs)?
-            let merged = literal_empty_search(req, v.cluster.master_node_id)?
+            let merged = literal_empty_search(req, v.node_id)?
             std.sync.Shared.with_mutex(ctx.aux, { mut a => a.search_total += 1 })
             .Some(search_json(merged, req.track_total_hits))
         },

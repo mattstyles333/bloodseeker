@@ -199,6 +199,7 @@ priv fn inferred_keys(responses: [seeker_core.SearchResponse]) -> Vec<SortKey> {
 priv fn merge_with(responses: [seeker_core.SearchResponse], keys: [SortKey], from: u64, size: u64, track_total_hits: i64, groups: [Vec<str>], record: bool, mut origins: Vec<u64>, mut kept: Vec<str>) -> seeker_core.SearchResponse {
     let out = seeker_core.SearchResponse.new(0)
     let all: Vec<Ranked> = []
+    let profile_shards: Vec<seeker_core.JsonVal> = []
     for s in 0..responses.len() {
         let r = responses[s].clone()
         out.took_ms = std.num.max(out.took_ms, r.took_ms)
@@ -222,6 +223,13 @@ priv fn merge_with(responses: [seeker_core.SearchResponse], keys: [SortKey], fro
         }
         if responses.len() == 1 && r.aggregations is .Some(aggs) {
             out.aggregations = .Some(aggs.clone())
+        }
+        if r.profile is .Some(prof) {
+            if prof.get("shards") is .Some(.Array { items }) {
+                for item in items {
+                    profile_shards.push(item.clone())
+                }
+            }
         }
         for p in 0..r.hits.len() {
             all.push(Ranked { shard: s, pos: p, hit: r.hits[p].clone() })
@@ -260,6 +268,9 @@ priv fn merge_with(responses: [seeker_core.SearchResponse], keys: [SortKey], fro
                 kept.push(key.clone())
             }
         }
+    }
+    if !profile_shards.is_empty() {
+        out.profile = .Some(seeker_core.json_obj([("shards", seeker_core.json_arr(move profile_shards))]))
     }
     out
 }
