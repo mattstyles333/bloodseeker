@@ -1286,6 +1286,21 @@ fn search_reader_optional<R: ?Discard + seeker_core.ShardReader>(reader: R, shar
     search_reader(reader, shard, local, specs, has_aggs, now, mapping)?
 }
 
+/// Builds a shard's contribution, turning a query failure or blocked source into `blocked`.
+priv fn build_shard_out(move index_name: str, shard: u32, move out: seeker_query.ShardSearchOutput, move types: Vec<Option<str>>, move aggs: Vec<seeker_agg.ShardAggState>, move failure: Option<seeker_core.SeekerError>, source_is_blocked: bool) -> ShardOut {
+    let blocked: Option<BlockedShard> = if failure is .Some(_) || source_is_blocked {
+        .Some(BlockedShard { index: index_name, shard, query: move failure })
+    } else {
+        .None
+    }
+    let resp = seeker_core.SearchResponse.new(1)
+    resp.total_hits = out.total_hits
+    resp.total_relation = out.total_relation.clone()
+    resp.max_score = out.max_score
+    resp.hits = std.mem.replace(mut out.hits, [])
+    ShardOut { response: move resp, collapse_keys: std.mem.replace(mut out.collapse_keys, []), aggs: move aggs, suggest: out.suggest.clone(), sort_types: move types, blocked: move blocked, profile: .None }
+}
+
 priv fn finish_reader<R: ?Discard + seeker_core.ShardReader>(reader: R, shard: u32, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, mapping: seeker_core.IndexMapping, mapped_types: Vec<Option<str>>, move out: seeker_query.ShardSearchOutput) -> ShardOut fails { seeker_core.SeekerError } {
     let aggs: Vec<seeker_agg.ShardAggState> = []
     let failure: Option<seeker_core.SeekerError> = .None
@@ -1304,24 +1319,15 @@ priv fn finish_reader<R: ?Discard + seeker_core.ShardReader>(reader: R, shard: u
             aggs.push(seeker_agg.accumulate_shard_view(reader, specs, matched.view_of(), now, local.read_view)?)
         }
     }
-    let blocked: Option<BlockedShard> = if failure is .Some(_) || (!out.hits.is_empty() && source_blocked(reader, local)) {
-        .Some(BlockedShard { index: reader.index_name(), shard, query: move failure })
-    } else {
-        .None
-    }
-    let resp = seeker_core.SearchResponse.new(1)
-    resp.total_hits = out.total_hits
-    resp.total_relation = out.total_relation.clone()
-    resp.max_score = out.max_score
-    resp.hits = std.mem.replace(mut out.hits, [])
-    let types = if resp.hits.is_empty() {
+    let source_is_blocked = !out.hits.is_empty() && source_blocked(reader, local)
+    let types = if out.hits.is_empty() {
         []
     } else if !mapped_types.is_empty() {
         mapped_types
     } else {
         shard_sort_types(reader, mapping, local.sort, now)?
     }
-    ShardOut { response: move resp, collapse_keys: std.mem.replace(mut out.collapse_keys, []), aggs: move aggs, suggest: out.suggest.clone(), sort_types: move types, blocked: move blocked, profile: .None }
+    build_shard_out(reader.index_name(), shard, move out, move types, move aggs, move failure, source_is_blocked)
 }
 
 /// Refuses a merge that would order strings against numbers or dates at any sort

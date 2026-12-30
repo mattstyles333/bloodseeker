@@ -471,12 +471,8 @@ priv fn view_shard(v: View, t: (u64, u64, u64), local: seeker_core.SearchRequest
     }
 }
 
-/// Sequential profiled counterpart to `view_shard`. Kept separate so `view_shard`
-/// remains pure for `std.tasks.par_map`.
-priv fn view_shard_profiled(v: View, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>, fields: Option<seeker_query.SearchFields>, pinned_mapping: Option<seeker_core.IndexMapping>) -> ShardOut needs { std.sys.Clock } fails { seeker_core.SeekerError } {
-    if refused is .Some(error) {
-        return refused_shard(local, t.2.to_u32(), error)
-    }
+/// One handle on shard `t.2` of view index `t.1` and the mapping to search it with.
+priv fn acquire_view_shard(v: View, t: (u64, u64, u64), pinned_mapping: Option<seeker_core.IndexMapping>) -> (std.sync.Shared<PublishedShard>, seeker_core.IndexMapping) fails { seeker_core.SeekerError } {
     let shard_opt: Option<std.sync.Shared<PublishedShard>> = .None
     let mapping_opt: Option<seeker_core.IndexMapping> = .None
     let pin_err: Option<seeker_core.SeekerError> = .None
@@ -509,7 +505,32 @@ priv fn view_shard_profiled(v: View, t: (u64, u64, u64), local: seeker_core.Sear
         published_shard_release(move shard)
         fail seeker_core.SeekerError.internal("shard mapping missing")
     }
+    (move shard, move mapping)
+}
+
+/// Sequential profiled counterpart to `view_shard`. Kept separate so `view_shard`
+/// remains pure for `std.tasks.par_map`.
+priv fn view_shard_profiled(v: View, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>, fields: Option<seeker_query.SearchFields>, pinned_mapping: Option<seeker_core.IndexMapping>) -> ShardOut needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    if refused is .Some(error) {
+        return refused_shard(local, t.2.to_u32(), error)
+    }
+    let (shard, mapping) = acquire_view_shard(v, t, pinned_mapping)?
     let ran: Result<ShardOut, seeker_core.SeekerError> = try profiled_published_shard_search(shard, t.2.to_u32(), local, specs, has_aggs, now, mapping, fields)
+    published_shard_release(move shard)
+    match move ran {
+        .Ok(found) => found,
+        .Err(err) => fail err.clone(),
+    }
+}
+
+/// Single-shard non-profiled counterpart to `view_shard_profiled`, allowing top-level aggs to
+/// fan out across worker threads without nesting `par_map` in a multi-shard search.
+priv fn view_shard_par(v: View, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>, fields: Option<seeker_query.SearchFields>, pinned_mapping: Option<seeker_core.IndexMapping>) -> ShardOut needs { std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    if refused is .Some(error) {
+        return refused_shard(local, t.2.to_u32(), error)
+    }
+    let (shard, mapping) = acquire_view_shard(v, t, pinned_mapping)?
+    let ran: Result<ShardOut, seeker_core.SeekerError> = try published_shard_search_par(shard, t.2.to_u32(), local, specs, has_aggs, now, mapping, fields)
     published_shard_release(move shard)
     match move ran {
         .Ok(found) => found,
@@ -784,7 +805,7 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, in_req: seeker_core.Se
             let done: Result<ShardOut, seeker_core.SeekerError> = if req.profile {
                 try view_shard_profiled(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0], f_opt, pinned_mappings[t.0])
             } else {
-                try view_shard(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0], f_opt, pinned_mappings[t.0])
+                try view_shard_par(v, t, locals[t.0], specs, has_aggs, now, refusals[t.0], f_opt, pinned_mappings[t.0])
             }
             outs.push(done?)
         }

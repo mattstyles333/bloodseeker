@@ -162,6 +162,105 @@ fn published_shard_check_aggs(shard: std.sync.Shared<PublishedShard>, specs: Vec
     }
 }
 
+/// Runs every spec serially on one shard inside `Shared.with`.
+priv fn accumulate_serial_aggs(shard: std.sync.Shared<PublishedShard>, specs: [seeker_agg.AggSpec], live_matched: [(u32, f64)], now: i64, read_view: bool, check_source: bool, index_name: str) -> Result<(Vec<seeker_agg.ShardAggState>, Option<seeker_core.SeekerError>), seeker_core.SeekerError> {
+    std.sync.Shared.with(shard, { h =>
+        let done: Result<(Vec<seeker_agg.ShardAggState>, Option<seeker_core.SeekerError>), seeker_core.SeekerError> = try {
+            let aggs: Vec<seeker_agg.ShardAggState> = []
+            let failure: Option<seeker_core.SeekerError> = .None
+            if check_source {
+                match seeker_agg.accumulate_search_outcome(h, specs, live_matched, now, read_view)? {
+                    .Complete { state } => aggs.push(move state),
+                    .SourceDisabled => failure = .Some(source_failure(index_name)),
+                    .ZeroHitWindow { error } => failure = .Some(move error),
+                }
+            } else {
+                aggs.push(seeker_agg.accumulate_shard_view(h, specs, live_matched, now, read_view)?)
+            }
+            (move aggs, move failure)
+        }
+        move done
+    })
+}
+
+/// Merges per-spec parallel outcomes in spec order: hard errors first, then first zero window.
+priv fn combine_agg_outcomes(mut ran: Vec<Option<Result<seeker_agg.ShardAggOutcome, seeker_core.SeekerError>>>) -> (Vec<(str, seeker_core.JsonVal)>, Option<seeker_core.SeekerError>, bool) fails { seeker_core.SeekerError } {
+    let merged_entries: Vec<(str, seeker_core.JsonVal)> = []
+    let first_zero_window: Option<seeker_core.SeekerError> = .None
+    let any_source_disabled = false
+    for k in 0..ran.len() {
+        let .Some(done) = std.mem.replace(mut ran[k], .None) else { continue }
+        match move done {
+            .Err(err) => fail err.clone(),
+            .Ok(outcome) => match move outcome {
+                .Complete { state } => match move state.state_json {
+                    .Object { fields: entries } => {
+                        for e in move entries {
+                            merged_entries.push(move e)
+                        }
+                    },
+                    _ => {},
+                },
+                .ZeroHitWindow { error } => {
+                    if first_zero_window is .None {
+                        first_zero_window = .Some(move error)
+                    }
+                },
+                .SourceDisabled => {
+                    any_source_disabled = true
+                },
+            },
+        }
+    }
+    (move merged_entries, move first_zero_window, any_source_disabled)
+}
+
+/// Parallel top-level aggregation execution for a single-shard non-profiled search. Fewer
+/// than four non-pipeline aggs or under 256 matched docs stay serial, so `par_map` is never
+/// nested inside another.
+fn published_shard_search_par(shard: std.sync.Shared<PublishedShard>, shard_id: u32, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, mapping: seeker_core.IndexMapping, fields: Option<seeker_query.SearchFields>) -> ShardOut needs { std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    if !has_aggs || seeker_agg.count_non_pipeline(specs.view_of()) < 4 {
+        return published_shard_search(shard, shard_id, local, specs, has_aggs, now, mapping, fields)?
+    }
+    let (out, types, blocked, index_name) = published_shard_query_only(shard, local, now, mapping, fields)?
+    let check_source = source_checked(local)
+    published_shard_check_aggs(shard, specs)?
+    let live_matched: Vec<(u32, f64)> = Vec.with_capacity(out.matched_docs.len())
+    std.sync.Shared.with(shard, { h =>
+        for d in out.matched_docs {
+            if h.is_live(d.doc_id) {
+                live_matched.push((d.doc_id, d.score))
+            }
+        }
+    })
+    if live_matched.len() < 256 {
+        let (aggs, failure) = accumulate_serial_aggs(shard, specs.view_of(), live_matched.view_of(), now, local.read_view, check_source, index_name)?
+        return build_shard_out(move index_name, shard_id, move out, move types, move aggs, move failure, blocked)
+    }
+    let ran = std.tasks.par_map(specs.view_of(), { spec =>
+        let outcome: Result<seeker_agg.ShardAggOutcome, seeker_core.SeekerError> = std.sync.Shared.with(shard, { h =>
+            let done: Result<seeker_agg.ShardAggOutcome, seeker_core.SeekerError> = try seeker_agg.accumulate_one_checked(h, spec, live_matched.view_of(), now, seeker_agg.AggRunOptions { read_view: local.read_view, check_source })
+            move done
+        })
+        let slot: Option<Result<seeker_agg.ShardAggOutcome, seeker_core.SeekerError>> = .Some(move outcome)
+        move slot
+    })
+    let (merged_entries, first_zero_window, any_source_disabled) = combine_agg_outcomes(mut ran)?
+    let aggs: Vec<seeker_agg.ShardAggState> = []
+    let failure: Option<seeker_core.SeekerError> = .None
+    if first_zero_window is .Some(err) {
+        if !check_source {
+            fail move err
+        }
+        failure = .Some(move err)
+    } else if any_source_disabled {
+        failure = .Some(source_failure(index_name))
+    } else {
+        aggs.push(seeker_agg.ShardAggState { state_json: seeker_core.json_obj(move merged_entries) })
+    }
+    build_shard_out(move index_name, shard_id, move out, move types, move aggs, move failure, blocked)
+}
+
 /// Pure single-aggregation execution on one published shard.
 priv fn published_shard_agg_one(shard: std.sync.Shared<PublishedShard>, spec: seeker_agg.AggSpec, matched: Vec<(u32, f64)>, now: i64, read_view: bool, check_source: bool) -> seeker_agg.ShardAggOutcome fails { seeker_core.SeekerError } {
     let done: Result<seeker_agg.ShardAggOutcome, seeker_core.SeekerError> = std.sync.Shared.with(shard, { h =>

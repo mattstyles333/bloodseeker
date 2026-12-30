@@ -356,6 +356,17 @@ pub fn is_pipeline_kind(kind: str) -> bool {
     family_of(kind) is .Some(.Pipeline)
 }
 
+/// Counts the top-level aggregations in `specs` that are not pipeline aggregations.
+pub fn count_non_pipeline(specs: [AggSpec]) -> u64 {
+    let n: u64 = 0
+    for spec in specs {
+        if !is_pipeline_kind(spec.kind) {
+            n += 1
+        }
+    }
+    n
+}
+
 /// Checks aggregation field mappings across `specs` before executing any aggregation.
 pub fn check_agg_mappings<R: ?Discard + seeker_core.ShardReader>(r: R, specs: [AggSpec]) fails { seeker_core.SeekerError } {
     check_mappings(r, specs)?
@@ -395,17 +406,13 @@ pub fn accumulate_search_outcome<R: ?Discard + seeker_core.ShardReader>(r: R, sp
     accumulate_checked(r, specs, matched_docs, now_ms, read_view, true)?
 }
 
-priv fn accumulate_checked<R: ?Discard + seeker_core.ShardReader>(r: R, specs: [AggSpec], matched_docs: [(u32, f64)], now_ms: i64, read_view: bool, check_source: bool) -> ShardAggOutcome fails { seeker_core.SeekerError } {
-    let docs: Vec<Doc> = []
-    for m in matched_docs {
-        if r.is_live(m.0) {
-            docs.push(root_doc(m.0, m.1))
-        }
-    }
-    check_mappings(r, specs)?
-    // The reader is borrowed for the whole call, so its mapping cannot change under the cache.
-    let cache = Cache { fields: Map.new(), sources: Map.new(), ids: Map.new(), read_view, check_source, source_off: .None, source_refused: false, zero_window: false, at_root: true, in_global: false, req_filters: Map.new() }
-    let state = ShardAggState { state_json: accumulate_level(r, mut cache, specs, docs, now_ms)? }
+/// Empty per-call cache; the reader is borrowed for the whole call, so its mapping cannot change.
+priv fn new_cache(read_view: bool, check_source: bool) -> Cache {
+    Cache { fields: Map.new(), sources: Map.new(), ids: Map.new(), read_view, check_source, source_off: .None, source_refused: false, zero_window: false, at_root: true, in_global: false, req_filters: Map.new() }
+}
+
+/// Turns an accumulated state into the shard outcome: `ZeroHitWindow` > `SourceDisabled` > `Complete`.
+priv fn finish_accumulate<R: ?Discard + seeker_core.ShardReader>(r: R, cache: Cache, move state: ShardAggState) -> ShardAggOutcome {
     // Collection fails before any hit's source is fetched.
     if cache.zero_window {
         .ZeroHitWindow { error: seeker_core.SeekerError.bad_request(ZERO_HIT_WINDOW).with_index(r.index_name()).in_search_phase() }
@@ -414,6 +421,46 @@ priv fn accumulate_checked<R: ?Discard + seeker_core.ShardReader>(r: R, specs: [
     } else {
         .Complete { state: move state }
     }
+}
+
+/// Runs `specs` over already-built root `docs`.
+priv fn accumulate_docs<R: ?Discard + seeker_core.ShardReader>(r: R, specs: [AggSpec], docs: [Doc], now_ms: i64, read_view: bool, check_source: bool) -> ShardAggOutcome fails { seeker_core.SeekerError } {
+    let cache = new_cache(read_view, check_source)
+    let state = ShardAggState { state_json: accumulate_level(r, mut cache, specs, docs, now_ms)? }
+    finish_accumulate(r, cache, move state)
+}
+
+priv fn accumulate_checked<R: ?Discard + seeker_core.ShardReader>(r: R, specs: [AggSpec], matched_docs: [(u32, f64)], now_ms: i64, read_view: bool, check_source: bool) -> ShardAggOutcome fails { seeker_core.SeekerError } {
+    let docs: Vec<Doc> = []
+    for m in matched_docs {
+        if r.is_live(m.0) {
+            docs.push(root_doc(m.0, m.1))
+        }
+    }
+    check_mappings(r, specs)?
+    accumulate_docs(r, specs, docs, now_ms, read_view, check_source)?
+}
+
+/// Options for a single-aggregation shard accumulation.
+@derive(Copy)
+pub struct AggRunOptions {
+    pub read_view: bool,
+    pub check_source: bool,
+}
+
+/// Runs one aggregation over already live-filtered root `(doc_id, score)` pairs, skipping the
+/// mapping check the caller already ran once for every `spec`.
+pub fn accumulate_one_checked<R: ?Discard + seeker_core.ShardReader>(r: R, spec: AggSpec, live_matched: [(u32, f64)], now_ms: i64, options: AggRunOptions) -> ShardAggOutcome fails { seeker_core.SeekerError } {
+    let docs: Vec<Doc> = Vec.with_capacity(live_matched.len())
+    for m in live_matched {
+        docs.push(root_doc(m.0, m.1))
+    }
+    let cache = new_cache(options.read_view, options.check_source)
+    let state_json = match accumulate_spec(r, mut cache, spec, docs, now_ms)? {
+        .Some(state) => seeker_core.json_obj([(spec.name.clone(), move state)]),
+        .None => seeker_core.json_obj([]),
+    }
+    finish_accumulate(r, cache, ShardAggState { state_json: move state_json })
 }
 
 /// Whether a single shard's state can be finalized without merging: every bucket producer

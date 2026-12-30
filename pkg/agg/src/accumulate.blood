@@ -31,19 +31,25 @@ priv fn put(mut g: Groups, key: seeker_core.JsonVal, d: Doc) fails { seeker_core
     g.docs[at].push(d.clone())
 }
 
+/// State of one aggregation, or `.None` for a pipeline aggregation.
+priv fn accumulate_spec<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let .Some(family) = family_of(spec.kind) else { return .None }
+    let state: Option<seeker_core.JsonVal> = match family {
+        .Pipeline => .None,
+        .Single => .Some(accumulate_single(r, mut cache, spec, docs, now_ms)?),
+        .Multi => .Some(accumulate_multi(r, mut cache, spec, docs, now_ms)?),
+        .TopHits => .Some(accumulate_top_hits(r, mut cache, spec, docs)?),
+        _ => .Some(accumulate_metric(r, mut cache, spec, docs)?),
+    }
+    move state
+}
+
 priv fn accumulate_level<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, specs: [AggSpec], docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let out: Vec<(str, seeker_core.JsonVal)> = []
     for spec in specs {
-        let .Some(family) = family_of(spec.kind) else { continue }
-        let state: Option<seeker_core.JsonVal> = match family {
-            .Pipeline => .None,
-            .Single => .Some(accumulate_single(r, mut cache, spec, docs, now_ms)?),
-            .Multi => .Some(accumulate_multi(r, mut cache, spec, docs, now_ms)?),
-            .TopHits => .Some(accumulate_top_hits(r, mut cache, spec, docs)?),
-            _ => .Some(accumulate_metric(r, mut cache, spec, docs)?),
-        }
-        if move state is .Some(s) {
-            out.push((spec.name.clone(), move s))
+        match accumulate_spec(r, mut cache, spec, docs, now_ms)? {
+            .Some(state) => out.push((spec.name.clone(), move state)),
+            .None => {},
         }
     }
     seeker_core.json_obj(move out)

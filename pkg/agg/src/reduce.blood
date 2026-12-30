@@ -120,11 +120,19 @@ priv fn finalize_level(specs: [AggSpec], merged: seeker_core.JsonVal, bucket_ms:
         if family is .Pipeline {
             continue
         }
-        let state = get_or_null(merged, spec.name)
-        let result = match family {
-            .Single => finalize_single(spec, state, bucket_ms, bucket_months)?,
-            .Multi => finalize_multi(spec, state)?,
-            _ => finalize_metric(spec, family, state, bucket_ms, bucket_months)?,
+        let result = if merged is .Object { fields } && field_idx(fields, spec.name) is .Some(idx) {
+            match family {
+                .Single => finalize_single(spec, fields[idx].1, bucket_ms, bucket_months)?,
+                .Multi => finalize_multi(spec, fields[idx].1)?,
+                _ => finalize_metric(spec, family, fields[idx].1, bucket_ms, bucket_months)?,
+            }
+        } else {
+            let state = seeker_core.json_null()
+            match family {
+                .Single => finalize_single(spec, state, bucket_ms, bucket_months)?,
+                .Multi => finalize_multi(spec, state)?,
+                _ => finalize_metric(spec, family, state, bucket_ms, bucket_months)?,
+            }
         }
         if spec.meta is .Some(meta) {
             result.set_field("meta", meta.clone())
@@ -145,19 +153,20 @@ priv fn finalize_level(specs: [AggSpec], merged: seeker_core.JsonVal, bucket_ms:
 }
 
 priv fn finalize_single(spec: AggSpec, state: seeker_core.JsonVal, bucket_ms: i64, bucket_months: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    let out: Vec<(str, seeker_core.JsonVal)> = [("doc_count", jint(u_of(state, "n")))]
-    for f in finalize_level(spec.subs, get_or_null(state, "s"), bucket_ms, bucket_months)? {
-        out.push((f.0.clone(), f.1.clone()))
-    }
-    seeker_core.json_obj(move out)
+    make_bucket(spec, [], state, bucket_ms, bucket_months)?
 }
 
 /// A response bucket: its key fields, `doc_count`, then the sub-aggregation results.
 priv fn make_bucket(spec: AggSpec, move head: Vec<(str, seeker_core.JsonVal)>, state: seeker_core.JsonVal, bucket_ms: i64, bucket_months: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let out = head
     out.push(("doc_count", jint(u_of(state, "n"))))
-    for f in finalize_level(spec.subs, get_or_null(state, "s"), bucket_ms, bucket_months)? {
-        out.push((f.0.clone(), f.1.clone()))
+    let subs: Vec<(str, seeker_core.JsonVal)> = if state is .Object { fields } && field_idx(fields, "s") is .Some(idx) {
+        finalize_level(spec.subs, fields[idx].1, bucket_ms, bucket_months)?
+    } else {
+        finalize_level(spec.subs, seeker_core.json_null(), bucket_ms, bucket_months)?
+    }
+    for f in move subs {
+        out.push(move f)
     }
     seeker_core.json_obj(move out)
 }

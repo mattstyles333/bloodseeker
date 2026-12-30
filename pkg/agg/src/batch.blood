@@ -542,7 +542,7 @@ priv fn batch_nested<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cac
     }
     let ids = root_ids(docs)
     let batch = r.nested_batch(path, fields.view_of(), ids.view_of())
-    let elem_to_root: Vec<u32> = []
+    let elem_to_root: Vec<u32> = Vec.with_capacity(batch.doc_elem_off[docs.len()].to_u64())
     for d in 0..docs.len() {
         for _ in batch.doc_elem_off[d]..batch.doc_elem_off[d + 1] {
             elem_to_root.push(d.to_u32())
@@ -562,8 +562,33 @@ priv fn column_of(nest: Nest, f: Field) -> u64 fails { seeker_core.SeekerError }
     c
 }
 
+/// Whether `kind` is a nested metric folded from one column by `add_column`.
+priv fn is_plain_elem_metric(kind: str) -> bool {
+    kind == "stats" || kind == "extended_stats" || kind == "min" || kind == "max" || kind == "sum" || kind == "avg" || kind == "value_count"
+}
+
 priv fn elem_level<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, nest: Nest, specs: [AggSpec], docs: [Doc], items: [u32], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let out: Vec<(str, seeker_core.JsonVal)> = []
+    let ncols = nest.batch.cols.len()
+    let col_counts: Vec<u64> = Vec.filled(ncols, 0)
+    let col_needs: Vec<Option<Needs>> = []
+    for _ in 0..ncols {
+        col_needs.push(.None)
+    }
+    for spec in specs {
+        if !is_plain_elem_metric(spec.kind) || has_field(spec.params, "missing") {
+            continue
+        }
+        let .Some(c) = nest.field_map.lookup(p_str(spec.params, "field", "")) else { continue }
+        col_counts[c] += 1
+        let n = needs_of(spec.kind)
+        let prev = col_needs[c] ?? Needs { sum: false, squares: false }
+        col_needs[c] = .Some(Needs { sum: prev.sum || n.sum, squares: prev.squares || n.squares })
+    }
+    let col_accs: Vec<Option<Acc>> = []
+    for _ in 0..ncols {
+        col_accs.push(.None)
+    }
     for spec in specs {
         let .Some(family) = family_of(spec.kind) else { continue }
         if family is .Pipeline {
@@ -599,12 +624,26 @@ priv fn elem_level<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache
             _ => {
                 let f = field_of(r, mut cache, spec.params)?
                 let c = column_of(nest, f)?
-                let acc = new_acc()
-                add_column(mut acc, f, nest.batch.cols[c], coerces(f), items, needs_of(spec.kind))?
-                acc_state(acc, f)
+                let coalesce = col_counts[c] >= 2 && is_plain_elem_metric(spec.kind) && !has_field(spec.params, "missing")
+                if coalesce {
+                    if col_accs[c] is .None {
+                        let acc = new_acc()
+                        let needs = col_needs[c] ?? needs_of(spec.kind)
+                        add_column(mut acc, f, nest.batch.cols[c], coerces(f), items, needs)?
+                        col_accs[c] = .Some(move acc)
+                    }
+                    let .Some(acc) = col_accs[c] else {
+                        fail seeker_core.SeekerError.internal("nested metric accumulator missing")
+                    }
+                    acc_state(acc, f)
+                } else {
+                    let acc = new_acc()
+                    add_column(mut acc, f, nest.batch.cols[c], coerces(f), items, needs_of(spec.kind))?
+                    acc_state(acc, f)
+                }
             },
         }
-        out.push((spec.name.clone(), state.clone()))
+        out.push((spec.name.clone(), move state))
     }
     seeker_core.json_obj(move out)
 }
