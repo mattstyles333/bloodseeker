@@ -4,29 +4,29 @@
 
 Three dated, single-run benchmark sets are recorded below. They are kept in separate sections so numbers from different commits and workloads are never conflated.
 
-## 30 December 2026: Matched single-store catalogue benchmark & BM25 score parity (`09ac117`, Blood `0.0.28`)
+## 30 December 2026: Matched single-store catalogue benchmark & BM25 score parity (`84c1104`, Blood `0.0.28`)
 
-A matched three-engine comparison between Bloodseeker [`09ac117`](https://github.com/mattstyles333/bloodseeker/commit/09ac117037b596e76b840b530cf3f790a4dc90d7), OpenSearch `2.19.2`, and Elasticsearch `8.17.4` on a 12,338-document single-shard catalogue (`333,521` indexed documents including nested objects). Each engine ran pinned to 4 logical CPUs / 8 GiB RAM / 0 swap on shared AMD EPYC 7451 x86-64 hardware, with `3 GiB` JVM heaps for OpenSearch and Elasticsearch.
+A matched three-engine comparison between Bloodseeker [`84c1104`](https://github.com/mattstyles333/bloodseeker/commit/84c11044e1941acab58a293945973ee72ca07c9e), OpenSearch `2.19.2`, and Elasticsearch `8.17.4` on a 12,338-document single-shard catalogue (`333,521` indexed documents including nested objects). Each engine ran pinned to 4 logical CPUs / 8 GiB RAM / 0 swap on shared AMD EPYC 7451 x86-64 hardware, with `3 GiB` JVM heaps for OpenSearch and Elasticsearch.
 
 ### Binary & footprint
 
-- **Commit:** [`09ac117`](https://github.com/mattstyles333/bloodseeker/commit/09ac117037b596e76b840b530cf3f790a4dc90d7) (tree `8c9b965250665d6e88510e65e3c76a3a287dc7a0`)
+- **Commit:** [`84c1104`](https://github.com/mattstyles333/bloodseeker/commit/84c11044e1941acab58a293945973ee72ca07c9e) (tree `6aa8812587854bcb1549775eeb8449713363dc7d`)
 - **Toolchain:** Blood `0.0.28` release build (`--release --opt 3 --lto thin`)
-- **Artifact:** `9.2 MiB` (`9,616,424` bytes) single binary, SHA-256 `e15a544d224b0b82bca5e17bfa7461c06ce82e9c0334428faba6461a46d4d61c`
+- **Artifact:** `9.2 MiB` (`9,698,984` bytes) single binary, SHA-256 `b5ffacce7cecc61c5839e29c45081e33f4c2a61dd2cd64d5dadb9ad6127e93d3`
 
 ### Startup, indexing & memory
 
-| Metric | Bloodseeker `09ac117` | OpenSearch `2.19.2` | Elasticsearch `8.17.4` |
+| Metric | Bloodseeker `84c1104` | OpenSearch `2.19.2` | Elasticsearch `8.17.4` |
 | --- | ---: | ---: | ---: |
-| Cold startup | **33.4 ms** | 10,110.9 ms (303× slower) | 21,662.4 ms (649× slower) |
-| Full indexing (`_bulk` + `_refresh` + `_forcemerge` + `_flush`) | **31.10 s** | 109.92 s (3.53× slower) | 84.41 s (2.71× slower) |
-| — `_bulk` | 25.78 s | 103.66 s | 81.91 s |
-| — `_refresh` | 633 ms | 5.89 s | 2.14 s |
-| — `_forcemerge` | 4.67 s | 152 ms | 93.8 ms |
-| — `_flush` | 0.56 ms | 5.65 ms | 8.29 ms |
-| Peak RSS (`VmHWM`) | **643 MiB** (`658,100 KiB`) | 3,456 MiB (`3,538,476 KiB`) | —\* |
+| Cold startup | **27.4 ms** | 11,042.2 ms (403× slower) | 23,042.9 ms (841× slower) |
+| Full indexing (`_bulk` + `_refresh` + `_forcemerge` + `_flush`) | **26.86 s** | 97.94 s (3.65× slower) | 107.34 s (4.00× slower) |
+| — `_bulk` | 22.15 s | 91.49 s | 99.20 s |
+| — `_refresh` | 622 ms | 6.05 s | 7.83 s |
+| — `_forcemerge` | 4.07 s | 159 ms | 65.8 ms |
+| — `_flush` | 0.53 ms | 7.66 ms | 7.69 ms |
+| Peak RSS (`VmHWM`) | **708 MiB** (`724,940 KiB`) | 3,453 MiB (`3,535,928 KiB`) | —\* |
 
-Bloodseeker used **5.4× lower** peak RSS (`81.4%` less memory) than OpenSearch `2.19.2`.
+Bloodseeker used **4.9× lower** peak RSS (`79.5%` less memory) than OpenSearch `2.19.2`.
 
 \* The Elasticsearch launcher wrapper did not expose child JVM peak RSS; both OpenSearch and Elasticsearch were configured with `3 GiB` JVM heaps.
 
@@ -34,22 +34,22 @@ Bloodseeker used **5.4× lower** peak RSS (`81.4%` less memory) than OpenSearch 
 
 All timings are `p50 / p95` in milliseconds unless noted otherwise.
 
-| Query pattern | Bloodseeker `09ac117` | OpenSearch `2.19.2` | Elasticsearch `8.17.4` |
+| Query pattern | Bloodseeker `84c1104` | OpenSearch `2.19.2` | Elasticsearch `8.17.4` |
 | --- | ---: | ---: | ---: |
-| Base category grid (`3,654` hits) | **12.03 / 17.40** | 23.34 / 37.20 | 27.20 / 37.78 |
-| 1 facet filter (`2,200` hits) | **8.48 / 17.03** | 23.03 / 32.20 | 28.52 / 37.68 |
-| 2 facet filters (`843` hits) | **8.88 / 12.65** | 26.26 / 30.60 | 24.79 / 33.83 |
-| 3 facet filters (`519` hits) | **8.58 / 12.62** | 23.39 / 35.08 | 30.15 / 40.15 |
-| Facets only (`size: 0`, 2 filters) | **7.73 / 11.24** | 16.38 / 22.96 | 20.13 / 30.14 |
-| Search without aggregations (`843` hits) | **2.26 / 3.33** | 12.30 / 20.02 | 13.09 / 19.74 |
-| `_count` (`843` hits) | **1.69 / 2.05** | 6.35 / 8.99 | 7.01 / 8.18 |
-| Repeated category grid (cached runs 2–5 range) | **0.98–1.04** | 13.98–27.61 | 16.22–30.96 |
-| Unseen nested range filter (first / repeat p50) | **9.23 / 8.98** | 34.08 / 22.51 | 24.07 / 24.86 |
-| 2 facet filters + nested range (first / repeat p50) | **13.72 / 6.86** | 21.68 / 26.42 | 23.10 / 24.29 |
-| Post-index `_mtermvectors` (warm p50 / p95) | **0.82 / 1.87** | 2.76 / 4.46 | 3.86 / 6.00 |
-| Post-index `_stats` (single request) | **0.68** | 15.34 | 30.57 |
+| Base category grid (`3,654` hits) | **8.47 / 16.60** | 20.75 / 32.75 | 27.51 / 39.25 |
+| 1 facet filter (`2,200` hits) | **11.39 / 16.21** | 23.71 / 36.67 | 26.07 / 38.33 |
+| 2 facet filters (`843` hits) | **8.76 / 12.40** | 19.03 / 30.43 | 23.07 / 43.31 |
+| 3 facet filters (`519` hits) | **6.47 / 11.61** | 24.08 / 33.03 | 30.69 / 39.67 |
+| Facets only (`size: 0`, 2 filters) | **7.34 / 10.43** | 16.47 / 19.88 | 19.02 / 26.42 |
+| Search without aggregations (`843` hits) | **2.84 / 3.37** | 12.79 / 16.26 | 15.47 / 19.68 |
+| `_count` (`843` hits) | **1.52 / 1.81** | 7.23 / 9.30 | 7.03 / 10.15 |
+| Repeated category grid (cached runs 2–5 range) | **1.36–1.89** | 14.59–15.66 | 21.25–36.36 |
+| Unseen nested range filter (first / repeat p50) | **10.86 / 11.91** | 21.86 / 20.98 | 31.32 / 42.98 |
+| 2 facet filters + nested range (first / repeat p50) | **15.28 / 6.74** | 18.61 / 18.10 | 26.30 / 25.02 |
+| Post-index `_mtermvectors` (warm p50 / p95) | **0.87 / 2.10** | 3.16 / 5.44 | 4.33 / 6.48 |
+| Post-index `_stats` (single request) | **0.73** | 20.86 | 26.96 |
 
-### Result & BM25 score parity (`09ac117` vs OpenSearch `2.19.2`)
+### Result & BM25 score parity (`84c1104` vs OpenSearch `2.19.2`)
 
 The separate BM25 score-parity run indexed `12,338` root catalogue documents (`333,527` indexed documents including nested objects, vs `333,521` in the three-engine timing run above).
 
