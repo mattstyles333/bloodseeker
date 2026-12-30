@@ -33,11 +33,8 @@ struct DiscoveryWildcards {
     pub hidden: bool,
 }
 
-/// Parses `expand_wildcards` for discovery endpoints (OpenSearch semantics).
-fn parse_discovery_wildcards(q: Vec<(str, str)>) -> DiscoveryWildcards fails { seeker_core.SeekerError } {
-    let .Some(raw) = last_param(q, "expand_wildcards") else {
-        return DiscoveryWildcards { open: true, closed: false, hidden: false }
-    }
+/// Parses a raw `expand_wildcards` token list (OpenSearch semantics).
+fn parse_expand_wildcards_str(raw: str) -> DiscoveryWildcards fails { seeker_core.SeekerError } {
     let s: str = raw.clone()
     while s.ends_with(",") {
         s = s[0..s.len() - 1].clone()
@@ -69,6 +66,14 @@ fn parse_discovery_wildcards(q: Vec<(str, str)>) -> DiscoveryWildcards fails { s
     DiscoveryWildcards { open, closed, hidden }
 }
 
+/// Parses `expand_wildcards` for discovery endpoints (OpenSearch semantics).
+fn parse_discovery_wildcards(q: Vec<(str, str)>) -> DiscoveryWildcards fails { seeker_core.SeekerError } {
+    let .Some(raw) = last_param(q, "expand_wildcards") else {
+        return DiscoveryWildcards { open: true, closed: false, hidden: false }
+    }
+    parse_expand_wildcards_str(raw)?
+}
+
 /// Returns the backing data stream name for a concrete index, if any.
 fn backing_stream_of(state: seeker_core.ClusterState, index_name: str) -> Option<str> {
     for ds in state.data_streams {
@@ -80,8 +85,8 @@ fn backing_stream_of(state: seeker_core.ClusterState, index_name: str) -> Option
 }
 
 /// Metadata-only check for `index.hidden`, falling back to data stream membership.
-fn is_hidden_index(e: BloodseekerEngine, i: u64) -> bool {
-    if e.indices[i].settings.extra.get("hidden") is .Some(v) {
+fn is_hidden_settings(settings: seeker_core.IndexSettings, state: seeker_core.ClusterState, index_name: str) -> bool {
+    if settings.extra.get("hidden") is .Some(v) {
         match v {
             .Bool { val } => return val,
             .Str { val } => {
@@ -95,7 +100,46 @@ fn is_hidden_index(e: BloodseekerEngine, i: u64) -> bool {
             _ => {},
         }
     }
-    backing_stream_of(e.cm.cluster, e.indices[i].name).is_some()
+    backing_stream_of(state, index_name).is_some()
+}
+
+/// Metadata-only check for `index.hidden`, falling back to data stream membership.
+fn is_hidden_index(e: BloodseekerEngine, i: u64) -> bool {
+    is_hidden_settings(e.indices[i].settings, e.cm.cluster, e.indices[i].name)
+}
+
+/// Metadata-only check for `index.hidden` on a published view index.
+fn view_is_hidden_index(v: View, i: u64) -> bool {
+    let hidden = false
+    let name = ""
+    let has_setting = false
+    std.sync.Shared.with(v.indices[i], { x =>
+        name = x.name.clone()
+        std.sync.Shared.with(x.settings, { s =>
+            if s.extra.get("hidden") is .Some(val) {
+                match val {
+                    .Bool { val: b } => {
+                        hidden = b
+                        has_setting = true
+                    },
+                    .Str { val: text } => {
+                        if text == "true" {
+                            hidden = true
+                            has_setting = true
+                        } else if text == "false" {
+                            hidden = false
+                            has_setting = true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        })
+    })
+    if has_setting {
+        return hidden
+    }
+    backing_stream_of(v.cluster, name).is_some()
 }
 
 struct LiveStream {

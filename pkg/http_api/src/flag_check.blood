@@ -40,6 +40,8 @@ fn check_msearch_header_line(line: str) fails { seeker_core.SeekerError } {
             }
         } else if f.0 == "ignore_unavailable" || f.0 == "ignoreUnavailable" || f.0 == "allow_no_indices" || f.0 == "allowNoIndices" {
             check_msearch_header_bool(f.0, f.1)?
+        } else if f.0 == "expand_wildcards" || f.0 == "expandWildcards" {
+            check_msearch_header_expand_wildcards(f.1)?
         } else if f.0 == "index" || f.0 == "indices" {
             check_msearch_header_index(f.1)?
         }
@@ -78,6 +80,34 @@ priv fn check_msearch_header_bool(key: str, v: seeker_core.JsonVal) fails { seek
         .Int { .. } | .Float { .. } | .Array { .. } | .Object { .. } => {
             fail seeker_core.SeekerError.bad_request("Could not convert [$key] to boolean")
         },
+    }
+}
+
+priv fn check_msearch_header_expand_wildcards(v: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    match v {
+        .Null => {},
+        .Str { val } => {
+            let _ = parse_expand_wildcards_str(val)?
+        },
+        .Array { items } => {
+            if items.is_empty() {
+                return
+            }
+            let parts: Vec<str> = []
+            for item in items {
+                match item {
+                    .Str { val } => {
+                        if val.is_empty() {
+                            fail bad("No valid expand wildcard value []")
+                        }
+                        parts.push(val.clone())
+                    },
+                    _ => fail bad("No valid expand wildcard value [${item.to_json()}]"),
+                }
+            }
+            let _ = parse_expand_wildcards_str(std.text.join(parts, ","))?
+        },
+        _ => fail bad("No valid expand wildcard value [${v.to_json()}]"),
     }
 }
 

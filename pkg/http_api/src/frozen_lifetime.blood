@@ -84,8 +84,9 @@ priv fn check_frozen_scroll_req(req: seeker_core.SearchRequest) fails { seeker_c
 /// `FrozenScrollStore`, and returns Page 1.
 fn BloodseekerEngine.open_frozen_scroll(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, in_req: seeker_core.SearchRequest, q: Vec<(str, str)>, keep: i64, now: i64) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
+    let expand = req_expand_wildcards(in_req)?
     let (names, selection, nested_ok) = e.search_names(expr, in_req)?
-    let req = if has_open_selected_shards(e, expr, names.view_of(), selection)? {
+    let req = if has_open_selected_shards(e, expr, names.view_of(), selection, expand)? {
         resolve_search_request_scripts(in_req, e.cm.cluster.stored_scripts.view_of())?
     } else {
         let r = in_req.clone()
@@ -97,7 +98,7 @@ fn BloodseekerEngine.open_frozen_scroll(mut e: BloodseekerEngine, expr: str, bod
     for name in names {
         let i = e.need(name)?
         if !e.indices[i].closed && !e.is_pinned_open(i) {
-            let eff_sel = effective_shard_selection(selection, e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name)
+            let eff_sel = effective_shard_selection(selection, e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name, is_hidden_index(e, i), expand)
             e.prepare_search_shards(i, eff_sel)?
         }
     }
@@ -162,6 +163,7 @@ fn BloodseekerEngine.open_frozen_scroll(mut e: BloodseekerEngine, expr: str, bod
             uuid: e.indices[i].uuid.clone(),
             gen: e.indices[i].gen,
             schema: e.indices[i].schema,
+            hidden: is_hidden_index(e, i),
             frozen: move frozen,
         }))
     }

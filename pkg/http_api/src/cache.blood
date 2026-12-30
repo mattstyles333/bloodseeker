@@ -120,7 +120,12 @@ fn cache_prefix(endpoint: str, expr: str, body: [u8], q: Vec<(str, str)>) -> Opt
 /// The cache key of a request, or `None` when its reply must not be cached or reused.
 fn BloodseekerEngine.cache_key(e: BloodseekerEngine, endpoint: str, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<str> {
     let .Some(base) = cache_prefix(endpoint, expr, body, q) else { return .None }
-    let resolved: Option<Vec<str>> = try e.resolve(expr)
+    let parsed_expand: Option<DiscoveryWildcards> = try parse_discovery_wildcards(q)
+    let .Some(expand) = parsed_expand else { return .None }
+    let parsed_opts: Option<LiteralTargetOptions> = try literal_options(q)
+    let .Some(opts) = parsed_opts else { return .None }
+    let infos = engine_vis_infos(e)
+    let resolved: Option<Vec<str>> = try resolve_search_indices(e.cm.cluster, infos.view_of(), expr, expand, opts)
     let .Some(names) = resolved else { return .None }
     let key = base.0.clone()
     key.push("#${e.alias_gen}")
@@ -135,12 +140,13 @@ fn BloodseekerEngine.cache_key(e: BloodseekerEngine, endpoint: str, expr: str, b
                 return .None
             }
         }
+        let hidden = is_hidden_index(e, i)
         key.push("^${e.indices[i].settings.max_result_window}/${e.indices[i].settings.inner_window()}")
         if e.is_pinned_open(i) {
             let validated: Result<Option<(u64, seeker_core.IndexMapping)>, seeker_core.SeekerError> = try e.engine_pin_validate(i)
             let .Ok(.Some((epoch, _))) = validated else { return .None }
             cache_part(mut key, name)
-            key.push("@p${e.indices[i].schema}/${e.indices[i].closed}~$epoch:m")
+            key.push("@p${e.indices[i].schema}/${e.indices[i].closed}/${hidden}~$epoch:m")
             for s in 0..e.indices[i].shards.len() {
                 if s > 0 {
                     key.push(",")
@@ -149,14 +155,17 @@ fn BloodseekerEngine.cache_key(e: BloodseekerEngine, endpoint: str, expr: str, b
             }
         } else {
             cache_part(mut key, name)
-            key.push("@${e.indices[i].gen}/${e.indices[i].closed}")
+            key.push("@${e.indices[i].gen}/${e.indices[i].closed}/${hidden}")
         }
-        if alias_filter(e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name) is .Some(f) {
+        if alias_filter(e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name, hidden, expand) is .Some(f) {
             let filter = f.to_json()
             if volatile_text(filter) || query_has_stored_script(f) {
                 return .None
             }
             cache_part(mut key, filter)
+        }
+        if alias_search_routing(e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name, hidden, expand) is .Some(tokens) {
+            cache_part(mut key, std.text.join(tokens, ","))
         }
     }
     cache_part(mut key, base.1)

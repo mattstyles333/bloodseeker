@@ -163,6 +163,16 @@ priv fn finish_search_request(selected: seeker_core.JsonVal, q: Vec<(str, str)>)
         }
         req.allow_partial = v != "false"
     }
+    if last_param(q, "expand_wildcards") is .Some(raw) {
+        let _ = parse_expand_wildcards_str(raw)?
+        req.expand_wildcards = .Some(raw.clone())
+    }
+    let opts: LiteralTargetOptions = match try literal_options(q) {
+        .Ok(o) => o,
+        .Err(_) => LiteralTargetOptions { ignore_unavailable: false, allow_no_indices: true },
+    }
+    req.ignore_unavailable = opts.ignore_unavailable
+    req.allow_no_indices = opts.allow_no_indices
     req
 }
 
@@ -222,25 +232,306 @@ priv fn uri_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_cor
     req
 }
 
-priv fn expr_matches_index(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_core.DataStreamDef>, part: str, index: str) -> (bool, bool, Vec<seeker_core.JsonVal>) {
+/// Pure visibility snapshot of one concrete index for unified search/PIT target resolution.
+struct IndexVisInfo {
+    pub name: str,
+    pub closed: bool,
+    pub hidden: bool,
+}
+
+priv fn find_vis_info(infos: [IndexVisInfo], name: str) -> Option<IndexVisInfo> {
+    for info in infos {
+        if info.name == name {
+            return .Some(info.clone())
+        }
+    }
+    .None
+}
+
+fn engine_vis_infos(e: BloodseekerEngine) -> Vec<IndexVisInfo> {
+    let out: Vec<IndexVisInfo> = []
+    for i in 0..e.indices.len() {
+        out.push(IndexVisInfo {
+            name: e.indices[i].name.clone(),
+            closed: e.indices[i].closed,
+            hidden: is_hidden_index(e, i),
+        })
+    }
+    out
+}
+
+fn view_vis_infos(v: View) -> Vec<IndexVisInfo> {
+    let out: Vec<IndexVisInfo> = []
+    for i in 0..v.indices.len() {
+        let name = ""
+        let closed = false
+        std.sync.Shared.with(v.indices[i], { x =>
+            name = x.name.clone()
+            closed = x.closed
+        })
+        out.push(IndexVisInfo {
+            name,
+            closed,
+            hidden: view_is_hidden_index(v, i),
+        })
+    }
+    out
+}
+
+fn req_expand_wildcards(req: seeker_core.SearchRequest) -> DiscoveryWildcards fails { seeker_core.SeekerError } {
+    match req.expand_wildcards {
+        .Some(raw) => parse_expand_wildcards_str(raw)?,
+        .None => DiscoveryWildcards { open: true, closed: false, hidden: false },
+    }
+}
+
+priv fn search_expand_part(cluster: seeker_core.ClusterState, infos: [IndexVisInfo], part: str, expand: DiscoveryWildcards, sole_all_part: bool) -> (Vec<str>, bool) {
+    let is_wild = part == "_all" || part.contains("*")
+    let pat = if part == "_all" { "*" } else { part.clone() }
+    let matched: Vec<str> = []
+    if is_wild {
+        let wild_enabled = expand.open || expand.closed
+        if !wild_enabled {
+            return (move matched, false)
+        }
+        let dot_pat = !sole_all_part && pat.starts_with(".")
+        for info in infos {
+            let state_ok = if info.closed { expand.closed } else { expand.open }
+            let hidden_ok = !info.hidden || expand.hidden || dot_pat
+            if star_glob(pat, info.name) && state_ok && hidden_ok && !matched.contains(info.name) {
+                matched.push(info.name.clone())
+            }
+        }
+        for a in cluster.aliases {
+            let alias_vis = !a.alias.starts_with(".") || expand.hidden || dot_pat
+            if star_glob(pat, a.alias) && alias_vis {
+                if find_vis_info(infos, a.index) is .Some(info) {
+                    let state_ok = if info.closed { expand.closed } else { expand.open }
+                    if state_ok && !matched.contains(info.name) {
+                        matched.push(info.name.clone())
+                    }
+                }
+            }
+        }
+        for ds in cluster.data_streams {
+            if star_glob(pat, ds.name) {
+                for backing in ds.indices {
+                    if find_vis_info(infos, backing) is .Some(info) {
+                        let state_ok = if info.closed { expand.closed } else { expand.open }
+                        if state_ok && !matched.contains(info.name) {
+                            matched.push(info.name.clone())
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        if find_vis_info(infos, part) is .Some(info) {
+            matched.push(info.name.clone())
+        }
+        for a in cluster.aliases {
+            if a.alias == part {
+                if find_vis_info(infos, a.index) is .Some(info) {
+                    if !matched.contains(info.name) {
+                        matched.push(info.name.clone())
+                    }
+                }
+            }
+        }
+        for ds in cluster.data_streams {
+            if ds.name == part {
+                for backing in ds.indices {
+                    if find_vis_info(infos, backing) is .Some(info) {
+                        if !matched.contains(info.name) {
+                            matched.push(info.name.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let had_match = !matched.is_empty()
+    (move matched, had_match)
+}
+
+/// Unified metadata-based `index.hidden` + `expand_wildcards` target resolution shared by
+/// `_search`, `_count`, `_msearch`, scroll, PIT, request cache, and `viewread`.
+fn resolve_search_indices(
+    cluster: seeker_core.ClusterState,
+    infos: [IndexVisInfo],
+    expr: str,
+    expand: DiscoveryWildcards,
+    options: LiteralTargetOptions,
+) -> Vec<str> fails { seeker_core.SeekerError } {
+    let LiteralTargetOptions { ignore_unavailable, allow_no_indices } = options
+    let raw_expr = if expr.is_empty() { "_all" } else { expr.clone() }
+    let sole_all = expr.is_empty() || expr.trim() == "_all"
+    let wild_enabled = expand.open || expand.closed
+    let parts: Vec<str> = []
+    for raw in raw_expr.split(",") {
+        let part = raw.trim().clone()
+        if !part.is_empty() {
+            parts.push(move part)
+        }
+    }
+    let saw_wildcard = false
+    let out: Vec<str> = []
+    let first_missing: Option<str> = .None
+    let first_wild_miss: Option<str> = .None
+    for part in parts {
+        if saw_wildcard && part.starts_with("-") {
+            let excl = part[1..part.len()].clone()
+            let (excl_matched, _) = search_expand_part(cluster, infos, excl, expand, false)
+            if !excl_matched.is_empty() {
+                let kept: Vec<str> = []
+                for name in out {
+                    if !excl_matched.contains(name) {
+                        kept.push(name.clone())
+                    }
+                }
+                out = kept
+            }
+            continue
+        }
+        let is_wild = part == "_all" || part.contains("*")
+        if is_wild && !wild_enabled {
+            if parts.len() > 1 {
+                if first_missing is .None {
+                    first_missing = .Some(part.clone())
+                }
+            } else {
+                if first_wild_miss is .None {
+                    first_wild_miss = .Some(part.clone())
+                }
+            }
+            continue
+        }
+        if is_wild {
+            saw_wildcard = true
+        }
+        let (matched, had_match) = search_expand_part(cluster, infos, part, expand, sole_all && part == "_all")
+        if !had_match {
+            if !is_wild {
+                if first_missing is .None {
+                    first_missing = .Some(part.clone())
+                }
+            } else {
+                if first_wild_miss is .None {
+                    first_wild_miss = .Some(part.clone())
+                }
+            }
+        } else {
+            for name in matched {
+                if !out.contains(name) {
+                    out.push(name.clone())
+                }
+            }
+        }
+    }
+    if !ignore_unavailable && first_missing is .Some(miss) {
+        fail seeker_core.SeekerError.index_not_found(miss)
+    }
+    if !allow_no_indices && first_wild_miss is .Some(wmiss) {
+        fail seeker_core.SeekerError.index_not_found(wmiss)
+    }
+    let open_out: Vec<str> = []
+    for name in out {
+        if find_vis_info(infos, name) is .Some(info) && info.closed {
+            if !ignore_unavailable {
+                fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$name]")
+            }
+            continue
+        }
+        open_out.push(name.clone())
+    }
+    out = open_out
+    if out.is_empty() && !allow_no_indices && !parts.is_empty() {
+        let label = first_wild_miss ?? (first_missing ?? (if expr.is_empty() { "_all" } else { expr.clone() }))
+        fail seeker_core.SeekerError.index_not_found(label)
+    }
+    out
+}
+
+/// Whether `expr` matches at least one closed concrete index (including via alias/stream)
+/// under `expand_wildcards = closed` with the caller's `hidden` flag. Used by `open_pit`
+/// to preserve `400 no open indices for point in time` on all-closed wildcard expressions.
+fn has_closed_search_match(cluster: seeker_core.ClusterState, infos: [IndexVisInfo], expr: str, hidden: bool) -> bool {
+    let raw_expr = if expr.is_empty() { "_all" } else { expr.clone() }
+    let sole_all = expr.is_empty() || expr.trim() == "_all"
+    let expand = DiscoveryWildcards { open: true, closed: true, hidden }
+    let saw_wildcard = false
+    let closed_hits: Vec<str> = []
+    for raw in raw_expr.split(",") {
+        let part = raw.trim().clone()
+        if part.is_empty() {
+            continue
+        }
+        if saw_wildcard && part.starts_with("-") {
+            let excl = part[1..part.len()].clone()
+            let (excl_matched, _) = search_expand_part(cluster, infos, excl, expand, false)
+            if !excl_matched.is_empty() {
+                let kept: Vec<str> = []
+                for name in closed_hits {
+                    if !excl_matched.contains(name) {
+                        kept.push(name.clone())
+                    }
+                }
+                closed_hits = kept
+            }
+            continue
+        }
+        if part == "_all" || part.contains("*") {
+            saw_wildcard = true
+        }
+        let (matched, _) = search_expand_part(cluster, infos, part, expand, sole_all && part == "_all")
+        for name in matched {
+            if find_vis_info(infos, name) is .Some(info) && info.closed && !closed_hits.contains(name) {
+                closed_hits.push(name.clone())
+            }
+        }
+    }
+    !closed_hits.is_empty()
+}
+
+fn resolve_search_targets_engine(e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest) -> Vec<str> fails { seeker_core.SeekerError } {
+    let expand = req_expand_wildcards(req)?
+    let infos = engine_vis_infos(e)
+    let opts = LiteralTargetOptions { ignore_unavailable: req.ignore_unavailable, allow_no_indices: req.allow_no_indices }
+    resolve_search_indices(e.cm.cluster, infos.view_of(), expr, expand, opts)?
+}
+
+fn resolve_search_targets_view(v: View, expr: str, req: seeker_core.SearchRequest) -> Vec<str> fails { seeker_core.SeekerError } {
+    let expand = req_expand_wildcards(req)?
+    let infos = view_vis_infos(v)
+    let opts = LiteralTargetOptions { ignore_unavailable: req.ignore_unavailable, allow_no_indices: req.allow_no_indices }
+    resolve_search_indices(v.cluster, infos.view_of(), expr, expand, opts)?
+}
+
+priv fn expr_matches_index(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_core.DataStreamDef>, part: str, index: str, index_hidden: bool, expand: DiscoveryWildcards, sole_all_part: bool) -> (bool, bool, Vec<seeker_core.JsonVal>) {
     let is_wild = part == "_all" || part.contains("*")
     let pattern = if part == "_all" { "*" } else { part.clone() }
-    let hidden = pattern.starts_with(".")
+    let wild_enabled = expand.open
+    let dot_pat = !sole_all_part && pattern.starts_with(".")
     let included = false
     let unfiltered = false
     let filters: Vec<seeker_core.JsonVal> = []
-    if if is_wild { star_glob(pattern, index) && (hidden || !index.starts_with(".")) } else { part == index } {
+    let concrete_hit = if is_wild {
+        wild_enabled && star_glob(pattern, index) && (!index_hidden || expand.hidden || dot_pat)
+    } else {
+        part == index
+    }
+    if concrete_hit {
         included = true
         unfiltered = true
     }
     for s in data_streams {
-        if s.indices.contains(index) && (if is_wild { star_glob(pattern, s.name) } else { part == s.name }) {
+        if s.indices.contains(index) && (if is_wild { wild_enabled && star_glob(pattern, s.name) } else { part == s.name }) {
             included = true
             unfiltered = true
         }
     }
     for a in aliases {
-        if a.index == index && (if is_wild { star_glob(pattern, a.alias) && (hidden || !a.alias.starts_with(".")) } else { part == a.alias }) {
+        if a.index == index && (if is_wild { wild_enabled && star_glob(pattern, a.alias) && (!a.alias.starts_with(".") || expand.hidden || dot_pat) } else { part == a.alias }) {
             included = true
             match a.filter {
                 .None => {
@@ -258,8 +549,11 @@ priv fn expr_matches_index(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec
     (included, unfiltered, move filters)
 }
 
-fn alias_filter(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_core.DataStreamDef>, expr: str, index: str) -> Option<seeker_core.JsonVal> {
+fn alias_filter(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_core.DataStreamDef>, expr: str, index: str, index_hidden: bool, expand: DiscoveryWildcards) -> Option<seeker_core.JsonVal> {
     let raw_expr = if expr.is_empty() { "_all" } else { expr.clone() }
+    let sole_all = expr.is_empty() || expr.trim() == "_all"
+    let wild_enabled = expand.open || expand.closed
+    let saw_wildcard = false
     let included = false
     let unfiltered = false
     let filters: Vec<seeker_core.JsonVal> = []
@@ -268,9 +562,9 @@ fn alias_filter(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_cor
         if part.is_empty() {
             continue
         }
-        if part.starts_with("-") {
+        if saw_wildcard && part.starts_with("-") {
             let excl = part[1..part.len()].clone()
-            let (matched, _, _) = expr_matches_index(aliases, data_streams, excl, index)
+            let (matched, _, _) = expr_matches_index(aliases, data_streams, excl, index, index_hidden, expand, false)
             if matched {
                 included = false
                 unfiltered = false
@@ -278,7 +572,14 @@ fn alias_filter(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_cor
             }
             continue
         }
-        let (matched, is_unfiltered, part_filters) = expr_matches_index(aliases, data_streams, part, index)
+        let is_wild = part == "_all" || part.contains("*")
+        if is_wild && !wild_enabled {
+            continue
+        }
+        if is_wild {
+            saw_wildcard = true
+        }
+        let (matched, is_unfiltered, part_filters) = expr_matches_index(aliases, data_streams, part, index, index_hidden, expand, sole_all && part == "_all")
         if matched {
             included = true
             if is_unfiltered {
@@ -294,25 +595,31 @@ fn alias_filter(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_cor
     if !included || unfiltered || filters.is_empty() { .None } else { .Some(jo([("bool", jo([("should", ja(move filters)), ("minimum_should_match", ji(1))]))])) }
 }
 
-priv fn expr_matches_routing(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_core.DataStreamDef>, part: str, index: str) -> (bool, bool, Vec<str>) {
+priv fn expr_matches_routing(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_core.DataStreamDef>, part: str, index: str, index_hidden: bool, expand: DiscoveryWildcards, sole_all_part: bool) -> (bool, bool, Vec<str>) {
     let is_wild = part == "_all" || part.contains("*")
     let pattern = if part == "_all" { "*" } else { part.clone() }
-    let hidden = pattern.starts_with(".")
+    let wild_enabled = expand.open
+    let dot_pat = !sole_all_part && pattern.starts_with(".")
     let included = false
     let unrouted = false
     let tokens: Vec<str> = []
-    if if is_wild { star_glob(pattern, index) && (hidden || !index.starts_with(".")) } else { part == index } {
+    let concrete_hit = if is_wild {
+        wild_enabled && star_glob(pattern, index) && (!index_hidden || expand.hidden || dot_pat)
+    } else {
+        part == index
+    }
+    if concrete_hit {
         included = true
         unrouted = true
     }
     for s in data_streams {
-        if s.indices.contains(index) && (if is_wild { star_glob(pattern, s.name) } else { part == s.name }) {
+        if s.indices.contains(index) && (if is_wild { wild_enabled && star_glob(pattern, s.name) } else { part == s.name }) {
             included = true
             unrouted = true
         }
     }
     for a in aliases {
-        if a.index == index && (if is_wild { star_glob(pattern, a.alias) && (hidden || !a.alias.starts_with(".")) } else { part == a.alias }) {
+        if a.index == index && (if is_wild { wild_enabled && star_glob(pattern, a.alias) && (!a.alias.starts_with(".") || expand.hidden || dot_pat) } else { part == a.alias }) {
             included = true
             match a.search_routing {
                 .None => {
@@ -340,8 +647,11 @@ priv fn expr_matches_routing(aliases: Vec<seeker_core.AliasDef>, data_streams: V
     (included, unrouted, move tokens)
 }
 
-fn alias_search_routing(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_core.DataStreamDef>, expr: str, index: str) -> Option<Vec<str>> {
+fn alias_search_routing(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_core.DataStreamDef>, expr: str, index: str, index_hidden: bool, expand: DiscoveryWildcards) -> Option<Vec<str>> {
     let raw_expr = if expr.is_empty() { "_all" } else { expr.clone() }
+    let sole_all = expr.is_empty() || expr.trim() == "_all"
+    let wild_enabled = expand.open || expand.closed
+    let saw_wildcard = false
     let included = false
     let unrouted = false
     let tokens: Vec<str> = []
@@ -350,9 +660,9 @@ fn alias_search_routing(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<se
         if part.is_empty() {
             continue
         }
-        if part.starts_with("-") {
+        if saw_wildcard && part.starts_with("-") {
             let excl = part[1..part.len()].clone()
-            let (matched, _, _) = expr_matches_routing(aliases, data_streams, excl, index)
+            let (matched, _, _) = expr_matches_routing(aliases, data_streams, excl, index, index_hidden, expand, false)
             if matched {
                 included = false
                 unrouted = false
@@ -360,7 +670,14 @@ fn alias_search_routing(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<se
             }
             continue
         }
-        let (matched, is_unrouted, part_tokens) = expr_matches_routing(aliases, data_streams, part, index)
+        let is_wild = part == "_all" || part.contains("*")
+        if is_wild && !wild_enabled {
+            continue
+        }
+        if is_wild {
+            saw_wildcard = true
+        }
+        let (matched, is_unrouted, part_tokens) = expr_matches_routing(aliases, data_streams, part, index, index_hidden, expand, sole_all && part == "_all")
         if matched {
             included = true
             if is_unrouted {
@@ -383,7 +700,8 @@ fn alias_search_routing(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<se
 /// Each active index must accept the requested window. An HTTP search is checked per index
 /// instead, by `search_targets`.
 fn BloodseekerEngine.search_names(e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest) -> (Vec<str>, ShardSelection, bool) fails { seeker_core.SeekerError } {
-    let resolved = e.resolve(expr)?
+    let expand = req_expand_wildcards(req)?
+    let resolved = resolve_search_targets_engine(e, expr, req)?
     let selection = request_shard_selection(req)
     let nested_ok = true
     if req.nested_count_read {
@@ -403,7 +721,7 @@ fn BloodseekerEngine.search_names(e: BloodseekerEngine, expr: str, req: seeker_c
             check_read_block(name, e.indices[i].settings)?
         }
         let shards = e.indices[i].shards.len()
-        let eff_sel = effective_shard_selection(selection, e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name)
+        let eff_sel = effective_shard_selection(selection, e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name, is_hidden_index(e, i), expand)
         let active = selected_shards(eff_sel, shards)?
         if active.is_empty() {
             continue
@@ -430,6 +748,7 @@ struct SearchTargetFlags {
 /// last result is false when any index declines the simple cohort: the whole request then runs
 /// strict, with its original refusals and no preflighted fields.
 fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest, names: Vec<str>, specs: [seeker_agg.AggSpec], selection: ShardSelection, flags: SearchTargetFlags) -> (Vec<seeker_core.SearchRequest>, Vec<(u64, u64, u64)>, Vec<Option<seeker_core.SeekerError>>, Vec<Option<seeker_query.SearchFields>>, Vec<Option<seeker_core.IndexMapping>>, bool) fails { seeker_core.SeekerError } {
+    let expand = req_expand_wildcards(req)?
     let nested_ok = flags.nested_ok
     let mapped = flags.mapped
     let locals: Vec<seeker_core.SearchRequest> = []
@@ -450,12 +769,13 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
             .None => .None,
         }
         let shards = e.indices[i].shards.len()
-        let eff_sel = effective_shard_selection(selection, e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name)
+        let hidden = is_hidden_index(e, i)
+        let eff_sel = effective_shard_selection(selection, e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name, hidden, expand)
         let selected = selected_shards(eff_sel, shards)?
         if selected.is_empty() {
             continue
         }
-        let local = local_request(e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name, req, e.cm.cluster.stored_scripts.view_of())?
+        let local = local_request(e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name, hidden, expand, req, e.cm.cluster.stored_scripts.view_of())?
         for s in selected {
             targets.push((locals.len(), i, s))
         }
@@ -593,13 +913,13 @@ fn BloodseekerEngine.prepare_search_shards(mut e: BloodseekerEngine, i: u64, sel
 }
 
 /// Whether any index in `names` is open and has at least one shard selected.
-fn has_open_selected_shards(e: BloodseekerEngine, expr: str, names: [str], selection: ShardSelection) -> bool fails { seeker_core.SeekerError } {
+fn has_open_selected_shards(e: BloodseekerEngine, expr: str, names: [str], selection: ShardSelection, expand: DiscoveryWildcards) -> bool fails { seeker_core.SeekerError } {
     for name in names {
         let i = e.need(name)?
         if e.indices[i].closed {
             continue
         }
-        let eff_sel = effective_shard_selection(selection, e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name)
+        let eff_sel = effective_shard_selection(selection, e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name, is_hidden_index(e, i), expand)
         if !selected_shards(eff_sel, e.indices[i].shards.len())?.is_empty() {
             return true
         }
@@ -621,12 +941,12 @@ fn check_search_dsl(req: seeker_core.SearchRequest) fails { seeker_core.SeekerEr
 }
 
 /// The request one index's shards run: its own window, and the alias filter if it has one.
-fn local_request(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_core.DataStreamDef>, expr: str, name: str, req: seeker_core.SearchRequest, scripts: [seeker_core.StoredScriptDef]) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
+fn local_request(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_core.DataStreamDef>, expr: str, name: str, index_hidden: bool, expand: DiscoveryWildcards, req: seeker_core.SearchRequest, scripts: [seeker_core.StoredScriptDef]) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
     let local = req.clone()
     local.indices = [name.clone()]
     local.from = 0
     local.size = if req.size > std.u64.MAX - req.from { std.u64.MAX } else { req.from + req.size }
-    if alias_filter(aliases, data_streams, expr, name) is .Some(f) {
+    if alias_filter(aliases, data_streams, expr, name, index_hidden, expand) is .Some(f) {
         let (resolved_f, _) = resolve_query_scripts_top(f, scripts, true)?
         // Alias filters narrow the query itself, so aggregations see them too.
         local.query = jo([("bool", jo([("must", ja([local.query.clone()])), ("filter", ja([move resolved_f]))]))])
@@ -997,8 +1317,9 @@ priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str,
     }
     let started = std.sys.Clock.now()
     let now = now_ms()
+    let expand = req_expand_wildcards(in_req)?
     let (names, selection, nested_ok) = e.search_names(expr, in_req)?
-    let req = if has_open_selected_shards(e, expr, names.view_of(), selection)? {
+    let req = if has_open_selected_shards(e, expr, names.view_of(), selection, expand)? {
         resolve_search_request_scripts(in_req, e.cm.cluster.stored_scripts.view_of())?
     } else {
         let r = in_req.clone()
@@ -1010,7 +1331,7 @@ priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str,
     for name in names {
         let i = e.need(name)?
         if !e.indices[i].closed && !e.is_pinned_open(i) {
-            let eff_sel = effective_shard_selection(selection, e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name)
+            let eff_sel = effective_shard_selection(selection, e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name, is_hidden_index(e, i), expand)
             e.prepare_search_shards(i, eff_sel)?
         }
     }
@@ -1178,7 +1499,7 @@ priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: 
     if req.rank is .Some(rank) {
         let plan = rrf_plan(body, req, rank)
         if plan.requests.is_empty() {
-            for name in e.resolve(target)? {
+            for name in resolve_search_targets_engine(e, target, req)? {
                 let i = e.need(name)?
                 if !e.indices[i].closed {
                     check_read_block(name, e.indices[i].settings)?
@@ -1287,10 +1608,10 @@ fn count_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.S
 
 /// Every matching hit as `(index, id, source)`, for reindex and the by-query APIs.
 pub fn BloodseekerEngine.matching(mut e: BloodseekerEngine, expr: str, query: seeker_core.JsonVal, limit: u64) -> Vec<seeker_core.SearchHit> needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    e.matching_spec(expr, query, [], .None, limit)?
+    e.matching_spec(expr, query, [], .None, limit, false)?
 }
 
-priv fn BloodseekerEngine.matching_spec(mut e: BloodseekerEngine, expr: str, query: seeker_core.JsonVal, sort: Vec<seeker_core.JsonVal>, routing: Option<str>, limit: u64) -> Vec<seeker_core.SearchHit> needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.matching_spec(mut e: BloodseekerEngine, expr: str, query: seeker_core.JsonVal, sort: Vec<seeker_core.JsonVal>, routing: Option<str>, limit: u64, ignore_unavailable: bool) -> Vec<seeker_core.SearchHit> needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let req = seeker_core.SearchRequest.new([])
     req.query = query.clone()
     req.sort = sort.clone()
@@ -1298,6 +1619,7 @@ priv fn BloodseekerEngine.matching_spec(mut e: BloodseekerEngine, expr: str, que
     req.track_total_hits = std.i64.MAX
     req.scroll_ttl_ms = .Some(60000)
     req.seq_no_primary_term = true
+    req.ignore_unavailable = ignore_unavailable
     if routing is .Some(r) {
         req.routing = .Some(r.clone())
         req.shard_select = true
@@ -1333,7 +1655,11 @@ pub fn BloodseekerEngine.by_query(mut e: BloodseekerEngine, expr: str, body: see
         let (r, _) = resolve_sort_item_scripts(item, scripts, true)?
         resolved_sort.push(move r)
     }
-    let hits = e.matching_spec(effective_expr, resolved_query, resolved_sort, spec.routing, spec.max_docs)?
+    let ignore_unavailable = match try literal_options(q) {
+        .Ok(o) => o.ignore_unavailable,
+        .Err(_) => false,
+    }
+    let hits = e.matching_spec(effective_expr, resolved_query, resolved_sort, spec.routing, spec.max_docs, ignore_unavailable)?
     if !delete {
         for h in hits {
             if h.index.is_empty() {
@@ -1590,7 +1916,11 @@ pub fn BloodseekerEngine.reindex(mut e: BloodseekerEngine, body: seeker_core.Jso
         let (r, _) = resolve_sort_item_scripts(item, scripts, true)?
         resolved_sort.push(move r)
     }
-    let hits = e.matching_spec(plan.effective_expr, resolved_query, resolved_sort, plan.source_routing, plan.limit)?
+    let ignore_unavailable = match try literal_options(q) {
+        .Ok(o) => o.ignore_unavailable,
+        .Err(_) => false,
+    }
+    let hits = e.matching_spec(plan.effective_expr, resolved_query, resolved_sort, plan.source_routing, plan.limit, ignore_unavailable)?
     for h in hits {
         if h.index.is_empty() {
             continue
