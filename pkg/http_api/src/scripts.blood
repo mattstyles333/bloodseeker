@@ -1,0 +1,332 @@
+namespace seeker_http
+
+priv fn script_json_token(v: seeker_core.JsonVal) -> str {
+    match v {
+        .Null => "VALUE_NULL",
+        .Bool { .. } => "VALUE_BOOLEAN",
+        .Int { .. } | .Float { .. } => "VALUE_NUMBER",
+        .Str { .. } => "VALUE_STRING",
+        .Array { .. } => "START_ARRAY",
+        .Object { .. } => "START_OBJECT",
+    }
+}
+
+priv fn script_parse_err(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "parsing_exception", reason)
+}
+
+priv fn script_xcontent_err(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "x_content_parse_exception", reason)
+}
+
+priv fn script_compile_err(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "script_exception", "compile error: $reason")
+}
+
+priv fn is_valid_script_duration(val: str) -> bool {
+    let n = val.len()
+    if n == 0 {
+        return false
+    }
+    let i: u64 = 0
+    if val.byte(0) == '-' {
+        i = 1
+    }
+    let digits_start = i
+    while i < n && val.byte(i) >= '0' && val.byte(i) <= '9' {
+        i += 1
+    }
+    if i == digits_start {
+        return false
+    }
+    let unit = val[i..n]
+    unit.is_empty() || unit == "d" || unit == "h" || unit == "m" || unit == "s" || unit == "ms" || unit == "micros" || unit == "nanos"
+}
+
+priv fn is_global_rest_param(name: str) -> bool {
+    name == "pretty" || name == "human" || name == "error_trace" || name == "filter_path" || name == "format"
+}
+
+priv fn check_script_params(c: Call) -> () fails { seeker_core.SeekerError } {
+    for p in c.q {
+        let name = p.0
+        if is_global_rest_param(name) {
+            continue
+        }
+        let allowed = match c.method {
+            "GET" => name == "master_timeout" || name == "cluster_manager_timeout",
+            "DELETE" => name == "timeout" || name == "master_timeout" || name == "cluster_manager_timeout",
+            "PUT" | "POST" => name == "timeout" || name == "master_timeout" || name == "cluster_manager_timeout" || name == "context",
+            _ => false,
+        }
+        if !allowed {
+            fail bad("request [${c.path}] contains unrecognized parameter: [$name]")
+        }
+        if name == "timeout" || name == "master_timeout" || name == "cluster_manager_timeout" {
+            if !is_valid_script_duration(p.1) {
+                fail bad("failed to parse [${p.1}]")
+            }
+        }
+    }
+}
+
+priv fn is_known_script_context(ctx: str) -> bool {
+    match ctx {
+        "update" | "ingest" | "search" | "score" | "field" | "filter" | "aggs" | "template" | "number_sort" | "string_sort" | "similarity" | "similarity_weight" | "terms_set" | "aggs_init" | "aggs_map" | "aggs_combine" | "aggs_reduce" => true,
+        _ => false,
+    }
+}
+
+priv fn script_def_json(sc: seeker_core.StoredScriptDef) -> seeker_core.JsonVal {
+    let entries: Vec<(str, seeker_core.JsonVal)> = [("lang", js(sc.lang)), ("source", js(sc.source))]
+    if !fields_of(sc.options).is_empty() {
+        entries.push(("options", sc.options.clone()))
+    }
+    jo(move entries)
+}
+
+priv fn find_stored_script(scripts: [seeker_core.StoredScriptDef], id: str) -> Option<seeker_core.StoredScriptDef> {
+    for sc in scripts {
+        if sc.id == id {
+            return .Some(sc.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_blank_bytes(body: [u8]) -> bool {
+    for i in 0..body.len() {
+        let c = body[i]
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_stored_script_body(id: str, body: [u8], ctx: Option<str>) -> (seeker_core.StoredScriptDef, bool) fails { seeker_core.SeekerError } {
+    if is_blank_bytes(body) {
+        fail seeker_core.SeekerError.new(400, "parse_exception", "request body is required")
+    }
+    let val = seeker_core.JsonVal.parse_bytes(body)?
+    let .Object { fields } = val else {
+        fail script_parse_err("unexpected token [${script_json_token(val)}], expected [{]")
+    }
+    let lang = ""
+    let source = ""
+    let opts = jobj0()
+    let empty_form = false
+    if fields.is_empty() {
+        lang = "mustache"
+        source = ""
+        empty_form = true
+    } else if fields[0].0 != "script" {
+        fail script_parse_err("unexpected field [${fields[0].0}], expected [script]")
+    } else {
+        let sv = fields[0].1
+        if !(sv is .Object { .. }) {
+            fail script_parse_err("unexpected token [${script_json_token(sv)}], expected [{, <source>]")
+        }
+        let .Some(lv) = sv.get("lang") else {
+            fail bad("must specify lang for stored script")
+        }
+        let .Str { val: lang_s } = lv else {
+            fail script_xcontent_err("[stored script source] lang doesn't support values of type: ${script_json_token(lv)}")
+        }
+        if lang_s.is_empty() {
+            fail bad("lang cannot be empty")
+        }
+        if lang_s != "painless" && lang_s != "mustache" {
+            fail bad("unable to put stored script with unsupported lang [$lang_s]")
+        }
+        lang = lang_s.clone()
+        let .Some(src_v) = sv.get("source") else {
+            fail bad("must specify source for stored script")
+        }
+        let source_is_obj = false
+        match src_v {
+            .Str { val: src_s } => {
+                if src_s.is_empty() {
+                    fail bad("source cannot be empty")
+                }
+                source = src_s.clone()
+            },
+            .Object { .. } => {
+                source = src_v.to_json()
+                source_is_obj = true
+            },
+            _ => fail script_xcontent_err("[stored script source] source doesn't support values of type: ${script_json_token(src_v)}"),
+        }
+        let has_content_type = false
+        if sv.get("options") is .Some(ov) {
+            let .Object { fields: opt_fields } = ov else {
+                fail script_xcontent_err("[stored script source] options doesn't support values of type: ${script_json_token(ov)}")
+            }
+            for entry in opt_fields {
+                let ok_k = entry.0
+                let ok_v = entry.1
+                let val_s = match ok_v {
+                    .Str { val: s } => s.clone(),
+                    .Int { .. } | .Float { .. } | .Bool { .. } => ok_v.to_json(),
+                    _ => fail script_xcontent_err("[stored script source] failed to parse field [options]"),
+                }
+                if ok_k != "content_type" {
+                    fail bad("illegal compiler options [{$ok_k=$val_s}] specified")
+                }
+                has_content_type = true
+                opts.set_field("content_type", js(val_s))
+            }
+        }
+        if source_is_obj && !has_content_type {
+            opts.set_field("content_type", js("application/json; charset=UTF-8"))
+        }
+    }
+    if ctx is .Some(ctx_name) {
+        if !is_known_script_context(ctx_name) {
+            fail bad("failed to parse/compile stored script [$id]: Unknown context [$ctx_name]")
+        }
+        if lang == "mustache" {
+            if ctx_name != "template" {
+                fail bad("failed to parse/compile stored script [$id]: mustache engine does not know how to handle context [$ctx_name]")
+            }
+        } else if lang == "painless" {
+            if source.trim().is_empty() {
+                fail script_compile_err("script source is empty")
+            }
+            let checked: Result<(), seeker_core.SeekerError> = if ctx_name == "update" {
+                try seeker_query.check_update_painless(source)
+            } else {
+                try seeker_query.check_painless_syntax(source)
+            }
+            if checked is .Err(err) {
+                fail script_compile_err(err.reason)
+            }
+        }
+    }
+    (seeker_core.StoredScriptDef { id: id.clone(), lang, source, options: opts }, empty_form)
+}
+
+pub fn BloodseekerEngine.scripts_route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    check_shape(c)?
+    check_script_params(c)?
+    let id = c.segs[1].clone()
+    if c.method == "GET" {
+        let .Some(sc) = find_stored_script(e.cm.cluster.stored_scripts.view_of(), id) else {
+            return coded(404, jo([("_id", js(id)), ("found", jb(false))]))
+        }
+        return ok(jo([("_id", js(id)), ("found", jb(true)), ("script", script_def_json(sc))]))
+    }
+    if c.method == "DELETE" {
+        let found = false
+        let kept: Vec<seeker_core.StoredScriptDef> = []
+        for sc in e.cm.cluster.stored_scripts {
+            if sc.id == id {
+                found = true
+            } else {
+                kept.push(sc.clone())
+            }
+        }
+        if !found {
+            fail seeker_core.SeekerError.not_found("stored script [$id] does not exist and cannot be deleted")
+        }
+        e.cm.cluster.stored_scripts = kept
+        e.cm.save_state()?
+        e.replicate_op(("DELETE", "/_scripts/${encode_part(id)}", ""), "")
+        return ok(ack())
+    }
+    let ctx: Option<str> = if c.segs.len() == 3 { .Some(c.segs[2].clone()) } else { last_param(c.q, "context") }
+    let (sc, empty_form) = parse_stored_script_body(id, body, ctx)?
+    let replaced = for i in 0..e.cm.cluster.stored_scripts.len() {
+        if e.cm.cluster.stored_scripts[i].id == id {
+            e.cm.cluster.stored_scripts[i] = sc.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced {
+        e.cm.cluster.stored_scripts.push(sc.clone())
+    }
+    e.cm.save_state()?
+    let rep_body = if empty_form { "{}" } else { jo([("script", script_def_json(sc))]).to_json() }
+    e.replicate_op(("PUT", "/_scripts/${encode_part(id)}", ""), rep_body)
+    ok(ack())
+}
+
+pub fn BloodseekerEngine.resolve_update_script(e: BloodseekerEngine, script: seeker_core.JsonVal) -> (str, seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    if script is .Object { .. } && script.get("id") is .Some(idv) {
+        let .Some(id) = idv.as_str() else {
+            fail bad("failed to execute script: [script.id] must be a string")
+        }
+        if script.get("source") is .Some(_) || script.get("inline") is .Some(_) {
+            fail bad("failed to execute script: [script] cannot specify more than one of [source], [inline], and [id]")
+        }
+        if script.get("lang") is .Some(_) {
+            fail bad("illegally specified <lang> for a stored script")
+        }
+        if script.get("options") is .Some(ov) {
+            let .Some(opt_fields) = ov.as_object() else {
+                fail bad("failed to execute script: [script.options] must be an object")
+            }
+            if !opt_fields.is_empty() {
+                fail bad("failed to execute script: [options] is not supported")
+            }
+        }
+        let .Some(sc) = find_stored_script(e.cm.cluster.stored_scripts.view_of(), id) else {
+            fail bad("failed to execute script: unable to find script [$id] in cluster state")
+        }
+        if sc.lang != "painless" {
+            fail bad("failed to execute script: ${sc.lang} engine does not know how to handle context [update]")
+        }
+        if sc.source.trim().is_empty() {
+            fail bad("failed to execute script: script source is empty")
+        }
+        let params = match script.get("params") {
+            .Some(p) if !p.is_null() => p.clone(),
+            _ => jobj0(),
+        }
+        return (sc.source.clone(), move params)
+    }
+    if script is .Object { .. } {
+        if script.get("lang") is .Some(lv) {
+            let lang = lv.as_str() ?? ""
+            if lang != "painless" {
+                fail bad("unsupported script lang [${lv.as_str() ?? lv.to_json()}]")
+            }
+        }
+        if script.get("options") is .Some(ov) {
+            let .Some(opt_fields) = ov.as_object() else {
+                fail bad("failed to execute script: [script.options] must be an object")
+            }
+            if !opt_fields.is_empty() {
+                fail bad("failed to execute script: [options] is not supported")
+            }
+        }
+    }
+    let (code, params) = script_parts(script)
+    if code.trim().is_empty() {
+        fail bad("failed to execute script: script source is empty")
+    }
+    (move code, move params)
+}
+
+pub fn BloodseekerEngine.resolve_by_query_script(e: BloodseekerEngine, script: seeker_core.JsonVal) -> (str, seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    if script is .Object { .. } && script.get("id") is .Some(idv) && idv.as_str() is .Some(id) {
+        let .Some(sc) = find_stored_script(e.cm.cluster.stored_scripts.view_of(), id) else {
+            fail seeker_core.SeekerError.not_found("unable to find script [$id] in cluster state")
+        }
+        if sc.lang != "painless" {
+            fail bad("${sc.lang} engine does not know how to handle context [update]")
+        }
+        if sc.source.trim().is_empty() {
+            fail bad("[script] source cannot be empty")
+        }
+        seeker_query.check_update_painless(sc.source)?
+        let params = match script.get("params") {
+            .Some(p) if !p.is_null() => p.clone(),
+            _ => jobj0(),
+        }
+        return (sc.source.clone(), move params)
+    }
+    script_parts(script)
+}

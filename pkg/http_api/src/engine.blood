@@ -1162,7 +1162,7 @@ pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs,
             args.routing = current.routing.clone()
         }
         if body.get("script") is .Some(script) {
-            let (code, params) = check_update_script_exec(script)?
+            let (code, params) = e.resolve_update_script(script)?
             let (op, after) = seeker_query.eval_update_painless(code, current.source, params, "index")?
             if op == "noop" || op == "none" {
                 if e.batching {
@@ -1193,7 +1193,7 @@ pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs,
             next = up.clone()
             if update_bool(body, "scripted_upsert", false) {
                 if body.get("script") is .Some(script) {
-                    let (code, params) = check_update_script_exec(script)?
+                    let (code, params) = e.resolve_update_script(script)?
                     let (op, after) = seeker_query.eval_update_painless(code, next, params, "create")?
                     if op == "noop" || op == "none" || op == "delete" {
                         return (jo([("_index", js(name)), ("_id", js(a.id)), ("_version", ji(0)), ("result", js("noop")), ("_seq_no", ji(-2)), ("_primary_term", ji(0))]), 200)
@@ -1211,25 +1211,6 @@ pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs,
         }
     }
     e.index_document(args, next)?
-}
-
-priv fn check_update_script_exec(script: seeker_core.JsonVal) -> (str, seeker_core.JsonVal) fails { seeker_core.SeekerError } {
-    if script is .Object { .. } {
-        if script.get("id") is .Some(_) {
-            fail bad("stored scripts are not supported")
-        }
-        if script.get("lang") is .Some(lv) {
-            let lang = lv.as_str() ?? ""
-            if lang != "painless" {
-                fail bad("unsupported script lang [${lv.as_str() ?? lv.to_json()}]")
-            }
-        }
-    }
-    let (code, params) = script_parts(script)
-    if code.trim().is_empty() {
-        fail bad("failed to execute script: script source is empty")
-    }
-    (move code, move params)
 }
 
 pub fn script_parts(script: seeker_core.JsonVal) -> (str, seeker_core.JsonVal) {

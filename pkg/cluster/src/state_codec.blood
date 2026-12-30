@@ -137,6 +137,19 @@ priv fn component_from_json(v: seeker_core.JsonVal) -> seeker_core.ComponentTemp
     seeker_core.ComponentTemplateDef { name: text_at(v, "name"), settings, mapping, aliases: aliases_at(v) }
 }
 
+priv fn stored_script_to_json(sc: seeker_core.StoredScriptDef) -> seeker_core.JsonVal {
+    let opts = if sc.options is .Object { .. } { sc.options.clone() } else { seeker_core.json_obj([]) }
+    seeker_core.json_obj([("id", seeker_core.json_str(sc.id)), ("lang", seeker_core.json_str(sc.lang)), ("source", seeker_core.json_str(sc.source)), ("options", opts)])
+}
+
+priv fn stored_script_from_json(v: seeker_core.JsonVal) -> seeker_core.StoredScriptDef {
+    let opts = match v.get("options") {
+        .Some(o) if o is .Object { .. } => o.clone(),
+        _ => seeker_core.json_obj([]),
+    }
+    seeker_core.StoredScriptDef { id: text_at(v, "id"), lang: text_at(v, "lang"), source: text_at(v, "source"), options: opts }
+}
+
 /// The public form, as `_cluster/state` shows it.
 pub fn cluster_state_to_json(s: seeker_core.ClusterState) -> seeker_core.JsonVal {
     encode_state(s, false)
@@ -168,6 +181,10 @@ priv fn encode_state(s: seeker_core.ClusterState, stored: bool) -> seeker_core.J
     for p in s.pipelines {
         pipelines.push(seeker_core.json_obj([("id", seeker_core.json_str(p.id)), ("description", seeker_core.json_str(p.description)), ("processors", seeker_core.json_arr(p.processors.clone())), ("on_failure", seeker_core.json_arr(p.on_failure.clone()))]))
     }
+    let scripts: Vec<seeker_core.JsonVal> = []
+    for sc in s.stored_scripts {
+        scripts.push(stored_script_to_json(sc))
+    }
     let policies: Vec<seeker_core.JsonVal> = []
     for p in s.ilm_policies {
         policies.push(seeker_core.json_obj([("name", seeker_core.json_str(p.name)), ("phases", p.phases.clone())]))
@@ -189,6 +206,7 @@ priv fn encode_state(s: seeker_core.ClusterState, stored: bool) -> seeker_core.J
         ("index_templates", seeker_core.json_arr(move templates)),
         ("component_templates", seeker_core.json_arr(move components)),
         ("pipelines", seeker_core.json_arr(move pipelines)),
+        ("stored_scripts", seeker_core.json_arr(move scripts)),
         ("ilm_policies", seeker_core.json_arr(move policies)),
         ("data_streams", seeker_core.json_arr(move streams)),
         ("persistent_settings", s.persistent_settings.clone()),
@@ -217,6 +235,9 @@ pub fn cluster_state_from_json(v: seeker_core.JsonVal) -> seeker_core.ClusterSta
     }
     for p in list_at(v, "pipelines") {
         s.pipelines.push(seeker_core.PipelineDef { id: text_at(p, "id"), description: text_at(p, "description"), processors: list_at(p, "processors"), on_failure: list_at(p, "on_failure") })
+    }
+    for sc in list_at(v, "stored_scripts") {
+        s.stored_scripts.push(stored_script_from_json(sc))
     }
     for p in list_at(v, "ilm_policies") {
         s.ilm_policies.push(seeker_core.IlmPolicyDef { name: text_at(p, "name"), phases: p.get("phases") ?? seeker_core.json_obj([]) })
