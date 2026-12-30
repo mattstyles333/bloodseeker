@@ -30,7 +30,7 @@ priv fn expand_one(state: seeker_core.ClusterState, expr: str) -> Vec<str> {
             }
         }
         for a in state.aliases {
-            if glob(pattern, a.alias) && (hidden || !a.alias.starts_with(".")) {
+            if glob(pattern, a.alias) && ((!a.is_hidden && !a.alias.starts_with(".")) || hidden) {
                 add_unique(mut out, a.index)
             }
         }
@@ -117,6 +117,24 @@ pub fn parse_write_index(config: seeker_core.JsonVal) -> (bool, bool) fails { se
             }
         },
         .Some(other) => fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[add] is_write_index doesn't support values of type: ${json_token_of(other)}"),
+    }
+}
+
+/// Parses an optional `is_hidden` field into `(is_hidden, hidden_disabled)`.
+pub fn parse_is_hidden(config: seeker_core.JsonVal) -> (bool, bool) fails { seeker_core.SeekerError } {
+    match config.get("is_hidden") {
+        .None => (false, false),
+        .Some(.Bool { val }) => (val, !val),
+        .Some(.Str { val }) => {
+            if val == "true" {
+                (true, false)
+            } else if val == "false" {
+                (false, true)
+            } else {
+                fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[add] failed to parse field [is_hidden]")
+            }
+        },
+        .Some(other) => fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[add] is_hidden doesn't support values of type: ${json_token_of(other)}"),
     }
 }
 
@@ -306,6 +324,7 @@ priv fn apply_one(mut state: seeker_core.ClusterState, kind: str, cfg: seeker_co
         fail bad("unknown alias action [$kind]")
     }
     let write_idx: (bool, bool) = if kind == "add" { parse_write_index(cfg)? } else { (false, false) }
+    let hidden_cfg: (bool, bool) = if kind == "add" { parse_is_hidden(cfg)? } else { (false, false) }
     let parsed_routing: (Option<str>, Option<str>) = if kind == "add" { parse_routing_raw(cfg)? } else { (.None, .None) }
     let indices: Vec<str> = []
     if frozen is .Some(list) {
@@ -341,6 +360,8 @@ priv fn apply_one(mut state: seeker_core.ClusterState, kind: str, cfg: seeker_co
                     search_routing: search_routing.clone(),
                     is_write_index: write_idx.0,
                     write_index_disabled: write_idx.1,
+                    is_hidden: hidden_cfg.0,
+                    hidden_disabled: hidden_cfg.1,
                 }
                 let at = state.aliases.len()
                 for i in 0..state.aliases.len() {
@@ -486,7 +507,7 @@ priv fn validate_action_payload(kind: str, cfg: seeker_core.JsonVal) fails { see
                 fail shape_error("unknown [remove_index] field [$key]")
             }
         } else if kind == "add" {
-            let known = key == "index" || key == "indices" || key == "alias" || key == "filter"
+            let known = key == "index" || key == "indices" || key == "alias" || key == "filter" || key == "is_hidden"
             if !known {
                 fail shape_error("unknown [add] field [$key]")
             }
@@ -507,6 +528,8 @@ priv fn validate_action_payload(kind: str, cfg: seeker_core.JsonVal) fails { see
             names += 1
         } else if key == "filter" {
             check_filter(value)?
+        } else if key == "is_hidden" {
+            let _ = parse_is_hidden(cfg)?
         }
     }
     if targets != 1 {
@@ -595,7 +618,7 @@ priv fn plan_indices(state: seeker_core.ClusterState, cfg: seeker_core.JsonVal) 
                 fail bad("expression [$expr] matches data stream [$sname] and cannot be used in a destructive alias batch")
             }
             for a in state.aliases {
-                if glob(pattern, a.alias) && (hidden || !a.alias.starts_with(".")) {
+                if glob(pattern, a.alias) && ((!a.is_hidden && !a.alias.starts_with(".")) || hidden) {
                     if stream_write_owner(state, a.index) is .Some(sname) {
                         fail bad("expression [$expr] matches alias [${a.alias}] pointing to write index [${a.index}] of data stream [$sname]")
                     }
@@ -724,6 +747,28 @@ pub fn apply_alias_actions(mut state: seeker_core.ClusterState, body: seeker_cor
         }
         if writers > 1 {
             fail seeker_core.SeekerError.new(500, "illegal_state_exception", "alias [${a.alias}] has more than one write index")
+        }
+    }
+    let checked_hidden: Set<str> = Set.new()
+    for a in next.aliases {
+        if !checked_hidden.insert(a.alias.clone()) {
+            continue
+        }
+        let hidden_idxs: Vec<str> = []
+        let visible_idxs: Vec<str> = []
+        for b in next.aliases {
+            if b.alias == a.alias {
+                if b.is_hidden {
+                    hidden_idxs.push(b.index.clone())
+                } else {
+                    visible_idxs.push(b.index.clone())
+                }
+            }
+        }
+        if !hidden_idxs.is_empty() && !visible_idxs.is_empty() {
+            hidden_idxs.sort()
+            visible_idxs.sort()
+            fail seeker_core.SeekerError.new(500, "illegal_state_exception", "alias [${a.alias}] has is_hidden set to true on indices [${std.text.join(hidden_idxs, ",")}] but does not have is_hidden set to true on indices [${std.text.join(visible_idxs, ",")}]; alias must have the same is_hidden setting on all indices")
         }
     }
     next.version += 1
