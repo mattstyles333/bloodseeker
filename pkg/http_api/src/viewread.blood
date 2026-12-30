@@ -830,7 +830,7 @@ priv fn view_run(v: View, ctx: ReadContext, expr: str, body: seeker_core.JsonVal
 /// The same key `BloodseekerEngine.cache_key` builds, from the snapshots' generations,
 /// paired with the resolved concrete index names for `readable`.
 priv fn view_cache_key(v: View, endpoint: str, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<(str, Vec<str>)> {
-    let .Some(base) = cache_prefix(endpoint, expr, body, q) else { return .None }
+    let .Some((key, base_body)) = cache_prefix(endpoint, expr, body, q) else { return .None }
     let parsed_expand: Option<DiscoveryWildcards> = try parse_discovery_wildcards(q)
     let .Some(expand) = parsed_expand else { return .None }
     let parsed_opts: Option<LiteralTargetOptions> = try literal_options(q)
@@ -838,7 +838,6 @@ priv fn view_cache_key(v: View, endpoint: str, expr: str, body: [u8], q: Vec<(st
     let infos = view_vis_infos(v)
     let resolved: Option<Vec<str>> = try resolve_search_indices(v.cluster, infos.view_of(), expr, expand, opts)
     let .Some(names) = resolved else { return .None }
-    let key = base.0.clone()
     key.push("#${v.alias_gen}")
     for name in names {
         let .Some(i) = v.find(name) else { return .None }
@@ -913,7 +912,7 @@ priv fn view_cache_key(v: View, endpoint: str, expr: str, body: [u8], q: Vec<(st
             cache_part(mut key, std.text.join(tokens, ","))
         }
     }
-    cache_part(mut key, base.1)
+    cache_part(mut key, base_body)
     .Some((move key, move names))
 }
 
@@ -925,57 +924,101 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
     }
 }
 
-priv fn view_search_reply_with(v: View, ctx: ReadContext, expr: str, body: [u8], q: Vec<(str, str)>, req_now: i64) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
-    let started = std.sys.Clock.now()
+priv fn raw_body_maybe_pit(body: [u8]) -> bool {
+    find_bytes(body, 0, "\"pit\"") is .Some(_) || find_bytes(body, 0, "\\u") is .Some(_)
+}
+
+/// Result of probing the request cache before parsing a view read body.
+enum FastCacheOutcome {
+    Terminal(LiteralTargets, Option<seeker_core.SeekerError>),
+    Hit(HttpResponseData),
+    Miss { target_expr: str, key: Option<str> },
+    Deferred,
+    FallbackToEngine,
+}
+
+/// Serves a cache hit without parsing the body, or reports how the caller should proceed.
+priv fn try_fast_view_cache(v: View, ctx: ReadContext, endpoint: str, expr: str, body: [u8], q: Vec<(str, str)>, started: u64, is_search: bool) -> FastCacheOutcome needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    let fast_non_deferred = if is_search {
+        param(q, "scroll") is .None && !raw_body_maybe_pit(body)
+    } else {
+        !raw_body_maybe_pit(body)
+    }
+    if !fast_non_deferred {
+        return .Deferred
+    }
+    let (targets, bool_err) = literal_targets_view_direct(v, expr, q, false)
+    if bool_err is .Some(_) || targets is .Empty || targets is .Missing(_) || targets is .Closed(_) || targets is .NoIndices {
+        return .Terminal(move targets, move bool_err)
+    }
+    let target_expr = literal_expr(move targets, expr)
+    let cached_key = view_cache_key(v, endpoint, target_expr, body, q)
+    let (key, cached_names): (Option<str>, Vec<str>) = match move cached_key {
+        .Some((k, ns)) => (Option.Some(move k), move ns),
+        .None => (.None, []),
+    }
+    if cached_read(ctx.aux, key) is .Some(found) {
+        if !readable(v, cached_names, ctx)? {
+            return .FallbackToEngine
+        }
+        return .Hit(fast_cache_reply(ctx.aux, started, is_search, move found))
+    }
+    .Miss { target_expr, key }
+}
+
+priv fn fast_cache_reply(aux: std.sync.Shared<std.sync.Mutex<AuxState>>, started: u64, is_search: bool, move found: Vec<u8>) -> HttpResponseData needs { std.sys.Clock } {
+    if !is_search {
+        return json_reply(move found)
+    }
+    let ns = std.sys.Clock.now() - started
+    std.sync.Shared.with_mutex(aux, { mut a =>
+        a.search_total += 1
+        a.latency.record(ns / 1000)
+    })
+    json_reply(with_took(move found, ns / 1_000_000))
+}
+
+priv fn search_preflight(body: [u8], expr: str, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let raw = parse_body(body)?
     check_stored_fields(raw)?
     check_include_unmapped(raw)?
     check_search_url(expr, q)?
-    let deferred = param(q, "scroll") is .Some(_) || raw.get("pit") is .Some(_)
-    let (targets, bool_err) = literal_targets_view_direct(v, expr, q, deferred)
-    if bool_err is .Some(_) || targets is .Empty || targets is .Missing(_) || targets is .Closed(_) || targets is .NoIndices {
-        let err = match move bool_err { .Some(e) => Option.Some(e), .None => literal_error(move targets) }
-        let parsed = drop_empty_inner_hits(raw)
-        check_window(parsed, q)?
-        check_search_flags(parsed, q)?
-        let req = single_search_request(parsed, q)?
-        check_search_dsl(req)?
-        let .Some(err) = err else {
-            let .Some(req) = view_resolve_search_request_terms_lookups(v, move req, req_now)? else { return .None }
-            req.aggs = resolve_aggs_scripts_top(req.aggs, [], false)?.0
-            let _ = seeker_agg.parse_aggs(req.aggs)?
-            let merged = literal_empty_search(req, v.node_id)?
-            let out = json_reply(seeker_core.SearchResponse.to_es_json_bytes(merged, req.track_total_hits >= 0))
-            let us = (std.sys.Clock.now() - started) / 1000
-            std.sync.Shared.with_mutex(ctx.aux, { mut a =>
-                a.search_total += 1
-                a.latency.record(us)
-            })
-            return .Some(move out)
-        }
+    raw
+}
+
+priv fn count_preflight(body: [u8], expr: str, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let raw = parse_body(body)?
+    check_unconsumed_source_params(count_url_path(expr), q)?
+    raw
+}
+
+priv fn view_search_terminal(v: View, ctx: ReadContext, raw: seeker_core.JsonVal, q: Vec<(str, str)>, req_now: i64, started: u64, move targets: LiteralTargets, move bool_err: Option<seeker_core.SeekerError>) -> Option<HttpResponseData> needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    let err = match move bool_err { .Some(e) => Option.Some(e), .None => literal_error(move targets) }
+    let parsed = drop_empty_inner_hits(raw)
+    check_window(parsed, q)?
+    check_search_flags(parsed, q)?
+    let req = single_search_request(parsed, q)?
+    check_search_dsl(req)?
+    let .Some(err) = err else {
+        let .Some(req) = view_resolve_search_request_terms_lookups(v, move req, req_now)? else { return .None }
         req.aggs = resolve_aggs_scripts_top(req.aggs, [], false)?.0
-        req.aggs = validate_terms_lookups_aggs(req.aggs)?.0
         let _ = seeker_agg.parse_aggs(req.aggs)?
-        fail err
-    }
-    let target_expr = literal_expr(move targets, expr)
-    let cached_key: Option<(str, Vec<str>)> = if is_profile_true(raw) || body_has_stored_script(raw) || body_has_terms_lookup(raw) { .None } else { view_cache_key(v, "search", target_expr, body, q) }
-    let (key, cached_names): (Option<str>, Vec<str>) = match move cached_key {
-        .Some((k, ns)) => (.Some(move k), move ns),
-        .None => (.None, []),
-    }
-    if cached_read(ctx.aux, key) is .Some(found) {
-        // A cached reply still respects a pending refresh.
-        if !readable(v, cached_names, ctx)? {
-            return .None
-        }
-        let ns = std.sys.Clock.now() - started
+        let merged = literal_empty_search(req, v.node_id)?
+        let out = json_reply(seeker_core.SearchResponse.to_es_json_bytes(merged, req.track_total_hits >= 0))
+        let us = (std.sys.Clock.now() - started) / 1000
         std.sync.Shared.with_mutex(ctx.aux, { mut a =>
             a.search_total += 1
-            a.latency.record(ns / 1000)
+            a.latency.record(us)
         })
-        return .Some(json_reply(with_took(move found, ns / 1_000_000)))
+        return .Some(move out)
     }
+    req.aggs = resolve_aggs_scripts_top(req.aggs, [], false)?.0
+    req.aggs = validate_terms_lookups_aggs(req.aggs)?.0
+    let _ = seeker_agg.parse_aggs(req.aggs)?
+    fail err
+}
+
+priv fn view_search_execute(v: View, ctx: ReadContext, raw: seeker_core.JsonVal, q: Vec<(str, str)>, req_now: i64, started: u64, target_expr: str, key: Option<str>) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let parsed = drop_empty_inner_hits(raw)
     check_window(parsed, q)?
     check_search_flags(parsed, q)?
@@ -989,6 +1032,48 @@ priv fn view_search_reply_with(v: View, ctx: ReadContext, expr: str, body: [u8],
     .Some(move out)
 }
 
+priv fn view_search_deferred(v: View, ctx: ReadContext, expr: str, body: [u8], raw: seeker_core.JsonVal, q: Vec<(str, str)>, req_now: i64, started: u64) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let deferred = param(q, "scroll") is .Some(_) || raw.get("pit") is .Some(_)
+    let (targets, bool_err) = literal_targets_view_direct(v, expr, q, deferred)
+    if bool_err is .Some(_) || targets is .Empty || targets is .Missing(_) || targets is .Closed(_) || targets is .NoIndices {
+        return view_search_terminal(v, ctx, raw, q, req_now, started, move targets, move bool_err)?
+    }
+    let target_expr = literal_expr(move targets, expr)
+    let cached_key: Option<(str, Vec<str>)> = if is_profile_true(raw) || body_has_stored_script(raw) || body_has_terms_lookup(raw) { .None } else { view_cache_key(v, "search", target_expr, body, q) }
+    let (key, names): (Option<str>, Vec<str>) = match move cached_key {
+        .Some((k, ns)) => (Option.Some(move k), move ns),
+        .None => (.None, []),
+    }
+    if cached_read(ctx.aux, key) is .Some(found) {
+        if !readable(v, names, ctx)? {
+            return .None
+        }
+        return .Some(fast_cache_reply(ctx.aux, started, true, move found))
+    }
+    view_search_execute(v, ctx, raw, q, req_now, started, target_expr, key)?
+}
+
+priv fn view_search_reply_with(v: View, ctx: ReadContext, expr: str, body: [u8], q: Vec<(str, str)>, req_now: i64) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let started = std.sys.Clock.now()
+    match move try_fast_view_cache(v, ctx, "search", expr, body, q, started, true)? {
+        .Hit(reply) => .Some(move reply),
+        .FallbackToEngine => .None,
+        .Terminal(targets, bool_err) => {
+            let raw = search_preflight(body, expr, q)?
+            view_search_terminal(v, ctx, raw, q, req_now, started, move targets, move bool_err)?
+        },
+        .Miss { target_expr, key } => {
+            let raw = search_preflight(body, expr, q)?
+            let cached_key: Option<str> = if is_profile_true(raw) || body_has_stored_script(raw) || body_has_terms_lookup(raw) { .None } else { key }
+            view_search_execute(v, ctx, raw, q, req_now, started, target_expr, cached_key)?
+        },
+        .Deferred => {
+            let raw = search_preflight(body, expr, q)?
+            view_search_deferred(v, ctx, expr, body, raw, q, req_now, started)?
+        },
+    }
+}
+
 priv fn view_count_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Vec<(str, str)>, req_now: i64) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let override = resolve_source_override(body, q, false)?
     match move override {
@@ -997,40 +1082,66 @@ priv fn view_count_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Ve
     }
 }
 
-priv fn view_count_reply_with(v: View, ctx: ReadContext, expr: str, body: [u8], q: Vec<(str, str)>, req_now: i64) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
-    let raw = parse_body(body)?
-    check_unconsumed_source_params(count_url_path(expr), q)?
-    let (targets, bool_err) = literal_targets_view_direct(v, expr, q, false)
-    if bool_err is .Some(_) || targets is .Empty || targets is .Missing(_) || targets is .Closed(_) || targets is .NoIndices {
-        let err = match move bool_err { .Some(e) => Option.Some(e), .None => literal_error(move targets) }
-        let req = count_request(raw, q)?
-        check_search_dsl(req)?
-        let .Some(err) = err else {
-            let resolved = view_resolve_search_request_terms_lookups(v, move req, req_now)?
-            if resolved is .None {
-                return .None
-            }
-            return .Some(count_json(0, 0))
-        }
-        fail err
-    }
-    let target_expr = literal_expr(move targets, expr)
-    let cached_key: Option<(str, Vec<str>)> = if body_has_stored_script(raw) || body_has_terms_lookup(raw) { .None } else { view_cache_key(v, "count", target_expr, body, q) }
-    let (key, cached_names): (Option<str>, Vec<str>) = match move cached_key {
-        .Some((k, ns)) => (.Some(move k), move ns),
-        .None => (.None, []),
-    }
-    if cached_read(ctx.aux, key) is .Some(found) {
-        if !readable(v, cached_names, ctx)? {
+priv fn view_count_terminal(v: View, raw: seeker_core.JsonVal, q: Vec<(str, str)>, req_now: i64, move targets: LiteralTargets, move bool_err: Option<seeker_core.SeekerError>) -> Option<HttpResponseData> fails { seeker_core.SeekerError } {
+    let err = match move bool_err { .Some(e) => Option.Some(e), .None => literal_error(move targets) }
+    let req = count_request(raw, q)?
+    check_search_dsl(req)?
+    let .Some(err) = err else {
+        let resolved = view_resolve_search_request_terms_lookups(v, move req, req_now)?
+        if resolved is .None {
             return .None
         }
-        return .Some(json_reply(move found))
+        return .Some(count_json(0, 0))
     }
+    fail err
+}
+
+priv fn view_count_execute(v: View, ctx: ReadContext, raw: seeker_core.JsonVal, q: Vec<(str, str)>, req_now: i64, target_expr: str, key: Option<str>) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let req = count_request(raw, q)?
     let .Some(resp) = view_search(v, ctx, target_expr, req, false, req_now)? else { return .None }
     let out = count_json(resp.total_hits, resp.shards.total)
     remember_read(ctx.aux, key, out.body, true)
     .Some(move out)
+}
+
+priv fn view_count_deferred(v: View, ctx: ReadContext, expr: str, body: [u8], raw: seeker_core.JsonVal, q: Vec<(str, str)>, req_now: i64) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let (targets, bool_err) = literal_targets_view_direct(v, expr, q, false)
+    if bool_err is .Some(_) || targets is .Empty || targets is .Missing(_) || targets is .Closed(_) || targets is .NoIndices {
+        return view_count_terminal(v, raw, q, req_now, move targets, move bool_err)?
+    }
+    let target_expr = literal_expr(move targets, expr)
+    let cached_key: Option<(str, Vec<str>)> = if body_has_stored_script(raw) || body_has_terms_lookup(raw) { .None } else { view_cache_key(v, "count", target_expr, body, q) }
+    let (key, names): (Option<str>, Vec<str>) = match move cached_key {
+        .Some((k, ns)) => (Option.Some(move k), move ns),
+        .None => (.None, []),
+    }
+    if cached_read(ctx.aux, key) is .Some(found) {
+        if !readable(v, names, ctx)? {
+            return .None
+        }
+        return .Some(json_reply(move found))
+    }
+    view_count_execute(v, ctx, raw, q, req_now, target_expr, key)?
+}
+
+priv fn view_count_reply_with(v: View, ctx: ReadContext, expr: str, body: [u8], q: Vec<(str, str)>, req_now: i64) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    match move try_fast_view_cache(v, ctx, "count", expr, body, q, 0, false)? {
+        .Hit(reply) => .Some(move reply),
+        .FallbackToEngine => .None,
+        .Terminal(targets, bool_err) => {
+            let raw = count_preflight(body, expr, q)?
+            view_count_terminal(v, raw, q, req_now, move targets, move bool_err)?
+        },
+        .Miss { target_expr, key } => {
+            let raw = count_preflight(body, expr, q)?
+            let cached_key: Option<str> = if body_has_stored_script(raw) || body_has_terms_lookup(raw) { .None } else { key }
+            view_count_execute(v, ctx, raw, q, req_now, target_expr, cached_key)?
+        },
+        .Deferred => {
+            let raw = count_preflight(body, expr, q)?
+            view_count_deferred(v, ctx, expr, body, raw, q, req_now)?
+        },
+    }
 }
 
 priv fn view_one_search(v: View, ctx: ReadContext, target: MsearchTarget, text: str, q: Vec<(str, str)>, allow_nested: bool, item_options: LiteralTargetOptions, deferred_base: bool, req_now: i64) -> Option<seeker_core.JsonVal> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
