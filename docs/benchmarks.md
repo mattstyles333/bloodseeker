@@ -40,21 +40,21 @@ All timings are `p50 / p95` in milliseconds unless noted otherwise.
 | 1 facet filter (`2,200` hits) | **8.48 / 17.03** | 23.03 / 32.20 | 28.52 / 37.68 |
 | 2 facet filters (`843` hits) | **8.88 / 12.65** | 26.26 / 30.60 | 24.79 / 33.83 |
 | 3 facet filters (`519` hits) | **8.58 / 12.62** | 23.39 / 35.08 | 30.15 / 40.15 |
-| Facets only (`size: 0`, 2 filters) | **7.73 / 11.23** | 16.38 / 22.96 | 20.13 / 30.14 |
+| Facets only (`size: 0`, 2 filters) | **7.73 / 11.24** | 16.38 / 22.96 | 20.13 / 30.14 |
 | Search without aggregations (`843` hits) | **2.26 / 3.33** | 12.30 / 20.02 | 13.09 / 19.74 |
 | `_count` (`843` hits) | **1.69 / 2.05** | 6.35 / 8.99 | 7.01 / 8.18 |
 | Repeated category grid (cached runs 2–5 range) | **0.98–1.04** | 13.98–27.61 | 16.22–30.96 |
 | Unseen nested range filter (first / repeat p50) | **9.23 / 8.98** | 34.08 / 22.51 | 24.07 / 24.86 |
 | 2 facet filters + nested range (first / repeat p50) | **13.72 / 6.86** | 21.68 / 26.42 | 23.10 / 24.29 |
-| Post-index `_mtermvectors` (warm p50 / p95) | **0.82 / 1.86** | 2.76 / 4.46 | 3.86 / 6.00 |
+| Post-index `_mtermvectors` (warm p50 / p95) | **0.82 / 1.87** | 2.76 / 4.46 | 3.86 / 6.00 |
 | Post-index `_stats` (single request) | **0.68** | 15.34 | 30.57 |
 
 ### Result & BM25 score parity (`09ac117` vs OpenSearch `2.19.2`)
 
 The separate BM25 score-parity run indexed `12,338` root catalogue documents (`333,527` indexed documents including nested objects, vs `333,521` in the three-engine timing run above).
 
-- **Direct raw comparisons:** all `14` checks (hit counts, requested aggregation buckets, and hit order) matched exactly across Bloodseeker, OpenSearch, and Elasticsearch; `_mtermvectors` term details matched identically across all three engines.
-- **Full-text BM25 scoring:** across `12` full-text catalogue queries spanning `13` scored fields (`156` per-field queries, `0` errors):
+- **Direct raw comparisons:** all `14` checks (hit counts, requested aggregation buckets, and hit order) matched exactly across Bloodseeker, OpenSearch, and Elasticsearch; `_mtermvectors` returned matching `12,338` field doc counts and consistent `field_statistics: false`/default term details on all three engines.
+- **Full-text BM25 scoring:** across `12` full-text catalogue queries running `13` scored fields per query (`156` per-field queries, `0` errors):
   - `12 / 12` exact total hit counts (`11` matching queries, `1` zero-hit query).
   - On all `11 / 11` matching queries: **100% top-10 overlap**, **100% identical page positions** (`24/24` on all 10 multi-hit queries and `1/1` on the single-hit query), BM25 score ratio **`min = 1.0 / median = 1.0 / max = 1.0`**, and **`0.0` field-sum score error**.
 - **Analysed field tokenization:** across all `16` analysed fields (`15` test strings each): `0` term diffs, `0` position diffs, `0` `positionLength` diffs, and `0` offset diffs.
