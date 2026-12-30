@@ -358,8 +358,8 @@ priv fn simple_count_nested<R: ?Discard + seeker_core.ShardReader>(r: R, path: s
 }
 
 /// Directly answers a columnar `nested` over a small `within` set, `.None` to fall through.
-priv fn try_narrowed_nested<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, q: Query, within: Option<Set<u32>>, score_mode: str, boost: f64, has_marks: bool, mut ctx: Ctx) -> Option<Vec<Hit>> {
-    if has_marks || !r.has_nested_columns(path) {
+priv fn try_narrowed_nested<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, q: Query, within: Option<Set<u32>>, score_mode: str, boost: f64, has_marks: bool, has_inner_hits: bool, mut ctx: Ctx) -> Option<Vec<Hit>> {
+    if has_marks || !r.has_nested_columns(path) || (has_inner_hits && !ctx.source_unfiltered) {
         return .None
     }
     let .Some(w) = within else { return .None }
@@ -381,7 +381,7 @@ priv fn try_narrowed_nested<R: ?Discard + seeker_core.ShardReader>(r: R, path: s
 }
 
 /// Fallback `nested` evaluation for documents the index could not answer alone.
-priv fn nested_fallback_hits<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, q: Query, score_mode: str, boost: f64, within: Option<Set<u32>>, named: Vec<(str, Query)>, mut marks: Vec<Vec<u64>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+priv fn nested_fallback_hits<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, q: Query, score_mode: str, boost: f64, within: Option<Set<u32>>, named: Vec<(str, Query)>, mut marks: Vec<Vec<u64>>, has_inner_hits: bool, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let candidates = nested_candidates(r, q, path, mut ctx) ?? r.live_doc_ids()
     let docs: Vec<u32> = []
     for d in candidates {
@@ -393,7 +393,7 @@ priv fn nested_fallback_hits<R: ?Discard + seeker_core.ShardReader>(r: R, path: 
     if docs.is_empty() {
         return []
     }
-    if r.has_nested_columns(path) && can_eval_columnar(r, path, q, mut ctx) {
+    if !(has_inner_hits && !ctx.source_unfiltered) && r.has_nested_columns(path) && can_eval_columnar(r, path, q, mut ctx) {
         return batch_nested_hits(r, path, q, docs, score_mode, boost, mut ctx, mut marks)?
     }
     let found: Vec<Hit> = []
@@ -456,12 +456,12 @@ priv fn single_leaf_hits<R: ?Discard + seeker_core.ShardReader>(r: R, path: str,
 }
 
 /// Narrowed columnar or fallback nested hits when single-leaf evaluation cannot decide.
-priv fn nested_other_hits<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, q: Query, score_mode: str, boost: f64, within: Option<Set<u32>>, named: Vec<(str, Query)>, mut marks: Vec<Vec<u64>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
-    let narrowed_hits = try_narrowed_nested(r, path, q, within.clone(), score_mode, boost, !named.is_empty(), mut ctx)
+priv fn nested_other_hits<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, q: Query, score_mode: str, boost: f64, within: Option<Set<u32>>, named: Vec<(str, Query)>, mut marks: Vec<Vec<u64>>, has_inner_hits: bool, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let narrowed_hits = try_narrowed_nested(r, path, q, within.clone(), score_mode, boost, !named.is_empty(), has_inner_hits, mut ctx)
     if narrowed_hits is .Some(hits) {
         return move hits
     }
-    nested_fallback_hits(r, path, q, score_mode, boost, within, named, mut marks, mut ctx)?
+    nested_fallback_hits(r, path, q, score_mode, boost, within, named, mut marks, has_inner_hits, mut ctx)?
 }
 
 /// Body of one `nested` evaluation: count rows first with the original `score_mode`,
@@ -476,7 +476,8 @@ priv fn eval_nested_body<R: ?Discard + seeker_core.ShardReader>(r: R, path: str,
         if decided is .Some(hits) {
             found = move hits
         } else {
-            found = nested_other_hits(r, path, query[0], eff_mode, boost, within, named, mut marks, mut ctx)?
+            let has_inner_hits = inner_hits is .Some(_)
+            found = nested_other_hits(r, path, query[0], eff_mode, boost, within, named, mut marks, has_inner_hits, mut ctx)?
         }
     }
     found
