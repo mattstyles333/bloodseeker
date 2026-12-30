@@ -470,13 +470,13 @@ priv fn view_shard_profiled(v: View, t: (u64, u64, u64), local: seeker_core.Sear
 /// `mapped` allows an ordinary HTTP read to preflight its per-index simple sorts and run
 /// accepted indices with the preflighted fields; if any index declines, the whole request
 /// runs strict.
-priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.SearchRequest, mapped: bool) -> Option<seeker_core.SearchResponse> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+priv fn view_search(v: View, ctx: ReadContext, expr: str, in_req: seeker_core.SearchRequest, mapped: bool) -> Option<seeker_core.SearchResponse> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
     let now = now_ms()
     let resolved = v.resolve(expr)?
-    let selection = request_shard_selection(req)
+    let selection = request_shard_selection(in_req)
     let nested_ok = true
-    if req.nested_count_read {
+    if in_req.nested_count_read {
         let resolved_open: Vec<str> = []
         for name in resolved {
             let i = v.need(name)?
@@ -503,13 +503,20 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
         if active.is_empty() {
             continue
         }
-        if !source_checked(req) && req.scroll_ttl_ms is .None && (req.from > window || req.size > window - req.from) {
+        if !source_checked(in_req) && in_req.scroll_ttl_ms is .None && (in_req.from > window || in_req.size > window - in_req.from) {
             fail bad("Result window is too large, from + size must be less than or equal to: [$window]")
         }
         names.push(name.clone())
     }
     if !readable(v, names, ctx)? {
         return .None
+    }
+    let req = if !names.is_empty() {
+        resolve_search_request_scripts(in_req, v.cluster.stored_scripts.view_of())?
+    } else {
+        let r = in_req.clone()
+        r.aggs = resolve_aggs_scripts_top(in_req.aggs, [], false)?.0
+        r
     }
     let specs = seeker_agg.parse_aggs(req.aggs)?
     let has_aggs = !fields_of(req.aggs).is_empty()
@@ -548,7 +555,7 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, req: seeker_core.Searc
         if selected.is_empty() {
             continue
         }
-        let local = local_request(v.cluster.aliases, v.cluster.data_streams, expr, name, req)
+        let local = local_request(v.cluster.aliases, v.cluster.data_streams, expr, name, req, v.cluster.stored_scripts.view_of())?
         for s in selected {
             targets.push((locals.len(), i, s))
             windows.push(max_window)
@@ -807,7 +814,7 @@ priv fn view_cache_key(v: View, endpoint: str, expr: str, body: [u8], q: Vec<(st
         }
         if alias_filter(v.cluster.aliases, v.cluster.data_streams, expr, name) is .Some(f) {
             let filter = f.to_json()
-            if volatile_text(filter) {
+            if volatile_text(filter) || query_has_stored_script(f) {
                 return .None
             }
             cache_part(mut key, filter)
@@ -832,6 +839,7 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
         check_search_flags(parsed, q)?
         let req = single_search_request(parsed, q)?
         check_search_dsl(req)?
+        req.aggs = resolve_aggs_scripts_top(req.aggs, [], false)?.0
         let _ = seeker_agg.parse_aggs(req.aggs)?
         let .Some(err) = err else {
             let merged = literal_empty_search(req, v.node_id)?
@@ -846,7 +854,7 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
         fail err
     }
     let target_expr = literal_expr(move targets, expr)
-    let key: Option<str> = if is_profile_true(raw) { .None } else { view_cache_key(v, "search", target_expr, body, q) }
+    let key: Option<str> = if is_profile_true(raw) || body_has_stored_script(raw) { .None } else { view_cache_key(v, "search", target_expr, body, q) }
     if cached_read(ctx.aux, key) is .Some(found) {
         // A cached reply still respects a pending refresh.
         if !readable(v, v.resolve(target_expr)?, ctx)? {
@@ -873,23 +881,24 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
 }
 
 priv fn view_count_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let raw = parse_body(body)?
     let (targets, bool_err) = literal_targets_view_direct(v, expr, q, false)
     if bool_err is .Some(_) || targets is .Empty || targets is .Missing(_) || targets is .Closed(_) || targets is .NoIndices {
         let err = match move bool_err { .Some(e) => Option.Some(e), .None => literal_error(move targets) }
-        let req = count_request(parse_body(body)?, q)?
+        let req = count_request(raw, q)?
         check_search_dsl(req)?
         let .Some(err) = err else { return .Some(count_json(0, 0)) }
         fail err
     }
     let target_expr = literal_expr(move targets, expr)
-    let key = view_cache_key(v, "count", target_expr, body, q)
+    let key: Option<str> = if body_has_stored_script(raw) { .None } else { view_cache_key(v, "count", target_expr, body, q) }
     if cached_read(ctx.aux, key) is .Some(found) {
         if !readable(v, v.resolve(target_expr)?, ctx)? {
             return .None
         }
         return .Some(json_reply(move found))
     }
-    let req = count_request(parse_body(body)?, q)?
+    let req = count_request(raw, q)?
     let .Some(resp) = view_search(v, ctx, target_expr, req, false)? else { return .None }
     let out = count_json(resp.total_hits, resp.shards.total)
     remember_read(ctx.aux, key, out.body, true)
@@ -909,6 +918,7 @@ priv fn view_one_search(v: View, ctx: ReadContext, target: MsearchTarget, text: 
         .Empty => {
             let req = search_request(body, q)?
             check_search_dsl(req)?
+            req.aggs = resolve_aggs_scripts_top(req.aggs, [], false)?.0
             let _ = seeker_agg.parse_aggs(req.aggs)?
             let merged = literal_empty_search(req, v.node_id)?
             std.sync.Shared.with_mutex(ctx.aux, { mut a => a.search_total += 1 })
@@ -917,6 +927,7 @@ priv fn view_one_search(v: View, ctx: ReadContext, target: MsearchTarget, text: 
         .Fail(err) => {
             let req = search_request(body, q)?
             check_search_dsl(req)?
+            req.aggs = resolve_aggs_scripts_top(req.aggs, [], false)?.0
             let _ = seeker_agg.parse_aggs(req.aggs)?
             fail err
         },

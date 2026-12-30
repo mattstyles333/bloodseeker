@@ -334,3 +334,1415 @@ pub fn BloodseekerEngine.resolve_by_query_script(e: BloodseekerEngine, script: s
     }
     script_parts(script)
 }
+
+priv const MAX_SCRIPT_WALK_DEPTH: u64 = 64
+
+priv fn script_placeholder(ctx: str) -> str {
+    if ctx == "filter" {
+        "true"
+    } else if ctx == "metric_agg" {
+        "_score"
+    } else {
+        "1"
+    }
+}
+
+priv fn script_obj_has_stored_id(v: seeker_core.JsonVal) -> bool {
+    v is .Object { .. } && v.get("id") is .Some(_)
+}
+
+/// Validates a search/agg/sort/field script object and, when `id` is present, either replaces
+/// it with a syntax placeholder (`resolve_ids = false`) or resolves it live (`resolve_ids = true`).
+priv fn resolve_search_script_obj(v: seeker_core.JsonVal, ctx: str, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if !(v is .Object { .. }) {
+        return (v.clone(), false)
+    }
+    if v.get("id") is .None {
+        if v.get("lang") is .Some(lv) {
+            if !(lv is .Str { .. }) {
+                fail script_xcontent_err("[script] lang doesn't support values of type: ${script_json_token(lv)}")
+            }
+        }
+        return (v.clone(), false)
+    }
+    let .Some(id_v) = v.get("id") else { return (v.clone(), false) }
+    let .Str { val: id_s } = id_v else {
+        fail script_xcontent_err("[script] id doesn't support values of type: ${script_json_token(id_v)}")
+    }
+    if v.get("source") is .Some(sv) {
+        if !(sv is .Str { .. }) {
+            fail script_xcontent_err("[script] source doesn't support values of type: ${script_json_token(sv)}")
+        }
+        fail script_xcontent_err("must only use one of [source, id] when specifying a script")
+    }
+    if v.get("inline") is .Some(iv) {
+        if !(iv is .Str { .. }) {
+            fail script_xcontent_err("[script] inline doesn't support values of type: ${script_json_token(iv)}")
+        }
+        fail script_xcontent_err("must only use one of [source, id] when specifying a script")
+    }
+    if v.get("lang") is .Some(lv) {
+        if !(lv is .Str { .. }) {
+            fail script_xcontent_err("[script] lang doesn't support values of type: ${script_json_token(lv)}")
+        }
+        fail bad("illegally specified <lang> for a stored script")
+    }
+    if v.get("options") is .Some(ov) {
+        let .Some(opt_fields) = ov.as_object() else {
+            fail script_xcontent_err("[script] options doesn't support values of type: ${script_json_token(ov)}")
+        }
+        if !opt_fields.is_empty() {
+            fail bad("field [options] cannot be specified using a stored script")
+        }
+    }
+    if v.get("params") is .Some(pv) {
+        if pv.as_object() is .None {
+            fail script_xcontent_err("[script] params doesn't support values of type: ${script_json_token(pv)}")
+        }
+    }
+    let norm_params = match v.get("params") {
+        .Some(p) if p.as_object().is_some() => p.clone(),
+        _ => jobj0(),
+    }
+    if !resolve_ids {
+        return (jo([("source", js(script_placeholder(ctx))), ("params", move norm_params)]), true)
+    }
+    let .Some(sc) = find_stored_script(scripts, id_s) else {
+        fail seeker_core.SeekerError.new(404, "resource_not_found_exception", "unable to find script [$id_s] in cluster state")
+    }
+    if sc.lang != "painless" {
+        fail bad("[${sc.lang}] engine does not know how to handle context [$ctx]")
+    }
+    if sc.source.trim().is_empty() {
+        fail bad("[source] must not be empty")
+    }
+    (jo([("source", js(sc.source)), ("params", move norm_params)]), true)
+}
+
+priv fn resolve_query_or_array(v: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if v is .Array { items } {
+        let out: Vec<seeker_core.JsonVal> = []
+        let changed = false
+        for item in items {
+            let (r, c) = resolve_query_scripts(item, scripts, resolve_ids, depth)?
+            out.push(move r)
+            changed = changed || c
+        }
+        return (if changed { ja(move out) } else { v.clone() }, changed)
+    }
+    resolve_query_scripts(v, scripts, resolve_ids, depth)?
+}
+
+priv fn resolve_inner_hits_entry(v: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if !(v is .Object { .. }) {
+        return (v.clone(), false)
+    }
+    let out = v.clone()
+    let changed = false
+    if v.get("sort") is .Some(sv) {
+        let (r, c) = resolve_sort_scripts(sv, scripts, resolve_ids, depth + 1)?
+        if c {
+            out.set_field("sort", move r)
+            changed = true
+        }
+    }
+    if v.get("script_fields") is .Some(sf) {
+        let (r, c) = resolve_script_fields(sf, scripts, resolve_ids)?
+        if c {
+            out.set_field("script_fields", move r)
+            changed = true
+        }
+    }
+    if v.get("highlight") is .Some(hv) {
+        let (r, c) = resolve_highlight_scripts(hv, scripts, resolve_ids, depth + 1)?
+        if c {
+            out.set_field("highlight", move r)
+            changed = true
+        }
+    }
+    (if changed { move out } else { v.clone() }, changed)
+}
+
+priv fn resolve_inner_hits_scripts(v: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if v is .Array { items } {
+        let out: Vec<seeker_core.JsonVal> = []
+        let changed = false
+        for item in items {
+            let (r, c) = resolve_inner_hits_entry(item, scripts, resolve_ids, depth)?
+            out.push(move r)
+            changed = changed || c
+        }
+        return (if changed { ja(move out) } else { v.clone() }, changed)
+    }
+    resolve_inner_hits_entry(v, scripts, resolve_ids, depth)?
+}
+
+priv fn resolve_knn_clause_scripts(v: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if !(v is .Object { .. }) {
+        return (v.clone(), false)
+    }
+    let out = v.clone()
+    let changed = false
+    // ES shape: { field, query_vector, filter }
+    if v.get("filter") is .Some(fv) {
+        let (r, c) = resolve_query_or_array(fv, scripts, resolve_ids, depth + 1)?
+        if c {
+            out.set_field("filter", move r)
+            changed = true
+        }
+    }
+    // OpenSearch shape: { <field>: { vector, filter } }
+    if v.get("query_vector") is .None {
+        for entry in fields_of(v) {
+            if entry.1 is .Object { .. } && entry.1.get("filter") is .Some(fv) {
+                let (r, c) = resolve_query_or_array(fv, scripts, resolve_ids, depth + 1)?
+                if c {
+                    let sub = entry.1.clone()
+                    sub.set_field("filter", move r)
+                    out.set_field(entry.0, move sub)
+                    changed = true
+                }
+            }
+        }
+    }
+    (if changed { move out } else { v.clone() }, changed)
+}
+
+priv fn resolve_knn_scripts(v: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if v is .Array { items } {
+        let out: Vec<seeker_core.JsonVal> = []
+        let changed = false
+        for item in items {
+            let (r, c) = resolve_knn_clause_scripts(item, scripts, resolve_ids, depth)?
+            out.push(move r)
+            changed = changed || c
+        }
+        return (if changed { ja(move out) } else { v.clone() }, changed)
+    }
+    resolve_knn_clause_scripts(v, scripts, resolve_ids, depth)?
+}
+
+priv fn resolve_nested_sort_scripts(v: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if depth > MAX_SCRIPT_WALK_DEPTH || !(v is .Object { .. }) {
+        return (v.clone(), false)
+    }
+    let out = v.clone()
+    let changed = false
+    if v.get("filter") is .Some(fv) {
+        let (r, c) = resolve_query_scripts(fv, scripts, resolve_ids, depth + 1)?
+        if c {
+            out.set_field("filter", move r)
+            changed = true
+        }
+    }
+    if v.get("nested") is .Some(nv) {
+        let (r, c) = resolve_nested_sort_scripts(nv, scripts, resolve_ids, depth + 1)?
+        if c {
+            out.set_field("nested", move r)
+            changed = true
+        }
+    }
+    (if changed { move out } else { v.clone() }, changed)
+}
+
+priv fn resolve_sort_item_scripts(item: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    resolve_sort_item_scripts_at(item, scripts, resolve_ids, 0)?
+}
+
+priv fn resolve_sort_item_scripts_at(item: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if depth > MAX_SCRIPT_WALK_DEPTH || !(item is .Object { .. }) {
+        return (item.clone(), false)
+    }
+    let out = item.clone()
+    let changed = false
+    if item.get("_script") is .Some(sv) && sv is .Object { .. } {
+        if sv.get("script") is .Some(sc) {
+            let (r, c) = resolve_search_script_obj(sc, "sort", scripts, resolve_ids)?
+            if c {
+                let sub = sv.clone()
+                sub.set_field("script", move r)
+                out.set_field("_script", move sub)
+                changed = true
+            }
+        }
+        return (if changed { move out } else { item.clone() }, changed)
+    }
+    for entry in fields_of(item) {
+        if entry.1 is .Object { .. } {
+            let sub = entry.1.clone()
+            let sub_changed = false
+            if entry.1.get("nested") is .Some(nv) {
+                let (r, c) = resolve_nested_sort_scripts(nv, scripts, resolve_ids, depth + 1)?
+                if c {
+                    sub.set_field("nested", move r)
+                    sub_changed = true
+                }
+            }
+            if entry.1.get("nested_filter") is .Some(nf) {
+                let (r, c) = resolve_query_scripts(nf, scripts, resolve_ids, depth + 1)?
+                if c {
+                    sub.set_field("nested_filter", move r)
+                    sub_changed = true
+                }
+            }
+            if sub_changed {
+                out.set_field(entry.0, move sub)
+                changed = true
+            }
+        }
+    }
+    (if changed { move out } else { item.clone() }, changed)
+}
+
+priv fn resolve_sort_scripts(v: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if depth > MAX_SCRIPT_WALK_DEPTH {
+        return (v.clone(), false)
+    }
+    if v is .Array { items } {
+        let out: Vec<seeker_core.JsonVal> = []
+        let changed = false
+        for item in items {
+            let (r, c) = resolve_sort_item_scripts_at(item, scripts, resolve_ids, depth)?
+            out.push(move r)
+            changed = changed || c
+        }
+        return (if changed { ja(move out) } else { v.clone() }, changed)
+    }
+    resolve_sort_item_scripts_at(v, scripts, resolve_ids, depth)?
+}
+
+priv fn resolve_sort_scripts_top(v: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    resolve_sort_scripts(v, scripts, resolve_ids, 0)?
+}
+
+priv fn resolve_script_fields(v: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if !(v is .Object { .. }) {
+        return (v.clone(), false)
+    }
+    let out = v.clone()
+    let changed = false
+    for entry in fields_of(v) {
+        if entry.1 is .Object { .. } && entry.1.get("script") is .Some(sc) {
+            let (r, c) = resolve_search_script_obj(sc, "field", scripts, resolve_ids)?
+            if c {
+                let sub = entry.1.clone()
+                sub.set_field("script", move r)
+                out.set_field(entry.0, move sub)
+                changed = true
+            }
+        }
+    }
+    (if changed { move out } else { v.clone() }, changed)
+}
+
+priv fn resolve_highlight_field_map(v: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if !(v is .Object { .. }) {
+        return (v.clone(), false)
+    }
+    let out = v.clone()
+    let changed = false
+    for entry in fields_of(v) {
+        if entry.1 is .Object { .. } && entry.1.get("highlight_query") is .Some(hq) {
+            let (r, c) = resolve_query_scripts(hq, scripts, resolve_ids, depth + 1)?
+            if c {
+                let sub = entry.1.clone()
+                sub.set_field("highlight_query", move r)
+                out.set_field(entry.0, move sub)
+                changed = true
+            }
+        }
+    }
+    (if changed { move out } else { v.clone() }, changed)
+}
+
+priv fn resolve_highlight_scripts(v: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if depth > MAX_SCRIPT_WALK_DEPTH || !(v is .Object { .. }) {
+        return (v.clone(), false)
+    }
+    let out = v.clone()
+    let changed = false
+    if v.get("highlight_query") is .Some(hq) {
+        let (r, c) = resolve_query_scripts(hq, scripts, resolve_ids, depth + 1)?
+        if c {
+            out.set_field("highlight_query", move r)
+            changed = true
+        }
+    }
+    if v.get("fields") is .Some(fv) {
+        if fv is .Array { items } {
+            let arr: Vec<seeker_core.JsonVal> = []
+            let arr_changed = false
+            for item in items {
+                let (r, c) = resolve_highlight_field_map(item, scripts, resolve_ids, depth)?
+                arr.push(move r)
+                arr_changed = arr_changed || c
+            }
+            if arr_changed {
+                out.set_field("fields", ja(move arr))
+                changed = true
+            }
+        } else {
+            let (r, c) = resolve_highlight_field_map(fv, scripts, resolve_ids, depth)?
+            if c {
+                out.set_field("fields", move r)
+                changed = true
+            }
+        }
+    }
+    (if changed { move out } else { v.clone() }, changed)
+}
+
+priv fn resolve_rescore_entry(v: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if depth > MAX_SCRIPT_WALK_DEPTH || !(v is .Object { .. }) {
+        return (v.clone(), false)
+    }
+    if v.get("query") is .Some(qv) && qv is .Object { .. } {
+        if qv.get("rescore_query") is .Some(rq) {
+            let (r, c) = resolve_query_scripts(rq, scripts, resolve_ids, depth + 1)?
+            if c {
+                let sub = qv.clone()
+                sub.set_field("rescore_query", move r)
+                let out = v.clone()
+                out.set_field("query", move sub)
+                return (move out, true)
+            }
+        }
+    }
+    (v.clone(), false)
+}
+
+priv fn resolve_rescore_scripts(v: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if v is .Array { items } {
+        let out: Vec<seeker_core.JsonVal> = []
+        let changed = false
+        for item in items {
+            let (r, c) = resolve_rescore_entry(item, scripts, resolve_ids, depth)?
+            out.push(move r)
+            changed = changed || c
+        }
+        return (if changed { ja(move out) } else { v.clone() }, changed)
+    }
+    resolve_rescore_entry(v, scripts, resolve_ids, depth)?
+}
+
+priv fn resolve_hybrid_body_scripts(v: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if depth > MAX_SCRIPT_WALK_DEPTH || !(v is .Object { .. }) {
+        return (v.clone(), false)
+    }
+    if v.get("queries") is .Some(qs) && qs is .Array { items } {
+        let out_arr: Vec<seeker_core.JsonVal> = []
+        let changed = false
+        for item in items {
+            let (r, c) = resolve_query_scripts(item, scripts, resolve_ids, depth + 1)?
+            out_arr.push(move r)
+            changed = changed || c
+        }
+        if changed {
+            let out = v.clone()
+            out.set_field("queries", ja(move out_arr))
+            return (move out, true)
+        }
+    }
+    (v.clone(), false)
+}
+
+priv fn resolve_query_scripts(q: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if depth > MAX_SCRIPT_WALK_DEPTH || !(q is .Object { .. }) {
+        return (q.clone(), false)
+    }
+    let out = q.clone()
+    let changed = false
+    for entry in fields_of(q) {
+        let key = entry.0
+        let body = entry.1
+        if key == "script" && body is .Object { .. } {
+            if body.get("script") is .Some(sc) {
+                let (r, c) = resolve_search_script_obj(sc, "filter", scripts, resolve_ids)?
+                if c {
+                    let sub = body.clone()
+                    sub.set_field("script", move r)
+                    out.set_field(key, move sub)
+                    changed = true
+                }
+            }
+        } else if key == "script_score" && body is .Object { .. } {
+            let sub = body.clone()
+            let sub_changed = false
+            if body.get("query") is .Some(inner_q) {
+                let (r, c) = resolve_query_scripts(inner_q, scripts, resolve_ids, depth + 1)?
+                if c {
+                    sub.set_field("query", move r)
+                    sub_changed = true
+                }
+            }
+            if body.get("script") is .Some(sc) {
+                let (r, c) = resolve_search_script_obj(sc, "score", scripts, resolve_ids)?
+                if c {
+                    sub.set_field("script", move r)
+                    sub_changed = true
+                }
+            }
+            if sub_changed {
+                out.set_field(key, move sub)
+                changed = true
+            }
+        } else if key == "function_score" && body is .Object { .. } {
+            let sub = body.clone()
+            let sub_changed = false
+            if body.get("query") is .Some(inner_q) {
+                let (r, c) = resolve_query_scripts(inner_q, scripts, resolve_ids, depth + 1)?
+                if c {
+                    sub.set_field("query", move r)
+                    sub_changed = true
+                }
+            }
+            if body.get("script_score") is .Some(ss) && ss is .Object { .. } {
+                if ss.get("script") is .Some(sc) {
+                    let (r, c) = resolve_search_script_obj(sc, "score", scripts, resolve_ids)?
+                    if c {
+                        let ss_sub = ss.clone()
+                        ss_sub.set_field("script", move r)
+                        sub.set_field("script_score", move ss_sub)
+                        sub_changed = true
+                    }
+                }
+            }
+            if body.get("functions") is .Some(fns) && fns is .Array { items } {
+                let new_fns: Vec<seeker_core.JsonVal> = []
+                let fns_changed = false
+                for item in items {
+                    if item is .Object { .. } {
+                        let f_sub = item.clone()
+                        let f_changed = false
+                        if item.get("filter") is .Some(fv) {
+                            let (r, c) = resolve_query_scripts(fv, scripts, resolve_ids, depth + 1)?
+                            if c {
+                                f_sub.set_field("filter", move r)
+                                f_changed = true
+                            }
+                        }
+                        if item.get("script_score") is .Some(ss) && ss is .Object { .. } {
+                            if ss.get("script") is .Some(sc) {
+                                let (r, c) = resolve_search_script_obj(sc, "score", scripts, resolve_ids)?
+                                if c {
+                                    let ss_sub = ss.clone()
+                                    ss_sub.set_field("script", move r)
+                                    f_sub.set_field("script_score", move ss_sub)
+                                    f_changed = true
+                                }
+                            }
+                        }
+                        new_fns.push(if f_changed { move f_sub } else { item.clone() })
+                        fns_changed = fns_changed || f_changed
+                    } else {
+                        new_fns.push(item.clone())
+                    }
+                }
+                if fns_changed {
+                    sub.set_field("functions", ja(move new_fns))
+                    sub_changed = true
+                }
+            }
+            if sub_changed {
+                out.set_field(key, move sub)
+                changed = true
+            }
+        } else if key == "terms_set" && body is .Object { .. } {
+            let sub = body.clone()
+            let sub_changed = false
+            for f in fields_of(body) {
+                if f.1 is .Object { .. } && f.1.get("minimum_should_match_script") is .Some(sc) {
+                    let (r, c) = resolve_search_script_obj(sc, "terms_set", scripts, resolve_ids)?
+                    if c {
+                        let fs = f.1.clone()
+                        fs.set_field("minimum_should_match_script", move r)
+                        sub.set_field(f.0, move fs)
+                        sub_changed = true
+                    }
+                }
+            }
+            if sub_changed {
+                out.set_field(key, move sub)
+                changed = true
+            }
+        } else if key == "bool" && body is .Object { .. } {
+            let sub = body.clone()
+            let sub_changed = false
+            for clause in ["must", "filter", "should", "must_not"] {
+                if body.get(clause) is .Some(cv) {
+                    let (r, c) = resolve_query_or_array(cv, scripts, resolve_ids, depth + 1)?
+                    if c {
+                        sub.set_field(clause, move r)
+                        sub_changed = true
+                    }
+                }
+            }
+            if sub_changed {
+                out.set_field(key, move sub)
+                changed = true
+            }
+        } else if key == "dis_max" && body is .Object { .. } {
+            if body.get("queries") is .Some(qs) && qs is .Array { items } {
+                let arr: Vec<seeker_core.JsonVal> = []
+                let arr_changed = false
+                for item in items {
+                    let (r, c) = resolve_query_scripts(item, scripts, resolve_ids, depth + 1)?
+                    arr.push(move r)
+                    arr_changed = arr_changed || c
+                }
+                if arr_changed {
+                    let sub = body.clone()
+                    sub.set_field("queries", ja(move arr))
+                    out.set_field(key, move sub)
+                    changed = true
+                }
+            }
+        } else if key == "constant_score" && body is .Object { .. } {
+            if body.get("filter") is .Some(fv) {
+                let (r, c) = resolve_query_scripts(fv, scripts, resolve_ids, depth + 1)?
+                if c {
+                    let sub = body.clone()
+                    sub.set_field("filter", move r)
+                    out.set_field(key, move sub)
+                    changed = true
+                }
+            }
+        } else if key == "boosting" && body is .Object { .. } {
+            let sub = body.clone()
+            let sub_changed = false
+            for clause in ["positive", "negative"] {
+                if body.get(clause) is .Some(cv) {
+                    let (r, c) = resolve_query_scripts(cv, scripts, resolve_ids, depth + 1)?
+                    if c {
+                        sub.set_field(clause, move r)
+                        sub_changed = true
+                    }
+                }
+            }
+            if sub_changed {
+                out.set_field(key, move sub)
+                changed = true
+            }
+        } else if (key == "nested" || key == "has_child" || key == "has_parent") && body is .Object { .. } {
+            let sub = body.clone()
+            let sub_changed = false
+            if body.get("query") is .Some(inner_q) {
+                let (r, c) = resolve_query_scripts(inner_q, scripts, resolve_ids, depth + 1)?
+                if c {
+                    sub.set_field("query", move r)
+                    sub_changed = true
+                }
+            }
+            if body.get("inner_hits") is .Some(ih) {
+                let (r, c) = resolve_inner_hits_scripts(ih, scripts, resolve_ids, depth + 1)?
+                if c {
+                    sub.set_field("inner_hits", move r)
+                    sub_changed = true
+                }
+            }
+            if sub_changed {
+                out.set_field(key, move sub)
+                changed = true
+            }
+        } else if key == "hybrid" && body is .Object { .. } {
+            let (r, c) = resolve_hybrid_body_scripts(body, scripts, resolve_ids, depth)?
+            if c {
+                out.set_field(key, move r)
+                changed = true
+            }
+        } else if key == "pinned" && body is .Object { .. } {
+            if body.get("organic") is .Some(ov) {
+                let (r, c) = resolve_query_scripts(ov, scripts, resolve_ids, depth + 1)?
+                if c {
+                    let sub = body.clone()
+                    sub.set_field("organic", move r)
+                    out.set_field(key, move sub)
+                    changed = true
+                }
+            }
+        } else if key == "knn" && body is .Object { .. } {
+            let (r, c) = resolve_knn_clause_scripts(body, scripts, resolve_ids, depth)?
+            if c {
+                out.set_field(key, move r)
+                changed = true
+            }
+        } else if key == "wrapper" && body is .Object { .. } {
+            if body.get("query") is .Some(.Str { val: encoded }) {
+                let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(std.bytes.of_str(encoded).view_of(), .Standard)
+                if decoded is .Ok(raw_bytes) {
+                    let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse_bytes(raw_bytes.view_of())
+                    if parsed is .Ok(inner_q) && inner_q is .Object { .. } {
+                        let (resolved_inner, c) = resolve_query_scripts(inner_q, scripts, resolve_ids, depth + 1)?
+                        if c {
+                            let reencoded = std.enc.base64_str(std.bytes.of_str(resolved_inner.to_json()).view_of(), .Standard)
+                            let sub = body.clone()
+                            sub.set_field("query", js(reencoded))
+                            out.set_field(key, move sub)
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (if changed { move out } else { q.clone() }, changed)
+}
+
+priv fn resolve_query_scripts_top(q: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    resolve_query_scripts(q, scripts, resolve_ids, 0)?
+}
+
+priv fn is_stats_metric_agg(kind: str) -> bool {
+    kind == "min" || kind == "max" || kind == "avg" || kind == "sum" || kind == "stats" || kind == "extended_stats" || kind == "value_count"
+}
+
+priv fn is_other_script_agg(kind: str) -> bool {
+    kind == "percentiles" || kind == "terms" || kind == "histogram" || kind == "date_histogram" || kind == "cardinality" || kind == "weighted_avg" || kind == "top_hits"
+}
+
+priv fn resolve_aggs_scripts(aggs: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if depth > MAX_SCRIPT_WALK_DEPTH || !(aggs is .Object { .. }) {
+        return (aggs.clone(), false)
+    }
+    let out = aggs.clone()
+    let changed = false
+    for agg_entry in fields_of(aggs) {
+        if !(agg_entry.1 is .Object { .. }) {
+            continue
+        }
+        let agg_obj = agg_entry.1.clone()
+        let agg_changed = false
+        for kv in fields_of(agg_entry.1) {
+            let kind = kv.0
+            let v = kv.1
+            if kind == "aggs" || kind == "aggregations" {
+                let (r, c) = resolve_aggs_scripts(v, scripts, resolve_ids, depth + 1)?
+                if c {
+                    agg_obj.set_field(kind, move r)
+                    agg_changed = true
+                }
+            } else if (kind == "bucket_script" || kind == "bucket_selector" || kind == "moving_fn") && v is .Object { .. } {
+                if v.get("script") is .Some(sc) {
+                    let (r, c) = resolve_search_script_obj(sc, "aggs", scripts, resolve_ids)?
+                    if c {
+                        let sub = v.clone()
+                        sub.set_field("script", move r)
+                        agg_obj.set_field(kind, move sub)
+                        agg_changed = true
+                    }
+                }
+            } else if kind == "filter" {
+                let (r, c) = resolve_query_scripts(v, scripts, resolve_ids, depth + 1)?
+                if c {
+                    agg_obj.set_field(kind, move r)
+                    agg_changed = true
+                }
+            } else if kind == "filters" && v is .Object { .. } {
+                if v.get("filters") is .Some(fv) {
+                    if fv is .Array { items } {
+                        let arr: Vec<seeker_core.JsonVal> = []
+                        let arr_changed = false
+                        for item in items {
+                            let (r, c) = resolve_query_scripts(item, scripts, resolve_ids, depth + 1)?
+                            arr.push(move r)
+                            arr_changed = arr_changed || c
+                        }
+                        if arr_changed {
+                            let sub = v.clone()
+                            sub.set_field("filters", ja(move arr))
+                            agg_obj.set_field(kind, move sub)
+                            agg_changed = true
+                        }
+                    } else if fv is .Object { .. } {
+                        let fmap = fv.clone()
+                        let map_changed = false
+                        for fe in fields_of(fv) {
+                            let (r, c) = resolve_query_scripts(fe.1, scripts, resolve_ids, depth + 1)?
+                            if c {
+                                fmap.set_field(fe.0, move r)
+                                map_changed = true
+                            }
+                        }
+                        if map_changed {
+                            let sub = v.clone()
+                            sub.set_field("filters", move fmap)
+                            agg_obj.set_field(kind, move sub)
+                            agg_changed = true
+                        }
+                    }
+                }
+            } else if kind == "adjacency_matrix" && v is .Object { .. } {
+                if v.get("filters") is .Some(fv) && fv is .Object { .. } {
+                    let fmap = fv.clone()
+                    let map_changed = false
+                    for fe in fields_of(fv) {
+                        let (r, c) = resolve_query_scripts(fe.1, scripts, resolve_ids, depth + 1)?
+                        if c {
+                            fmap.set_field(fe.0, move r)
+                            map_changed = true
+                        }
+                    }
+                    if map_changed {
+                        let sub = v.clone()
+                        sub.set_field("filters", move fmap)
+                        agg_obj.set_field(kind, move sub)
+                        agg_changed = true
+                    }
+                }
+            } else if is_stats_metric_agg(kind) && v is .Object { .. } {
+                if v.get("script") is .Some(sc) {
+                    let (r, c) = resolve_search_script_obj(sc, "metric_agg", scripts, resolve_ids)?
+                    if c {
+                        let sub = v.clone()
+                        sub.set_field("script", move r)
+                        agg_obj.set_field(kind, move sub)
+                        agg_changed = true
+                    }
+                }
+            } else if is_other_script_agg(kind) && v is .Object { .. } {
+                let sub = v.clone()
+                let sub_changed = false
+                if v.get("script") is .Some(sc) {
+                    let (r, c) = resolve_search_script_obj(sc, "aggs", scripts, resolve_ids)?
+                    if c {
+                        sub.set_field("script", move r)
+                        sub_changed = true
+                    }
+                }
+                if kind == "top_hits" {
+                    if v.get("sort") is .Some(sv) {
+                        let (r, c) = resolve_sort_scripts(sv, scripts, resolve_ids, depth + 1)?
+                        if c {
+                            sub.set_field("sort", move r)
+                            sub_changed = true
+                        }
+                    }
+                    if v.get("script_fields") is .Some(sf) {
+                        let (r, c) = resolve_script_fields(sf, scripts, resolve_ids)?
+                        if c {
+                            sub.set_field("script_fields", move r)
+                            sub_changed = true
+                        }
+                    }
+                    if v.get("highlight") is .Some(hv) {
+                        let (r, c) = resolve_highlight_scripts(hv, scripts, resolve_ids, depth + 1)?
+                        if c {
+                            sub.set_field("highlight", move r)
+                            sub_changed = true
+                        }
+                    }
+                }
+                if sub_changed {
+                    agg_obj.set_field(kind, move sub)
+                    agg_changed = true
+                }
+            }
+        }
+        if agg_changed {
+            out.set_field(agg_entry.0, move agg_obj)
+            changed = true
+        }
+    }
+    (if changed { move out } else { aggs.clone() }, changed)
+}
+
+priv fn resolve_aggs_scripts_top(aggs: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    resolve_aggs_scripts(aggs, scripts, resolve_ids, 0)?
+}
+
+priv fn resolve_collapse_scripts(v: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if !(v is .Object { .. }) {
+        return (v.clone(), false)
+    }
+    if v.get("inner_hits") is .Some(ih) {
+        let (r, c) = resolve_inner_hits_scripts(ih, scripts, resolve_ids, depth + 1)?
+        if c {
+            let out = v.clone()
+            out.set_field("inner_hits", move r)
+            return (move out, true)
+        }
+    }
+    (v.clone(), false)
+}
+
+priv fn resolve_search_body_scripts(body: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if !(body is .Object { .. }) {
+        return (body.clone(), false)
+    }
+    let out = body.clone()
+    let changed = false
+    if body.get("query") is .Some(qv) {
+        let (r, c) = resolve_query_scripts_top(qv, scripts, resolve_ids)?
+        if c {
+            out.set_field("query", move r)
+            changed = true
+        }
+    }
+    if body.get("post_filter") is .Some(pf) {
+        let (r, c) = resolve_query_scripts_top(pf, scripts, resolve_ids)?
+        if c {
+            out.set_field("post_filter", move r)
+            changed = true
+        }
+    }
+    if body.get("sort") is .Some(sv) {
+        let (r, c) = resolve_sort_scripts_top(sv, scripts, resolve_ids)?
+        if c {
+            out.set_field("sort", move r)
+            changed = true
+        }
+    }
+    if body.get("script_fields") is .Some(sf) {
+        let (r, c) = resolve_script_fields(sf, scripts, resolve_ids)?
+        if c {
+            out.set_field("script_fields", move r)
+            changed = true
+        }
+    }
+    if body.get("aggs") is .Some(av) {
+        let (r, c) = resolve_aggs_scripts_top(av, scripts, resolve_ids)?
+        if c {
+            out.set_field("aggs", move r)
+            changed = true
+        }
+    }
+    if body.get("aggregations") is .Some(av) {
+        let (r, c) = resolve_aggs_scripts_top(av, scripts, resolve_ids)?
+        if c {
+            out.set_field("aggregations", move r)
+            changed = true
+        }
+    }
+    if body.get("rescore") is .Some(rv) {
+        let (r, c) = resolve_rescore_scripts(rv, scripts, resolve_ids, 0)?
+        if c {
+            out.set_field("rescore", move r)
+            changed = true
+        }
+    }
+    if body.get("highlight") is .Some(hv) {
+        let (r, c) = resolve_highlight_scripts(hv, scripts, resolve_ids, 0)?
+        if c {
+            out.set_field("highlight", move r)
+            changed = true
+        }
+    }
+    if body.get("collapse") is .Some(cv) {
+        let (r, c) = resolve_collapse_scripts(cv, scripts, resolve_ids, 0)?
+        if c {
+            out.set_field("collapse", move r)
+            changed = true
+        }
+    }
+    if body.get("knn") is .Some(kv) {
+        let (r, c) = resolve_knn_scripts(kv, scripts, resolve_ids, 0)?
+        if c {
+            out.set_field("knn", move r)
+            changed = true
+        }
+    }
+    if body.get("hybrid") is .Some(hy) {
+        let (r, c) = resolve_hybrid_body_scripts(hy, scripts, resolve_ids, 0)?
+        if c {
+            out.set_field("hybrid", move r)
+            changed = true
+        }
+    }
+    (if changed { move out } else { body.clone() }, changed)
+}
+
+priv fn resolve_search_request_scripts(req: seeker_core.SearchRequest, scripts: [seeker_core.StoredScriptDef]) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
+    let out = req.clone()
+    let (q, q_c) = resolve_query_scripts_top(req.query, scripts, true)?
+    if q_c {
+        out.query = move q
+    }
+    if req.post_filter is .Some(pf) {
+        let (r, c) = resolve_query_scripts_top(pf, scripts, true)?
+        if c {
+            out.post_filter = .Some(move r)
+        }
+    }
+    if !req.sort.is_empty() {
+        let sorts: Vec<seeker_core.JsonVal> = []
+        let s_changed = false
+        for item in req.sort {
+            let (r, c) = resolve_sort_item_scripts(item, scripts, true)?
+            sorts.push(move r)
+            s_changed = s_changed || c
+        }
+        if s_changed {
+            out.sort = move sorts
+        }
+    }
+    let (sf, sf_c) = resolve_script_fields(req.script_fields, scripts, true)?
+    if sf_c {
+        out.script_fields = move sf
+    }
+    let (aggs, aggs_c) = resolve_aggs_scripts_top(req.aggs, scripts, true)?
+    if aggs_c {
+        out.aggs = move aggs
+    }
+    if !req.rescore.is_empty() {
+        let rescores: Vec<seeker_core.JsonVal> = []
+        let r_changed = false
+        for item in req.rescore {
+            let (r, c) = resolve_rescore_entry(item, scripts, true, 0)?
+            rescores.push(move r)
+            r_changed = r_changed || c
+        }
+        if r_changed {
+            out.rescore = move rescores
+        }
+    }
+    if req.highlight is .Some(hv) {
+        let (r, c) = resolve_highlight_scripts(hv, scripts, true, 0)?
+        if c {
+            out.highlight = .Some(move r)
+        }
+    }
+    if req.collapse is .Some(cv) {
+        let (r, c) = resolve_collapse_scripts(cv, scripts, true, 0)?
+        if c {
+            out.collapse = .Some(move r)
+        }
+    }
+    if req.knn is .Some(kv) {
+        let (r, c) = resolve_knn_scripts(kv, scripts, true, 0)?
+        if c {
+            out.knn = .Some(move r)
+        }
+    }
+    if req.hybrid is .Some(hy) {
+        let (r, c) = resolve_hybrid_body_scripts(hy, scripts, true, 0)?
+        if c {
+            out.hybrid = .Some(move r)
+        }
+    }
+    move out
+}
+
+// Infallible cache-bypass predicates mirroring every slot walked above.
+
+priv fn query_or_array_has_stored_script(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if v is .Array { items } {
+        for item in items {
+            if query_has_stored_script_at(item, depth) {
+                return true
+            }
+        }
+        return false
+    }
+    query_has_stored_script_at(v, depth)
+}
+
+priv fn inner_hits_entry_has_stored_script(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if !(v is .Object { .. }) {
+        return false
+    }
+    if v.get("sort") is .Some(sv) && sort_has_stored_script_at(sv, depth + 1) {
+        return true
+    }
+    if v.get("script_fields") is .Some(sf) && script_fields_has_stored_script(sf) {
+        return true
+    }
+    if v.get("highlight") is .Some(hv) && highlight_has_stored_script_at(hv, depth + 1) {
+        return true
+    }
+    false
+}
+
+priv fn inner_hits_has_stored_script(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if v is .Array { items } {
+        for item in items {
+            if inner_hits_entry_has_stored_script(item, depth) {
+                return true
+            }
+        }
+        return false
+    }
+    inner_hits_entry_has_stored_script(v, depth)
+}
+
+priv fn knn_clause_has_stored_script(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if !(v is .Object { .. }) {
+        return false
+    }
+    if v.get("filter") is .Some(fv) && query_or_array_has_stored_script(fv, depth + 1) {
+        return true
+    }
+    if v.get("query_vector") is .None {
+        for entry in fields_of(v) {
+            if entry.1 is .Object { .. } && entry.1.get("filter") is .Some(fv) {
+                if query_or_array_has_stored_script(fv, depth + 1) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn knn_has_stored_script(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if v is .Array { items } {
+        for item in items {
+            if knn_clause_has_stored_script(item, depth) {
+                return true
+            }
+        }
+        return false
+    }
+    knn_clause_has_stored_script(v, depth)
+}
+
+priv fn nested_sort_has_stored_script(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if depth > MAX_SCRIPT_WALK_DEPTH || !(v is .Object { .. }) {
+        return false
+    }
+    if v.get("filter") is .Some(fv) && query_has_stored_script_at(fv, depth + 1) {
+        return true
+    }
+    if v.get("nested") is .Some(nv) && nested_sort_has_stored_script(nv, depth + 1) {
+        return true
+    }
+    false
+}
+
+priv fn sort_item_has_stored_script(item: seeker_core.JsonVal, depth: u64) -> bool {
+    if depth > MAX_SCRIPT_WALK_DEPTH || !(item is .Object { .. }) {
+        return false
+    }
+    if item.get("_script") is .Some(sv) && sv is .Object { .. } {
+        return sv.get("script") is .Some(sc) && script_obj_has_stored_id(sc)
+    }
+    for entry in fields_of(item) {
+        if entry.1 is .Object { .. } {
+            if entry.1.get("nested") is .Some(nv) && nested_sort_has_stored_script(nv, depth + 1) {
+                return true
+            }
+            if entry.1.get("nested_filter") is .Some(nf) && query_has_stored_script_at(nf, depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn sort_has_stored_script_at(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if depth > MAX_SCRIPT_WALK_DEPTH {
+        return false
+    }
+    if v is .Array { items } {
+        for item in items {
+            if sort_item_has_stored_script(item, depth) {
+                return true
+            }
+        }
+        return false
+    }
+    sort_item_has_stored_script(v, depth)
+}
+
+priv fn script_fields_has_stored_script(v: seeker_core.JsonVal) -> bool {
+    if !(v is .Object { .. }) {
+        return false
+    }
+    for entry in fields_of(v) {
+        if entry.1 is .Object { .. } && entry.1.get("script") is .Some(sc) && script_obj_has_stored_id(sc) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn highlight_field_map_has_stored_script(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if !(v is .Object { .. }) {
+        return false
+    }
+    for entry in fields_of(v) {
+        if entry.1 is .Object { .. } && entry.1.get("highlight_query") is .Some(hq) {
+            if query_has_stored_script_at(hq, depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn highlight_has_stored_script_at(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if depth > MAX_SCRIPT_WALK_DEPTH || !(v is .Object { .. }) {
+        return false
+    }
+    if v.get("highlight_query") is .Some(hq) && query_has_stored_script_at(hq, depth + 1) {
+        return true
+    }
+    if v.get("fields") is .Some(fv) {
+        if fv is .Array { items } {
+            for item in items {
+                if highlight_field_map_has_stored_script(item, depth) {
+                    return true
+                }
+            }
+        } else if highlight_field_map_has_stored_script(fv, depth) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rescore_entry_has_stored_script(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if depth > MAX_SCRIPT_WALK_DEPTH || !(v is .Object { .. }) {
+        return false
+    }
+    if v.get("query") is .Some(qv) && qv is .Object { .. } {
+        if qv.get("rescore_query") is .Some(rq) {
+            return query_has_stored_script_at(rq, depth + 1)
+        }
+    }
+    false
+}
+
+priv fn rescore_has_stored_script(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if v is .Array { items } {
+        for item in items {
+            if rescore_entry_has_stored_script(item, depth) {
+                return true
+            }
+        }
+        return false
+    }
+    rescore_entry_has_stored_script(v, depth)
+}
+
+priv fn hybrid_body_has_stored_script(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if depth > MAX_SCRIPT_WALK_DEPTH || !(v is .Object { .. }) {
+        return false
+    }
+    if v.get("queries") is .Some(qs) && qs is .Array { items } {
+        for item in items {
+            if query_has_stored_script_at(item, depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn query_has_stored_script_at(q: seeker_core.JsonVal, depth: u64) -> bool {
+    if depth > MAX_SCRIPT_WALK_DEPTH || !(q is .Object { .. }) {
+        return false
+    }
+    for entry in fields_of(q) {
+        let key = entry.0
+        let body = entry.1
+        if key == "script" && body is .Object { .. } {
+            if body.get("script") is .Some(sc) && script_obj_has_stored_id(sc) {
+                return true
+            }
+        } else if key == "script_score" && body is .Object { .. } {
+            if body.get("query") is .Some(inner_q) && query_has_stored_script_at(inner_q, depth + 1) {
+                return true
+            }
+            if body.get("script") is .Some(sc) && script_obj_has_stored_id(sc) {
+                return true
+            }
+        } else if key == "function_score" && body is .Object { .. } {
+            if body.get("query") is .Some(inner_q) && query_has_stored_script_at(inner_q, depth + 1) {
+                return true
+            }
+            if body.get("script_score") is .Some(ss) && ss is .Object { .. } {
+                if ss.get("script") is .Some(sc) && script_obj_has_stored_id(sc) {
+                    return true
+                }
+            }
+            if body.get("functions") is .Some(fns) && fns is .Array { items } {
+                for item in items {
+                    if item is .Object { .. } {
+                        if item.get("filter") is .Some(fv) && query_has_stored_script_at(fv, depth + 1) {
+                            return true
+                        }
+                        if item.get("script_score") is .Some(ss) && ss is .Object { .. } {
+                            if ss.get("script") is .Some(sc) && script_obj_has_stored_id(sc) {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        } else if key == "terms_set" && body is .Object { .. } {
+            for f in fields_of(body) {
+                if f.1 is .Object { .. } && f.1.get("minimum_should_match_script") is .Some(sc) && script_obj_has_stored_id(sc) {
+                    return true
+                }
+            }
+        } else if key == "bool" && body is .Object { .. } {
+            for clause in ["must", "filter", "should", "must_not"] {
+                if body.get(clause) is .Some(cv) && query_or_array_has_stored_script(cv, depth + 1) {
+                    return true
+                }
+            }
+        } else if key == "dis_max" && body is .Object { .. } {
+            if body.get("queries") is .Some(qs) && qs is .Array { items } {
+                for item in items {
+                    if query_has_stored_script_at(item, depth + 1) {
+                        return true
+                    }
+                }
+            }
+        } else if key == "constant_score" && body is .Object { .. } {
+            if body.get("filter") is .Some(fv) && query_has_stored_script_at(fv, depth + 1) {
+                return true
+            }
+        } else if key == "boosting" && body is .Object { .. } {
+            for clause in ["positive", "negative"] {
+                if body.get(clause) is .Some(cv) && query_has_stored_script_at(cv, depth + 1) {
+                    return true
+                }
+            }
+        } else if (key == "nested" || key == "has_child" || key == "has_parent") && body is .Object { .. } {
+            if body.get("query") is .Some(inner_q) && query_has_stored_script_at(inner_q, depth + 1) {
+                return true
+            }
+            if body.get("inner_hits") is .Some(ih) && inner_hits_has_stored_script(ih, depth + 1) {
+                return true
+            }
+        } else if key == "hybrid" && body is .Object { .. } {
+            if hybrid_body_has_stored_script(body, depth) {
+                return true
+            }
+        } else if key == "pinned" && body is .Object { .. } {
+            if body.get("organic") is .Some(ov) && query_has_stored_script_at(ov, depth + 1) {
+                return true
+            }
+        } else if key == "knn" && body is .Object { .. } {
+            if knn_clause_has_stored_script(body, depth) {
+                return true
+            }
+        } else if key == "wrapper" && body is .Object { .. } {
+            if body.get("query") is .Some(.Str { val: encoded }) {
+                let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(std.bytes.of_str(encoded).view_of(), .Standard)
+                if decoded is .Ok(raw_bytes) {
+                    let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse_bytes(raw_bytes.view_of())
+                    if parsed is .Ok(inner_q) && query_has_stored_script_at(inner_q, depth + 1) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn query_has_stored_script(q: seeker_core.JsonVal) -> bool {
+    query_has_stored_script_at(q, 0)
+}
+
+priv fn aggs_has_stored_script_at(aggs: seeker_core.JsonVal, depth: u64) -> bool {
+    if depth > MAX_SCRIPT_WALK_DEPTH || !(aggs is .Object { .. }) {
+        return false
+    }
+    for agg_entry in fields_of(aggs) {
+        if !(agg_entry.1 is .Object { .. }) {
+            continue
+        }
+        for kv in fields_of(agg_entry.1) {
+            let kind = kv.0
+            let v = kv.1
+            if kind == "aggs" || kind == "aggregations" {
+                if aggs_has_stored_script_at(v, depth + 1) {
+                    return true
+                }
+            } else if (kind == "bucket_script" || kind == "bucket_selector" || kind == "moving_fn") && v is .Object { .. } {
+                if v.get("script") is .Some(sc) && script_obj_has_stored_id(sc) {
+                    return true
+                }
+            } else if kind == "filter" {
+                if query_has_stored_script_at(v, depth + 1) {
+                    return true
+                }
+            } else if kind == "filters" && v is .Object { .. } {
+                if v.get("filters") is .Some(fv) {
+                    if fv is .Array { items } {
+                        for item in items {
+                            if query_has_stored_script_at(item, depth + 1) {
+                                return true
+                            }
+                        }
+                    } else if fv is .Object { .. } {
+                        for fe in fields_of(fv) {
+                            if query_has_stored_script_at(fe.1, depth + 1) {
+                                return true
+                            }
+                        }
+                    }
+                }
+            } else if kind == "adjacency_matrix" && v is .Object { .. } {
+                if v.get("filters") is .Some(fv) && fv is .Object { .. } {
+                    for fe in fields_of(fv) {
+                        if query_has_stored_script_at(fe.1, depth + 1) {
+                            return true
+                        }
+                    }
+                }
+            } else if (is_stats_metric_agg(kind) || is_other_script_agg(kind)) && v is .Object { .. } {
+                if v.get("script") is .Some(sc) && script_obj_has_stored_id(sc) {
+                    return true
+                }
+                if kind == "top_hits" {
+                    if v.get("sort") is .Some(sv) && sort_has_stored_script_at(sv, depth + 1) {
+                        return true
+                    }
+                    if v.get("script_fields") is .Some(sf) && script_fields_has_stored_script(sf) {
+                        return true
+                    }
+                    if v.get("highlight") is .Some(hv) && highlight_has_stored_script_at(hv, depth + 1) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn body_has_stored_script(body: seeker_core.JsonVal) -> bool {
+    if !(body is .Object { .. }) {
+        return false
+    }
+    if body.get("query") is .Some(qv) && query_has_stored_script_at(qv, 0) {
+        return true
+    }
+    if body.get("post_filter") is .Some(pf) && query_has_stored_script_at(pf, 0) {
+        return true
+    }
+    if body.get("sort") is .Some(sv) && sort_has_stored_script_at(sv, 0) {
+        return true
+    }
+    if body.get("script_fields") is .Some(sf) && script_fields_has_stored_script(sf) {
+        return true
+    }
+    if body.get("aggs") is .Some(av) && aggs_has_stored_script_at(av, 0) {
+        return true
+    }
+    if body.get("aggregations") is .Some(av) && aggs_has_stored_script_at(av, 0) {
+        return true
+    }
+    if body.get("rescore") is .Some(rv) && rescore_has_stored_script(rv, 0) {
+        return true
+    }
+    if body.get("highlight") is .Some(hv) && highlight_has_stored_script_at(hv, 0) {
+        return true
+    }
+    if body.get("collapse") is .Some(cv) && cv is .Object { .. } {
+        if cv.get("inner_hits") is .Some(ih) && inner_hits_has_stored_script(ih, 0) {
+            return true
+        }
+    }
+    if body.get("knn") is .Some(kv) && knn_has_stored_script(kv, 0) {
+        return true
+    }
+    if body.get("hybrid") is .Some(hy) && hybrid_body_has_stored_script(hy, 0) {
+        return true
+    }
+    false
+}

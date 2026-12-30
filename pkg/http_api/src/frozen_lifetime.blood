@@ -82,9 +82,16 @@ priv fn check_frozen_scroll_req(req: seeker_core.SearchRequest) fails { seeker_c
 /// Opens a frozen scroll context on the exclusive engine gate, ranks every selected shard
 /// at one timestamp, orders compact `(slot, doc, score)` rows, admits the context into
 /// `FrozenScrollStore`, and returns Page 1.
-fn BloodseekerEngine.open_frozen_scroll(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, q: Vec<(str, str)>, keep: i64, now: i64) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+fn BloodseekerEngine.open_frozen_scroll(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, in_req: seeker_core.SearchRequest, q: Vec<(str, str)>, keep: i64, now: i64) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
-    let (names, selection, nested_ok) = e.search_names(expr, req)?
+    let (names, selection, nested_ok) = e.search_names(expr, in_req)?
+    let req = if has_open_selected_shards(e, names.view_of(), selection)? {
+        resolve_search_request_scripts(in_req, e.cm.cluster.stored_scripts.view_of())?
+    } else {
+        let r = in_req.clone()
+        r.aggs = resolve_aggs_scripts_top(in_req.aggs, [], false)?.0
+        r
+    }
     let has_aggs = !fields_of(req.aggs).is_empty()
     let specs = seeker_agg.parse_aggs(req.aggs)?
     for name in names {
