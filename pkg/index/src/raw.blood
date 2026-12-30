@@ -331,15 +331,70 @@ fn Gather.finish(move g: Gather, c: ColRef, src: [u8]) -> seeker_core.TypedCol {
 
 /// The whole column in memory, for a merge.
 fn ColRef.decode(c: ColRef, src: [u8]) -> ColData {
-    let out = ColData.new()
-    if c.kind == COL_ORDS {
-        out.kind = COL_ORDS
-        out.dict = c.dictionary(src)
+    if c.count == 0 {
+        return ColData.new()
+    }
+    if c.kind == COL_INTS {
+        let out = ColData.with_kind_capacity(COL_INTS, c.count, 0)
+        let raw = src[c.vals.off..c.vals.off + c.vals.len]
         for i in 0..c.count {
-            out.ords.push(c.ord_at(src, i))
+            out.ints.push(std.u64.cast_signed(le64(raw, i * 8)))
         }
         return out
     }
+    if c.kind == COL_FLOATS {
+        let out = ColData.with_kind_capacity(COL_FLOATS, c.count, 0)
+        let raw = src[c.vals.off..c.vals.off + c.vals.len]
+        for i in 0..c.count {
+            out.floats.push(std.f64.from_bits(le64(raw, i * 8)))
+        }
+        return out
+    }
+    if c.kind == COL_BOOLS {
+        let out = ColData.with_kind_capacity(COL_BOOLS, c.count, 0)
+        let raw = src[c.vals.off..c.vals.off + c.vals.len]
+        for i in 0..c.count {
+            out.bools.push(raw[i] != 0)
+        }
+        return out
+    }
+    if c.kind == COL_STRS {
+        let out = ColData.with_kind_capacity(COL_STRS, c.count, c.bytes.len)
+        let raw_off = src[c.offs.off..c.offs.off + c.offs.len]
+        let valid = true
+        let prev: u32 = 0
+        for i in 0..c.count + 1 {
+            let o = le32(raw_off, i * 4)
+            if (i > 0 && o < prev) || o.to_u64() > c.bytes.len {
+                valid = false
+                break
+            }
+            prev = o
+        }
+        if valid {
+            out.str_off.clear()
+            for i in 0..c.count + 1 {
+                out.str_off.push(le32(raw_off, i * 4))
+            }
+            out.str_bytes.push_bytes(src[c.bytes.off..c.bytes.off + c.bytes.len])
+            return out
+        }
+        for i in 0..c.count {
+            out.push(.Str { val: c.word(src, i) })
+        }
+        return out
+    }
+    if c.kind == COL_ORDS {
+        let dict = c.dictionary(src)
+        let out = ColData.new_ords(move dict, c.count)
+        let raw = src[c.vals.off..c.vals.off + c.vals.len]
+        for i in 0..c.count {
+            let o = le32(raw, i * 4)
+            out.ords.push(if o.to_u64() < c.dict_count { o } else { 0 })
+        }
+        return out
+    }
+    let out = ColData.new()
     for i in 0..c.count {
         out.push(c.get(src, i))
     }
@@ -551,17 +606,20 @@ fn FieldRef.decode(f: FieldRef, src: [u8]) -> FieldIndex {
     out.dv_start = u32s(src, f.dv_start)
     out.dv_len = u32s(src, f.dv_len)
     out.dv = f.dv.decode(src)
+    out.ints = Vec.with_capacity(f.ints.len / 12)
     for j in 0..f.ints.len / 12 {
         let p = point_at(src, f.ints, j)
         out.ints.push((std.u64.cast_signed(p.0), p.1))
     }
+    out.floats = Vec.with_capacity(f.floats.len / 12)
     for j in 0..f.floats.len / 12 {
         let p = point_at(src, f.floats, j)
         out.floats.push((std.f64.from_bits(p.0), p.1))
     }
-    for entry in f.vectors(src) {
+    let vectors = f.vectors(src)
+    for entry in move vectors {
         out.vector_docs.push(entry.0)
-        out.vectors.push(entry.1.clone())
+        out.vectors.push(move entry.1)
     }
     out
 }
@@ -710,15 +768,13 @@ fn TableRef.decode(t: TableRef, src: [u8]) -> NestedTable {
     out.elem_count = u32s(src, t.elem_count)
     for i in 0..t.cols.len() {
         out.col_at.insert(t.cols[i].field.clone(), i)
-        let val_start = u32s(src, t.cols[i].val_start)
-        let val_len = u32s(src, t.cols[i].val_len)
         if t.cols[i].dense_one {
-            for e in 0..t.cols[i].col.count {
-                val_start.push(e.to_u32())
-                val_len.push(1)
-            }
+            out.cols.push(NestedCol { field: t.cols[i].field.clone(), val_start: [], val_len: [], dense_one: true, data: t.cols[i].col.decode(src) })
+        } else {
+            let val_start = u32s(src, t.cols[i].val_start)
+            let val_len = u32s(src, t.cols[i].val_len)
+            out.cols.push(NestedCol { field: t.cols[i].field.clone(), val_start, val_len, dense_one: false, data: t.cols[i].col.decode(src) })
         }
-        out.cols.push(NestedCol { field: t.cols[i].field.clone(), val_start, val_len, data: t.cols[i].col.decode(src) })
     }
     out
 }

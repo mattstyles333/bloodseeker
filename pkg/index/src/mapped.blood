@@ -378,11 +378,10 @@ fn mapped_segment(path: str) -> std.sync.Shared<Segment> needs { std.sys.Fs } fa
         maps.push_linear(std.sync.Shared.new_mutex(map_file(path)?))
     }
     let read: Result<(Toc, u64), seeker_core.SeekerError> = std.sync.Shared.with_mutex(maps[0], { m => try { (read_toc(m.view_of())?, m.len()) } })
-    let found = match read {
-        .Ok(x) => x.clone(),
+    let (toc, size_bytes) = match move read {
+        .Ok(x) => move x,
         .Err(e) => fail e.clone(),
     }
-    let toc = found.0.clone()
     let field_at: Map<str, u64> = Map.new()
     for i in 0..toc.fields.len() {
         field_at.insert(toc.fields[i].name.clone(), i)
@@ -391,16 +390,17 @@ fn mapped_segment(path: str) -> std.sync.Shared<Segment> needs { std.sys.Fs } fa
     for i in 0..toc.tables.len() {
         table_at.insert(toc.tables[i].path.clone(), i)
     }
+    let Toc { seg_id, doc_ids, bloom, records_off, sorted_off, fields, tables } = move toc
     std.sync.Shared.new(Segment {
-        seg_id: toc.seg_id,
-        size_bytes: found.1,
-        doc_ids: std.mem.take(mut toc.doc_ids),
-        bloom: toc.bloom.clone(),
-        records_off: toc.records_off,
-        sorted_off: toc.sorted_off,
-        fields: std.mem.take(mut toc.fields),
+        seg_id,
+        size_bytes,
+        doc_ids,
+        bloom,
+        records_off,
+        sorted_off,
+        fields,
         field_at,
-        tables: std.mem.take(mut toc.tables),
+        tables,
         table_at,
         maps,
         busy: std.sync.Shared.new_atomic(0u64),

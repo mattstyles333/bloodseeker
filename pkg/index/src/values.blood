@@ -30,6 +30,34 @@ fn ColData.new() -> ColData {
     ColData { kind: 0, ints: [], floats: [], str_bytes: std.bytes.Bytes.new(), str_off: [0], bools: [], mixed: [], ords: [], dict: [] }
 }
 
+/// A new ordinal column with room for `cap` ordinals and its dictionary set.
+fn ColData.new_ords(move dict: Vec<str>, cap: u64) -> ColData {
+    ColData { kind: COL_ORDS, ints: [], floats: [], str_bytes: std.bytes.Bytes.new(), str_off: [0], bools: [], mixed: [], ords: Vec.with_capacity(cap), dict: move dict }
+}
+
+/// A new column of `kind` with room for `cap` values and `str_bytes_cap` string bytes.
+fn ColData.with_kind_capacity(kind: u8, cap: u64, str_bytes_cap: u64) -> ColData {
+    if kind == 0 {
+        return ColData.new()
+    }
+    let c = ColData { kind, ints: [], floats: [], str_bytes: std.bytes.Bytes.new(), str_off: [0], bools: [], mixed: [], ords: [], dict: [] }
+    if kind == COL_INTS {
+        c.ints = Vec.with_capacity(cap)
+    } else if kind == COL_FLOATS {
+        c.floats = Vec.with_capacity(cap)
+    } else if kind == COL_STRS {
+        let off: Vec<u32> = Vec.with_capacity(cap + 1)
+        off.push(0)
+        c.str_off = off
+        c.str_bytes = std.bytes.Bytes.with_capacity(str_bytes_cap)
+    } else if kind == COL_BOOLS {
+        c.bools = Vec.with_capacity(cap)
+    } else if kind == COL_MIXED {
+        c.mixed = Vec.with_capacity(cap)
+    }
+    c
+}
+
 fn ColData.len(c: ColData) -> u64 {
     c.ints.len() + c.floats.len() + c.str_count() + c.bools.len() + c.mixed.len() + c.ords.len()
 }
@@ -90,6 +118,73 @@ fn ColData.expand_ords(mut c: ColData) {
     c.ords = []
     c.dict = []
     c.kind = COL_STRS
+}
+
+/// Turns an ordinal column back into packed strings without boxing each value.
+fn ColData.expand_ords_to_strs(mut c: ColData) {
+    if c.kind != COL_ORDS {
+        return
+    }
+    let total: u64 = 0
+    for o in c.ords {
+        total += c.dict[o.to_u64()].len()
+    }
+    let off: Vec<u32> = Vec.with_capacity(c.ords.len() + 1)
+    off.push(0)
+    let bytes = std.bytes.Bytes.with_capacity(total)
+    for o in c.ords {
+        bytes.push_str(c.dict[o.to_u64()])
+        off.push(bytes.len().to_u32())
+    }
+    c.str_off = off
+    c.str_bytes = bytes
+    c.ords = []
+    c.dict = []
+    c.kind = COL_STRS
+}
+
+/// Whether an ordinal column's dictionary is too large for its value count.
+fn ColData.ords_over_density(c: ColData) -> bool {
+    c.kind == COL_ORDS && c.dict.len() * 2 > c.ords.len() && c.dict.len() > 256
+}
+
+/// Drops dictionary entries that no ordinal references and renumbers the ordinals.
+fn ColData.prune_ords(mut c: ColData) {
+    if c.kind != COL_ORDS || c.dict.is_empty() {
+        return
+    }
+    let used: Vec<bool> = Vec.filled(c.dict.len(), false)
+    let count: u64 = 0
+    for o in c.ords {
+        let idx = o.to_u64()
+        if idx < used.len() && !used[idx] {
+            used[idx] = true
+            count += 1
+        }
+    }
+    if count == c.dict.len() {
+        return
+    }
+    let remap: Vec<u32> = Vec.filled(c.dict.len(), 0)
+    let new_dict: Vec<str> = Vec.with_capacity(count)
+    let dict = std.mem.take(mut c.dict)
+    let i: u64 = 0
+    for w in move dict {
+        if used[i] {
+            remap[i] = new_dict.len().to_u32()
+            new_dict.push(w)
+        }
+        i += 1
+    }
+    c.dict = new_dict
+    for idx in 0..c.ords.len() {
+        let o = c.ords[idx].to_u64()
+        if o < remap.len() {
+            c.ords[idx] = remap[o]
+        } else {
+            c.ords[idx] = 0
+        }
+    }
 }
 
 /// Dictionary-encodes a string column whose values repeat.
@@ -193,8 +288,15 @@ fn ColData.append(mut c: ColData, src: ColData, from: u64, to: u64) {
         return
     }
     if src.kind == COL_ORDS {
-        for i in from..to {
-            c.push(src.get(i))
+        c.accept(COL_STRS)
+        if c.kind == COL_STRS {
+            for i in from..to {
+                c.push_string(src.dict[src.ords[i].to_u64()])
+            }
+        } else {
+            for i in from..to {
+                c.mixed.push(.Str { val: src.dict[src.ords[i].to_u64()].clone() })
+            }
         }
         return
     }
@@ -234,6 +336,17 @@ fn ColData.append(mut c: ColData, src: ColData, from: u64, to: u64) {
                 c.mixed.push(src.mixed[i].clone())
             }
         },
+    }
+}
+
+/// Appends values `from..to` of an ordinal source under `remap`.
+fn ColData.append_mapped_ords(mut c: ColData, src: ColData, from: u64, to: u64, remap: [u32]) {
+    let end = std.num.min(to, src.ords.len())
+    if from >= end {
+        return
+    }
+    for i in from..end {
+        c.ords.push(remap[src.ords[i].to_u64()])
     }
 }
 
