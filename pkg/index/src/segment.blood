@@ -114,7 +114,7 @@ fn MemSegment.add_posting(mut s: MemSegment, field: u64, term: str, doc_id: u32,
     if s.building[field].terms[at].df == 1 {
         let start = s.building[field].terms[at].start
         let end = s.building[field].first_end(at)
-        let data: Vec<u8> = Vec.with_capacity((end - start) * 2)
+        let data: Vec<u8> = Vec.with_capacity(std.num.max((end - start) * 4, 16))
         data.push_bytes(s.building[field].first[start..end])
         s.building[field].terms[at].more = s.building[field].repeated.len()
         s.building[field].repeated.push(data)
@@ -200,21 +200,18 @@ fn MemSegment.seal(mut s: MemSegment) {
         s.fields[i].term_df = Vec.with_capacity(order.len())
         s.fields[i].term_start = Vec.with_capacity(order.len())
         s.fields[i].posts = Vec.with_capacity(post_len)
-        // Reused, so writing a term out allocates nothing.
-        let term = std.bytes.Bytes.new()
         for o in 0..order.len() {
             let t = order[o].1
             let df = building[i].terms[t].df
-            term.clear()
-            term.push_str(order[o].0)
+            let tb: [u8] = order[o].0
             if df == 1 {
                 let start = building[i].terms[t].start
                 let end = building[i].first_end(t)
-                s.fields[i].add_term(term.view_of(), df, building[i].first[start..end])
+                s.fields[i].add_term(tb, df, building[i].first[start..end])
             } else {
                 // Taken, so each posting buffer is freed as soon as it is copied.
                 let data = std.mem.take(mut building[i].repeated[building[i].terms[t].more])
-                s.fields[i].add_term(term.view_of(), df, data.view_of())
+                s.fields[i].add_term(tb, df, data.view_of())
             }
         }
         building[i].terms = []
@@ -227,26 +224,61 @@ fn MemSegment.seal(mut s: MemSegment) {
     s.compact_columns()
 }
 
+fn is_sorted_u32(v: [u32]) -> bool {
+    for i in 1..v.len() {
+        if v[i - 1] > v[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn is_sorted_ints(v: [(i64, u32)]) -> bool {
+    for i in 1..v.len() {
+        if v[i - 1].0 > v[i].0 || (v[i - 1].0 == v[i].0 && v[i - 1].1 > v[i].1) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_sorted_floats(v: [(f64, u32)]) -> bool {
+    for i in 1..v.len() {
+        if !(v[i - 1].0 < v[i].0 || (v[i - 1].0 == v[i].0 && v[i - 1].1 <= v[i].1)) {
+            return false
+        }
+    }
+    true
+}
+
 /// Sorts the arrays a field is searched by.
 fn FieldIndex.order(mut f: FieldIndex) {
-    f.exists.sort()
+    if !is_sorted_u32(f.exists.view_of()) {
+        f.exists.sort()
+    }
     // A merge appends vectors source by source; keep them ascending by document.
-    let by_doc: Vec<(u32, u64)> = []
-    for j in 0..f.vector_docs.len() {
-        by_doc.push((f.vector_docs[j], j))
+    if !f.vector_docs.is_empty() && !is_sorted_u32(f.vector_docs.view_of()) {
+        let by_doc: Vec<(u32, u64)> = []
+        for j in 0..f.vector_docs.len() {
+            by_doc.push((f.vector_docs[j], j))
+        }
+        by_doc.sort()
+        let vector_docs: Vec<u32> = []
+        let vectors: Vec<Vec<f32>> = []
+        for x in by_doc {
+            vector_docs.push(x.0)
+            vectors.push(std.mem.take(mut f.vectors[x.1]))
+        }
+        f.vector_docs = vector_docs
+        f.vectors = vectors
     }
-    by_doc.sort()
-    let vector_docs: Vec<u32> = []
-    let vectors: Vec<Vec<f32>> = []
-    for x in by_doc {
-        vector_docs.push(x.0)
-        vectors.push(std.mem.take(mut f.vectors[x.1]))
+    if f.ints.len() > 1 && !is_sorted_ints(f.ints.view_of()) {
+        f.ints.sort()
     }
-    f.vector_docs = vector_docs
-    f.vectors = vectors
-    f.ints.sort()
-    f.floats.sort_by { a, b =>
-        if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { .Less } else if a.0 == b.0 && a.1 == b.1 { .Equal } else { .Greater }
+    if f.floats.len() > 1 && !is_sorted_floats(f.floats.view_of()) {
+        f.floats.sort_by { a, b =>
+            if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { .Less } else if a.0 == b.0 && a.1 == b.1 { .Equal } else { .Greater }
+        }
     }
 }
 
