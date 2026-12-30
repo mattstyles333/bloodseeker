@@ -57,6 +57,9 @@ priv fn mget_only(c: Call, body: [u8], index: str) -> bool {
 /// The concrete index a request can be applied to by its writer alone; empty when the global
 /// engine is needed.
 priv fn fast_name(v: View, c: Call, body: [u8], checked: CheckedBulk) -> str {
+    if c.segs.len() > 0 && c.segs[0].contains("<") {
+        return ""
+    }
     let n = c.segs.len()
     if n == 0 || n > 3 {
         return ""
@@ -66,8 +69,9 @@ priv fn fast_name(v: View, c: Call, body: [u8], checked: CheckedBulk) -> str {
     if is_point_read(c) {
         let mget = n == 2 && c.segs[1] == "_mget" && mget_only(c, body, c.segs[0])
         if mget {
-            let resolved: Option<str> = try mget_resolve_target(v.cluster, c.segs[0])
-            let .Some(name) = resolved else { return "" }
+            let resolved: Option<(str, str)> = try mget_resolve_target(v.cluster, c.segs[0], 0)
+            let .Some(pair) = resolved else { return "" }
+            let (_, name) = pair
             return if v.find(name) is .Some(_) { name } else { "" }
         }
         let single = n == 3 && (c.segs[1] == "_doc" || c.segs[1] == "_source")

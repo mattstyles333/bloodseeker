@@ -142,7 +142,7 @@ pub fn BloodseekerEngine.bulk(mut e: BloodseekerEngine, default_index: str, body
 /// checks the body before any counters, batching or write work.
 fn BloodseekerEngine.bulk_planned(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>, checked: CheckedBulk, allow_missing_tombstone: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     if !checked.present {
-        let outcome: Result<CheckedBulk, BulkPreflightRefusal> = try check_bulk(default_index, body, q)
+        let outcome: Result<CheckedBulk, BulkPreflightRefusal> = try check_bulk(default_index, body, q, now_ms())
         match outcome {
             .Ok(plan) => return e.bulk_ready(default_index, q, plan, allow_missing_tombstone)?,
             .Err(refusal) => {
@@ -339,11 +339,20 @@ priv fn check_metadata(verb: str, meta: seeker_core.JsonVal, at: u64) fails { se
     }
 }
 
+/// The item's concrete index: an explicit `_index` expanded once, or the already-expanded default.
+priv fn action_index(meta: seeker_core.JsonVal, default_index: str, now: i64) -> str fails { seeker_core.SeekerError } {
+    if meta.get("_index").is_some() {
+        seeker_core.resolve_date_math_index(meta_text(meta, "_index", default_index), now)?
+    } else {
+        default_index.clone()
+    }
+}
+
 /// Appends the action lines to `ops`; a malformed one fails, unusable versioning is recorded.
 /// `physical` keeps every physical line, blanks included, while `counted` tracks the
 /// non-blank numbering `source_at` and the messages use. Blank lines between operations
 /// are skipped; an update's immediate physical line, blank or not, is its source.
-priv fn parse_actions(default_index: str, physical: Vec<view str>, q: Vec<(str, str)>, mut ops: Vec<BulkOp>) fails { seeker_core.SeekerError } {
+priv fn parse_actions(default_index: str, physical: Vec<view str>, q: Vec<(str, str)>, now: i64, mut ops: Vec<BulkOp>) fails { seeker_core.SeekerError } {
     let require_alias = require_alias_param(q)?
     let at: u64 = 0
     let counted: u64 = 0
@@ -408,7 +417,7 @@ priv fn parse_actions(default_index: str, physical: Vec<view str>, q: Vec<(str, 
             at += 1
             counted += 1
         }
-        let index = meta_text(meta, "_index", default_index)
+        let index = action_index(meta, default_index, now)?
         if index.is_empty() {
             fail bad("Action/metadata line [${source_at}] is missing [_index]")
         }
@@ -458,7 +467,7 @@ priv fn parse_actions(default_index: str, physical: Vec<view str>, q: Vec<(str, 
 
 /// The one pure bulk check every path uses: strict UTF-8, line splitting, all actions, then
 /// the ordered item-level request errors. Structural errors keep precedence over them.
-fn check_bulk(default_index: str, body: [u8], q: Vec<(str, str)>) -> CheckedBulk fails { BulkPreflightRefusal } {
+fn check_bulk(default_index: str, body: [u8], q: Vec<(str, str)>, now: i64) -> CheckedBulk fails { BulkPreflightRefusal } {
     // Refused whole: a replaced byte would be stored as something the client never sent.
     let text = try {
         std.text.from_utf8_slice(body)?
@@ -472,8 +481,17 @@ fn check_bulk(default_index: str, body: [u8], q: Vec<(str, str)>) -> CheckedBulk
     if body[body.len() - 1] != '\n' {
         fail BulkPreflightRefusal { error: bad("The bulk request must be terminated by a newline [\n]") }
     }
+    let expanded_default: Result<str, seeker_core.SeekerError> = if default_index.is_empty() {
+        .Ok("")
+    } else {
+        try seeker_core.resolve_date_math_index(default_index, now)
+    }
+    let default_index_eff = match expanded_default {
+        .Ok(v) => v,
+        .Err(err) => fail BulkPreflightRefusal { error: err.clone() },
+    }
     let ops: Vec<BulkOp> = []
-    let parsed: Result<(), seeker_core.SeekerError> = try parse_actions(default_index, bulk_physical_lines(text), q, mut ops)
+    let parsed: Result<(), seeker_core.SeekerError> = try parse_actions(default_index_eff, bulk_physical_lines(text), q, now, mut ops)
     match parsed {
         .Ok(_) => {},
         .Err(err) => fail BulkPreflightRefusal { error: err.clone() },
@@ -838,6 +856,7 @@ fn mget_error(index: str, id: str, err: seeker_core.SeekerError) -> seeker_core.
 }
 
 pub fn BloodseekerEngine.msearch(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let req_now = now_ms()
     let (eff_body, eff_q, _) = resolve_optional_source_payload(body, q, true)?
     let body_text = std.text.from_utf8_lossy(eff_body.view_of())
     let lines = lines_of(body_text)
@@ -848,12 +867,14 @@ pub fn BloodseekerEngine.msearch(mut e: BloodseekerEngine, default_index: str, b
         let header = seeker_core.JsonVal.parse_bytes(lines[at])?
         let text = lines[at + 1]
         at += 2
-        let target = msearch_target(header, default_index)
         let item_options = msearch_item_options(header, url_options)
         let deferred_base = param(eff_q, "scroll") is .Some(_) || param(eff_q, "expand_wildcards") is .Some(_) || header_has_expand_wildcards(header)
         let allow_nested = param(eff_q, "scroll") is .None && param(eff_q, "scroll_id") is .None && param(eff_q, "pit") is .None
         let (line_params, header_nested) = msearch_line_params(header, params)
-        let result: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.one_search_msearch(target, text, line_params, item_options, MsearchItemFlags { allow_nested: allow_nested && header_nested, deferred_base })
+        let result: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try {
+            let target = expand_msearch_target(msearch_target(header, default_index), req_now)?
+            e.one_search_msearch(target, text, line_params, item_options, MsearchItemFlags { allow_nested: allow_nested && header_nested, deferred_base })?
+        }
         match result {
             .Ok(v) => responses.push(msearch_item(.Ok(v.clone()))),
             .Err(err) => responses.push(msearch_item(.Err(err.clone()))),
@@ -902,6 +923,20 @@ fn msearch_index_text(v: seeker_core.JsonVal, depth: u64, mut budget: u64) -> Op
             }
             out.push("}")
             .Some(move out)
+        },
+    }
+}
+
+/// Expands date-math names in one structured `_msearch` target.
+fn expand_msearch_target(t: MsearchTarget, now: i64) -> MsearchTarget fails { seeker_core.SeekerError } {
+    match t {
+        .Expr(s) => .Expr(seeker_core.resolve_date_math_expr(s, now)?),
+        .List(xs) => {
+            let out: Vec<str> = []
+            for x in xs {
+                out.push(seeker_core.resolve_date_math_index(x, now)?)
+            }
+            .List(move out)
         },
     }
 }
@@ -1528,28 +1563,27 @@ priv fn BloodseekerEngine.one_termvectors(mut e: BloodseekerEngine, orig_target:
 }
 
 pub fn BloodseekerEngine.mtermvectors(mut e: BloodseekerEngine, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let req_now = now_ms()
     let specs = mtermvector_specs(body, q)?
     check_vector_indices(specs.view_of(), default_index)?
     // Every target is checked before the first lookup.
     let targets: Vec<VectorTarget> = []
     for w in specs {
-        targets.push(vector_target(e.cm.cluster, w, default_index, { n => e.find(n).is_some() })?)
+        targets.push(vector_target(e.cm.cluster, w, default_index, req_now, { n => e.find(n).is_some() })?)
     }
     let docs: Vec<seeker_core.JsonVal> = []
     let totals: Map<str, Vec<u64>> = Map.new()
     for k in 0..specs.len() {
         match targets[k] {
-            .Index(name) => {
-                let spec_index = sget(specs[k], "_index")
-                let orig_target = if specs[k].get("_index") is .Some(_) { spec_index } else { default_index }
+            .Index(expanded_target, name) => {
                 if specs[k].get("doc") is .None {
-                    let checked_r: Result<str, seeker_core.SeekerError> = try seeker_ingest.resolve_alias_index_routing(e.cm.cluster, orig_target, name, vector_routing(specs[k], q))
+                    let checked_r: Result<str, seeker_core.SeekerError> = try seeker_ingest.resolve_alias_index_routing(e.cm.cluster, expanded_target, name, vector_routing(specs[k], q))
                     if checked_r is .Err(err) {
                         docs.push(failed_vectors(name, specs[k], err))
                         continue
                     }
                 }
-                let res: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.one_termvectors(orig_target, name, sget(specs[k], "_id"), specs[k], q, mut totals)
+                let res: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.one_termvectors(expanded_target, name, sget(specs[k], "_id"), specs[k], q, mut totals)
                 match move res {
                     .Ok(item) => docs.push(move item),
                     .Err(err) => {

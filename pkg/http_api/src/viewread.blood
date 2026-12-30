@@ -167,8 +167,8 @@ priv fn published_get(p: PublishedIndex, id: str, routing: str) -> Option<seeker
     move found
 }
 
-priv fn view_doc(v: View, c: Call) -> Option<HttpResponseData> fails { seeker_core.SeekerError } {
-    let target = c.segs[0].clone()
+priv fn view_doc(v: View, c: Call, index: str) -> Option<HttpResponseData> fails { seeker_core.SeekerError } {
+    let target = index.clone()
     let id = c.segs[2].clone()
     if c.segs[1] == "_doc" {
         if c.method == "GET" || c.method == "HEAD" {
@@ -222,10 +222,10 @@ priv fn view_doc(v: View, c: Call) -> Option<HttpResponseData> fails { seeker_co
 }
 
 /// One `_mget` result from the view. `None` when the engine is needed.
-priv fn view_mget_item(v: View, index: str, w: seeker_core.JsonVal, base: UrlReadOptions, selector: MgetVersion) -> Option<std.bytes.Bytes> fails { seeker_core.SeekerError } {
+priv fn view_mget_item(v: View, index: str, w: seeker_core.JsonVal, base: UrlReadOptions, selector: MgetVersion, now: i64) -> Option<std.bytes.Bytes> fails { seeker_core.SeekerError } {
     let options = mget_read_options(w, base)
     mget_check_index(index)?
-    let target = mget_resolve_target(v.cluster, index)?
+    let (expanded, target) = mget_resolve_target(v.cluster, index, now)?
     let i = v.need(target)?
     let id = sget(w, "_id")
     mget_check_id(id)?
@@ -237,7 +237,7 @@ priv fn view_mget_item(v: View, index: str, w: seeker_core.JsonVal, base: UrlRea
         m_closed = x.closed
         std.sync.Shared.with(x.settings, { s => m_read_blocked = s.read_blocked })
     })
-    let routing = seeker_ingest.resolve_alias_index_routing(v.cluster, index, m_name, mget_item_routing(w, base))?
+    let routing = seeker_ingest.resolve_alias_index_routing(v.cluster, expanded, m_name, mget_item_routing(w, base))?
     if m_closed {
         fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$m_name]")
     }
@@ -261,7 +261,7 @@ priv fn view_mget_item(v: View, index: str, w: seeker_core.JsonVal, base: UrlRea
     .Some(mget_entry(name, id, found, options.source, fields)?)
 }
 
-priv fn view_mget(v: View, default_index: str, body: seeker_core.JsonVal, raw: [u8], q: Vec<(str, str)>, from_source: bool) -> Option<HttpResponseData> fails { seeker_core.SeekerError } {
+priv fn view_mget(v: View, default_index: str, body: seeker_core.JsonVal, raw: [u8], q: Vec<(str, str)>, from_source: bool, now: i64) -> Option<HttpResponseData> fails { seeker_core.SeekerError } {
     let parsed = parse_mget_specs(body)?
     let selectors = mget_selectors(parsed, raw)?
     let effective = mget_params(default_index, q, from_source)?
@@ -270,7 +270,7 @@ priv fn view_mget(v: View, default_index: str, body: seeker_core.JsonVal, raw: [
     let out = mget_open()
     for k in 0..wanted.len() {
         let index = mget_index(wanted[k], default_index)
-        let item: Result<Option<std.bytes.Bytes>, seeker_core.SeekerError> = try view_mget_item(v, index, wanted[k], base, mget_selector_at(selectors, k))
+        let item: Result<Option<std.bytes.Bytes>, seeker_core.SeekerError> = try view_mget_item(v, index, wanted[k], base, mget_selector_at(selectors, k), now)
         match move item {
             .Ok(found) => {
                 let .Some(written) = move found else { return .None }
@@ -282,9 +282,10 @@ priv fn view_mget(v: View, default_index: str, body: seeker_core.JsonVal, raw: [
     .Some(mget_close(move out))
 }
 
-priv fn view_cat_indices(v: View, c: Call) -> HttpResponseData fails { seeker_core.SeekerError } {
+priv fn view_cat_indices(v: View, c: Call, now: i64) -> HttpResponseData fails { seeker_core.SeekerError } {
     let out = cat_indices_table()
-    let filter: str = if c.segs.len() > 2 { c.segs[2].clone() } else { "" }
+    let filter_raw: str = if c.segs.len() > 2 { c.segs[2].clone() } else { "" }
+    let filter = seeker_core.resolve_date_math_expr(filter_raw, now)?
     for name in resolve_admin_targets_view(v, filter, c.q, expand_open_closed(), true)? {
         let i = v.need(name)?
         let meta_blocked = false
@@ -382,17 +383,17 @@ priv fn view_settings(v: View, expr: str, pattern: str, q: Vec<(str, str)>) -> s
     jo(move out)
 }
 
-priv fn point_route(v: View, c: Call, body: [u8]) -> Option<HttpResponseData> fails { seeker_core.SeekerError } {
+priv fn point_route(v: View, c: Call, body: [u8], req_now: i64) -> Option<HttpResponseData> fails { seeker_core.SeekerError } {
     let n = c.segs.len()
-    let index: str = if c.segs[0].starts_with("_") && c.segs[0] != "_all" { "" } else { c.segs[0].clone() }
+    let index_raw: str = if c.segs[0].starts_with("_") && c.segs[0] != "_all" { "" } else { c.segs[0].clone() }
     if c.segs[n - 1] == "_mget" && n <= 2 {
         return match mget_prepared(c, body, true)? {
             .Reply { out } => .Some(out),
-            .Ready { body: parsed, from_source, raw } => view_mget(v, index, parsed, raw.view_of(), c.q, from_source)?,
+            .Ready { body: parsed, from_source, raw } => view_mget(v, index_raw, parsed, raw.view_of(), c.q, from_source, req_now)?,
         }
     }
     if c.segs[0] == "_cat" {
-        return .Some(view_cat_indices(v, c)?)
+        return .Some(view_cat_indices(v, c, req_now)?)
     }
     if c.segs[0] == "_settings" {
         return .Some(ok(view_settings(v, "", if n > 1 { c.segs[1].clone() } else { "" }, c.q)?))
@@ -400,10 +401,11 @@ priv fn point_route(v: View, c: Call, body: [u8]) -> Option<HttpResponseData> fa
     if n == 1 {
         return .Some(ok(view_stats(v, "", c.q)?))
     }
+    let index = seeker_core.resolve_date_math_expr(index_raw, req_now)?
     match c.segs[1] {
         "_stats" => .Some(ok(view_stats(v, index, c.q)?)),
         "_settings" => .Some(ok(view_settings(v, index, if n > 2 { c.segs[2].clone() } else { "" }, c.q)?)),
-        _ => view_doc(v, c)?,
+        _ => view_doc(v, c, index)?,
     }
 }
 
@@ -1035,7 +1037,7 @@ priv fn view_one_search(v: View, ctx: ReadContext, target: MsearchTarget, text: 
     }
 }
 
-priv fn view_msearch(v: View, ctx: ReadContext, default_index: str, body: [u8], q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+priv fn view_msearch(v: View, ctx: ReadContext, default_index: str, body: [u8], q: Vec<(str, str)>, req_now: i64) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let (eff_body, eff_q, _) = resolve_optional_source_payload(body, q, true)?
     let body_text = std.text.from_utf8_lossy(eff_body.view_of())
     let lines = lines_of(body_text)
@@ -1044,14 +1046,16 @@ priv fn view_msearch(v: View, ctx: ReadContext, default_index: str, body: [u8], 
     let at: u64 = 0
     while at + 1 < lines.len() {
         let header = seeker_core.JsonVal.parse_bytes(lines[at])?
-        let target = msearch_target(header, default_index)
         let item_options = msearch_item_options(header, url_options)
         let deferred_base = param(eff_q, "scroll") is .Some(_) || param(eff_q, "expand_wildcards") is .Some(_) || header_has_expand_wildcards(header)
         let text = lines[at + 1]
         at += 2
         let allow_nested = param(eff_q, "scroll") is .None && param(eff_q, "scroll_id") is .None && param(eff_q, "pit") is .None
         let (line_params, header_nested) = msearch_line_params(header, params)
-        let result: Result<Option<seeker_core.JsonVal>, seeker_core.SeekerError> = try view_one_search(v, ctx, target, text, line_params, allow_nested && header_nested, item_options, deferred_base)
+        let result: Result<Option<seeker_core.JsonVal>, seeker_core.SeekerError> = try {
+            let target = expand_msearch_target(msearch_target(header, default_index), req_now)?
+            view_one_search(v, ctx, target, text, line_params, allow_nested && header_nested, item_options, deferred_base)?
+        }
         match result {
             .Ok(found) => {
                 let .Some(item) = found else { return .None }
@@ -1180,7 +1184,7 @@ priv fn view_vectors(v: View, ctx: ReadContext, target: str, body: seeker_core.J
     .Some(move out)
 }
 
-priv fn view_mtermvectors(v: View, ctx: ReadContext, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+priv fn view_mtermvectors(v: View, ctx: ReadContext, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, req_now: i64) -> Option<HttpResponseData> needs { std.sys.Clock } fails { seeker_core.SeekerError } {
     let specs = mtermvector_specs(body, q)?
     let names: Vec<str> = []
     for spec in specs {
@@ -1188,8 +1192,8 @@ priv fn view_mtermvectors(v: View, ctx: ReadContext, default_index: str, body: s
         if default_index.is_empty() && spec.get("_index") is .None {
             return .None
         }
-        let target = vector_target(v.cluster, spec, default_index, { n => v.find(n).is_some() })?
-        let .Index(name) = target else { return .None }
+        let target = vector_target(v.cluster, spec, default_index, req_now, { n => v.find(n).is_some() })?
+        let .Index(_, name) = target else { return .None }
         if v.find(name) is .Some(i) {
             let closed = false
             let read_blocked = false
@@ -1211,19 +1215,24 @@ priv fn view_mtermvectors(v: View, ctx: ReadContext, default_index: str, body: s
     .Some(ok(jo([("docs", ja(move docs))])))
 }
 
-priv fn view_route(v: View, ctx: ReadContext, c: Call, body: [u8]) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+priv fn view_route(v: View, ctx: ReadContext, c: Call, body: [u8], req_now: i64) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let single = c.segs.len() == 1
-    let target: str = if single { "" } else { c.segs[0].clone() }
+    let target_raw: str = if single { "" } else { c.segs[0].clone() }
     let op: str = if single { c.segs[0].clone() } else { c.segs[1].clone() }
+    if op == "_msearch" {
+        return view_msearch(v, ctx, target_raw, body, c.q, req_now)?
+    }
+    if op == "_mtermvectors" {
+        return view_mtermvectors(v, ctx, target_raw, parse_body(body)?, c.q, req_now)?
+    }
+    let target = seeker_core.resolve_date_math_expr(target_raw, req_now)?
     match op {
         "_search" => view_search_reply(v, ctx, target, body, c.q)?,
         "_count" => view_count_reply(v, ctx, target, body, c.q)?,
-        "_msearch" => view_msearch(v, ctx, target, body, c.q)?,
         "_analyze" => {
             let .Some(found) = view_analyze(v, target, parse_body(body)?)? else { return .None }
             .Some(ok(found))
         },
-        "_mtermvectors" => view_mtermvectors(v, ctx, target, parse_body(body)?, c.q)?,
         "_termvectors" => {
             let .Some(found) = view_vectors(v, ctx, target, single_vector_body(parse_body(body)?, c.q), c.q)? else { return .None }
             .Some(ok(found))
@@ -1266,14 +1275,15 @@ fn answer_from_view(view: std.sync.Shared<View>, ctx: ReadContext, r: Inbound, b
     if r.early is .Some(_) || (!point && !is_view_read(r.call)) {
         return .None
     }
+    let req_now = now_ms()
     let out: Option<HttpResponseData> = .None
     std.sync.Shared.with(view, { v =>
         // Outside a split server these stay with the engine, which authorizes and replicates.
         if !point || v.split {
             let result: Result<Option<HttpResponseData>, seeker_core.SeekerError> = if point {
-                if r.unpacked is .Some(bytes) { try point_route(v, r.call, bytes.view_of()) } else { try point_route(v, r.call, body) }
+                if r.unpacked is .Some(bytes) { try point_route(v, r.call, bytes.view_of(), req_now) } else { try point_route(v, r.call, body, req_now) }
             } else {
-                if r.unpacked is .Some(bytes) { try view_route(v, ctx, r.call, bytes.view_of()) } else { try view_route(v, ctx, r.call, body) }
+                if r.unpacked is .Some(bytes) { try view_route(v, ctx, r.call, bytes.view_of(), req_now) } else { try view_route(v, ctx, r.call, body, req_now) }
             }
             out = match move result {
                 .Ok(found) => found,

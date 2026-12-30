@@ -831,8 +831,56 @@ priv fn BloodseekerEngine.check_alias_action_blocks(e: BloodseekerEngine, body: 
     }
 }
 
+priv fn normalize_alias_datemath_field(v: seeker_core.JsonVal, now: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    match v {
+        .Str { val } => js(seeker_core.resolve_date_math_expr(val, now)?),
+        .Array { items } => {
+            let out: Vec<seeker_core.JsonVal> = []
+            for item in items {
+                if item.as_str() is .Some(s) {
+                    out.push(js(seeker_core.resolve_date_math_index(s, now)?))
+                } else {
+                    out.push(item.clone())
+                }
+            }
+            ja(move out)
+        },
+        _ => v.clone(),
+    }
+}
+
+priv fn normalize_alias_datemath(body: seeker_core.JsonVal, now: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let norm = body.clone()
+    let .Some(listed) = body.get("actions") else { return norm }
+    let .Some(actions) = listed.as_array() else { return norm }
+    let actions_out: Vec<seeker_core.JsonVal> = []
+    for entry in actions {
+        let entry_out = entry.clone()
+        for kv in fields_of(entry) {
+            let kind = kv.0.clone()
+            let cfg = kv.1.clone()
+            if cfg.as_object() is .None {
+                continue
+            }
+            let cfg_out = cfg.clone()
+            if cfg.get("index") is .Some(v) {
+                let expanded = normalize_alias_datemath_field(v, now)?
+                cfg_out.set_field("index", expanded)
+            }
+            if cfg.get("indices") is .Some(v) {
+                let expanded = normalize_alias_datemath_field(v, now)?
+                cfg_out.set_field("indices", expanded)
+            }
+            entry_out.set_field(kind, cfg_out)
+        }
+        actions_out.push(entry_out)
+    }
+    norm.set_field("actions", ja(move actions_out))
+    norm
+}
+
 /// Applies `_aliases` actions atomically: all of them, or none.
-pub fn BloodseekerEngine.alias_actions(mut e: BloodseekerEngine, body: seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.alias_actions(mut e: BloodseekerEngine, body: seeker_core.JsonVal) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let valid: Result<(), seeker_core.SeekerError> = try seeker_ingest.validate_destructive_aliases(body)
     match valid {
         .Ok(_) => {},
@@ -847,7 +895,15 @@ pub fn BloodseekerEngine.alias_actions(mut e: BloodseekerEngine, body: seeker_co
         e.pre_effect_refused = true
         fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "destructive alias action [remove_index] is not supported with configured Raft peers")
     }
-    let blk: Result<(), seeker_core.SeekerError> = try e.check_alias_action_blocks(body)
+    let normalized: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try normalize_alias_datemath(body, now_ms())
+    let norm_body = match normalized {
+        .Ok(v) => v,
+        .Err(err) => {
+            e.pre_effect_refused = true
+            fail err.clone()
+        },
+    }
+    let blk: Result<(), seeker_core.SeekerError> = try e.check_alias_action_blocks(norm_body)
     match blk {
         .Ok(_) => {},
         .Err(err) => {
@@ -856,7 +912,7 @@ pub fn BloodseekerEngine.alias_actions(mut e: BloodseekerEngine, body: seeker_co
         },
     }
     let next = e.cm.cluster.clone()
-    let applied: Result<(), seeker_core.SeekerError> = try seeker_ingest.apply_alias_actions(mut next, body)
+    let applied: Result<(), seeker_core.SeekerError> = try seeker_ingest.apply_alias_actions(mut next, norm_body)
     match applied {
         .Ok(_) => {},
         .Err(err) => {
@@ -882,13 +938,13 @@ pub fn BloodseekerEngine.alias_actions(mut e: BloodseekerEngine, body: seeker_co
         }
     }
     e.cm.save_state()?
-    e.replicate_op(("POST", "/_aliases", ""), body.to_json())
+    e.replicate_op(("POST", "/_aliases", ""), norm_body.to_json())
 }
 
 /// One raw `_aliases` write body: wire duplicate check, one parse, then the atomic apply
 /// (whose parsed structural guard runs before the clone). A wire or parse refusal happens
 /// before install and is marked like a clone refusal; post-install failures are not.
-pub fn BloodseekerEngine.alias_request(mut e: BloodseekerEngine, body: [u8]) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.alias_request(mut e: BloodseekerEngine, body: [u8]) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let checked: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try {
         check_alias_wire(body)?
         let parsed = parse_body(body)?

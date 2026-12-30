@@ -4,7 +4,7 @@ namespace seeker_http
 
 /// A concrete index to read, or the reply that takes the item's place.
 enum VectorTarget {
-    Index(str),
+    Index(str, str),
     Failed(seeker_core.JsonVal),
 }
 
@@ -27,8 +27,13 @@ fn check_vector_indices(specs: [seeker_core.JsonVal], default_index: str) -> () 
 /// The item's index. Only a concrete name or an alias of one index is read; patterns and lists
 /// name nothing, so an item never widens to other indices. An alias of several indices refuses
 /// the whole request.
-fn vector_target(cluster: seeker_core.ClusterState, spec: seeker_core.JsonVal, default_index: str, exists: (str) -> bool) -> VectorTarget fails { seeker_core.SeekerError } {
-    let name: str = if spec.get("_index") is .Some(_) { sget(spec, "_index") } else { default_index.clone() }
+fn vector_target(cluster: seeker_core.ClusterState, spec: seeker_core.JsonVal, default_index: str, now: i64, exists: (str) -> bool) -> VectorTarget fails { seeker_core.SeekerError } {
+    let raw_name: str = if spec.get("_index") is .Some(_) { sget(spec, "_index") } else { default_index.clone() }
+    let expanded_res: Result<str, seeker_core.SeekerError> = try seeker_core.resolve_date_math_index(raw_name, now)
+    let name: str = match expanded_res {
+        .Ok(v) => v,
+        .Err(err) => return .Failed(failed_vectors(raw_name, spec, err)),
+    }
     let names: Vec<str> = []
     if !name.is_empty() && name != "_all" && !name.contains("*") && !name.contains(",") && !name.starts_with("-") && name.trim() == name {
         for n in seeker_ingest.resolve_indices(cluster, name) {
@@ -52,7 +57,7 @@ fn vector_target(cluster: seeker_core.ClusterState, spec: seeker_core.JsonVal, d
     if spec.get("doc") is .None && spec.get("_id") is .Some(_) && sget(spec, "_id").is_empty() {
         return .Failed(failed_vectors(names[0], spec, seeker_core.SeekerError.new(400, "illegal_argument_exception", "Ids can't be empty")))
     }
-    .Index(names[0].clone())
+    .Index(name, names[0].clone())
 }
 
 fn failed_vectors(index: str, spec: seeker_core.JsonVal, err: seeker_core.SeekerError) -> seeker_core.JsonVal {

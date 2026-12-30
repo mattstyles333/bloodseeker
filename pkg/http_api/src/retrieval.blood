@@ -460,14 +460,14 @@ priv fn mget_item_routing(w: seeker_core.JsonVal, base: UrlReadOptions) -> str {
 
 /// One `_mget` result: a document, or the error its index or stored copy raised. The merged
 /// mapping is reused for every result of the same concrete index in the request.
-priv fn BloodseekerEngine.mget_item(e: BloodseekerEngine, index: str, w: seeker_core.JsonVal, base: UrlReadOptions, selector: MgetVersion, mut mappings: Vec<(u64, seeker_core.IndexMapping)>) -> std.bytes.Bytes fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.mget_item(e: BloodseekerEngine, index: str, now: i64, w: seeker_core.JsonVal, base: UrlReadOptions, selector: MgetVersion, mut mappings: Vec<(u64, seeker_core.IndexMapping)>) -> std.bytes.Bytes fails { seeker_core.SeekerError } {
     let options = mget_read_options(w, base)
     mget_check_index(index)?
-    let target = mget_resolve_target(e.cm.cluster, index)?
+    let (expanded, target) = mget_resolve_target(e.cm.cluster, index, now)?
     let i = e.need(target)?
     let id = sget(w, "_id")
     mget_check_id(id)?
-    let routing = seeker_ingest.resolve_alias_index_routing(e.cm.cluster, index, e.indices[i].name, mget_item_routing(w, base))?
+    let routing = seeker_ingest.resolve_alias_index_routing(e.cm.cluster, expanded, e.indices[i].name, mget_item_routing(w, base))?
     let (shard, found) = e.mget_realtime(i, id, routing)?
     if selector.version is .Some(_) {
         match mget_version_item(selector, e.indices[i].name, id, e.indices[i].uuid, shard, found) {
@@ -506,7 +506,7 @@ fn check_mget_fields(q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
 }
 
 /// The `_mget` reply; plain stored sources stay copied unparsed.
-fn BloodseekerEngine.mget_reply(e: BloodseekerEngine, default_index: str, body: seeker_core.JsonVal, raw: [u8], q: Vec<(str, str)>, from_source: bool) -> HttpResponseData fails { seeker_core.SeekerError } {
+fn BloodseekerEngine.mget_reply(e: BloodseekerEngine, default_index: str, body: seeker_core.JsonVal, raw: [u8], q: Vec<(str, str)>, from_source: bool, req_now: i64) -> HttpResponseData fails { seeker_core.SeekerError } {
     let parsed = parse_mget_specs(body)?
     let selectors = mget_selectors(parsed, raw)?
     let effective = mget_params(default_index, q, from_source)?
@@ -516,7 +516,7 @@ fn BloodseekerEngine.mget_reply(e: BloodseekerEngine, default_index: str, body: 
     let mappings: Vec<(u64, seeker_core.IndexMapping)> = []
     for k in 0..wanted.len() {
         let index = mget_index(wanted[k], default_index)
-        let item: Result<std.bytes.Bytes, seeker_core.SeekerError> = try e.mget_item(index, wanted[k], base, mget_selector_at(selectors, k), mut mappings)
+        let item: Result<std.bytes.Bytes, seeker_core.SeekerError> = try e.mget_item(index, req_now, wanted[k], base, mget_selector_at(selectors, k), mut mappings)
         mget_push(mut out, k, index, sget(wanted[k], "_id"), item)
     }
     mget_close(move out)
