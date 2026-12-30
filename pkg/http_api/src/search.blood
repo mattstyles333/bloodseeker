@@ -537,6 +537,8 @@ struct ShardOut {
     pub sort_types: Vec<Option<str>>,
     /// Set when this shard fails its query, or cannot show the source of its hits.
     pub blocked: Option<BlockedShard>,
+    /// Measured shard profile timings when `req.profile` is true.
+    pub profile: Option<ShardProfile>,
 }
 
 fn BloodseekerEngine.search_shard(e: BloodseekerEngine, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>, fields: Option<seeker_query.SearchFields>, pinned_mapping: Option<seeker_core.IndexMapping>) -> ShardOut fails { seeker_core.SeekerError } {
@@ -558,6 +560,30 @@ fn BloodseekerEngine.search_shard(e: BloodseekerEngine, t: (u64, u64, u64), loca
     }
     let mapping = e.merged_mapping(t.1)
     search_reader_optional(e.indices[t.1].shards[t.2], t.2.to_u32(), local, specs, has_aggs, now, mapping, fields)?
+}
+
+/// Sequential profiled counterpart to `search_shard`. Kept separate so `search_shard`
+/// remains pure for `std.tasks.par_map`.
+fn BloodseekerEngine.search_shard_profiled(e: BloodseekerEngine, t: (u64, u64, u64), local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>, fields: Option<seeker_query.SearchFields>, pinned_mapping: Option<seeker_core.IndexMapping>) -> ShardOut needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    if refused is .Some(error) {
+        return refused_shard(local, t.2.to_u32(), error)
+    }
+    if pinned_mapping is .Some(m) {
+        let .Some(pin) = e.indices[t.1].pin else { fail e.pin_unavailable(t.1) }
+        let shard_opt: Option<std.sync.Shared<PublishedShard>> = .None
+        std.sync.Shared.with(pin, { p =>
+            unused_published_shard(std.mem.replace(mut shard_opt, .Some(std.sync.Shared.share(p.shards[t.2]))))
+        })
+        let .Some(shard) = move shard_opt else { fail e.pin_unavailable(t.1) }
+        let ran: Result<ShardOut, seeker_core.SeekerError> = try profiled_published_shard_search(shard, t.2.to_u32(), local, specs, has_aggs, now, m, fields)
+        published_shard_release(move shard)
+        return match move ran {
+            .Ok(found) => found,
+            .Err(err) => fail err.clone(),
+        }
+    }
+    let mapping = e.merged_mapping(t.1)
+    profiled_search_reader(e.indices[t.1].shards[t.2], t.2.to_u32(), local, specs, has_aggs, now, mapping, fields)?
 }
 
 /// A field sort's name and options; `.None` for special keys and non-field sorts.
@@ -744,7 +770,7 @@ priv fn finish_reader<R: ?Discard + seeker_core.ShardReader>(reader: R, shard: u
     } else {
         shard_sort_types(reader, mapping, local.sort, now)?
     }
-    ShardOut { response: move resp, collapse_keys: std.mem.replace(mut out.collapse_keys, []), aggs: move aggs, suggest: out.suggest.clone(), sort_types: move types, blocked: move blocked }
+    ShardOut { response: move resp, collapse_keys: std.mem.replace(mut out.collapse_keys, []), aggs: move aggs, suggest: out.suggest.clone(), sort_types: move types, blocked: move blocked, profile: .None }
 }
 
 /// Refuses a merge that would order strings against numbers or dates at any sort
@@ -784,6 +810,7 @@ fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<se
     let suggest: Option<seeker_core.JsonVal> = .None
     let blocked: Vec<Option<BlockedShard>> = []
     let groups: Vec<Vec<str>> = []
+    let profiles: Vec<ShardProfile> = []
     let dedup = dedups_groups(req)
     let any_blocked = false
     let refused: u32 = 0
@@ -806,6 +833,9 @@ fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<se
         }
         if dedup {
             groups.push(std.mem.replace(mut outs[k].collapse_keys, []))
+        }
+        if std.mem.replace(mut outs[k].profile, .None) is .Some(prof) {
+            profiles.push(move prof)
         }
         responses.push(std.mem.replace(mut outs[k].response, seeker_core.SearchResponse.new(1)))
     }
@@ -838,6 +868,9 @@ fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<se
     }
     if has_aggs {
         merged.aggregations = .Some(seeker_agg.reduce_aggs(specs, states)?)
+    }
+    if req.profile && !profiles.is_empty() {
+        merged.profile = .Some(build_profile_json(node, profiles))
     }
     (move merged, move keys)
 }
@@ -902,10 +935,11 @@ priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str,
     }
     let outs: Vec<ShardOut> = []
     for t in targets {
-        let done: Result<ShardOut, seeker_core.SeekerError> = if use_mapped {
-            try e.search_shard(t, locals[t.0], specs, has_aggs, now, refusals[t.0], fields[t.0], pinned_mappings[t.0])
+        let f_opt: Option<seeker_query.SearchFields> = if use_mapped { fields[t.0].clone() } else { .None }
+        let done: Result<ShardOut, seeker_core.SeekerError> = if req.profile {
+            try e.search_shard_profiled(t, locals[t.0], specs, has_aggs, now, refusals[t.0], f_opt, pinned_mappings[t.0])
         } else {
-            try e.search_shard(t, locals[t.0], specs, has_aggs, now, refusals[t.0], .None, pinned_mappings[t.0])
+            try e.search_shard(t, locals[t.0], specs, has_aggs, now, refusals[t.0], f_opt, pinned_mappings[t.0])
         }
         outs.push(done?)
     }
@@ -1028,11 +1062,13 @@ priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: 
     if req.rank is .Some(rank) {
         let plan = rrf_plan(body, req, rank)
         let lists: Vec<Vec<seeker_core.SearchHit>> = []
+        let sub_profiles: Vec<Option<seeker_core.JsonVal>> = []
         for one in plan.requests {
             let found = e.search(target, one)?
             lists.push(found.hits.clone())
+            sub_profiles.push(found.profile.clone())
         }
-        resp = rrf_reply(req, plan, lists)
+        resp = rrf_reply(req, plan, lists, sub_profiles)
     } else if num_or_scroll(q) is .Some(ttl) {
         let keep = seeker_core.parse_interval_ms(ttl)?
         if req.size == 0 {
@@ -1083,7 +1119,7 @@ fn rrf_plan(body: seeker_core.JsonVal, req: seeker_core.SearchRequest, rank: see
 }
 
 /// Reciprocal rank fusion of the plan's result lists.
-fn rrf_reply(req: seeker_core.SearchRequest, plan: RrfPlan, lists: Vec<Vec<seeker_core.SearchHit>>) -> seeker_core.SearchResponse {
+fn rrf_reply(req: seeker_core.SearchRequest, plan: RrfPlan, lists: Vec<Vec<seeker_core.SearchHit>>, sub_profiles: Vec<Option<seeker_core.JsonVal>>) -> seeker_core.SearchResponse {
     let resp = seeker_core.SearchResponse.new(0)
     let fused = seeker_vector.rrf_fuse(lists, plan.constant, plan.window)
     resp.total_hits = fused.len()
@@ -1091,6 +1127,9 @@ fn rrf_reply(req: seeker_core.SearchRequest, plan: RrfPlan, lists: Vec<Vec<seeke
         if k >= req.from && resp.hits.len() < req.size {
             resp.hits.push(fused[k].clone())
         }
+    }
+    if req.profile {
+        resp.profile = merge_rrf_profiles(sub_profiles)
     }
     resp
 }
@@ -1114,6 +1153,7 @@ fn count_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.S
     }
     // It returns no hits, and keeps the whole-request window check.
     req.read_view = false
+    req.profile = false
     req.size = 0
     req.track_total_hits = std.i64.MAX
     req.aggs = jobj0()

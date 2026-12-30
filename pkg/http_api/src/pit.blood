@@ -463,11 +463,13 @@ priv fn BloodseekerEngine.pit_search_with_view(e: BloodseekerEngine, expr: str, 
     if req.rank is .Some(rank) {
         let plan = rrf_plan(body, req, rank)
         let lists: Vec<Vec<seeker_core.SearchHit>> = []
+        let sub_profiles: Vec<Option<seeker_core.JsonVal>> = []
         for one in plan.requests {
             let found = e.frozen_search(k, one, now, live_view)?
             lists.push(found.hits.clone())
+            sub_profiles.push(found.profile.clone())
         }
-        resp = rrf_reply(req, plan, lists)
+        resp = rrf_reply(req, plan, lists, sub_profiles)
     } else {
         resp = e.frozen_search(k, req, now, live_view)?
     }
@@ -524,7 +526,7 @@ priv fn pit_current_mapping(e: BloodseekerEngine, i: u64, p_mapping: seeker_core
     }
 }
 
-priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, req: seeker_core.SearchRequest, now: i64, live_view: Option<std.sync.Shared<View>>) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, req: seeker_core.SearchRequest, now: i64, live_view: Option<std.sync.Shared<View>>) -> seeker_core.SearchResponse needs { std.sys.Clock } fails { seeker_core.SeekerError } {
     let has_aggs = !fields_of(req.aggs).is_empty()
     let specs = seeker_agg.parse_aggs(req.aggs)?
     let count = e.pits.contexts[k].indices.len()
@@ -564,12 +566,20 @@ priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, req: seeke
         let .Some(base_mapping) = move p_mapping else { fail seeker_core.SeekerError.internal("missing frozen mapping") }
         let current_mapping = pit_current_mapping(e, i, base_mapping, live_view)
         current_mappings.push(current_mapping.clone())
-        let done: Option<Result<Vec<ShardOut>, seeker_core.SeekerError>> = .None
-        std.sync.Shared.with(e.pits.contexts[k].indices[n].frozen, { p =>
-            let ran: Result<Vec<ShardOut>, seeker_core.SeekerError> = try frozen_shards(p, req, local, specs, has_aggs, now, refused, current_window, current_mapping)
-            done = .Some(move ran)
-        })
-        let .Some(ran) = std.mem.replace(mut done, .None) else { fail seeker_core.SeekerError.internal("shard search did not run") }
+        let ran: Result<Vec<ShardOut>, seeker_core.SeekerError> = if req.profile {
+            let frozen_shared: std.sync.Shared<PublishedIndex> = std.sync.Shared.share(e.pits.contexts[k].indices[n].frozen)
+            let res: Result<Vec<ShardOut>, seeker_core.SeekerError> = try frozen_shards_profiled(frozen_shared, req, local, specs, has_aggs, now, refused, current_window, current_mapping)
+            published_release(move frozen_shared)
+            move res
+        } else {
+            let done: Option<Result<Vec<ShardOut>, seeker_core.SeekerError>> = .None
+            std.sync.Shared.with(e.pits.contexts[k].indices[n].frozen, { p =>
+                let inner: Result<Vec<ShardOut>, seeker_core.SeekerError> = try frozen_shards(p, req, local, specs, has_aggs, now, refused, current_window, current_mapping)
+                done = .Some(move inner)
+            })
+            let .Some(inner) = std.mem.replace(mut done, .None) else { fail seeker_core.SeekerError.internal("shard search did not run") }
+            move inner
+        }
         match move ran {
             .Ok(found) => outs.append_move(std.mem.replace(mut found, [])),
             .Err(err) => fail err.clone(),
@@ -638,6 +648,51 @@ priv fn frozen_shards(p: PublishedIndex, req: seeker_core.SearchRequest, local: 
             continue
         }
         outs.push(published_shard_search(p.shards[s], s.to_u32(), local, specs, has_aggs, now, current_mapping, .None)?)
+    }
+    move outs
+}
+
+/// Profiled counterpart to `frozen_shards`: executes each shard outside `Shared.with`
+/// so `std.sys.Clock.now()` measures real per-shard query and aggregation timings.
+priv fn frozen_shards_profiled(frozen: std.sync.Shared<PublishedIndex>, req: seeker_core.SearchRequest, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>, current_window: u64, current_mapping: seeker_core.IndexMapping) -> Vec<ShardOut> needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    if !source_checked(req) && (req.from > current_window || req.size > current_window - req.from) {
+        fail bad("Result window is too large, from + size must be less than or equal to: [$current_window]")
+    }
+    let refusal = refused.clone()
+    let shard_count: u64 = 0
+    std.sync.Shared.with(frozen, { p =>
+        shard_count = p.shards.len()
+        if source_checked(req) && refusal is .None {
+            let bounds = seeker_query.malformed_range_bounds(local.query, local.post_filter)
+            if !bounds.is_empty() {
+                let mappings: Vec<seeker_core.IndexMapping> = [current_mapping.clone()]
+                for s in 0..p.shards.len() {
+                    std.sync.Shared.with(p.shards[s], { h => mappings.push(h.mapping().clone()) })
+                }
+                refusal = bound_refusal(bounds.view_of(), mappings.view_of())
+            }
+        }
+    })
+    if source_checked(req) && refusal is .None {
+        refusal = index_root_refusal(req, current_window)
+    }
+    let outs: Vec<ShardOut> = []
+    for s in 0..shard_count {
+        if refusal is .Some(error) {
+            outs.push(refused_shard(local, s.to_u32(), error))
+            continue
+        }
+        let shard_opt: Option<std.sync.Shared<PublishedShard>> = .None
+        std.sync.Shared.with(frozen, { p =>
+            unused_published_shard(std.mem.replace(mut shard_opt, .Some(std.sync.Shared.share(p.shards[s]))))
+        })
+        let .Some(shard) = move shard_opt else { fail seeker_core.SeekerError.internal("shard search did not run") }
+        let ran: Result<ShardOut, seeker_core.SeekerError> = try profiled_published_shard_search(shard, s.to_u32(), local, specs, has_aggs, now, current_mapping, .None)
+        published_shard_release(move shard)
+        match move ran {
+            .Ok(found) => outs.push(move found),
+            .Err(err) => fail err.clone(),
+        }
     }
     move outs
 }

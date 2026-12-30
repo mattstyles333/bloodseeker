@@ -1,0 +1,539 @@
+namespace seeker_http
+
+/// Wall-clock timing for one top-level non-pipeline shard aggregation.
+struct AggTiming {
+    pub name: str,
+    pub kind: str,
+    pub time_ns: u64,
+    pub doc_count: u64,
+}
+
+/// Real measured execution timings for one shard search.
+struct ShardProfile {
+    pub index: str,
+    pub shard: u32,
+    pub query_type: str,
+    pub query_desc: str,
+    pub query_ns: u64,
+    pub matched_count: u64,
+    pub collector_name: str,
+    pub collector_reason: str,
+    pub aggs: Vec<AggTiming>,
+}
+
+/// Saturating nanosecond difference between two monotonic clock readings.
+fn elapsed_ns(start: u64, end: u64) -> u64 {
+    if end >= start { end - start } else { 0 }
+}
+
+priv fn is_sole_score_desc(sort: [seeker_core.JsonVal]) -> bool {
+    if sort.len() != 1 {
+        return false
+    }
+    let item = sort[0]
+    if item.as_str() is .Some(name) {
+        return name == "_score"
+    }
+    if item.as_object() is .Some(fields) && fields.len() == 1 && fields[0].0 == "_score" {
+        let opt = fields[0].1
+        if opt.as_str() is .Some(dir) {
+            return std.text.lower(dir) == "desc"
+        }
+        if opt.get("order") is .Some(.Str { val }) {
+            return std.text.lower(val) == "desc"
+        }
+        return true
+    }
+    false
+}
+
+/// Collector name and reason matching OpenSearch 2.19.2 profile output.
+fn collector_info(req: seeker_core.SearchRequest) -> (str, str) {
+    if req.size == 0 {
+        ("TotalHitCountCollector", "search_count")
+    } else if !req.sort.is_empty() && !is_sole_score_desc(req.sort.view_of()) {
+        ("TopFieldCollector", "search_top_hits")
+    } else {
+        ("SimpleTopScoreDocCollector", "search_top_hits")
+    }
+}
+
+/// OpenSearch-style aggregator class name for a parsed aggregation kind.
+fn agg_profile_type(kind: str) -> str {
+    match kind {
+        "terms" => "TermsAggregator",
+        "avg" => "AvgAggregator",
+        "sum" => "SumAggregator",
+        "min" => "MinAggregator",
+        "max" => "MaxAggregator",
+        "stats" => "StatsAggregator",
+        "extended_stats" => "ExtendedStatsAggregator",
+        "value_count" => "ValueCountAggregator",
+        "cardinality" => "CardinalityAggregator",
+        "percentiles" => "PercentilesAggregator",
+        "histogram" => "HistogramAggregator",
+        "date_histogram" => "DateHistogramAggregator",
+        "range" => "RangeAggregator",
+        "filter" => "FilterAggregator",
+        "filters" => "FiltersAggregator",
+        "global" => "GlobalAggregator",
+        "nested" => "NestedAggregator",
+        "top_hits" => "TopHitsAggregator",
+        _ => "${kind}_aggregator",
+    }
+}
+
+/// Serializes one shard profile to OpenSearch 2.19.2 ProfileShardResult JSON.
+fn shard_profile_json(node_id: str, sp: ShardProfile) -> seeker_core.JsonVal {
+    let query_entry = jo([
+        ("type", js(sp.query_type)),
+        ("description", js(sp.query_desc)),
+        ("time_in_nanos", ju(sp.query_ns)),
+        ("breakdown", jo([
+            ("score", ju(sp.query_ns)),
+            ("score_count", ju(sp.matched_count)),
+        ])),
+    ])
+    let collector_entry = jo([
+        ("name", js(sp.collector_name)),
+        ("reason", js(sp.collector_reason)),
+        ("time_in_nanos", ju(0)),
+    ])
+    let search_entry = jo([
+        ("query", ja([move query_entry])),
+        ("rewrite_time", ju(0)),
+        ("collector", ja([move collector_entry])),
+    ])
+    let agg_entries: Vec<seeker_core.JsonVal> = []
+    for a in sp.aggs {
+        agg_entries.push(jo([
+            ("type", js(agg_profile_type(a.kind))),
+            ("description", js(a.name)),
+            ("time_in_nanos", ju(a.time_ns)),
+            ("breakdown", jo([
+                ("collect", ju(a.time_ns)),
+                ("collect_count", ju(a.doc_count)),
+            ])),
+        ]))
+    }
+    jo([
+        ("id", js("[$node_id][${sp.index}][${sp.shard}]")),
+        ("inbound_network_time_in_millis", ju(0)),
+        ("outbound_network_time_in_millis", ju(0)),
+        ("searches", ja([move search_entry])),
+        ("aggregations", ja(move agg_entries)),
+    ])
+}
+
+/// Builds the top-level `profile` response object from collected shard profiles.
+fn build_profile_json(node_id: str, profiles: Vec<ShardProfile>) -> seeker_core.JsonVal {
+    let shards: Vec<seeker_core.JsonVal> = []
+    for sp in profiles {
+        shards.push(shard_profile_json(node_id, sp))
+    }
+    jo([("shards", ja(move shards))])
+}
+
+/// Groups RRF subrequest shard profiles by shard `"id"` (preserving first-seen order),
+/// concatenating `"searches"` entries while keeping only the first subrequest's
+/// `"aggregations"` per shard ID.
+fn merge_rrf_profiles(profiles: Vec<Option<seeker_core.JsonVal>>) -> Option<seeker_core.JsonVal> {
+    let ids: Vec<str> = []
+    let searches_by_id: Vec<Vec<seeker_core.JsonVal>> = []
+    let aggs_by_id: Vec<Vec<seeker_core.JsonVal>> = []
+    let has_aggs_by_id: Vec<bool> = []
+    let base_by_id: Vec<seeker_core.JsonVal> = []
+    for opt in profiles {
+        let .Some(prof) = opt else { continue }
+        let .Some(.Array { items }) = prof.get("shards") else { continue }
+        for shard_val in items {
+            let .Some(.Str { val: id }) = shard_val.get("id") else { continue }
+            let pos: Option<u64> = .None
+            for i in 0..ids.len() {
+                if ids[i] == id {
+                    pos = .Some(i)
+                    break
+                }
+            }
+            let idx: u64 = match pos {
+                .Some(existing) => existing,
+                .None => {
+                    let next = ids.len()
+                    ids.push(id.clone())
+                    searches_by_id.push([])
+                    aggs_by_id.push([])
+                    has_aggs_by_id.push(false)
+                    base_by_id.push(shard_val.clone())
+                    next
+                },
+            }
+            if shard_val.get("searches") is .Some(.Array { items: s_items }) {
+                for s in s_items {
+                    searches_by_id[idx].push(s.clone())
+                }
+            }
+            if !has_aggs_by_id[idx] {
+                if shard_val.get("aggregations") is .Some(.Array { items: a_items }) {
+                    for a in a_items {
+                        aggs_by_id[idx].push(a.clone())
+                    }
+                    has_aggs_by_id[idx] = true
+                }
+            }
+        }
+    }
+    if ids.is_empty() {
+        return .None
+    }
+    let out_shards: Vec<seeker_core.JsonVal> = []
+    for i in 0..ids.len() {
+        let entry = base_by_id[i].clone()
+        entry.set_field("searches", ja(std.mem.replace(mut searches_by_id[i], [])))
+        entry.set_field("aggregations", ja(std.mem.replace(mut aggs_by_id[i], [])))
+        out_shards.push(move entry)
+    }
+    .Some(jo([("shards", ja(move out_shards))]))
+}
+
+priv fn copy_obj_fields(src: seeker_core.JsonVal, mut dst: Vec<(str, seeker_core.JsonVal)>) {
+    if src.as_object() is .Some(entries) {
+        for e in entries {
+            dst.push((e.0.clone(), e.1.clone()))
+        }
+    }
+}
+
+/// Profiled execution of a direct `ShardReader` (engine live shards).
+/// Runs `std.sys.Clock.now()` outside any `Shared.with` closure and preserves exact
+/// `accumulate_checked` precedence: `check_agg_mappings` > hard `SeekerError` >
+/// `ZeroHitWindow` > `SourceDisabled` > `Complete`.
+fn profiled_search_reader<R: ?Discard + seeker_core.ShardReader>(reader: R, shard: u32, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, mapping: seeker_core.IndexMapping, fields: Option<seeker_query.SearchFields>) -> ShardOut needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    let (query_type, query_desc) = seeker_query.describe_query(local)
+    let (collector_name, collector_reason) = collector_info(local)
+    let t0 = std.sys.Clock.now()
+    let mapped_types: Vec<Option<str>> = []
+    let out: seeker_query.ShardSearchOutput = if fields is .Some(f) {
+        mapped_types = seeker_query.mapped_sort_types(f, local.sort)?
+        seeker_query.execute_search_mapped(reader, local, now, mapping, f)?
+    } else {
+        seeker_query.execute_search_with_mapping(reader, local, now, mapping)?
+    }
+    let query_ns = elapsed_ns(t0, std.sys.Clock.now())
+    let matched_count = out.matched_count
+    let aggs: Vec<seeker_agg.ShardAggState> = []
+    let agg_timings: Vec<AggTiming> = []
+    let failure: Option<seeker_core.SeekerError> = .None
+    if has_aggs {
+        let matched: Vec<(u32, f64)> = []
+        for d in out.matched_docs {
+            matched.push((d.doc_id, d.score))
+        }
+        let check_source = source_checked(local)
+        seeker_agg.check_agg_mappings(reader, specs.view_of())?
+        let merged_state_fields: Vec<(str, seeker_core.JsonVal)> = []
+        let saw_zero_window: Option<seeker_core.SeekerError> = .None
+        let saw_source_disabled = false
+        for spec in specs {
+            if seeker_agg.is_pipeline_kind(spec.kind) {
+                continue
+            }
+            let ta0 = std.sys.Clock.now()
+            let outcome: seeker_agg.ShardAggOutcome = if check_source {
+                seeker_agg.accumulate_search_outcome(reader, [spec.clone()], matched.view_of(), now, local.read_view)?
+            } else {
+                .Complete { state: seeker_agg.accumulate_shard_view(reader, [spec.clone()], matched.view_of(), now, local.read_view)? }
+            }
+            let time_ns = elapsed_ns(ta0, std.sys.Clock.now())
+            match move outcome {
+                .ZeroHitWindow { error } => {
+                    if saw_zero_window is .None {
+                        saw_zero_window = .Some(move error)
+                    }
+                },
+                .SourceDisabled => {
+                    saw_source_disabled = true
+                },
+                .Complete { state } => {
+                    copy_obj_fields(state.state_json, mut merged_state_fields)
+                    agg_timings.push(AggTiming {
+                        name: spec.name.clone(),
+                        kind: spec.kind.clone(),
+                        time_ns,
+                        doc_count: matched_count,
+                    })
+                },
+            }
+        }
+        if saw_zero_window is .Some(err) {
+            failure = .Some(move err)
+        } else if saw_source_disabled {
+            failure = .Some(source_failure(reader.index_name()))
+        } else {
+            aggs.push(seeker_agg.ShardAggState { state_json: jo(move merged_state_fields) })
+        }
+    }
+    let blocked: Option<BlockedShard> = if failure is .Some(_) || (!out.hits.is_empty() && source_blocked(reader, local)) {
+        .Some(BlockedShard { index: reader.index_name(), shard, query: move failure })
+    } else {
+        .None
+    }
+    let resp = seeker_core.SearchResponse.new(1)
+    resp.total_hits = out.total_hits
+    resp.total_relation = out.total_relation.clone()
+    resp.max_score = out.max_score
+    resp.hits = std.mem.replace(mut out.hits, [])
+    let types = if resp.hits.is_empty() {
+        []
+    } else if !mapped_types.is_empty() {
+        mapped_types
+    } else {
+        shard_sort_types(reader, mapping, local.sort, now)?
+    }
+    let prof = ShardProfile {
+        index: reader.index_name(),
+        shard,
+        query_type,
+        query_desc,
+        query_ns,
+        matched_count,
+        collector_name,
+        collector_reason,
+        aggs: move agg_timings,
+    }
+    ShardOut {
+        response: move resp,
+        collapse_keys: std.mem.replace(mut out.collapse_keys, []),
+        aggs: move aggs,
+        suggest: out.suggest.clone(),
+        sort_types: move types,
+        blocked: move blocked,
+        profile: .Some(move prof),
+    }
+}
+
+/// Profiled execution of a `PublishedShard`, calling `std.sys.Clock.now()` strictly
+/// outside `std.sync.Shared.with` closures.
+fn profiled_published_shard_search(shard: std.sync.Shared<PublishedShard>, shard_id: u32, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, mapping: seeker_core.IndexMapping, fields: Option<seeker_query.SearchFields>) -> ShardOut needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    let (query_type, query_desc) = seeker_query.describe_query(local)
+    let (collector_name, collector_reason) = collector_info(local)
+    let t0 = std.sys.Clock.now()
+    let (out, types, source_is_blocked, index_name) = published_shard_query_only(shard, local, now, mapping, fields)?
+    let query_ns = elapsed_ns(t0, std.sys.Clock.now())
+    let matched_count = out.matched_count
+    let aggs: Vec<seeker_agg.ShardAggState> = []
+    let agg_timings: Vec<AggTiming> = []
+    let failure: Option<seeker_core.SeekerError> = .None
+    if has_aggs {
+        let matched: Vec<(u32, f64)> = []
+        for d in out.matched_docs {
+            matched.push((d.doc_id, d.score))
+        }
+        let check_source = source_checked(local)
+        published_shard_check_aggs(shard, specs)?
+        let merged_state_fields: Vec<(str, seeker_core.JsonVal)> = []
+        let saw_zero_window: Option<seeker_core.SeekerError> = .None
+        let saw_source_disabled = false
+        for spec in specs {
+            if seeker_agg.is_pipeline_kind(spec.kind) {
+                continue
+            }
+            let ta0 = std.sys.Clock.now()
+            let outcome = published_shard_agg_one(shard, spec, matched, now, local.read_view, check_source)?
+            let time_ns = elapsed_ns(ta0, std.sys.Clock.now())
+            match move outcome {
+                .ZeroHitWindow { error } => {
+                    if saw_zero_window is .None {
+                        saw_zero_window = .Some(move error)
+                    }
+                },
+                .SourceDisabled => {
+                    saw_source_disabled = true
+                },
+                .Complete { state } => {
+                    copy_obj_fields(state.state_json, mut merged_state_fields)
+                    agg_timings.push(AggTiming {
+                        name: spec.name.clone(),
+                        kind: spec.kind.clone(),
+                        time_ns,
+                        doc_count: matched_count,
+                    })
+                },
+            }
+        }
+        if saw_zero_window is .Some(err) {
+            failure = .Some(move err)
+        } else if saw_source_disabled {
+            failure = .Some(source_failure(index_name))
+        } else {
+            aggs.push(seeker_agg.ShardAggState { state_json: jo(move merged_state_fields) })
+        }
+    }
+    let blocked: Option<BlockedShard> = if failure is .Some(_) || source_is_blocked {
+        .Some(BlockedShard { index: index_name.clone(), shard: shard_id, query: move failure })
+    } else {
+        .None
+    }
+    let resp = seeker_core.SearchResponse.new(1)
+    resp.total_hits = out.total_hits
+    resp.total_relation = out.total_relation.clone()
+    resp.max_score = out.max_score
+    resp.hits = std.mem.replace(mut out.hits, [])
+    let prof = ShardProfile {
+        index: index_name,
+        shard: shard_id,
+        query_type,
+        query_desc,
+        query_ns,
+        matched_count,
+        collector_name,
+        collector_reason,
+        aggs: move agg_timings,
+    }
+    ShardOut {
+        response: move resp,
+        collapse_keys: std.mem.replace(mut out.collapse_keys, []),
+        aggs: move aggs,
+        suggest: out.suggest.clone(),
+        sort_types: move types,
+        blocked: move blocked,
+        profile: .Some(move prof),
+    }
+}
+
+/// Profiled frozen scroll ranking for `ordinal` of a frozen `PublishedIndex`.
+/// All `std.sys.Clock.now()` calls run outside `std.sync.Shared.with`.
+fn profiled_frozen_rank_shard(frozen: std.sync.Shared<PublishedIndex>, ordinal: u64, effective_mapping: seeker_core.IndexMapping, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> (ShardOut, seeker_query.ScrollRank) needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    let shard_opt: Option<std.sync.Shared<PublishedShard>> = .None
+    let guard_err: Option<seeker_core.SeekerError> = .None
+    std.sync.Shared.with(frozen, { p =>
+        if ordinal >= p.shards.len() {
+            guard_err = .Some(seeker_core.SeekerError.internal("frozen rank shard ordinal is out of range"))
+        } else if p.mapping_state == .Unproven {
+            guard_err = .Some(seeker_core.SeekerError.internal("frozen scroll rank requires proven mapping"))
+        } else {
+            unused_published_shard(std.mem.replace(mut shard_opt, .Some(std.sync.Shared.share(p.shards[ordinal]))))
+        }
+    })
+    if guard_err is .Some(err) {
+        unused_published_shard(move shard_opt)
+        fail err.clone()
+    }
+    let .Some(shard) = move shard_opt else {
+        fail seeker_core.SeekerError.internal("frozen rank shard did not run")
+    }
+    let ran: Result<(ShardOut, seeker_query.ScrollRank), seeker_core.SeekerError> = try profiled_frozen_rank_one(shard, ordinal.to_u32(), effective_mapping, local, specs, has_aggs, now)
+    published_shard_release(move shard)
+    match move ran {
+        .Ok(found) => move found,
+        .Err(err) => fail err.clone(),
+    }
+}
+
+priv fn profiled_frozen_rank_one(shard: std.sync.Shared<PublishedShard>, shard_id: u32, effective_mapping: seeker_core.IndexMapping, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64) -> (ShardOut, seeker_query.ScrollRank) needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    let (query_type, query_desc) = seeker_query.describe_query(local)
+    let (collector_name, collector_reason) = collector_info(local)
+    let mapping = effective_mapping.clone()
+    let t0 = std.sys.Clock.now()
+    let q_res: Result<(seeker_query.ScrollRank, Vec<Option<str>>, bool, str), seeker_core.SeekerError> = std.sync.Shared.with(shard, { h =>
+        let inner: Result<(seeker_query.ScrollRank, Vec<Option<str>>, bool, str), seeker_core.SeekerError> = try {
+            let rank = seeker_query.rank_scroll(h, local, now, mapping)?
+            let types: Vec<Option<str>> = if rank.docs.is_empty() { [] } else { shard_sort_types(h, mapping, local.sort, now)? }
+            let blocked_src = !rank.docs.is_empty() && source_blocked(h, local)
+            let index_name = h.index_name()
+            (move rank, move types, blocked_src, move index_name)
+        }
+        move inner
+    })
+    let query_ns = elapsed_ns(t0, std.sys.Clock.now())
+    let (rank, types, blocked_src, index_name) = match move q_res {
+        .Ok(found) => move found,
+        .Err(err) => fail err.clone(),
+    }
+    let total = rank.docs.len()
+    let relation: str = "eq"
+    if local.track_total_hits >= 0 && total > local.track_total_hits.to_u64() {
+        total = local.track_total_hits.to_u64()
+        relation = "gte"
+    }
+    let matched_count = rank.matched_count
+    let aggs: Vec<seeker_agg.ShardAggState> = []
+    let agg_timings: Vec<AggTiming> = []
+    let failure: Option<seeker_core.SeekerError> = .None
+    if has_aggs {
+        let matched: Vec<(u32, f64)> = []
+        for d in rank.matched_docs {
+            matched.push((d.doc_id, d.score))
+        }
+        let check_source = source_checked(local)
+        published_shard_check_aggs(shard, specs)?
+        let merged_state_fields: Vec<(str, seeker_core.JsonVal)> = []
+        let saw_zero_window: Option<seeker_core.SeekerError> = .None
+        let saw_source_disabled = false
+        for spec in specs {
+            if seeker_agg.is_pipeline_kind(spec.kind) {
+                continue
+            }
+            let ta0 = std.sys.Clock.now()
+            let outcome = published_shard_agg_one(shard, spec, matched, now, local.read_view, check_source)?
+            let time_ns = elapsed_ns(ta0, std.sys.Clock.now())
+            match move outcome {
+                .ZeroHitWindow { error } => {
+                    if saw_zero_window is .None {
+                        saw_zero_window = .Some(move error)
+                    }
+                },
+                .SourceDisabled => {
+                    saw_source_disabled = true
+                },
+                .Complete { state } => {
+                    copy_obj_fields(state.state_json, mut merged_state_fields)
+                    agg_timings.push(AggTiming {
+                        name: spec.name.clone(),
+                        kind: spec.kind.clone(),
+                        time_ns,
+                        doc_count: matched_count,
+                    })
+                },
+            }
+        }
+        if saw_zero_window is .Some(err) {
+            failure = .Some(move err)
+        } else if saw_source_disabled {
+            failure = .Some(source_failure(index_name))
+        } else {
+            aggs.push(seeker_agg.ShardAggState { state_json: jo(move merged_state_fields) })
+        }
+    }
+    let blocked: Option<BlockedShard> = if failure is .Some(_) || blocked_src {
+        .Some(BlockedShard { index: index_name.clone(), shard: shard_id, query: move failure })
+    } else {
+        .None
+    }
+    let resp = seeker_core.SearchResponse.new(1)
+    resp.total_hits = total
+    resp.total_relation = relation
+    resp.max_score = rank.max_score
+    let suggest: Option<seeker_core.JsonVal> = std.mem.replace(mut rank.suggest, .None)
+    let _ = std.mem.replace(mut rank.matched_docs, [])
+    let prof = ShardProfile {
+        index: index_name,
+        shard: shard_id,
+        query_type,
+        query_desc,
+        query_ns,
+        matched_count,
+        collector_name,
+        collector_reason,
+        aggs: move agg_timings,
+    }
+    let out = ShardOut {
+        response: move resp,
+        collapse_keys: [],
+        aggs: move aggs,
+        suggest: move suggest,
+        sort_types: move types,
+        blocked: move blocked,
+        profile: .Some(move prof),
+    }
+    (move out, move rank)
+}
