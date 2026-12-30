@@ -31,6 +31,18 @@ priv fn seg(c: Call, i: u64) -> str {
     if i < c.segs.len() { c.segs[i].clone() } else { "" }
 }
 
+priv fn replace_seg(c: Call, i: u64, value: str) -> Call {
+    let segs: Vec<str> = []
+    for k in 0..c.segs.len() {
+        if k == i {
+            segs.push(value.clone())
+        } else {
+            segs.push(c.segs[k].clone())
+        }
+    }
+    Call { method: c.method.clone(), path: c.path.clone(), segs: move segs, q: c.q.clone(), headers: c.headers.clone() }
+}
+
 priv fn one_of(x: str, list: [str]) -> bool {
     for i in 0..list.len() {
         if list[i] == x {
@@ -224,7 +236,7 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
         },
         "_mget" => match mget_prepared(c, body, external_http)? {
             .Reply { out } => out,
-            .Ready { body: parsed, from_source, raw } => e.mget_reply("", parsed, raw.view_of(), c.q, from_source)?,
+            .Ready { body: parsed, from_source, raw } => e.mget_reply("", parsed, raw.view_of(), c.q, from_source, now_ms())?,
         },
         "_count" => e.count_reply("", body, c.q)?,
         "_validate" => e.validate_query_reply("", c.path, body, c.q)?,
@@ -274,7 +286,15 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
         "_refresh" | "_flush" | "_forcemerge" | "_cache" => ok(e.maintain("", first, c.q)?),
         "_field_caps" => ok(e.field_caps("", c.q, parse_body(body)?)?),
         "_search_shards" => ok(e.search_shards_json("", body, c.q)?),
-        "_cluster" => e.cluster_route(c, body)?,
+        "_cluster" => {
+            if seg(c, 1) == "health" && !seg(c, 2).is_empty() {
+                let expanded = seeker_core.resolve_date_math_expr(seg(c, 2), now_ms())?
+                let c2 = replace_seg(c, 2, expanded)
+                e.cluster_route(c2, body)?
+            } else {
+                e.cluster_route(c, body)?
+            }
+        },
         "_nodes" => ok(nodes_info(e)),
         "_tasks" => {
             if seg(c, 2) == "_cancel" {
@@ -287,7 +307,17 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
             }
             ok(e.tasks.get_json(seg(c, 1), e.config.node_id, now_ms())?)
         },
-        "_cat" => e.cat(c)?,
+        "_cat" => {
+            let what = seg(c, 1)
+            let filter = seg(c, 2)
+            if !filter.is_empty() && (what == "indices" || what == "shards" || what == "count" || what == "segments") {
+                let expanded = seeker_core.resolve_date_math_expr(filter, now_ms())?
+                let c2 = replace_seg(c, 2, expanded)
+                e.cat(c2)?
+            } else {
+                e.cat(c)?
+            }
+        },
         "_prometheus" => e.metrics(),
         "_security" => e.security_route(c, body)?,
         "_ui" => reply(200, "text/html; charset=utf-8", console_page()),
@@ -311,7 +341,10 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
         "_sql" => e.sql(c, body, SqlMode { ppl: false, translate: seg(c, 1) == "translate" })?,
         "_ppl" => e.sql(c, body, SqlMode { ppl: true, translate: seg(c, 1) == "translate" })?,
         "_snapshot" => e.snapshot_route(c, body)?,
-        "_resolve" => ok(e.resolve_index_json(c.segs[2], c.q)?),
+        "_resolve" => {
+            let expanded = seeker_core.resolve_date_math_expr(seg(c, 2), now_ms())?
+            ok(e.resolve_index_json(expanded, c.q)?)
+        },
         _ => fail unsupported(c),
     }
 }
@@ -432,9 +465,24 @@ priv fn BloodseekerEngine.validate_query_reply(e: BloodseekerEngine, target: str
 /// `replay_doc` is true only on the peer-replay path (`_internal/shard/write` inner
 /// execution), never for ordinary writes: a failed document decode there is pre-effect.
 priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call, body: [u8], checked: CheckedBulk, replay_doc: bool, external_http: bool, allow_missing_tombstone: bool) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
-    let target = seg(c, 0)
+    let raw_target = seg(c, 0)
     let op = seg(c, 1)
     let id = seg(c, 2)
+    let req_now = now_ms()
+    let alias_write = (op == "_alias" || op == "_aliases") && (c.method == "PUT" || c.method == "POST" || c.method == "DELETE")
+    let deferred_target = op == "_bulk" || op == "_mget" || op == "_msearch" || op == "_mtermvectors" || alias_write
+    let target = if deferred_target {
+        raw_target.clone()
+    } else {
+        let expanded: Result<str, seeker_core.SeekerError> = try seeker_core.resolve_date_math_expr(raw_target, req_now)
+        match expanded {
+            .Ok(v) => v,
+            .Err(err) => {
+                e.pre_effect_refused = true
+                fail err.clone()
+            },
+        }
+    }
     if op.is_empty() {
         if c.method == "PUT" {
             // A replayed write (`replicate` off) was accepted by its origin node.
@@ -442,7 +490,7 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
                 e.check_create_mapping_names(target, parse_body(body)?)?
             }
             e.create_index(target, parse_body(body)?)?
-            e.replicate_op(("PUT", "/$target", ""), parse_body(body)?.to_json())
+            e.replicate_op(("PUT", "/${encode_part(target)}", ""), parse_body(body)?.to_json())
             return ok(jo([("acknowledged", jb(true)), ("shards_acknowledged", jb(true)), ("index", js(target))]))
         }
         if c.method == "DELETE" {
@@ -459,8 +507,12 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
             for n in names {
                 e.delete_index(n)?
             }
-            e.reap_pits(now_ms())
-            e.replicate_op(("DELETE", "/$target", ""), "")
+            e.reap_pits(req_now)
+            if !names.is_empty() {
+                for n in names {
+                    e.replicate_op(("DELETE", "/${encode_part(n)}", ""), "")
+                }
+            }
             return ok(ack())
         }
         if c.method == "HEAD" {
@@ -615,7 +667,7 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
         },
         "_mget" => match mget_prepared(c, body, external_http)? {
             .Reply { out } => out,
-            .Ready { body: parsed, from_source, raw } => e.mget_reply(target, parsed, raw.view_of(), c.q, from_source)?,
+            .Ready { body: parsed, from_source, raw } => e.mget_reply(target, parsed, raw.view_of(), c.q, from_source, req_now)?,
         },
         "_search" => {
             if id == "point_in_time" {
@@ -757,7 +809,17 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
             }
             e.alias_reply(c, target, id)?
         },
-        "_rollover" => ok(e.rollover(target, id, parse_body(body)?, c.q)?),
+        "_rollover" => {
+            let expanded: Result<str, seeker_core.SeekerError> = try seeker_core.resolve_date_math_index(id, req_now)
+            let new_name = match expanded {
+                .Ok(v) => v,
+                .Err(err) => {
+                    e.pre_effect_refused = true
+                    fail err.clone()
+                },
+            }
+            ok(e.rollover(target, new_name, parse_body(body)?, c.q)?)
+        },
         "_eql" => e.eql(target, parse_body(body)?)?,
         _ => fail unsupported(c),
     }

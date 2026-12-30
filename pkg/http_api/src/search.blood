@@ -1848,7 +1848,7 @@ struct ReindexPlan {
     pub conflicts: str,
 }
 
-priv fn BloodseekerEngine.validate_reindex_plan(e: BloodseekerEngine, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> ReindexPlan fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.validate_reindex_plan(e: BloodseekerEngine, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> ReindexPlan needs { std.sys.Clock } fails { seeker_core.SeekerError } {
     let .Some(top_fields) = body.as_object() else { fail by_query_parse_err("request body must be an object") }
     check_allowed_keys(top_fields, ["source", "dest", "script", "max_docs", "size", "conflicts"], "_reindex")?
     let source = match body.get("source") {
@@ -1906,27 +1906,28 @@ priv fn BloodseekerEngine.validate_reindex_plan(e: BloodseekerEngine, body: seek
         .None => "internal",
     }
     let from = source.get("index") ?? js("")
+    let dest_raw = dest.get("index") ?? seeker_core.json_null()
+    if !by_query_valid_source_index(from) {
+        fail reindex_refusal("source.index must be a string or a list of strings")
+    }
+    if dest_raw.as_str() is .None {
+        fail reindex_refusal("dest.index must be a string")
+    }
+    let req_now = now_ms()
     let expr: str = if from.as_array() is .Some(list) {
         let names: Vec<str> = []
         for n in list {
-            names.push(n.as_str() ?? "")
+            names.push(seeker_core.resolve_date_math_expr(n.as_str() ?? "", req_now)?)
         }
         std.text.join(names, ",")
     } else {
-        from.as_str() ?? ""
+        seeker_core.resolve_date_math_expr(from.as_str() ?? "", req_now)?
     }
-    let target = sget(dest, "index")
+    let target = seeker_core.resolve_date_math_index(sget(dest, "index"), req_now)?
     if expr.is_empty() || target.is_empty() {
         fail bad("_reindex requires source.index and dest.index")
     }
     e.reindex_reject_stream_destination(target)?
-    let dest_raw = dest.get("index") ?? seeker_core.json_null()
-    if dest_raw.as_str() is .None {
-        fail reindex_refusal("dest.index must be a string")
-    }
-    if !by_query_valid_source_index(from) {
-        fail reindex_refusal("source.index must be a string or a list of strings")
-    }
     if dest.get("op_type") is .Some(ov) && !ov.is_null() {
         let .Some(op_s) = ov.as_str() else { fail bad("dest.op_type must be [index] or [create]") }
         if op_s != "index" && op_s != "create" {

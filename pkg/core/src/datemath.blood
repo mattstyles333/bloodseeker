@@ -422,6 +422,603 @@ pub fn bucket_floor_ms(epoch_ms: i64, calendar_or_fixed: str, tz_offset_ms: i64)
 @derive(Copy)
 priv enum DstRule { Fixed, Europe, UnitedStates }
 
+priv fn dm_parse(msg: str) -> SeekerError {
+    SeekerError.new(400, "parse_exception", msg)
+}
+
+priv fn dm_illegal(msg: str) -> SeekerError {
+    SeekerError.new(400, "illegal_argument_exception", msg)
+}
+
+priv fn dm_dt_err(msg: str) -> SeekerError {
+    SeekerError.new(500, "date_time_exception", msg)
+}
+
+priv fn dm_zone_err(msg: str) -> SeekerError {
+    SeekerError.new(500, "zone_rules_exception", msg)
+}
+
+enum FmtTok {
+    Lit(str),
+    Field(str, u64),
+}
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn pattern_max_repeat(ch: str) -> u64 {
+    match ch {
+        "y" | "u" | "S" => 9,
+        "D" => 3,
+        "M" | "d" | "H" | "m" | "s" | "w" | "Q" => 2,
+        _ => 0,
+    }
+}
+
+priv fn pow10(n: u64) -> i64 {
+    let out: i64 = 1
+    let i: u64 = 0
+    while i < n {
+        out *= 10
+        i += 1
+    }
+    out
+}
+
+priv fn tokenize_format(fmt: str) -> Vec<FmtTok> fails { SeekerError } {
+    let out: Vec<FmtTok> = []
+    let at: u64 = 0
+    while at < fmt.len() {
+        let b = fmt.byte(at)
+        if b == '\'' {
+            if at + 1 < fmt.len() && fmt.byte(at + 1) == '\'' {
+                out.push(.Lit("'"))
+                at += 2
+                continue
+            }
+            at += 1
+            let lit = ""
+            let chunk = at
+            let closed = false
+            while at < fmt.len() {
+                if fmt.byte(at) == '\'' {
+                    if at + 1 < fmt.len() && fmt.byte(at + 1) == '\'' {
+                        lit.push(fmt[chunk..at].clone())
+                        lit.push("'")
+                        at += 2
+                        chunk = at
+                        continue
+                    }
+                    lit.push(fmt[chunk..at].clone())
+                    at += 1
+                    closed = true
+                    break
+                }
+                at += 1
+            }
+            if !closed {
+                fail dm_illegal("Invalid format: [$fmt]: Pattern ends with an incomplete string literal: $fmt")
+            }
+            out.push(.Lit(lit))
+            continue
+        }
+        if is_ascii_letter(b) {
+            let start_at = at
+            while at < fmt.len() && fmt.byte(at) == b {
+                at += 1
+            }
+            let count = at - start_at
+            let ch = fmt[start_at..start_at + 1].clone()
+            let max = pattern_max_repeat(ch)
+            if max == 0 {
+                fail dm_illegal("Invalid format: [$fmt]: Unknown pattern letter: $ch")
+            }
+            if count > max {
+                fail dm_illegal("Invalid format: [$fmt]: Too many pattern letters: $ch")
+            }
+            out.push(.Field(move ch, count))
+            continue
+        }
+        let lit_start = at
+        while at < fmt.len() {
+            let q = fmt.byte(at)
+            if q == '\'' || is_ascii_letter(q) {
+                break
+            }
+            at += 1
+        }
+        out.push(.Lit(fmt[lit_start..at].clone()))
+    }
+    move out
+}
+
+priv fn anchor_read_digits(s: str, mut at: u64, exact: u64, var_max: u64) -> Option<i64> {
+    let value: i64 = 0
+    let n: u64 = 0
+    if exact > 0 {
+        while n < exact {
+            if at >= s.len() || s.byte(at) < '0' || s.byte(at) > '9' {
+                return .None
+            }
+            value = value * 10 + (s.byte(at) - '0').to_i64()
+            at += 1
+            n += 1
+        }
+        return .Some(value)
+    }
+    while at < s.len() && n < var_max && s.byte(at) >= '0' && s.byte(at) <= '9' {
+        value = value * 10 + (s.byte(at) - '0').to_i64()
+        at += 1
+        n += 1
+    }
+    if n == 0 {
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+priv fn mod7(x: i64) -> i64 {
+    let r = x % 7
+    if r < 0 { r + 7 } else { r }
+}
+
+priv fn iso_week1_monday(year: i64) -> i64 {
+    let jan4 = days_of(year, 1, 4)
+    jan4 - mod7(jan4 + 3)
+}
+
+priv fn iso_weeks_in_year(year: i64) -> i64 {
+    let wd = mod7(days_of(year, 1, 1) + 3)
+    if wd == 3 || (wd == 2 && is_leap_year(year)) { 53 } else { 52 }
+}
+
+priv fn parse_anchor_local_ms(anchor: str, tokens: Vec<FmtTok>, fmt: str) -> i64 fails { SeekerError } {
+    let year: i64 = 1970
+    let month: i64 = 1
+    let day: i64 = 1
+    let hour: i64 = 0
+    let minute: i64 = 0
+    let second: i64 = 0
+    let milli: i64 = 0
+    let month_set = false
+    let day_set = false
+    let doy_set = false
+    let doy: i64 = 0
+    let week_set = false
+    let week: i64 = 0
+    let q_set = false
+    let quarter: i64 = 0
+    let at: u64 = 0
+    for tok in tokens {
+        match tok {
+            .Lit(text) => {
+                if at + text.len() > anchor.len() || anchor[at..at + text.len()] != text {
+                    fail dm_parse("failed to parse date field [$anchor] with format [$fmt]")
+                }
+                at += text.len()
+            },
+            .Field(ch, count) => {
+                let exact: u64 = 0
+                let vmax: u64 = 0
+                if ch == "S" {
+                    exact = count
+                } else if ch == "y" || ch == "u" {
+                    if count == 2 {
+                        exact = 2
+                    } else if count == 4 {
+                        exact = 4
+                    } else if count == 1 {
+                        vmax = 4
+                    } else {
+                        exact = count
+                    }
+                } else if ch == "M" || ch == "d" || ch == "H" || ch == "m" || ch == "s" || ch == "w" {
+                    if count == 1 { vmax = 2 } else { exact = 2 }
+                } else if ch == "D" {
+                    if count == 1 { vmax = 3 } else { exact = count }
+                } else {
+                    if count == 1 { vmax = 2 } else { exact = 2 }
+                }
+                let .Some(v) = anchor_read_digits(anchor, mut at, exact, vmax) else {
+                    fail dm_parse("failed to parse date field [$anchor] with format [$fmt]")
+                }
+                if ch == "y" || ch == "u" {
+                    if count == 2 {
+                        year = 2000 + v
+                    } else {
+                        year = v
+                    }
+                } else if ch == "M" {
+                    month = v
+                    month_set = true
+                } else if ch == "d" {
+                    day = v
+                    day_set = true
+                } else if ch == "H" {
+                    hour = v
+                } else if ch == "m" {
+                    minute = v
+                } else if ch == "s" {
+                    second = v
+                } else if ch == "S" {
+                    if count >= 3 {
+                        milli = v / pow10(count - 3)
+                    } else {
+                        milli = v * pow10(3 - count)
+                    }
+                } else if ch == "w" {
+                    week = v
+                    week_set = true
+                } else if ch == "D" {
+                    doy = v
+                    doy_set = true
+                } else if ch == "Q" {
+                    quarter = v
+                    q_set = true
+                }
+            },
+        }
+    }
+    if at != anchor.len() {
+        fail dm_parse("failed to parse date field [$anchor] with format [$fmt]")
+    }
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 || milli < 0 || milli > 999 {
+        fail dm_parse("failed to parse date field [$anchor] with format [$fmt]")
+    }
+    if doy_set {
+        let year_days = if is_leap_year(year) { 366 } else { 365 }
+        if doy < 1 || doy > year_days {
+            fail dm_parse("failed to parse date field [$anchor] with format [$fmt]")
+        }
+        let (yy, mm, dd) = civil_of(days_of(year, 1, 1) + doy - 1)
+        year = yy
+        month = mm
+        day = dd
+    }
+    if q_set {
+        if quarter < 1 || quarter > 4 {
+            fail dm_parse("failed to parse date field [$anchor] with format [$fmt]")
+        }
+        if !month_set && !doy_set {
+            month = (quarter - 1) * 3 + 1
+        }
+    }
+    if week_set {
+        if week < 1 || week > iso_weeks_in_year(year) {
+            fail dm_parse("failed to parse date field [$anchor] with format [$fmt]")
+        }
+        if !month_set && !day_set && !doy_set {
+            let (_, mm, dd) = civil_of(iso_week1_monday(year) + (week - 1) * 7)
+            month = mm
+            day = dd
+        }
+    }
+    if month < 1 || month > 12 || day < 1 || day > month_length(year, month) {
+        fail dm_parse("failed to parse date field [$anchor] with format [$fmt]")
+    }
+    days_of(year, month, day) * DAY_MS + hour * HOUR_MS + minute * MINUTE_MS + second * SECOND_MS + milli
+}
+
+priv fn local_to_utc(local_ms: i64, tz: str) -> i64 {
+    let o1 = tz_offset_ms_for(tz, local_ms)
+    let o2 = tz_offset_ms_for(tz, local_ms - o1)
+    local_ms - o2
+}
+
+priv fn format_tokens(local_ms: i64, tokens: Vec<FmtTok>) -> str {
+    let days = floor_div(local_ms, DAY_MS)
+    let rest = local_ms - days * DAY_MS
+    let (year, month, day) = civil_of(days)
+    let hour = rest / HOUR_MS
+    let minute = rest / MINUTE_MS % 60
+    let second = rest / SECOND_MS % 60
+    let milli = rest % 1000
+    let out = ""
+    for tok in tokens {
+        match tok {
+            .Lit(text) => out.push(text),
+            .Field(ch, count) => {
+                if ch == "y" || ch == "u" {
+                    if count == 2 {
+                        let abs_year = if year < 0 { 0 - year } else { year }
+                        push_padded(mut out, abs_year % 100, 2)
+                    } else if year < 0 {
+                        out.push("-")
+                        push_padded(mut out, 0 - year, count)
+                    } else {
+                        push_padded(mut out, year, count)
+                    }
+                } else if ch == "M" {
+                    push_padded(mut out, month, count)
+                } else if ch == "d" {
+                    push_padded(mut out, day, count)
+                } else if ch == "H" {
+                    push_padded(mut out, hour, count)
+                } else if ch == "m" {
+                    push_padded(mut out, minute, count)
+                } else if ch == "s" {
+                    push_padded(mut out, second, count)
+                } else if ch == "S" {
+                    if count >= 3 {
+                        push_padded(mut out, milli * pow10(count - 3), count)
+                    } else {
+                        push_padded(mut out, milli / pow10(3 - count), count)
+                    }
+                } else if ch == "w" {
+                    let thursday = days + (3 - mod7(days + 3))
+                    let (wy, _, _) = civil_of(thursday)
+                    let w1 = iso_week1_monday(wy)
+                    let wk = floor_div(days - w1, 7) + 1
+                    push_padded(mut out, wk, count)
+                } else if ch == "D" {
+                    let doy = days - days_of(year, 1, 1) + 1
+                    push_padded(mut out, doy, count)
+                } else if ch == "Q" {
+                    let q = (month - 1) / 3 + 1
+                    push_padded(mut out, q, count)
+                }
+            },
+        }
+    }
+    move out
+}
+
+priv fn eval_date_math_tokens(math_expr: str, tokens: Vec<FmtTok>, fmt: str, tz: str, now_ms: i64) -> str fails { SeekerError } {
+    let utc_ms: i64 = 0
+    let ops: str = ""
+    if math_expr.starts_with("now") {
+        utc_ms = checked_ms(now_ms)?
+        ops = math_expr[3..math_expr.len()].clone()
+    } else {
+        match try math_expr.find("||") {
+            .Ok(split) => {
+                let anchor = math_expr[0..split].clone()
+                ops = math_expr[split + 2..math_expr.len()].clone()
+                let local_anchor = parse_anchor_local_ms(anchor, tokens, fmt)?
+                utc_ms = checked_ms(local_to_utc(local_anchor, tz))?
+            },
+            .Err(_) => {
+                ops = ""
+                let local_anchor = parse_anchor_local_ms(math_expr, tokens, fmt)?
+                utc_ms = checked_ms(local_to_utc(local_anchor, tz))?
+            },
+        }
+    }
+    let at: u64 = 0
+    while at < ops.len() {
+        let op = ops.byte(at)
+        at += 1
+        if !(op == '+' || op == '-' || op == '/') {
+            fail dm_parse("failed to parse date math [$ops]")
+        }
+        let n: i64 = 1
+        if (op == '+' || op == '-') && at < ops.len() && ops.byte(at) >= '0' && ops.byte(at) <= '9' {
+            let start_n = at
+            while at < ops.len() && ops.byte(at) >= '0' && ops.byte(at) <= '9' {
+                at += 1
+            }
+            if at - start_n > 9 {
+                fail dm_parse("failed to parse date math [$ops]")
+            }
+            let parsed_n: Option<u64> = try std.num.parse_u64(ops[start_n..at])
+            let .Some(pn) = parsed_n else { fail dm_parse("failed to parse date math [$ops]") }
+            n = pn.to_i64()
+        }
+        if at >= ops.len() {
+            fail dm_parse("unit [] not supported for date math [$ops]")
+        }
+        let unit = ops[at..at + 1].clone()
+        at += 1
+        if !(unit == "y" || unit == "M" || unit == "w" || unit == "d" || unit == "h" || unit == "H" || unit == "m" || unit == "s") {
+            fail dm_parse("unit [$unit] not supported for date math [$ops]")
+        }
+        if n <= 0 || n > max_count(unit) {
+            fail dm_parse("failed to parse date math [$ops]")
+        }
+        if op == '/' {
+            let local = utc_ms + tz_offset_ms_for(tz, utc_ms)
+            let local_res = floor_unit(local, unit)
+            utc_ms = checked_ms(local_to_utc(local_res, tz))?
+        } else {
+            let signed = if op == '+' { n } else { 0 - n }
+            if unit == "y" || unit == "M" || unit == "w" || unit == "d" {
+                let local = utc_ms + tz_offset_ms_for(tz, utc_ms)
+                let local_res = add_unit(local, signed, unit)
+                utc_ms = checked_ms(local_to_utc(local_res, tz))?
+            } else {
+                utc_ms = checked_ms(add_unit(utc_ms, signed, unit))?
+            }
+        }
+    }
+    let final_local = utc_ms + tz_offset_ms_for(tz, utc_ms)
+    format_tokens(final_local, tokens)
+}
+
+priv fn validate_index_tz(tz: str) fails { SeekerError } {
+    if tz.is_empty() || tz.contains("|") {
+        fail dm_dt_err("Invalid ID for ZoneId, invalid format: $tz")
+    }
+    if tz.starts_with("+") || tz.starts_with("-") {
+        let parsed = parse_offset_ms(tz)
+        let .Some(off) = parsed else {
+            fail dm_dt_err("Invalid ID for ZoneId, invalid format: $tz")
+        }
+        let abs = if off < 0 { 0 - off } else { off }
+        if abs > 18 * HOUR_MS {
+            fail dm_dt_err("Invalid ID for ZoneId, invalid format: $tz")
+        }
+        return
+    }
+    if !is_known_tz(tz) {
+        fail dm_zone_err("Unknown time-zone ID: $tz")
+    }
+}
+
+/// Expands one date-math index name `<<static_name{date_math_expr{date_format|time_zone}}>`.
+/// Names without a `<...>` wrapper are returned unchanged.
+pub fn resolve_date_math_index(name: str, now_ms: i64) -> str fails { SeekerError } {
+    if !(name.starts_with("<") && name.ends_with(">")) {
+        return name.clone()
+    }
+    let inner = name[1..name.len() - 1].clone()
+    let out = ""
+    let at: u64 = 0
+    while at < inner.len() {
+        let b = inner.byte(at)
+        if b == '\\' {
+            if at + 1 < inner.len() && (inner.byte(at + 1) == '{' || inner.byte(at + 1) == '}') {
+                out.push(inner[at + 1..at + 2].clone())
+                at += 2
+            } else {
+                out.push("\\")
+                at += 1
+            }
+            continue
+        }
+        if b != '{' {
+            out.push(inner[at..at + 1].clone())
+            at += 1
+            continue
+        }
+        let scan = at + 1
+        let math_expr = ""
+        let fmt = "yyyy.MM.dd"
+        let tz = "UTC"
+        let after: u64 = 0
+        let found_outer = false
+        let inner_open: Option<u64> = .None
+        let outer_close: u64 = 0
+        while scan < inner.len() {
+            let q = inner.byte(scan)
+            if q == '{' {
+                inner_open = .Some(scan)
+                break
+            }
+            if q == '}' {
+                outer_close = scan
+                found_outer = true
+                break
+            }
+            scan += 1
+        }
+        if inner_open is .None && !found_outer {
+            fail dm_parse("invalid dynamic name expression [$inner]. date math placeholder is open ended")
+        }
+        if inner_open is .Some(open_at) {
+            math_expr = inner[at + 1..open_at].clone()
+            let iscan = open_at + 1
+            let inner_close: Option<u64> = .None
+            while iscan < inner.len() {
+                if inner.byte(iscan) == '}' {
+                    inner_close = .Some(iscan)
+                    break
+                }
+                iscan += 1
+            }
+            let .Some(close_in) = inner_close else {
+                fail dm_parse("invalid dynamic name expression [$inner]. date math placeholder is open ended")
+            }
+            if close_in + 1 >= inner.len() || inner.byte(close_in + 1) != '}' {
+                fail dm_parse("invalid dynamic name expression [$inner]. date math placeholder is not closed")
+            }
+            after = close_in + 2
+            let inner_content = inner[open_at + 1..close_in].clone()
+            if inner_content.is_empty() {
+                let placeholder = inner[at + 1..close_in + 1].clone()
+                fail dm_parse("invalid dynamic name expression [$placeholder]. missing date format")
+            }
+            match try inner_content.find("|") {
+                .Ok(pipe) => {
+                    fmt = inner_content[0..pipe].clone()
+                    tz = inner_content[pipe + 1..inner_content.len()].clone()
+                    if fmt.is_empty() {
+                        fail dm_illegal("No date pattern provided")
+                    }
+                    validate_index_tz(tz)?
+                },
+                .Err(_) => {
+                    fmt = inner_content.clone()
+                },
+            }
+        } else {
+            math_expr = inner[at + 1..outer_close].clone()
+            after = outer_close + 1
+        }
+        if math_expr.is_empty() {
+            fail dm_parse("failed to parse date field [] with format [$fmt]")
+        }
+        let tokens = tokenize_format(fmt)?
+        let formatted = eval_date_math_tokens(math_expr, tokens, fmt, tz, now_ms)?
+        out.push(formatted)
+        at = after
+    }
+    move out
+}
+
+priv fn is_blank(view: str) -> bool {
+    for i in 0..view.len() {
+        let b = view.byte(i)
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn expand_one_target(part: str, now_ms: i64) -> str fails { SeekerError } {
+    if part.starts_with("<") && part.ends_with(">") {
+        return resolve_date_math_index(part, now_ms)?
+    }
+    part.clone()
+}
+
+/// Expands date-math name expressions in a comma-separated target list, leaving spans not
+/// wrapped as `<...>` unchanged.
+pub fn resolve_date_math_expr(expr: str, now_ms: i64) -> str fails { SeekerError } {
+    if !expr.contains("<") {
+        return expr.clone()
+    }
+    let out = ""
+    let start: u64 = 0
+    let at: u64 = 0
+    let in_span = false
+    let first = true
+    while at < expr.len() {
+        let b = expr.byte(at)
+        if in_span {
+            if b == '>' {
+                in_span = false
+            }
+        } else if b == ',' {
+            let part = expr[start..at].clone()
+            if !first {
+                out.push(",")
+            }
+            let expanded = expand_one_target(part, now_ms)?
+            out.push(expanded)
+            first = false
+            start = at + 1
+        } else if b == '<' {
+            if is_blank(expr[start..at]) {
+                in_span = true
+            }
+        }
+        at += 1
+    }
+    let last = expr[start..expr.len()].clone()
+    if !first {
+        out.push(",")
+    }
+    let expanded_last = expand_one_target(last, now_ms)?
+    out.push(expanded_last)
+    move out
+}
+
 priv fn zone_of(tz: str) -> Option<(i64, DstRule)> {
     match tz {
         "UTC" | "Z" | "GMT" | "Etc/UTC" | "Etc/GMT" => .Some((0, .Fixed)),

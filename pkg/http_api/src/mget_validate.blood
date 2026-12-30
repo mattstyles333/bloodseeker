@@ -406,28 +406,31 @@ fn mget_check_index(index: str) fails { seeker_core.SeekerError } {
 
 /// Resolve one `_mget` target name as a literal: a concrete index, a single-index alias, or an
 /// unambiguous exact data stream. Lists, exclusions, wildcard patterns, empty names and `_all`
-/// name nothing; multi-index aliases and streams refuse instead of widening.
-fn mget_resolve_target(state: seeker_core.ClusterState, expr: str) -> str fails { seeker_core.SeekerError } {
+/// name nothing; multi-index aliases and streams refuse instead of widening. Date-math names
+/// are expanded once, then the same literal guards apply to the resolved name.
+fn mget_resolve_target(state: seeker_core.ClusterState, expr: str, now: i64) -> (str, str) fails { seeker_core.SeekerError } {
     mget_check_index(expr)?
-    if expr == "_all" || expr.contains("*") || expr.contains(",") || expr.starts_with("-") {
-        fail seeker_core.SeekerError.index_not_found(expr)
+    let expanded = seeker_core.resolve_date_math_index(expr, now)?
+    mget_check_index(expanded)?
+    if expanded == "_all" || expanded.contains("*") || expanded.contains(",") || expanded.starts_with("-") {
+        fail seeker_core.SeekerError.index_not_found(expanded)
     }
-    if state.indices.contains(expr) {
-        return expr.clone()
+    if state.indices.contains(expanded) {
+        return (expanded.clone(), expanded)
     }
     let alias_targets: Vec<str> = []
     for a in state.aliases {
-        if a.alias == expr && state.indices.contains(a.index) && !alias_targets.contains(a.index) {
+        if a.alias == expanded && state.indices.contains(a.index) && !alias_targets.contains(a.index) {
             alias_targets.push(a.index.clone())
         }
     }
     if alias_targets.len() > 1 {
         let joined = std.text.join(alias_targets, ", ")
-        fail mget_illegal("alias [$expr] has more than one index associated with it [$joined], can't execute a single index op")
+        fail mget_illegal("alias [$expanded] has more than one index associated with it [$joined], can't execute a single index op")
     }
     let stream_targets: Vec<str> = []
     for s in state.data_streams {
-        if s.name == expr {
+        if s.name == expanded {
             for index in s.indices {
                 if state.indices.contains(index) && !stream_targets.contains(index) {
                     stream_targets.push(index.clone())
@@ -436,7 +439,7 @@ fn mget_resolve_target(state: seeker_core.ClusterState, expr: str) -> str fails 
         }
     }
     if stream_targets.len() > 1 {
-        fail mget_illegal("[$expr] must resolve to exactly one index")
+        fail mget_illegal("[$expanded] must resolve to exactly one index")
     }
     let targets: Vec<str> = []
     for name in alias_targets {
@@ -450,12 +453,12 @@ fn mget_resolve_target(state: seeker_core.ClusterState, expr: str) -> str fails 
         }
     }
     if targets.len() > 1 {
-        fail mget_illegal("[$expr] must resolve to exactly one index")
+        fail mget_illegal("[$expanded] must resolve to exactly one index")
     }
     if targets.len() == 1 {
-        return targets[0].clone()
+        return (expanded.clone(), targets[0].clone())
     }
-    fail seeker_core.SeekerError.index_not_found(expr)
+    fail seeker_core.SeekerError.index_not_found(expanded)
 }
 
 /// Explicitly empty IDs are item errors, not request validation failures.

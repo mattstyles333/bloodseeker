@@ -236,6 +236,7 @@ pub fn BloodseekerEngine.search_template_reply(mut e: BloodseekerEngine, expr: s
 }
 
 pub fn BloodseekerEngine.msearch_template(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let req_now = now_ms()
     let raw = resolve_template_payload(body, q, true)?
     let cleaned_q = strip_source_params(q)
     let body_text = std.text.from_utf8_lossy(raw.view_of())
@@ -258,12 +259,12 @@ pub fn BloodseekerEngine.msearch_template(mut e: BloodseekerEngine, default_inde
     for pair in pairs {
         let header = pair.0
         let w = pair.1
-        let target = msearch_target(header, default_index)
         let item_options = msearch_item_options(header, url_options)
         let deferred_base = param(cleaned_q, "scroll") is .Some(_) || param(cleaned_q, "expand_wildcards") is .Some(_) || header_has_expand_wildcards(header)
         let allow_nested = param(cleaned_q, "scroll") is .None && param(cleaned_q, "scroll_id") is .None && param(cleaned_q, "pit") is .None
         let (line_params, header_nested) = msearch_line_params(header, params)
         let result: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try {
+            let target = expand_msearch_target(msearch_target(header, default_index), req_now)?
             let search_obj = e.render_search_body(w)?
             check_body_window_mode(drop_empty_inner_hits(search_obj), true)?
             check_stored_fields(search_obj)?
