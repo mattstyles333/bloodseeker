@@ -141,18 +141,18 @@ priv fn accumulate_multi<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache:
 
 priv fn group_terms<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let f = field_of(r, mut cache, spec.params)?
-    if are_roots(docs) {
+    if f.script is .None && are_roots(docs) {
         return root_terms(r, mut cache, spec, f, docs, now_ms)?
     }
     let g = new_groups()
     for d in docs {
-        for k in keys(r, d, f)? {
+        for k in eval_keys(r, mut cache, d, f)? {
             if term_allowed(spec.params, k)? {
                 put(mut g, k, d)?
             }
         }
     }
-    if spec.kind == "terms" && p_u64(spec.params, "min_doc_count", 1) == 0 && !is_date(f) {
+    if f.script is .None && spec.kind == "terms" && p_u64(spec.params, "min_doc_count", 1) == 0 && !is_date(f) {
         for term in r.all_terms(f.name) {
             let key = seeker_core.json_str(term)
             if term_allowed(spec.params, key)? {
@@ -168,7 +168,7 @@ priv fn group_significant<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache
     let f = field_of(r, mut cache, spec.params)?
     let g = new_groups()
     for d in docs {
-        for k in keys(r, d, f)? {
+        for k in eval_keys(r, mut cache, d, f)? {
             if term_allowed(spec.params, k)? {
                 put(mut g, k, d)?
             }
@@ -181,7 +181,7 @@ priv fn group_significant<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache
     }
     let counts: Map<str, u64> = Map.new()
     for d in background {
-        for k in keys(r, d, f)? {
+        for k in eval_keys(r, mut cache, d, f)? {
             if term_allowed(spec.params, k)? {
                 let _ = slot(mut g, k)?
                 let id = k.to_json()
@@ -230,7 +230,7 @@ priv fn group_multi_terms<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache
     for d in docs {
         let lists: Vec<Vec<seeker_core.JsonVal>> = []
         for i in 0..fields.len() {
-            lists.push(keys(r, d, fields[i])?)
+            lists.push(eval_keys(r, mut cache, d, fields[i])?)
         }
         for combo in combine(lists)? {
             put(mut g, seeker_core.json_arr(combo.slice(0, combo.len())), d)?
@@ -265,6 +265,9 @@ priv fn composite_sources(spec: AggSpec) -> Vec<Source> fails { seeker_core.Seek
             fail bad("unsupported composite source type [$kind]")
         }
         let params = inner[0].1.clone()
+        if !(params is .Object { .. }) {
+            fail bad("composite source [${entries[0].0}] parameters must be an object")
+        }
         if kind == "histogram" && !(p_f64(params, "interval", 0.0) > 0.0) {
             fail bad("[interval] must be greater than 0 for composite source [${entries[0].0}]")
         }
@@ -275,13 +278,13 @@ priv fn composite_sources(spec: AggSpec) -> Vec<Source> fails { seeker_core.Seek
     out
 }
 
-priv fn source_keys<R: ?Discard + seeker_core.ShardReader>(r: R, d: Doc, source: Source, f: Field) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+priv fn source_keys<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, d: Doc, source: Source, f: Field) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
     let out: Vec<seeker_core.JsonVal> = []
     if source.kind == "terms" {
-        out = keys(r, d, f)?
+        out = eval_keys(r, mut cache, d, f)?
     } else {
         let seen: Set<str> = Set.new()
-        for x in numbers(r, d, f)? {
+        for x in eval_numbers(r, mut cache, d, f)? {
             let key = if source.kind == "histogram" {
                 let interval = p_f64(source.params, "interval", 1.0)
                 canon_num(std.f64.floor(x / interval) * interval)
@@ -313,14 +316,15 @@ priv fn group_composite<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: 
     let sources = composite_sources(spec)?
     let fields: Vec<Field> = []
     for i in 0..sources.len() {
-        fields.push(field_of(r, mut cache, sources[i].params)?)
+        let dt: Option<seeker_core.FieldType> = if sources[i].kind == "date_histogram" { .Some(.Date) } else { .None }
+        fields.push(field_of_typed(r, mut cache, sources[i].params, dt)?)
     }
     let after = spec.params.get("after")
     let g = new_groups()
     for d in docs {
         let lists: Vec<Vec<seeker_core.JsonVal>> = []
         for i in 0..sources.len() {
-            lists.push(source_keys(r, d, sources[i], fields[i])?)
+            lists.push(source_keys(r, mut cache, d, sources[i], fields[i])?)
         }
         for combo in combine(lists)? {
             let entries: Vec<(str, seeker_core.JsonVal)> = []
@@ -380,7 +384,7 @@ priv fn group_histogram<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: 
     let g = new_groups()
     for d in docs {
         let seen: Set<str> = Set.new()
-        for x in numbers(r, d, f)? {
+        for x in eval_numbers(r, mut cache, d, f)? {
             let key = std.f64.floor((x - offset) / interval) * interval + offset
             if within_bounds(key, hard) && seen.insert(canon_num(key).to_json()) {
                 put(mut g, canon_num(key), d)?
@@ -392,7 +396,7 @@ priv fn group_histogram<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: 
 }
 
 priv fn group_dates<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    let f = field_of(r, mut cache, spec.params)?
+    let f = field_of_typed(r, mut cache, spec.params, .Some(.Date))?
     let interval = date_interval(spec.params)
     let tz = p_str(spec.params, "time_zone", "UTC")
     let offset = offset_ms(spec.params)?
@@ -400,7 +404,7 @@ priv fn group_dates<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cach
     let g = new_groups()
     for d in docs {
         let seen: Set<i64> = Set.new()
-        for x in numbers(r, d, f)? {
+        for x in eval_numbers(r, mut cache, d, f)? {
             if !within_bounds(x, hard) {
                 continue
             }
@@ -416,11 +420,11 @@ priv fn group_dates<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cach
 
 /// Keys each document by its set of seconds, so the coordinator can re-bucket without double counting.
 priv fn group_auto<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    let f = field_of(r, mut cache, spec.params)?
+    let f = field_of_typed(r, mut cache, spec.params, .Some(.Date))?
     let g = new_groups()
     for d in docs {
         let seconds: Vec<f64> = []
-        for x in numbers(r, d, f)? {
+        for x in eval_numbers(r, mut cache, d, f)? {
             let second = std.f64.floor(x / 1000.0) * 1000.0
             if !seconds.contains(second) {
                 seconds.push(second)
@@ -553,11 +557,11 @@ priv fn range_label(spec: AggSpec, v: seeker_core.JsonVal) -> str {
     number_label(x)
 }
 
-priv fn distance_keys<R: ?Discard + seeker_core.ShardReader>(r: R, spec: AggSpec, d: Doc, f: Field) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+priv fn distance_keys<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, d: Doc, f: Field) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
     let origin = seeker_core.parse_geo_point(get_or_null(spec.params, "origin"))?
     let unit = seeker_core.parse_distance_meters("1${p_str(spec.params, "unit", "m")}")?
     let out: Vec<seeker_core.JsonVal> = []
-    for v in values(r, d, f)? {
+    for v in eval_values(r, mut cache, d, f)? {
         let found: Option<seeker_core.GeoPoint> = match v {
             .Geo { pt } => .Some(pt),
             .Str { val } => .Some(seeker_core.parse_geo_point(seeker_core.json_str(val))?),
@@ -571,13 +575,13 @@ priv fn distance_keys<R: ?Discard + seeker_core.ShardReader>(r: R, spec: AggSpec
 }
 
 /// The comparable values of one document for range bucketing.
-priv fn range_keys<R: ?Discard + seeker_core.ShardReader>(r: R, spec: AggSpec, d: Doc, f: Field) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+priv fn range_keys<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, d: Doc, f: Field) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
     if spec.kind == "geo_distance" {
-        return distance_keys(r, spec, d, f)?
+        return distance_keys(r, mut cache, spec, d, f)?
     }
     let out: Vec<seeker_core.JsonVal> = []
     if spec.kind == "ip_range" {
-        for v in values(r, d, f)? {
+        for v in eval_values(r, mut cache, d, f)? {
             match v {
                 .Ip { hi, lo } => {
                     // Readers may hand IPv4 as a bare 32-bit value.
@@ -593,14 +597,20 @@ priv fn range_keys<R: ?Discard + seeker_core.ShardReader>(r: R, spec: AggSpec, d
         }
         return out
     }
-    for x in numbers(r, d, f)? {
+    for x in eval_numbers(r, mut cache, d, f)? {
         out.push(canon_num(x))
     }
     out
 }
 
 priv fn group_ranges<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    let f = field_of(r, mut cache, spec.params)?
+    let default_ftype: Option<seeker_core.FieldType> = match spec.kind {
+        "date_range" => .Some(.Date),
+        "geo_distance" => .Some(.GeoPoint),
+        "ip_range" => .Some(.Ip),
+        _ => .None,
+    }
+    let f = field_of_typed(r, mut cache, spec.params, default_ftype)?
     let defs: Vec<RangeDef> = []
     for item in p_arr(spec.params, "ranges") {
         defs.push(range_def(spec, item, now_ms)?)
@@ -610,7 +620,7 @@ priv fn group_ranges<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cac
         members.push([])
     }
     for d in docs {
-        let ks = range_keys(r, spec, d, f)?
+        let ks = range_keys(r, mut cache, spec, d, f)?
         for i in 0..defs.len() {
             for k in ks {
                 let above = match defs[i].lo {
@@ -640,12 +650,12 @@ priv fn group_ranges<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cac
 }
 
 priv fn group_geohash<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    let f = field_of(r, mut cache, spec.params)?
+    let f = field_of_typed(r, mut cache, spec.params, .Some(.GeoPoint))?
     let precision = std.num.min(std.num.max(p_u64(spec.params, "precision", 5), 1), 12).to_u32()
     let g = new_groups()
     for d in docs {
         let seen: Set<str> = Set.new()
-        for v in values(r, d, f)? {
+        for v in eval_values(r, mut cache, d, f)? {
             let found: Option<seeker_core.GeoPoint> = match v {
                 .Geo { pt } => .Some(pt),
                 .Str { val } => .Some(seeker_core.parse_geo_point(seeker_core.json_str(val))?),

@@ -40,7 +40,7 @@ priv fn positive_param(spec: AggSpec, key: str) fails { seeker_core.SeekerError 
 }
 
 priv fn validate_geotile(spec: AggSpec) fails { seeker_core.SeekerError } {
-    need(spec, "field")?
+    need_field_or_script(spec)?
     let _ = tile_precision(spec)?
     positive_param(spec, "size")?
     // Accepted for compatibility: shards return every cell, so counts are exact without it.
@@ -155,13 +155,13 @@ priv fn tile_of(pt: seeker_core.GeoPoint, zoom: u64) -> u64 {
 
 /// Counts each document once per cell, however many of its points fall there.
 priv fn group_geotile<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    let f = field_of(r, mut cache, spec.params)?
+    let f = field_of_typed(r, mut cache, spec.params, .Some(.GeoPoint))?
     let zoom = tile_precision(spec)?
     let bounds = tile_bounds(spec)?
     let g = new_groups()
     for d in docs {
         let seen: Set<u64> = Set.new()
-        for v in values(r, d, f)? {
+        for v in eval_values(r, mut cache, d, f)? {
             let found: Option<seeker_core.GeoPoint> = match v {
                 .Geo { pt } => .Some(pt),
                 .Str { val } => .Some(seeker_core.parse_geo_point(seeker_core.json_str(val))?),

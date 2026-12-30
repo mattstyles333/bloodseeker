@@ -709,7 +709,7 @@ priv fn method(name: str, target: seeker_core.JsonVal, args: Vec<seeker_core.Jso
                 return (target.get("length") ?? seeker_core.json_int(fields.len().to_i64()), .None)
             }
             if name == "isEmpty" {
-                return (seeker_core.json_bool(fields.is_empty()), .None)
+                return (target.get("empty") ?? seeker_core.json_bool(fields.is_empty()), .None)
             }
             if name == "put" {
                 let out = target.clone()
@@ -964,6 +964,9 @@ priv fn eval_call(n: Node, mut env: Env) -> seeker_core.JsonVal fails { seeker_c
         if n.text == "size" && target is .Object { fields } {
             return seeker_core.json_int(fields.len().to_i64())
         }
+        if n.text == "isEmpty" && target is .Object { fields } {
+            return seeker_core.json_bool(fields.is_empty())
+        }
     }
     let (out, changed) = method(n.text, target, args)?
     if changed is .Some(updated) {
@@ -983,6 +986,26 @@ priv fn run_script(program: Node, doc: seeker_core.JsonVal, params: seeker_core.
     let out = eval_node(program, mut env)?
     let after = env.values[2].get("_source") ?? doc.clone()
     (move out, move after)
+}
+
+pub struct CompiledPainless {
+    priv program: Node,
+}
+
+pub fn compile_painless(source: str) -> CompiledPainless fails { seeker_core.SeekerError } {
+    CompiledPainless { program: parse_script(source)? }
+}
+
+pub fn eval_compiled_painless(compiled: CompiledPainless, doc: seeker_core.JsonVal, params: seeker_core.JsonVal, score: f64, value: Option<seeker_core.JsonVal>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let ctx = seeker_core.json_obj([("_source", doc.clone()), ("op", seeker_core.json_str("index"))])
+    let names: Vec<str> = ["params", "_score", "ctx"]
+    let values: Vec<seeker_core.JsonVal> = [params.clone(), seeker_core.json_float(score), move ctx]
+    if value is .Some(v) {
+        names.push("_value")
+        values.push(v.clone())
+    }
+    let env = Env { names, values, doc: doc.clone(), steps: MAX_STEPS, signal: 0, strict: false }
+    eval_node(compiled.program, mut env)?
 }
 
 pub fn eval_painless(source: str, doc: seeker_core.JsonVal, params: seeker_core.JsonVal, score: f64) -> (seeker_core.JsonVal, seeker_core.JsonVal) fails { seeker_core.SeekerError } {

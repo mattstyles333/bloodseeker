@@ -103,6 +103,94 @@ priv fn need(spec: AggSpec, key: str) fails { seeker_core.SeekerError } {
     }
 }
 
+priv fn json_token(v: seeker_core.JsonVal) -> str {
+    match v {
+        .Null => "VALUE_NULL",
+        .Bool { .. } => "VALUE_BOOLEAN",
+        .Int { .. } | .Float { .. } => "VALUE_NUMBER",
+        .Str { .. } => "VALUE_STRING",
+        .Array { .. } => "START_ARRAY",
+        .Object { .. } => "START_OBJECT",
+    }
+}
+
+priv fn validate_agg_script(params: seeker_core.JsonVal, label: str) fails { seeker_core.SeekerError } {
+    let .Some(sc) = params.get("script") else { return }
+    let src = ""
+    match sc {
+        .Str { val } => {
+            if val.trim().is_empty() {
+                fail seeker_core.SeekerError.new(400, "script_exception", "script source is empty for [$label]")
+            }
+            src = val.clone()
+        },
+        .Object { fields } => {
+            let has_source = false
+            let has_inline = false
+            for f in fields {
+                let k = f.0
+                let v = f.1
+                if k == "source" {
+                    let .Str { val } = v else {
+                        fail bad_param("[$label] script source doesn't support values of type: ${json_token(v)}")
+                    }
+                    has_source = true
+                    src = val.clone()
+                } else if k == "inline" {
+                    let .Str { val } = v else {
+                        fail bad_param("[$label] script inline doesn't support values of type: ${json_token(v)}")
+                    }
+                    has_inline = true
+                    src = val.clone()
+                } else if k == "lang" {
+                    let .Str { val } = v else {
+                        fail bad_param("[$label] script lang doesn't support values of type: ${json_token(v)}")
+                    }
+                    if val != "painless" {
+                        fail bad("unsupported script lang [$val] for [$label]")
+                    }
+                } else if k == "params" {
+                    if !v.is_null() && !(v is .Object { .. }) {
+                        fail bad_param("[$label] script params doesn't support values of type: ${json_token(v)}")
+                    }
+                } else if k == "options" {
+                    let .Object { fields: opts } = v else {
+                        fail bad_param("[$label] script options doesn't support values of type: ${json_token(v)}")
+                    }
+                    if !opts.is_empty() {
+                        fail bad("script options are not supported for [$label]")
+                    }
+                } else {
+                    fail bad_param("[$label] unknown script field [$k]")
+                }
+            }
+            if has_source == has_inline {
+                fail bad_param("[$label] script must specify exactly one of [source] or [inline]")
+            }
+            if src.trim().is_empty() {
+                fail seeker_core.SeekerError.new(400, "script_exception", "script source is empty for [$label]")
+            }
+        },
+        _ => fail bad_param("[$label] script doesn't support values of type: ${json_token(sc)}"),
+    }
+    seeker_query.check_painless_syntax(src)?
+}
+
+priv fn need_field_or_script_obj(params: seeker_core.JsonVal, label: str) fails { seeker_core.SeekerError } {
+    let has_field = params.get("field") is .Some(fv) && fv.as_str() is .Some(s) && !s.is_empty()
+    let has_script = params.get("script") is .Some(_)
+    if has_script {
+        validate_agg_script(params, label)?
+    }
+    if !has_field && !has_script {
+        fail bad("Required one of fields [field, script], but none were specified.")
+    }
+}
+
+priv fn need_field_or_script(spec: AggSpec) fails { seeker_core.SeekerError } {
+    need_field_or_script_obj(spec.params, spec.name)?
+}
+
 /// A metric over `_score`, which ElasticSuite uses to order facets by relevance.
 priv fn scores(spec: AggSpec) -> bool {
     spec.params.get("field") is .None && script_source(spec.params) == "_score"
@@ -111,22 +199,32 @@ priv fn scores(spec: AggSpec) -> bool {
 priv fn validate(spec: AggSpec, family: Family) fails { seeker_core.SeekerError } {
     match family {
         .Stats => {
-            if spec.kind != "rate" && !scores(spec) {
-                need(spec, "field")?
+            if spec.kind == "rate" {
+                validate_agg_script(spec.params, spec.name)?
+            } else {
+                need_field_or_script(spec)?
             }
         },
-        .Cardinality => need(spec, "field")?,
-        .Strings => need(spec, "field")?,
-        .Geo => need(spec, "field")?,
+        .Cardinality => need_field_or_script(spec)?,
+        .Strings => need_field_or_script(spec)?,
+        .Geo => need_field_or_script(spec)?,
         .Values => {
-            need(spec, "field")?
+            need_field_or_script(spec)?
             if spec.kind == "percentile_ranks" {
                 need(spec, "values")?
             }
         },
         .Weighted => {
-            need(spec, "value")?
-            need(spec, "weight")?
+            let .Some(val_obj) = spec.params.get("value") else { fail bad("aggregation [${spec.name}] of type [${spec.kind}] requires [value]") }
+            if !(val_obj is .Object { .. }) {
+                fail parse_fail("[${spec.name}] value must be an object")
+            }
+            need_field_or_script_obj(val_obj, "${spec.name}.value")?
+            let .Some(w_obj) = spec.params.get("weight") else { fail bad("aggregation [${spec.name}] of type [${spec.kind}] requires [weight]") }
+            if !(w_obj is .Object { .. }) {
+                fail parse_fail("[${spec.name}] weight must be an object")
+            }
+            need_field_or_script_obj(w_obj, "${spec.name}.weight")?
         },
         .Pipeline => {
             if spec.kind != "bucket_sort" {
@@ -151,20 +249,41 @@ priv fn validate(spec: AggSpec, family: Family) fails { seeker_core.SeekerError 
 
 priv fn validate_multi(spec: AggSpec) fails { seeker_core.SeekerError } {
     match spec.kind {
-        "terms" | "significant_terms" | "rare_terms" | "auto_date_histogram" | "geohash_grid" => need(spec, "field")?,
+        "terms" | "significant_terms" | "rare_terms" | "auto_date_histogram" | "geohash_grid" => need_field_or_script(spec)?,
         "geotile_grid" => validate_geotile(spec)?,
-        "multi_terms" => need(spec, "terms")?,
-        "composite" => need(spec, "sources")?,
+        "multi_terms" => {
+            let .Some(tv) = spec.params.get("terms") else { fail bad("aggregation [${spec.name}] of type [${spec.kind}] requires [terms]") }
+            let .Some(items) = tv.as_array() else { fail bad_param("[${spec.name}] terms must be an array") }
+            if items.is_empty() {
+                fail bad("aggregation [${spec.name}] of type [${spec.kind}] requires non-empty [terms]")
+            }
+            for item in items {
+                if !(item is .Object { .. }) {
+                    fail bad_param("[${spec.name}] terms entry must be an object")
+                }
+                need_field_or_script_obj(item, spec.name)?
+            }
+        },
+        "composite" => {
+            let .Some(sv) = spec.params.get("sources") else { fail bad("aggregation [${spec.name}] of type [${spec.kind}] requires [sources]") }
+            let .Some(items) = sv.as_array() else { fail bad_param("[${spec.name}] sources must be an array") }
+            if items.is_empty() {
+                fail bad("aggregation [${spec.name}] of type [${spec.kind}] requires non-empty [sources]")
+            }
+            for source in composite_sources(spec)? {
+                need_field_or_script_obj(source.params, "${spec.name}.${source.name}")?
+            }
+        },
         "filters" | "adjacency_matrix" => need(spec, "filters")?,
         "histogram" => {
-            need(spec, "field")?
+            need_field_or_script(spec)?
             need(spec, "interval")?
             if !(p_f64(spec.params, "interval", 0.0) > 0.0) {
                 fail bad("[interval] must be greater than 0 for [${spec.name}]")
             }
         },
         "date_histogram" => {
-            need(spec, "field")?
+            need_field_or_script(spec)?
             let interval = date_interval(spec.params)
             if interval.is_empty() {
                 fail bad("[${spec.name}] requires [calendar_interval] or [fixed_interval]")
@@ -176,11 +295,11 @@ priv fn validate_multi(spec: AggSpec) fails { seeker_core.SeekerError } {
             }
         },
         "range" | "date_range" | "ip_range" => {
-            need(spec, "field")?
+            need_field_or_script(spec)?
             need(spec, "ranges")?
         },
         "geo_distance" => {
-            need(spec, "field")?
+            need_field_or_script(spec)?
             need(spec, "origin")?
             need(spec, "ranges")?
         },

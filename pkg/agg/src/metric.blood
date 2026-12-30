@@ -14,13 +14,14 @@ priv fn accumulate_metric<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache
     if spec.kind == "weighted_avg" {
         return accumulate_weighted(r, mut cache, spec, docs)?
     }
-    let f = field_of(r, mut cache, spec.params)?
+    let default_ftype: Option<seeker_core.FieldType> = if spec.kind == "geo_bounds" || spec.kind == "geo_centroid" { .Some(.GeoPoint) } else { .None }
+    let f = field_of_typed(r, mut cache, spec.params, default_ftype)?
     match spec.kind {
-        "geo_bounds" | "geo_centroid" => accumulate_geo(r, f, docs)?,
-        "string_stats" => accumulate_strings(r, f, docs)?,
-        "cardinality" => accumulate_cardinality(r, spec, f, docs)?,
-        "percentiles" | "percentile_ranks" | "median_absolute_deviation" | "boxplot" => accumulate_values(r, f, docs)?,
-        _ => accumulate_stats(r, spec, f, docs)?,
+        "geo_bounds" | "geo_centroid" => accumulate_geo(r, mut cache, f, docs)?,
+        "string_stats" => accumulate_strings(r, mut cache, f, docs)?,
+        "cardinality" => accumulate_cardinality(r, mut cache, spec, f, docs)?,
+        "percentiles" | "percentile_ranks" | "median_absolute_deviation" | "boxplot" => accumulate_values(r, mut cache, f, docs)?,
+        _ => accumulate_stats(r, mut cache, spec, f, docs)?,
     }
 }
 
@@ -170,10 +171,10 @@ priv fn acc_state(a: Acc, f: Field) -> seeker_core.JsonVal {
     seeker_core.json_obj(move out)
 }
 
-priv fn accumulate_stats<R: ?Discard + seeker_core.ShardReader>(r: R, spec: AggSpec, f: Field, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+priv fn accumulate_stats<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, f: Field, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let a = new_acc()
     let needs = needs_of(spec.kind)
-    if spec.kind == "rate" && f.name.is_empty() {
+    if spec.kind == "rate" && f.name.is_empty() && f.script is .None {
         a.count = docs.len()
         add_exact(mut a.sum, a.count.to_f64())
     } else if scores(spec) {
@@ -181,14 +182,14 @@ priv fn accumulate_stats<R: ?Discard + seeker_core.ShardReader>(r: R, spec: AggS
             a.count += 1
             add_number(mut a, d.score, needs)
         }
-    } else if are_roots(docs) {
+    } else if f.script is .None && are_roots(docs) {
         let ids = root_ids(docs)
         let col = r.doc_values_batch(f.name, ids.view_of())
         let items = index_items(docs.len())
         add_column(mut a, f, col, false, items.view_of(), needs)?
     } else {
         for d in docs {
-            for v in values(r, d, f)? {
+            for v in eval_values(r, mut cache, d, f)? {
                 add_value(mut a, f, v, needs)
             }
         }
@@ -203,14 +204,14 @@ priv fn accumulate_weighted<R: ?Discard + seeker_core.ShardReader>(r: R, mut cac
     let weights: Vec<f64> = []
     let n: u64 = 0
     for d in docs {
-        let ws = numbers(r, d, weight)?
+        let ws = eval_numbers(r, mut cache, d, weight)?
         if ws.len() > 1 {
             fail bad("[weighted_avg] found more than one weight for a document")
         }
         if ws.is_empty() {
             continue
         }
-        for x in numbers(r, d, value)? {
+        for x in eval_numbers(r, mut cache, d, value)? {
             n += 1
             add_product(mut weighted, x, ws[0])
             add_exact(mut weights, ws[0])
@@ -219,7 +220,7 @@ priv fn accumulate_weighted<R: ?Discard + seeker_core.ShardReader>(r: R, mut cac
     seeker_core.json_obj([("n", jint(n)), ("s", floats_json(weighted)), ("w", floats_json(weights))])
 }
 
-priv fn accumulate_geo<R: ?Discard + seeker_core.ShardReader>(r: R, f: Field, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+priv fn accumulate_geo<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, f: Field, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let n: u64 = 0
     let lat: Vec<f64> = []
     let lon: Vec<f64> = []
@@ -228,7 +229,7 @@ priv fn accumulate_geo<R: ?Discard + seeker_core.ShardReader>(r: R, f: Field, do
     let left = 180.0
     let right = -180.0
     for d in docs {
-        for v in values(r, d, f)? {
+        for v in eval_values(r, mut cache, d, f)? {
             let found: Option<seeker_core.GeoPoint> = match v {
                 .Geo { pt } => .Some(pt),
                 .Str { val } => .Some(seeker_core.parse_geo_point(seeker_core.json_str(val))?),
@@ -255,14 +256,14 @@ priv fn counts_json(counts: Map<str, u64>) -> seeker_core.JsonVal {
     seeker_core.json_obj(move out)
 }
 
-priv fn accumulate_strings<R: ?Discard + seeker_core.ShardReader>(r: R, f: Field, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+priv fn accumulate_strings<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, f: Field, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let n: u64 = 0
     let total: u64 = 0
     let shortest: u64 = 0
     let longest: u64 = 0
     let chars: Map<str, u64> = Map.new()
     for d in docs {
-        for v in values(r, d, f)? {
+        for v in eval_values(r, mut cache, d, f)? {
             let found: Option<str> = match v {
                 .Str { val } => .Some(val.clone()),
                 _ => .None,
@@ -316,10 +317,10 @@ priv fn cardinality_state(seen: Set<str>, move hll: Option<sketch.HyperLogLog>, 
     seeker_core.json_obj([("h", seeker_core.json_str(std.enc.hex_str(h.to_bytes())))])
 }
 
-priv fn accumulate_cardinality<R: ?Discard + seeker_core.ShardReader>(r: R, spec: AggSpec, f: Field, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+priv fn accumulate_cardinality<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, f: Field, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let seen: Set<str> = Set.new()
     for d in docs {
-        for k in keys(r, d, f)? {
+        for k in eval_keys(r, mut cache, d, f)? {
             let _ = seen.insert(k.to_json())
         }
     }
@@ -373,10 +374,10 @@ priv fn values_state(move xs: Vec<f64>, move kll: Option<sketch.Kll>) -> seeker_
     seeker_core.json_obj([("k", seeker_core.json_str(std.enc.hex_str(k.to_bytes())))])
 }
 
-priv fn accumulate_values<R: ?Discard + seeker_core.ShardReader>(r: R, f: Field, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+priv fn accumulate_values<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, f: Field, docs: [Doc]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let xs: Vec<f64> = []
     for d in docs {
-        for x in numbers(r, d, f)? {
+        for x in eval_numbers(r, mut cache, d, f)? {
             xs.push(x)
         }
     }
