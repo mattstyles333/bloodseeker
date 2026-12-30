@@ -153,6 +153,25 @@ priv fn lookup_append_leaf(v: seeker_core.JsonVal, mut out: Vec<seeker_core.Json
     }
 }
 
+priv fn lookup_collect_empty_key(v: seeker_core.JsonVal, depth: u64, mut out: Vec<seeker_core.JsonVal>) fails { seeker_core.SeekerError } {
+    if depth > MAX_LOOKUP_PATH_DEPTH {
+        return
+    }
+    match v {
+        .Array { items } => {
+            for item in items {
+                lookup_collect_empty_key(item, depth + 1, mut out)?
+            }
+        },
+        .Object { .. } => {
+            if v.get("") is .Some(literal) {
+                lookup_append_leaf(literal, mut out, depth + 1)?
+            }
+        },
+        _ => {},
+    }
+}
+
 priv fn lookup_collect_path(v: seeker_core.JsonVal, rem: str, depth: u64, mut out: Vec<seeker_core.JsonVal>) fails { seeker_core.SeekerError } {
     if depth > MAX_LOOKUP_PATH_DEPTH {
         return
@@ -169,21 +188,21 @@ priv fn lookup_collect_path(v: seeker_core.JsonVal, rem: str, depth: u64, mut ou
         },
         .Object { .. } => {
             if v.get(rem) is .Some(literal) {
-                lookup_collect_path(literal, "", depth + 1, mut out)?
+                lookup_append_leaf(literal, mut out, depth + 1)?
             } else {
                 match try rem.find(".") {
                     .Ok(pos) => {
                         let head = rem[0..pos].clone()
-                        let rest = rem[pos + 1..rem.len()].clone()
                         if v.get(head) is .Some(child) {
-                            lookup_collect_path(child, rest, depth + 1, mut out)?
+                            if pos + 1 == rem.len() {
+                                lookup_collect_empty_key(child, depth + 1, mut out)?
+                            } else {
+                                let rest = rem[pos + 1..rem.len()].clone()
+                                lookup_collect_path(child, rest, depth + 1, mut out)?
+                            }
                         }
                     },
-                    .Err(_) => {
-                        if v.get(rem) is .Some(child) {
-                            lookup_collect_path(child, "", depth + 1, mut out)?
-                        }
-                    },
+                    .Err(_) => {},
                 }
             }
         },
@@ -561,6 +580,27 @@ priv fn walk_aggs(aggs: seeker_core.JsonVal, mut w: LookupWalker, depth: u64) ->
                         agg_obj.set_field(kind, move sub)
                         agg_changed = true
                     }
+                }
+            } else if kind == "top_hits" && v is .Object { .. } {
+                let sub = if w.mode == 0 { seeker_core.json_null() } else { v.clone() }
+                let sub_changed = false
+                if v.get("sort") is .Some(sv) {
+                    let (r, c) = walk_sort(sv, mut w, depth + 1)?
+                    if c && w.mode != 0 {
+                        sub.set_field("sort", move r)
+                        sub_changed = true
+                    }
+                }
+                if v.get("highlight") is .Some(hv) {
+                    let (r, c) = walk_highlight(hv, mut w, depth + 1)?
+                    if c && w.mode != 0 {
+                        sub.set_field("highlight", move r)
+                        sub_changed = true
+                    }
+                }
+                if sub_changed {
+                    agg_obj.set_field(kind, move sub)
+                    agg_changed = true
                 }
             }
         }
@@ -1414,6 +1454,13 @@ priv fn aggs_has_terms_lookup_at(aggs: seeker_core.JsonVal, depth: u64) -> bool 
                             return true
                         }
                     }
+                }
+            } else if kind == "top_hits" && v is .Object { .. } {
+                if v.get("sort") is .Some(sv) && sort_has_terms_lookup_at(sv, depth + 1) {
+                    return true
+                }
+                if v.get("highlight") is .Some(hv) && highlight_has_terms_lookup_at(hv, depth + 1) {
+                    return true
                 }
             }
         }

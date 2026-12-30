@@ -196,6 +196,9 @@ priv fn BloodseekerEngine.route_read(e: BloodseekerEngine, aux: std.sync.Shared<
 /// writes to refresh first. `mapped` allows an ordinary HTTP read to preflight its per-index
 /// simple sorts and run accepted indices with the preflighted fields.
 fn BloodseekerEngine.search_readonly(e: BloodseekerEngine, aux: std.sync.Shared<std.sync.Mutex<AuxState>>, expr: str, in_req: seeker_core.SearchRequest, mapped: bool) -> Option<seeker_core.SearchResponse> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    if e.split {
+        return .None
+    }
     if in_req.pit_id is .Some(_) {
         fail bad("point in time is only supported by _search")
     }
@@ -300,6 +303,9 @@ priv fn BloodseekerEngine.run_search_read(e: BloodseekerEngine, aux: std.sync.Sh
         std.sync.Shared.with_mutex(aux, { mut a => a.search_total += 1 })
         return .Some(move frozen)
     }
+    if e.split {
+        return .None
+    }
     let .Some(rank) = req.rank else { return e.search_readonly(aux, expr, req, mapped)? }
     let plan = rrf_plan(body, req, rank)
     if plan.requests.is_empty() {
@@ -360,6 +366,9 @@ priv fn BloodseekerEngine.search_read(e: BloodseekerEngine, aux: std.sync.Shared
         let req = single_search_request(parsed, eff_q)?
         check_search_dsl(req)?
         let .Some(err) = err else {
+            if e.split && req.pit_id is .None {
+                return .None
+            }
             let req = e.resolve_search_request_terms_lookups(move req, now_ms())?
             req.aggs = resolve_aggs_scripts_top(req.aggs, [], false)?.0
             let _ = seeker_agg.parse_aggs(req.aggs)?
@@ -413,6 +422,9 @@ priv fn BloodseekerEngine.count_read(e: BloodseekerEngine, aux: std.sync.Shared<
         let req = count_request(raw, eff_q)?
         check_search_dsl(req)?
         let .Some(err) = err else {
+            if e.split {
+                return .None
+            }
             let _ = e.resolve_search_request_terms_lookups(move req, now_ms())?
             return .Some(count_json(0, 0))
         }
@@ -474,6 +486,9 @@ priv fn BloodseekerEngine.one_search_read(e: BloodseekerEngine, aux: std.sync.Sh
         .Empty => {
             let req = search_request(body, q)?
             check_search_dsl(req)?
+            if e.split {
+                return .None
+            }
             let req = e.resolve_search_request_terms_lookups(move req, now_ms())?
             req.aggs = resolve_aggs_scripts_top(req.aggs, [], false)?.0
             let _ = seeker_agg.parse_aggs(req.aggs)?
