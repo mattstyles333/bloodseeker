@@ -12,10 +12,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 \
     && rm -rf /var/lib/apt/lists/*
 
-# Blood 0.0.26, verified against the official release SHA256SUMS.txt.
-ARG BLOOD_VERSION=0.0.26
-ARG BLOOD_SHA256_AMD64=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
-ARG BLOOD_SHA256_ARM64=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+# Blood 0.0.28, verified against the official release SHA256SUMS.txt.
+ARG BLOOD_VERSION=0.0.28
+ARG BLOOD_SHA256_AMD64=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+ARG BLOOD_SHA256_ARM64=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
 # Set by BuildKit; the classic builder falls back to the image's architecture.
 ARG TARGETARCH
 RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
