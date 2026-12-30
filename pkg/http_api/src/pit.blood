@@ -526,10 +526,17 @@ priv fn pit_current_mapping(e: BloodseekerEngine, i: u64, p_mapping: seeker_core
     }
 }
 
-priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, req: seeker_core.SearchRequest, now: i64, live_view: Option<std.sync.Shared<View>>) -> seeker_core.SearchResponse needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, in_req: seeker_core.SearchRequest, now: i64, live_view: Option<std.sync.Shared<View>>) -> seeker_core.SearchResponse needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+    let count = e.pits.contexts[k].indices.len()
+    let req = if count > 0 {
+        resolve_search_request_scripts(in_req, e.cm.cluster.stored_scripts.view_of())?
+    } else {
+        let r = in_req.clone()
+        r.aggs = resolve_aggs_scripts_top(in_req.aggs, [], false)?.0
+        r
+    }
     let has_aggs = !fields_of(req.aggs).is_empty()
     let specs = seeker_agg.parse_aggs(req.aggs)?
-    let count = e.pits.contexts[k].indices.len()
     let expands = expands_groups(req)
     let shards: u64 = 0
     let windows: Vec<u64> = []
@@ -550,7 +557,7 @@ priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, req: seeke
     for n in 0..count {
         let name = e.pits.contexts[k].indices[n].name.clone()
         let i = e.need(name)?
-        let local = local_request(e.pits.contexts[k].aliases, e.pits.contexts[k].data_streams, e.pits.contexts[k].expr, name, req)
+        let local = local_request(e.pits.contexts[k].aliases, e.pits.contexts[k].data_streams, e.pits.contexts[k].expr, name, req, e.cm.cluster.stored_scripts.view_of())?
         // The current limits, not those of the open-time clone. `pit_lost_index` has made sure
         // the name is still the same index.
         let current_window = e.indices[i].settings.max_result_window

@@ -353,8 +353,85 @@ priv fn expand_dots(mut obj: seeker_core.JsonVal, key: str, override_existing: b
     }
 }
 
+priv fn ingest_token_name(v: seeker_core.JsonVal) -> str {
+    match v {
+        .Null => "VALUE_NULL",
+        .Bool { .. } => "VALUE_BOOLEAN",
+        .Int { .. } | .Float { .. } => "VALUE_NUMBER",
+        .Str { .. } => "VALUE_STRING",
+        .Array { .. } => "START_ARRAY",
+        .Object { .. } => "START_OBJECT",
+    }
+}
+
+priv fn ingest_xcontent(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "x_content_parse_exception", reason)
+}
+
+/// Validates an ingest `script` processor spec and, when `id` is present, resolves it live
+/// against `scripts`. Returns `.Some(source)` for stored scripts or `.None` for inline ones.
+priv fn resolve_ingest_script(cfg: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef]) -> Option<str> fails { seeker_core.SeekerError } {
+    if cfg.get("params") is .Some(pv) {
+        if pv.as_object() is .None {
+            fail ingest_xcontent("[script] params doesn't support values of type: ${ingest_token_name(pv)}")
+        }
+    }
+    if cfg.get("id") is .Some(id_v) {
+        let .Str { val: id_s } = id_v else {
+            fail ingest_xcontent("[script] id doesn't support values of type: ${ingest_token_name(id_v)}")
+        }
+        if cfg.get("source") is .Some(sv) {
+            if !(sv is .Str { .. }) {
+                fail ingest_xcontent("[script] source doesn't support values of type: ${ingest_token_name(sv)}")
+            }
+            fail ingest_xcontent("must only use one of [source, id] when specifying a script")
+        }
+        if cfg.get("inline") is .Some(iv) {
+            if !(iv is .Str { .. }) {
+                fail ingest_xcontent("[script] inline doesn't support values of type: ${ingest_token_name(iv)}")
+            }
+            fail ingest_xcontent("must only use one of [source, id] when specifying a script")
+        }
+        if cfg.get("lang") is .Some(lv) {
+            if !(lv is .Str { .. }) {
+                fail ingest_xcontent("[script] lang doesn't support values of type: ${ingest_token_name(lv)}")
+            }
+            fail bad("illegally specified <lang> for a stored script")
+        }
+        if cfg.get("options") is .Some(ov) {
+            let .Some(opt_fields) = ov.as_object() else {
+                fail ingest_xcontent("[script] options doesn't support values of type: ${ingest_token_name(ov)}")
+            }
+            if !opt_fields.is_empty() {
+                fail bad("field [options] cannot be specified using a stored script")
+            }
+        }
+        for sc in scripts {
+            if sc.id == id_s {
+                if sc.lang != "painless" {
+                    fail bad("[${sc.lang}] engine does not know how to handle context [ingest]")
+                }
+                if sc.source.trim().is_empty() {
+                    fail bad("[source] must not be empty")
+                }
+                return .Some(sc.source.clone())
+            }
+        }
+        fail seeker_core.SeekerError.new(404, "resource_not_found_exception", "unable to find script [$id_s] in cluster state")
+    }
+    if cfg.get("lang") is .Some(lv) {
+        let .Str { val: lang_s } = lv else {
+            fail ingest_xcontent("[script] lang doesn't support values of type: ${ingest_token_name(lv)}")
+        }
+        if !lang_s.is_empty() && lang_s != "painless" {
+            fail bad("[$lang_s] engine does not know how to handle context [ingest]")
+        }
+    }
+    .None
+}
+
 /// Field processors; `drop`, `pipeline` and `foreach` are handled by the runner.
-priv fn apply(kind: str, cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal, now_ms: i64) fails { seeker_core.SeekerError } {
+priv fn apply(kind: str, cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal, now_ms: i64, scripts: [seeker_core.StoredScriptDef]) fails { seeker_core.SeekerError } {
     if kind == "set" {
         let field = render(need_str(cfg, "field")?, doc)
         let existing = read(doc, field) ?? seeker_core.json_null()
@@ -545,11 +622,19 @@ priv fn apply(kind: str, cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal,
     } else if kind == "fingerprint" {
         fingerprint(cfg, mut doc)?
     } else if kind == "script" {
-        let source = str_or(cfg, "source", str_or(cfg, "inline", ""))
-        if source.is_empty() {
-            fail bad("[source] required property is missing (stored scripts are not supported)")
+        let resolved = resolve_ingest_script(cfg, scripts)?
+        let source = match resolved {
+            .Some(s) => s,
+            .None => str_or(cfg, "source", str_or(cfg, "inline", "")),
         }
-        run_script(source, mut doc, cfg.get("params") ?? seeker_core.json_obj([]))?
+        if source.is_empty() {
+            fail bad("[source] required property is missing")
+        }
+        let params = match cfg.get("params") {
+            .Some(p) if p.as_object().is_some() => p.clone(),
+            _ => seeker_core.json_obj([]),
+        }
+        run_script(source, mut doc, params)?
     } else if kind == "geoip" || kind == "ip_location" {
         let field = render(need_str(cfg, "field")?, doc)
         let .Some(v) = source_of(doc, field, cfg)? else { return }

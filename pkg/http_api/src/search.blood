@@ -154,6 +154,7 @@ priv fn apply_url_stored_fields(body: seeker_core.JsonVal, q: Vec<(str, str)>) -
 }
 
 priv fn finish_search_request(selected: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
+    let _ = resolve_search_body_scripts(selected, [], false)?
     let req = uri_request(source_fetch_body(selected), q)?
     req.read_view = true
     if last_param(q, "allow_partial_search_results") is .Some(v) {
@@ -365,7 +366,7 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
         if selected.is_empty() {
             continue
         }
-        let local = local_request(e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name, req)
+        let local = local_request(e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name, req, e.cm.cluster.stored_scripts.view_of())?
         for s in selected {
             targets.push((locals.len(), i, s))
         }
@@ -502,26 +503,43 @@ fn BloodseekerEngine.prepare_search_shards(mut e: BloodseekerEngine, i: u64, sel
     }
 }
 
+/// Whether any index in `names` is open and has at least one shard selected.
+fn has_open_selected_shards(e: BloodseekerEngine, names: [str], selection: ShardSelection) -> bool fails { seeker_core.SeekerError } {
+    for name in names {
+        let i = e.need(name)?
+        if e.indices[i].closed {
+            continue
+        }
+        if !selected_shards(selection, e.indices[i].shards.len())?.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
 /// Parses query and post_filter so malformed DSL still fails when no shard is selected.
 fn check_search_dsl(req: seeker_core.SearchRequest) fails { seeker_core.SeekerError } {
     if req.slice is .Some(_) && req.scroll_ttl_ms is .None && req.pit_id is .None {
         fail bad("cannot use [slice] without [scroll] or [pit]")
     }
-    let _ = seeker_query.parse_query(req.query)?
+    let (q_check, _) = resolve_query_scripts_top(req.query, [], false)?
+    let _ = seeker_query.parse_query(q_check)?
     if req.post_filter is .Some(filter) {
-        let _ = seeker_query.parse_query(filter)?
+        let (f_check, _) = resolve_query_scripts_top(filter, [], false)?
+        let _ = seeker_query.parse_query(f_check)?
     }
 }
 
 /// The request one index's shards run: its own window, and the alias filter if it has one.
-fn local_request(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_core.DataStreamDef>, expr: str, name: str, req: seeker_core.SearchRequest) -> seeker_core.SearchRequest {
+fn local_request(aliases: Vec<seeker_core.AliasDef>, data_streams: Vec<seeker_core.DataStreamDef>, expr: str, name: str, req: seeker_core.SearchRequest, scripts: [seeker_core.StoredScriptDef]) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
     let local = req.clone()
     local.indices = [name.clone()]
     local.from = 0
     local.size = if req.size > std.u64.MAX - req.from { std.u64.MAX } else { req.from + req.size }
     if alias_filter(aliases, data_streams, expr, name) is .Some(f) {
+        let (resolved_f, _) = resolve_query_scripts_top(f, scripts, true)?
         // Alias filters narrow the query itself, so aggregations see them too.
-        local.query = jo([("bool", jo([("must", ja([local.query.clone()])), ("filter", ja([f.clone()]))]))])
+        local.query = jo([("bool", jo([("must", ja([local.query.clone()])), ("filter", ja([move resolved_f]))]))])
     }
     local
 }
@@ -883,13 +901,20 @@ pub fn BloodseekerEngine.search(mut e: BloodseekerEngine, expr: str, req: seeker
 /// `search` for a scroll opening with its original effective batch size, refused per index
 /// after the per-index requests are built. `mapped` allows an ordinary HTTP read to use
 /// per-index simple sort preflight and execution.
-priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest, scroll_batch: Option<u64>, mapped: bool) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    if req.pit_id is .Some(_) {
+priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str, in_req: seeker_core.SearchRequest, scroll_batch: Option<u64>, mapped: bool) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    if in_req.pit_id is .Some(_) {
         fail bad("point in time is only supported by _search")
     }
     let started = std.sys.Clock.now()
     let now = now_ms()
-    let (names, selection, nested_ok) = e.search_names(expr, req)?
+    let (names, selection, nested_ok) = e.search_names(expr, in_req)?
+    let req = if has_open_selected_shards(e, names.view_of(), selection)? {
+        resolve_search_request_scripts(in_req, e.cm.cluster.stored_scripts.view_of())?
+    } else {
+        let r = in_req.clone()
+        r.aggs = resolve_aggs_scripts_top(in_req.aggs, [], false)?.0
+        r
+    }
     let has_aggs = !fields_of(req.aggs).is_empty()
     let specs = seeker_agg.parse_aggs(req.aggs)?
     for name in names {
@@ -1202,7 +1227,14 @@ pub fn BloodseekerEngine.by_query(mut e: BloodseekerEngine, expr: str, body: see
     if spec.max_docs == 0 {
         return (empty_by_query_json(delete), 200)
     }
-    let hits = e.matching_spec(effective_expr, spec.query, spec.sort, spec.routing, spec.max_docs)?
+    let scripts = e.cm.cluster.stored_scripts.view_of()
+    let (resolved_query, _) = resolve_query_scripts_top(spec.query, scripts, true)?
+    let resolved_sort: Vec<seeker_core.JsonVal> = []
+    for item in spec.sort {
+        let (r, _) = resolve_sort_item_scripts(item, scripts, true)?
+        resolved_sort.push(move r)
+    }
+    let hits = e.matching_spec(effective_expr, resolved_query, resolved_sort, spec.routing, spec.max_docs)?
     if !delete {
         for h in hits {
             if h.index.is_empty() {
@@ -1394,13 +1426,15 @@ priv fn BloodseekerEngine.validate_reindex_plan(e: BloodseekerEngine, body: seek
             if qv.as_object() is .None {
                 fail by_query_parse_err("[source.query] must be an object")
             }
-            let _ = seeker_query.parse_query(qv)?
+            let (q_check, _) = resolve_query_scripts_top(qv, [], false)?
+            let _ = seeker_query.parse_query(q_check)?
             qv.clone()
         },
         _ => jo([("match_all", jobj0())]),
     }
     let source_sort: Vec<seeker_core.JsonVal> = []
     if source.get("sort") is .Some(sv) && !sv.is_null() {
+        let _ = resolve_sort_scripts_top(sv, [], false)?
         source_sort = validate_sort_spec(sv)?
     }
     let source_routing: Option<str> = match source.get("routing") {
@@ -1450,7 +1484,14 @@ pub fn BloodseekerEngine.reindex(mut e: BloodseekerEngine, body: seeker_core.Jso
     if plan.empty || plan.limit == 0 {
         return (empty_reindex_json(), 200)
     }
-    let hits = e.matching_spec(plan.effective_expr, plan.source_query, plan.source_sort, plan.source_routing, plan.limit)?
+    let scripts = e.cm.cluster.stored_scripts.view_of()
+    let (resolved_query, _) = resolve_query_scripts_top(plan.source_query, scripts, true)?
+    let resolved_sort: Vec<seeker_core.JsonVal> = []
+    for item in plan.source_sort {
+        let (r, _) = resolve_sort_item_scripts(item, scripts, true)?
+        resolved_sort.push(move r)
+    }
+    let hits = e.matching_spec(plan.effective_expr, resolved_query, resolved_sort, plan.source_routing, plan.limit)?
     for h in hits {
         if h.index.is_empty() {
             continue
