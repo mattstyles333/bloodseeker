@@ -90,8 +90,113 @@ fn joins(left: u32, mid: u32, right: u32) -> bool {
     is_letter(left) && is_letter(right) && (mid == '.' || mid == '\'' || mid == ':' || mid == 0x2018 || mid == 0x2019 || mid == 0xB7)
 }
 
+@inline
+fn is_ascii_letter(c: u32) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+@inline
+fn is_ascii_digit(c: u32) -> bool {
+    c >= '0' && c <= '9'
+}
+
+@inline
+fn is_ascii_word(c: u32) -> bool {
+    is_ascii_letter(c) || is_ascii_digit(c) || c == '_'
+}
+
+@inline
+fn ascii_joins(left: u32, mid: u32, right: u32) -> bool {
+    if is_ascii_digit(left) && is_ascii_digit(right) {
+        return mid == '.' || mid == ',' || mid == '\'' || mid == ';'
+    }
+    is_ascii_letter(left) && is_ascii_letter(right) && (mid == '.' || mid == '\'' || mid == ':')
+}
+
+/// Appends the words of an all-ASCII `text[from..to]` without decoding.
+priv fn standard_words_ascii(text: str, from: u64, to: u64, max_len: u64, lower: bool, mut out: Vec<seeker_core.Token>) {
+    let bytes: [u8] = text
+    let i = from
+    while i < to {
+        if !is_ascii_word(bytes[i].to_u32()) {
+            i += 1
+            continue
+        }
+        let j = i
+        let solid = false
+        let numeric = true
+        while j < to && j - i < max_len {
+            let x = bytes[j].to_u32()
+            if is_ascii_word(x) {
+                if x != '_' {
+                    solid = true
+                }
+                if is_ascii_letter(x) {
+                    numeric = false
+                }
+                j += 1
+            } else if j > i && j + 1 < to && j + 1 - i < max_len && is_ascii_word(bytes[j + 1].to_u32()) && ascii_joins(bytes[j - 1].to_u32(), x, bytes[j + 1].to_u32()) {
+                j += 1
+            } else {
+                break
+            }
+        }
+        if solid {
+            let term = if lower { cut_ascii_lower(text, i, j) } else { text[i..j].clone() }
+            out.push(token(term, i, j, out.len(), if numeric { "<NUM>" } else { "<ALPHANUM>" }))
+        }
+        i = j
+    }
+}
+
+/// Emits one ideograph, hiragana or emoji token starting at `i`, returning the next index.
+priv fn emit_special_word(text: str, from: u64, total: u64, cs: Vec<Ch>, i: u64, mut out: Vec<seeker_core.Token>) -> u64 {
+    let c = cs[i].c
+    let kind = if is_ideograph(c) { "<IDEOGRAPHIC>" } else if is_hiragana(c) { "<HIRAGANA>" } else { "<EMOJI>" }
+    let next: u64 = if is_regional_indicator(c) && i + 1 < cs.len() && is_regional_indicator(cs[i + 1].c) {
+        i + 2
+    } else if is_emoji(c) && i + 1 < cs.len() && cs[i + 1].c == 0xFE0F {
+        i + 2
+    } else {
+        i + 1
+    }
+    push_slice(mut out, text, from + cs[i].at, from + byte_at(cs, next, total), kind)
+    next
+}
+
+/// Emits the word starting at `i` in decoded scalars, returning its end index.
+priv fn scan_unicode_word(text: str, from: u64, total: u64, cs: Vec<Ch>, i: u64, max_len: u64, mut out: Vec<seeker_core.Token>) -> u64 {
+    let j = i
+    let solid = false
+    let numeric = true
+    while j < cs.len() && j - i < max_len {
+        let x = cs[j].c
+        if is_word_part(x) {
+            if x != '_' {
+                solid = true
+            }
+            if is_letter(x) {
+                numeric = false
+            }
+            j += 1
+        } else if j > i && j + 1 < cs.len() && j + 1 - i < max_len && is_word_part(cs[j + 1].c) && joins(cs[j - 1].c, x, cs[j + 1].c) {
+            j += 1
+        } else {
+            break
+        }
+    }
+    if solid {
+        push_slice(mut out, text, from + cs[i].at, from + byte_at(cs, j, total), if numeric { "<NUM>" } else { "<ALPHANUM>" })
+    }
+    j
+}
+
 /// Appends the words of `text[from..to]`.
 fn standard_words(text: str, from: u64, to: u64, max_len: u64, mut out: Vec<seeker_core.Token>) {
+    if from <= to && to <= text.len() && is_ascii_slice(text, from, to) {
+        standard_words_ascii(text, from, to, max_len, false, mut out)
+        return
+    }
     let part = cut(text, from, to)
     let cs = decode(part)
     let total = part.len()
@@ -99,46 +204,27 @@ fn standard_words(text: str, from: u64, to: u64, max_len: u64, mut out: Vec<seek
     while i < cs.len() {
         let c = cs[i].c
         if is_ideograph(c) || is_hiragana(c) || is_emoji(c) {
-            let kind = if is_ideograph(c) { "<IDEOGRAPHIC>" } else if is_hiragana(c) { "<HIRAGANA>" } else { "<EMOJI>" }
-            let next: u64 = if is_regional_indicator(c) && i + 1 < cs.len() && is_regional_indicator(cs[i + 1].c) {
-                i + 2
-            } else if is_emoji(c) && i + 1 < cs.len() && cs[i + 1].c == 0xFE0F {
-                i + 2
-            } else {
-                i + 1
-            }
-            push_slice(mut out, text, from + cs[i].at, from + byte_at(cs, next, total), kind)
-            i = next
+            i = emit_special_word(text, from, total, cs, i, mut out)
             continue
         }
         if !is_word_part(c) {
             i += 1
             continue
         }
-        let j = i
-        let solid = false
-        let numeric = true
-        while j < cs.len() && j - i < max_len {
-            let x = cs[j].c
-            if is_word_part(x) {
-                if x != '_' {
-                    solid = true
-                }
-                if is_letter(x) {
-                    numeric = false
-                }
-                j += 1
-            } else if j > i && j + 1 < cs.len() && j + 1 - i < max_len && is_word_part(cs[j + 1].c) && joins(cs[j - 1].c, x, cs[j + 1].c) {
-                j += 1
-            } else {
-                break
-            }
-        }
-        if solid {
-            push_slice(mut out, text, from + cs[i].at, from + byte_at(cs, j, total), if numeric { "<NUM>" } else { "<ALPHANUM>" })
-        }
-        i = j
+        i = scan_unicode_word(text, from, total, cs, i, max_len, mut out)
     }
+}
+
+/// Standard tokenization already lowercased, with an allocation-light ASCII path.
+fn standard_tokenize_lower(text: str, max_len: u64) -> Vec<seeker_core.Token> {
+    if std.text.is_ascii(text) {
+        let out: Vec<seeker_core.Token> = Vec.with_capacity(std.num.min(text.len() / 5 + 4, 256))
+        standard_words_ascii(text, 0, text.len(), max_len, true, mut out)
+        return out
+    }
+    let standard: Tokenizer = .Standard { max_len }
+    let tokens = standard.tokenize(text)
+    lowercase_terms(move tokens)
 }
 
 fn in_class(c: u32, class: str, custom: str) -> bool {

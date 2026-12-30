@@ -7,52 +7,121 @@ enum CharFilter {
     PatternReplace { pattern: Pattern, replacement: str },
 }
 
-/// Filtered text with, for each output byte, the source span it came from.
+/// A contiguous output run mapped to a source span.
+@derive(Copy)
+struct MapRun {
+    out_start: u64,
+    out_len: u64,
+    src_lo: u64,
+    src_hi: u64,
+    last_end: u64,
+    direct: bool,
+}
+
+/// Filtered text with source spans, grouped into output runs.
 struct Mapped {
     text: str,
-    starts: Vec<u64>,
-    ends: Vec<u64>,
+    out_len: u64,
+    runs: Vec<MapRun>,
 }
 
 fn Mapped.new() -> Mapped {
-    Mapped { text: "", starts: [], ends: [] }
+    Mapped { text: "", out_len: 0, runs: [] }
 }
 
 /// Appends `piece`, attributing all of it to source bytes `lo..hi`.
 fn Mapped.put(mut m: Mapped, piece: str, lo: u64, hi: u64) {
-    m.text.push(piece)
-    for _ in 0..piece.len() {
-        m.starts.push(lo)
-        m.ends.push(hi)
+    if piece.is_empty() {
+        return
     }
+    m.text.push(piece)
+    let n = piece.len()
+    m.runs.push(MapRun { out_start: m.out_len, out_len: n, src_lo: lo, src_hi: hi, last_end: hi, direct: false })
+    m.out_len += n
 }
 
 /// Appends an unchanged source slice, keeping byte-exact offsets.
 fn Mapped.keep(mut m: Mapped, src: str, lo: u64, hi: u64) {
-    m.text.push(cut(src, lo, hi))
-    for i in lo..hi {
-        m.starts.push(i)
-        m.ends.push(i + 1)
+    if hi <= lo {
+        return
     }
+    let slice = cut(src, lo, hi)
+    let n = slice.len()
+    if n == 0 {
+        return
+    }
+    m.text.push(slice)
+    let direct = hi - lo == n
+    if direct && !m.runs.is_empty() {
+        let last_i = m.runs.len() - 1
+        let last = m.runs[last_i]
+        if last.direct && last.src_hi == lo && last.last_end == lo {
+            m.runs[last_i].out_len += n
+            m.runs[last_i].src_hi = hi
+            m.runs[last_i].last_end = hi
+            m.out_len += n
+            return
+        }
+    }
+    m.runs.push(MapRun { out_start: m.out_len, out_len: n, src_lo: lo, src_hi: hi, last_end: hi, direct })
+    m.out_len += n
 }
 
 /// Closes gaps between output bytes and the following mapped start (or `source_len` at EOF).
 fn Mapped.close_gaps(mut m: Mapped, source_len: u64) {
     let next = source_len
-    let i = m.starts.len()
-    while i > 0 {
-        i -= 1
-        if i + 1 == m.starts.len() || m.starts[i] != next {
-            m.ends[i] = next
+    let r = m.runs.len()
+    while r > 0 {
+        r -= 1
+        let run = m.runs[r]
+        let last_start = if run.direct { run.src_hi - 1 } else { run.src_lo }
+        if r + 1 == m.runs.len() || last_start != next {
+            m.runs[r].last_end = next
         }
-        next = m.starts[i]
+        next = run.src_lo
     }
+}
+
+/// The run holding output byte `idx`; `out_start` is strictly increasing.
+priv fn find_run(runs: [MapRun], idx: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = runs.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if runs[mid].out_start <= idx {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
 }
 
 /// Translates a span of the filtered text back to the source.
 fn Mapped.span(m: Mapped, lo: u64, hi: u64, source_len: u64) -> (u64, u64) {
-    let start = if lo < m.starts.len() { m.starts[lo] } else { source_len }
-    let end = if hi > lo && hi <= m.ends.len() { m.ends[hi - 1] } else { start }
+    let start = source_len
+    if lo < m.out_len {
+        let run = m.runs[find_run(m.runs.view_of(), lo)]
+        if run.direct {
+            start = run.src_lo + (lo - run.out_start)
+        } else {
+            start = run.src_lo
+        }
+    }
+    let end = if hi > lo && hi <= m.out_len {
+        let idx = hi - 1
+        let run = m.runs[find_run(m.runs.view_of(), idx)]
+        let k = idx - run.out_start
+        if k + 1 == run.out_len {
+            run.last_end
+        } else if run.direct {
+            run.src_lo + k + 1
+        } else {
+            run.src_hi
+        }
+    } else {
+        start
+    }
     (start, if end < start { start } else { end })
 }
 
