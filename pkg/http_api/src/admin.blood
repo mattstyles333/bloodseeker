@@ -255,8 +255,22 @@ priv fn BloodseekerEngine.check_named_targets(e: BloodseekerEngine, expr: str) f
 }
 
 pub fn BloodseekerEngine.put_settings(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
-    let patch = flat_settings(body.get("settings") ?? body.clone())
+    if body.as_object() is .None {
+        fail bad("settings request body must be an object")
+    }
+    let patch_src: seeker_core.JsonVal = match body.get("settings") {
+        .Some(sv) => {
+            if sv.as_object() is .None {
+                fail bad("settings must be an object")
+            }
+            sv
+        },
+        .None => body.clone(),
+    }
+    let patch = flat_settings(patch_src)
     check_inner_window(mut patch)?
+    let probe = seeker_core.IndexSettings.from_json(patch)?
+    check_counts(probe)?
     let names = e.resolve(expr)?
     // A refused change must leave every target untouched, so all are checked first.
     for name in names {
@@ -353,6 +367,11 @@ priv fn BloodseekerEngine.apply_settings(mut e: BloodseekerEngine, names: Vec<st
             e.release_pin(i)
         }
         e.save_meta(i)?
+        let num_shards = e.indices[i].settings.number_of_shards
+        let num_replicas = e.indices[i].settings.number_of_replicas
+        if e.cm.update_index_replicas(name, num_shards, num_replicas) {
+            e.cm.save_state()?
+        }
     }
 }
 

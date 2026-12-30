@@ -910,6 +910,42 @@ pub fn IndexSettings.inner_window(s: IndexSettings) -> u64 {
     inner_window_value(v) ?? 100
 }
 
+/// Parses a strict integer index setting (`Int` or strict decimal `Str`, with optional `null` reset).
+priv fn int_setting_of(v: JsonVal, key: str, fallback: u32, min_val: i64, allow_null: bool) -> u32 fails { SeekerError } {
+    let .Some(x) = v.get(key) else { return fallback }
+    if allow_null && x.is_null() {
+        return fallback
+    }
+    let parsed: i64 = match x {
+        .Int { val } => val,
+        .Str { val } => {
+            let start: u64 = if val.starts_with("+") || val.starts_with("-") { 1 } else { 0 }
+            if val.len() <= start {
+                fail SeekerError.bad_request("Failed to parse value [$val] for setting [index.$key]")
+            }
+            for i in start..val.len() {
+                if val.byte(i) < '0' || val.byte(i) > '9' {
+                    fail SeekerError.bad_request("Failed to parse value [$val] for setting [index.$key]")
+                }
+            }
+            let num_str: str = if val.starts_with("+") { val[1..val.len()].clone() } else { val.clone() }
+            let maybe: Option<i64> = try std.num.parse_i64(num_str)
+            let .Some(n) = maybe else {
+                fail SeekerError.bad_request("Failed to parse value [$val] for setting [index.$key]")
+            }
+            n
+        },
+        _ => fail SeekerError.bad_request("Failed to parse value [${x.to_json()}] for setting [index.$key]"),
+    }
+    if parsed < min_val {
+        fail SeekerError.bad_request("Failed to parse value [$parsed] for setting [index.$key] must be >= $min_val")
+    }
+    if parsed > 2147483647 {
+        fail SeekerError.bad_request("Failed to parse value [$parsed] for setting [index.$key]")
+    }
+    parsed.to_u32()
+}
+
 /// Accepts `{"index": {...}}`, flat `index.x` keys and bare keys, with numbers as strings.
 /// Unknown settings are kept in `extra`.
 pub fn IndexSettings.from_json(v: JsonVal) -> IndexSettings fails { SeekerError } {
@@ -928,11 +964,11 @@ pub fn IndexSettings.from_json(v: JsonVal) -> IndexSettings fails { SeekerError 
         }
     }
     let s = IndexSettings.default()
-    s.number_of_shards = number_of(flat, "number_of_shards", 1.0)?.to_u32()
+    s.number_of_shards = int_setting_of(flat, "number_of_shards", 1, 1, false)?
     if s.number_of_shards < 1 || s.number_of_shards > 1024 {
         fail SeekerError.bad_request("index.number_of_shards must be between 1 and 1024")
     }
-    s.number_of_replicas = number_of(flat, "number_of_replicas", 1.0)?.to_u32()
+    s.number_of_replicas = int_setting_of(flat, "number_of_replicas", 1, 0, true)?
     if flat.get("refresh_interval") is .Some(interval) {
         let text = interval.as_str() ?? interval.to_json()
         s.refresh_interval_ms = if text == "-1" { -1 } else if text == "0" || text == "0ms" || text == "0s" { 0 } else { parse_interval_ms(text)? }
