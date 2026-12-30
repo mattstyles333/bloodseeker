@@ -91,10 +91,10 @@ fn action_of(c: Call) -> (str, str) {
     if first == "_security" {
         return ("manage_security", "")
     }
-    let reads: Vec<str> = ["_search", "_msearch", "_count", "_mget", "_analyze", "_sql", "_ppl", "_plugins", "_eql", "_knn_search", "_explain", "_termvectors", "_mtermvectors", "_field_caps", "_validate", "_pit"]
+    let reads: Vec<str> = ["_search", "_msearch", "_render", "_count", "_mget", "_analyze", "_sql", "_ppl", "_plugins", "_eql", "_knn_search", "_explain", "_termvectors", "_mtermvectors", "_field_caps", "_validate", "_pit"]
     let second = seg(c, 1)
     if first.starts_with("_") {
-        if one_of(first, reads.view_of()) {
+        if one_of(first, reads.view_of()) || (first == "_all" && (second == "_search" || second == "_msearch") && seg(c, 2) == "template") {
             return ("read", "*")
         }
         if first == "_bulk" || first == "_reindex" || first == "_aliases" {
@@ -166,13 +166,16 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
             fail err.clone()
         },
     }
-    if !first.starts_with("_") || is_all_settings(c) || (first == "_all" && seg(c, 1) == "_search_shards") {
+    if !first.starts_with("_") || is_all_settings(c) || (first == "_all" && seg(c, 1) == "_search_shards") || (first == "_all" && (seg(c, 1) == "_search" || seg(c, 1) == "_msearch") && seg(c, 2) == "template") {
         return e.index_route_planned(c, body, checked, false, external_http, true)?
     }
     match first {
         "_search" => {
             if seg(c, 1) == "scroll" {
                 return e.scroll(c, body)?
+            }
+            if seg(c, 1) == "template" {
+                return e.search_template_reply("", body, c.q)?
             }
             if seg(c, 1) == "point_in_time" {
                 let all = seg(c, 2) == "_all"
@@ -186,7 +189,13 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
             }
             e.search_reply("", body, c.q)?
         },
-        "_msearch" => ok(e.msearch("", body, c.q)?),
+        "_msearch" => {
+            if seg(c, 1) == "template" {
+                return ok(e.msearch_template("", body, c.q)?)
+            }
+            ok(e.msearch("", body, c.q)?)
+        },
+        "_render" => e.render_template_reply(c.path, seg(c, 2), body, c.q)?,
         "_bulk" => {
             if external_http && !checked.present && !body.is_empty() {
                 let media: Result<(), seeker_core.SeekerError> = try check_bulk_media(c.headers)
@@ -541,9 +550,17 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
                 }
                 return e.create_pit(target, c.q)?
             }
+            if id == "template" {
+                return e.search_template_reply(target, body, c.q)?
+            }
             e.search_reply(target, body, c.q)?
         },
-        "_msearch" => ok(e.msearch(target, body, c.q)?),
+        "_msearch" => {
+            if id == "template" {
+                return ok(e.msearch_template(target, body, c.q)?)
+            }
+            ok(e.msearch(target, body, c.q)?)
+        },
         "_knn_search" => {
             let request = knn_request(parse_body(body)?)
             let (bytes, _) = e.search_api_bytes(target, request, c.q)?

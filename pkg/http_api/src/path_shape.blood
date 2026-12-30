@@ -34,8 +34,8 @@ priv fn shape_methods(segs: [str]) -> str {
         return "GET HEAD"
     }
     let first = segs[0].clone()
-    // `_all` names indices only for the by-query actions and `_search_shards`.
-    let by_query = first == "_all" && segs.len() == 2 && (segs[1] == "_delete_by_query" || segs[1] == "_update_by_query" || segs[1] == "_search_shards")
+    // `_all` names indices only for the by-query actions, `_search_shards`, and search templates.
+    let by_query = first == "_all" && ((segs.len() == 2 && (segs[1] == "_delete_by_query" || segs[1] == "_update_by_query" || segs[1] == "_search_shards")) || (segs.len() == 3 && (segs[1] == "_search" || segs[1] == "_msearch") && segs[2] == "template"))
     if first.starts_with("_") && !by_query {
         return cluster_shape(segs)
     }
@@ -54,8 +54,9 @@ priv fn index_shape(segs: [str]) -> str {
         "_source" => if n == 3 { "GET HEAD" } else { "" },
         "_update" => if n == 3 { "POST" } else { "" },
         "_bulk" => if n == 2 { "POST PUT" } else { "" },
-        "_search" => if n == 2 { "GET POST" } else if n == 3 && third == "point_in_time" { "POST" } else { "" },
-        "_mget" | "_msearch" | "_knn_search" | "_count" | "_mtermvectors" | "_analyze" | "_field_caps" | "_search_shards" => if n == 2 { "GET POST" } else { "" },
+        "_search" => if n == 2 { "GET POST" } else if n == 3 && third == "point_in_time" { "POST" } else if n == 3 && third == "template" { "GET POST" } else { "" },
+        "_msearch" => if n == 2 || (n == 3 && third == "template") { "GET POST" } else { "" },
+        "_mget" | "_knn_search" | "_count" | "_mtermvectors" | "_analyze" | "_field_caps" | "_search_shards" => if n == 2 { "GET POST" } else { "" },
         "_explain" => if n == 3 { "GET POST" } else { "" },
         "_termvectors" => if n <= 3 { "GET POST" } else { "" },
         "_pit" | "_update_by_query" | "_delete_by_query" | "_open" | "_close" | "_forcemerge" => if n == 2 { "POST" } else { "" },
@@ -79,7 +80,9 @@ priv fn cluster_shape(segs: [str]) -> str {
     let third: str = if n > 2 { segs[2].clone() } else { "" }
     match segs[0] {
         "_search" => search_shape(segs),
-        "_msearch" | "_mget" | "_count" | "_analyze" | "_mtermvectors" | "_field_caps" | "_search_shards" => if n == 1 { "GET POST" } else { "" },
+        "_msearch" => if n == 1 || (n == 2 && second == "template") { "GET POST" } else { "" },
+        "_render" => if second == "template" && (n == 2 || n == 3) { "GET POST" } else { "" },
+        "_mget" | "_count" | "_analyze" | "_mtermvectors" | "_field_caps" | "_search_shards" => if n == 1 { "GET POST" } else { "" },
         "_bulk" => if n == 1 { "POST PUT" } else { "" },
         "_reindex" | "_forcemerge" => if n == 1 { "POST" } else { "" },
         "_refresh" | "_flush" => if n == 1 { "GET POST" } else { "" },
@@ -141,6 +144,9 @@ priv fn search_shape(segs: [str]) -> str {
     }
     if segs[1] == "scroll" {
         return if n <= 3 { "GET POST DELETE" } else { "" }
+    }
+    if segs[1] == "template" {
+        return if n == 2 { "GET POST" } else { "" }
     }
     if segs[1] != "point_in_time" {
         return ""
