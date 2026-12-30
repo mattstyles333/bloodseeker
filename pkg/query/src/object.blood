@@ -423,7 +423,8 @@ priv fn object_match<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, obj:
             if field.contains("*") {
                 let names = expand_fields(r, field, mut ctx)
                 for n in names {
-                    if !source_values(obj, n).is_empty() {
+                    let target = real_field(r, n, mut ctx)
+                    if !source_values(obj, target).is_empty() {
                         return .Some(boost)
                     }
                 }
@@ -523,13 +524,21 @@ priv fn object_match<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, obj:
         },
         .Bool { must, filter, should, must_not, msm, boost } => {
             let score: f64 = 0.0
-            for c in must {
-                let .Some(s) = object_match(r, c, obj, mut ctx)? else { return .None }
-                score += s
-            }
-            for c in filter {
-                if object_match(r, c, obj, mut ctx)? is .None {
-                    return .None
+            for late in [false, true] {
+                for c in filter {
+                    if has_deferred_work(c) != late {
+                        continue
+                    }
+                    if object_match(r, c, obj, mut ctx)? is .None {
+                        return .None
+                    }
+                }
+                for c in must {
+                    if has_deferred_work(c) != late {
+                        continue
+                    }
+                    let .Some(s) = object_match(r, c, obj, mut ctx)? else { return .None }
+                    score += s
                 }
             }
             for c in must_not {

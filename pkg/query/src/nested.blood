@@ -564,6 +564,7 @@ priv fn eval_within<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, withi
         .Boosting { positive, negative, negative_boost, boost } => {
             let pos = eval_within(r, positive[0], within, mut ctx)?
             if pos.is_empty() {
+                check_query_shard(r, negative[0])?
                 []
             } else {
                 let demoted = scores_of(eval_within(r, negative[0], set_of(docs_of(pos)), mut ctx)?)
@@ -574,6 +575,22 @@ priv fn eval_within<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, withi
                 }
                 scored
             }
+        },
+        .Pinned { ids, organic } => {
+            let base = eval_within(r, organic[0], within, mut ctx)?
+            let found: Vec<Hit> = []
+            let pinned: Set<u32> = Set.new()
+            for i in 0..ids.len() {
+                if r.doc_id_for_external_id(ids[i]) is .Some(d) && within.contains(d) && r.is_live(d) && pinned.insert(d) {
+                    found.push(Hit { doc: d, score: 1.0e30 - i.to_f64() * 1.0e20 })
+                }
+            }
+            for h in base {
+                if !pinned.contains(h.doc) {
+                    found.push(h)
+                }
+            }
+            found
         },
         .QueryString { inner, boost } => {
             let groups: Vec<Vec<Hit>> = [eval_within(r, inner[0], within, mut ctx)?]

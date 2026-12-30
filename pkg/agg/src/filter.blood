@@ -67,6 +67,62 @@ priv fn cacheable(query: seeker_core.JsonVal) -> bool {
     }
 }
 
+priv fn is_deferred_filter_at(query: seeker_core.JsonVal, depth: u64) -> bool {
+    if depth > 64 {
+        return true
+    }
+    let entries = p_obj(query)
+    if entries.len() != 1 {
+        return false
+    }
+    let body = entries[0].1.clone()
+    match entries[0].0 {
+        "script" | "script_score" | "function_score" | "terms_set" | "nested" | "has_child" | "has_parent" | "percolate" | "knn" => true,
+        "constant_score" => is_deferred_filter_at(get_or_null(body, "filter"), depth + 1),
+        "bool" => {
+            for key in ["must", "filter", "must_not", "should"] {
+                for c in clauses(body, key) {
+                    if is_deferred_filter_at(c, depth + 1) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        "dis_max" | "hybrid" => {
+            for c in clauses(body, "queries") {
+                if is_deferred_filter_at(c, depth + 1) {
+                    return true
+                }
+            }
+            false
+        },
+        "boosting" => {
+            for key in ["positive", "negative"] {
+                for c in clauses(body, key) {
+                    if is_deferred_filter_at(c, depth + 1) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        "pinned" => {
+            for c in clauses(body, "organic") {
+                if is_deferred_filter_at(c, depth + 1) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn is_deferred_filter(query: seeker_core.JsonVal) -> bool {
+    is_deferred_filter_at(query, 0)
+}
+
 priv fn bool_msm(body: seeker_core.JsonVal, required_empty: bool, should_len: u64) -> u64 {
     if body.get("minimum_should_match") is .Some(v) && !v.is_null() {
         let s = v.as_str() ?? v.to_json()
@@ -746,10 +802,13 @@ priv fn filter_bool<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cach
             required.push(c.clone())
         }
         let cheap: Vec<seeker_core.JsonVal> = []
+        let mid: Vec<seeker_core.JsonVal> = []
         let late: Vec<seeker_core.JsonVal> = []
         for c in required {
             if cacheable(c) {
                 cheap.push(c.clone())
+            } else if !is_deferred_filter(c) {
+                mid.push(c.clone())
             } else {
                 late.push(c.clone())
             }
@@ -757,7 +816,13 @@ priv fn filter_bool<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cach
         for c in cheap {
             out = filter_bool_clause(r, mut cache, c, out, now_ms)?
         }
+        for c in mid {
+            out = filter_bool_clause(r, mut cache, c, out, now_ms)?
+        }
         for c in late {
+            if out.is_empty() {
+                break
+            }
             out = filter_bool_clause(r, mut cache, c, out, now_ms)?
         }
         for c in clauses(body, "must_not") {
