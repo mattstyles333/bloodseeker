@@ -121,7 +121,8 @@ priv fn function_value<R: ?Discard + seeker_core.ShardReader>(r: R, f: ScoreFunc
         "gauss" | "linear" | "exp" => decay_value(r, f.kind, f.body, doc, mut ctx)?,
         "script_score" => {
             let (source, params) = script_source(f.body.get("script") ?? seeker_core.json_str("0"))
-            let (result, _) = eval_painless(source, source_of(r, doc), params, score)?
+            let program = script_program(source, mut ctx)?
+            let (result, _) = run_script(program, source_of(r, doc), params, score)?
             number(result)?
         },
         _ => 1.0,
@@ -129,14 +130,30 @@ priv fn function_value<R: ?Discard + seeker_core.ShardReader>(r: R, f: ScoreFunc
 }
 
 priv fn function_score<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    function_score_within(r, q, .None, mut ctx)?
+}
+
+priv fn function_score_within<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let .FunctionScore { query, functions, score_mode, boost_mode, max_boost, min_score, boost } = q else { return [] }
-    let base = eval(r, query[0], mut ctx)?
+    let base = match within {
+        .Some(w) => eval_within(r, query[0], w, mut ctx)?,
+        .None => eval(r, query[0], mut ctx)?,
+    }
+    if base.is_empty() {
+        for f in functions {
+            for fc in f.filter {
+                check_query_shard(r, fc)?
+            }
+        }
+        return []
+    }
+    let base_set = set_of(docs_of(base))
     let filters: Vec<Map<u32, f64>> = []
     for f in functions {
         if f.filter.is_empty() {
             filters.push(Map.new())
         } else {
-            filters.push(scores_of(eval(r, f.filter[0], mut ctx)?))
+            filters.push(scores_of(eval_within(r, f.filter[0], base_set, mut ctx)?))
         }
     }
     let out: Vec<Hit> = []
@@ -186,4 +203,163 @@ priv fn function_score<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mu
         out.push(Hit { doc: h.doc, score: combined * boost })
     }
     out
+}
+
+priv fn object_decay_value<R: ?Discard + seeker_core.ShardReader>(r: R, kind: str, body: seeker_core.JsonVal, obj: seeker_core.JsonVal, mut ctx: Ctx) -> f64 fails { seeker_core.SeekerError } {
+    let (field, options) = decay_target(body)?
+    let name = real_field(r, field, mut ctx)
+    let values = source_values(obj, name)
+    if values.is_empty() {
+        return 1.0
+    }
+    let decay = opt_num(options, "decay", 0.5)
+    if !(decay > 0.0 && decay < 1.0) {
+        fail bad("decay must be between 0 and 1")
+    }
+    let ftype = field_type(r, name, mut ctx)
+    let distance: f64 = 0.0
+    let scale: f64 = 0.0
+    let offset: f64 = 0.0
+    if ftype is .Some(t) && t == .GeoPoint {
+        let origin = seeker_core.parse_geo_point(options.get("origin") ?? seeker_core.json_null())?
+        let .Some(p) = as_point(values[0]) else { return 1.0 }
+        distance = seeker_core.haversine_meters(origin, p)
+        scale = seeker_core.parse_distance_meters(opt_str(options, "scale", ""))?
+        offset = seeker_core.parse_distance_meters(opt_str(options, "offset", "0m"))?
+    } else if ftype is .Some(t) && t == .Date {
+        let .Some(origin) = date_ms(options.get("origin") ?? seeker_core.json_str("now"), ctx.now_ms, false) else { fail bad("invalid decay origin") }
+        let .Some(at) = date_ms(values[0], ctx.now_ms, false) else { return 1.0 }
+        distance = std.f64.max((at - origin).to_f64(), (origin - at).to_f64())
+        scale = seeker_core.parse_interval_ms(opt_str(options, "scale", ""))?.to_f64()
+        let text = opt_str(options, "offset", "")
+        if !text.is_empty() && text != "0" {
+            offset = seeker_core.parse_interval_ms(text)?.to_f64()
+        }
+    } else {
+        let origin = opt_num(options, "origin", 0.0)
+        let .Some(x) = num_of(values[0]) else { return 1.0 }
+        distance = std.f64.max(x - origin, origin - x)
+        scale = opt_num(options, "scale", 0.0)
+        offset = opt_num(options, "offset", 0.0)
+    }
+    if !(scale > 0.0) {
+        fail bad("decay function requires a positive [scale]")
+    }
+    decay_curve(kind, distance, scale, offset, decay)
+}
+
+priv fn object_factor_value<R: ?Discard + seeker_core.ShardReader>(r: R, body: seeker_core.JsonVal, obj: seeker_core.JsonVal, mut ctx: Ctx) -> f64 fails { seeker_core.SeekerError } {
+    let field = opt_str(body, "field", "")
+    let name = real_field(r, field, mut ctx)
+    let values = source_values(obj, name)
+    let found: Option<f64> = if values.is_empty() { .None } else { num_of(values[0]) }
+    let raw: f64 = 0.0
+    if found is .Some(x) {
+        raw = x
+    } else if body.get("missing") is .Some(missing) {
+        raw = num_of(missing) ?? 1.0
+    } else {
+        fail bad("missing value for field [$field] in field_value_factor")
+    }
+    let x = raw * opt_num(body, "factor", 1.0)
+    let modifier = opt_str(body, "modifier", "none")
+    let out = match modifier {
+        "log" => std.f64.log10(x),
+        "log1p" => std.f64.log10(x + 1.0),
+        "log2p" => std.f64.log10(x + 2.0),
+        "ln" => std.f64.ln(x),
+        "ln1p" => std.f64.ln(x + 1.0),
+        "ln2p" => std.f64.ln(x + 2.0),
+        "square" => x * x,
+        "sqrt" => std.f64.pow(x, 0.5),
+        "reciprocal" => 1.0 / x,
+        _ => x,
+    }
+    if !std.f64.is_finite(out) || out < 0.0 {
+        fail bad("field_value_factor on [$field] produced an invalid score")
+    }
+    out
+}
+
+priv fn object_random_value<R: ?Discard + seeker_core.ShardReader>(r: R, body: seeker_core.JsonVal, obj: seeker_core.JsonVal, mut ctx: Ctx) -> f64 {
+    let seed = opt_str(body, "seed", "0")
+    let field = opt_str(body, "field", "")
+    let key: str = ""
+    if !field.is_empty() && field != "_seq_no" {
+        let name = real_field(r, field, mut ctx)
+        let values = source_values(obj, name)
+        if !values.is_empty() {
+            key = scalar_text(values[0])
+        }
+    }
+    if key.is_empty() {
+        if ctx.doc_id is .Some(d) && r.doc_by_id(d) is .Some(record) {
+            key = record.id.clone()
+        }
+    }
+    let hash = seeker_core.murmur3_es(std.bytes.of_str("$seed:$key")).to_i64()
+    (hash + 2147483648).to_f64() / 4294967296.0
+}
+
+priv fn object_function_value<R: ?Discard + seeker_core.ShardReader>(r: R, f: ScoreFunction, obj: seeker_core.JsonVal, score: f64, mut ctx: Ctx) -> f64 fails { seeker_core.SeekerError } {
+    match f.kind {
+        "field_value_factor" => object_factor_value(r, f.body, obj, mut ctx)?,
+        "random_score" => object_random_value(r, f.body, obj, mut ctx),
+        "gauss" | "linear" | "exp" => object_decay_value(r, f.kind, f.body, obj, mut ctx)?,
+        "script_score" => {
+            let (source, params) = script_source(f.body.get("script") ?? seeker_core.json_str("0"))
+            let program = script_program(source, mut ctx)?
+            let (result, _) = run_script(program, obj, params, score)?
+            number(result)?
+        },
+        _ => 1.0,
+    }
+}
+
+priv fn object_function_score<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, obj: seeker_core.JsonVal, mut ctx: Ctx) -> Option<f64> fails { seeker_core.SeekerError } {
+    let .FunctionScore { query, functions, score_mode, boost_mode, max_boost, min_score, boost } = q else { return .None }
+    let .Some(base_score) = object_match(r, query[0], obj, mut ctx)? else { return .None }
+    let values: Vec<f64> = []
+    let weights: f64 = 0.0
+    for f in functions {
+        if !f.filter.is_empty() && object_match(r, f.filter[0], obj, mut ctx)? is .None {
+            continue
+        }
+        let weight = f.weight ?? 1.0
+        values.push(object_function_value(r, f, obj, base_score, mut ctx)? * weight)
+        weights += weight
+    }
+    let factor: f64 = 1.0
+    if !values.is_empty() {
+        factor = values[0]
+        for i in 1..values.len() {
+            factor = match score_mode {
+                "sum" | "avg" => factor + values[i],
+                "max" => std.f64.max(factor, values[i]),
+                "min" => std.f64.min(factor, values[i]),
+                "first" => factor,
+                _ => factor * values[i],
+            }
+        }
+        if score_mode == "avg" && weights != 0.0 {
+            factor = factor / weights
+        }
+    }
+    factor = std.f64.min(factor, max_boost)
+    let combined = if values.is_empty() {
+        base_score
+    } else {
+        match boost_mode {
+            "replace" => factor,
+            "sum" => base_score + factor,
+            "avg" => (base_score + factor) / 2.0,
+            "max" => std.f64.max(base_score, factor),
+            "min" => std.f64.min(base_score, factor),
+            _ => base_score * factor,
+        }
+    }
+    if min_score is .Some(floor) && combined * boost < floor {
+        return .None
+    }
+    .Some(combined * boost)
 }

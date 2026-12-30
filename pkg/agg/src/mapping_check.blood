@@ -2,10 +2,21 @@ namespace seeker_agg
 
 // Requests the mapping rules out fail even when no document matched, as in OpenSearch 2.19.
 
+priv fn check_filter_query<R: ?Discard + seeker_core.ShardReader>(r: R, q: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let parsed = seeker_query.parse_query(q)?
+    seeker_query.check_query_shard(r, parsed)?
+}
+
 /// Checks every aggregation and sub-aggregation against the shard's mapping.
 priv fn check_mappings<R: ?Discard + seeker_core.ShardReader>(r: R, specs: [AggSpec]) fails { seeker_core.SeekerError } {
     for spec in specs {
         match spec.kind {
+            "filter" => check_filter_query(r, spec.params)?,
+            "filters" | "adjacency_matrix" => {
+                for f in named_filters(spec) {
+                    check_filter_query(r, f.1)?
+                }
+            },
             "geotile_grid" => check_geo_field(r, spec)?,
             "terms" | "rare_terms" | "significant_terms" => check_fielddata(r, spec.params)?,
             "multi_terms" => {

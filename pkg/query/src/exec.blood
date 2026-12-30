@@ -23,11 +23,265 @@ priv struct Ctx {
     /// The index's BM25 constants, read once per search.
     k1: f64
     b: f64
+    compiled_scripts: Map<str, Node>
+    doc_id: Option<u32>
 }
 
 priv fn new_ctx<R: ?Discard + seeker_core.ShardReader>(r: R, now_ms: i64) -> Ctx {
     let (k1, b) = r.bm25_params()
-    Ctx { now_ms, fields: Map.new(), full_mapping: .None, source_unfiltered: r.source_unfiltered(), nested_count_read: false, names: [], records: Map.new(), k1, b }
+    Ctx { now_ms, fields: Map.new(), full_mapping: .None, source_unfiltered: r.source_unfiltered(), nested_count_read: false, names: [], records: Map.new(), k1, b, compiled_scripts: Map.new(), doc_id: .None }
+}
+
+priv fn script_program(source: str, mut ctx: Ctx) -> Node fails { seeker_core.SeekerError } {
+    if ctx.compiled_scripts.lookup(source) is .Some(prog) {
+        return prog.clone()
+    }
+    let prog = parse_script(source)?
+    ctx.compiled_scripts.insert(source.clone(), prog.clone())
+    prog
+}
+
+priv fn check_intervals_rule(rule: seeker_core.JsonVal, depth: u64) -> () fails { seeker_core.SeekerError } {
+    if depth > 16 {
+        fail bad("intervals rule is nested too deeply")
+    }
+    if !(rule is .Object { .. }) {
+        fail bad("intervals rule must be an object")
+    }
+    let entries = rule.as_object() ?? []
+    let kind: str = ""
+    let body = seeker_core.json_null()
+    for e in entries {
+        if e.0 != "boost" && e.0 != "_name" {
+            kind = e.0.clone()
+            body = e.1.clone()
+        }
+    }
+    if kind == "match" || kind == "prefix" || kind == "wildcard" || kind == "fuzzy" {
+        if !(body is .Object { .. }) {
+            fail bad("intervals rule [$kind] must be an object")
+        }
+    } else if kind == "all_of" || kind == "any_of" {
+        if !(body is .Object { .. }) {
+            fail bad("intervals rule [$kind] must be an object")
+        }
+        let items = list_of(body.get("intervals"))
+        for item in items {
+            check_intervals_rule(item, depth + 1)?
+        }
+    } else {
+        fail bad("unknown intervals rule [$kind]")
+    }
+    if body.get("filter") is .Some(filter) {
+        let parts = filter.as_object() ?? []
+        for p in parts {
+            let relation = p.0.clone()
+            let known = relation == "before" || relation == "after" || relation == "containing" || relation == "contained_by" || relation == "overlapping" || relation == "not_containing" || relation == "not_contained_by" || relation == "not_overlapping"
+            if !known {
+                fail bad("unsupported intervals filter [$relation]")
+            }
+            check_intervals_rule(p.1, depth + 1)?
+        }
+    }
+}
+
+pub fn check_query_shard<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query) -> () fails { seeker_core.SeekerError } {
+    match q {
+        .Match { analyzer, .. } | .MatchPhrase { analyzer, .. } => check_analyzer(r, analyzer)?,
+        .MatchPhrasePrefix { analyzer, .. } | .MatchBoolPrefix { analyzer, .. } => check_analyzer(r, analyzer)?,
+        .MultiMatch { analyzer, .. } => check_analyzer(r, analyzer)?,
+        .Regexp { value, ci, .. } => {
+            let _ = compile_regexp(value, ci)?
+        },
+        .Intervals { rule, .. } => check_intervals_rule(rule, 0)?,
+        .Bool { must, filter, should, must_not, .. } => {
+            for c in must {
+                check_query_shard(r, c)?
+            }
+            for c in filter {
+                check_query_shard(r, c)?
+            }
+            for c in should {
+                check_query_shard(r, c)?
+            }
+            for c in must_not {
+                check_query_shard(r, c)?
+            }
+        },
+        .ConstantScore { filter, .. } => {
+            for c in filter {
+                check_query_shard(r, c)?
+            }
+        },
+        .DisMax { queries, .. } => {
+            for c in queries {
+                check_query_shard(r, c)?
+            }
+        },
+        .Boosting { positive, negative, .. } => {
+            for c in positive {
+                check_query_shard(r, c)?
+            }
+            for c in negative {
+                check_query_shard(r, c)?
+            }
+        },
+        .FunctionScore { query, functions, .. } => {
+            for c in query {
+                check_query_shard(r, c)?
+            }
+            for f in functions {
+                for fc in f.filter {
+                    check_query_shard(r, fc)?
+                }
+            }
+        },
+        .ScriptScore { query, .. } => {
+            for c in query {
+                check_query_shard(r, c)?
+            }
+        },
+        .Pinned { organic, .. } => {
+            for c in organic {
+                check_query_shard(r, c)?
+            }
+        },
+        .Nested { query, .. } => {
+            for c in query {
+                check_query_shard(r, c)?
+            }
+        },
+        .HasChild { query, .. } | .HasParent { query, .. } => {
+            for c in query {
+                check_query_shard(r, c)?
+            }
+        },
+        .QueryString { inner, .. } => {
+            for c in inner {
+                check_query_shard(r, c)?
+            }
+        },
+        .SimpleQueryString { inner, analyzer, .. } => {
+            check_analyzer(r, analyzer)?
+            for c in inner {
+                check_query_shard(r, c)?
+            }
+        },
+        .Wrapper { inner } | .Named { inner, .. } => {
+            for c in inner {
+                check_query_shard(r, c)?
+            }
+        },
+        .SpanNear { clauses, .. } | .SpanOr { clauses, .. } => {
+            for c in clauses {
+                check_query_shard(r, c)?
+            }
+        },
+        .SpanNot { include, exclude, .. } => {
+            for c in include {
+                check_query_shard(r, c)?
+            }
+            for c in exclude {
+                check_query_shard(r, c)?
+            }
+        },
+        .SpanFirst { inner, .. } => {
+            for c in inner {
+                check_query_shard(r, c)?
+            }
+        },
+        .Knn { filter, .. } => {
+            for c in filter {
+                check_query_shard(r, c)?
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn has_deferred_work(q: Query) -> bool {
+    match q {
+        .Script { .. } | .ScriptScore { .. } => true,
+        .FunctionScore { .. } | .TermsSet { .. } => true,
+        .Nested { .. } => true,
+        .Bool { must, filter, should, must_not, .. } => {
+            for c in must {
+                if has_deferred_work(c) {
+                    return true
+                }
+            }
+            for c in filter {
+                if has_deferred_work(c) {
+                    return true
+                }
+            }
+            for c in should {
+                if has_deferred_work(c) {
+                    return true
+                }
+            }
+            for c in must_not {
+                if has_deferred_work(c) {
+                    return true
+                }
+            }
+            false
+        },
+        .ConstantScore { filter, .. } => {
+            for c in filter {
+                if has_deferred_work(c) {
+                    return true
+                }
+            }
+            false
+        },
+        .DisMax { queries, .. } => {
+            for c in queries {
+                if has_deferred_work(c) {
+                    return true
+                }
+            }
+            false
+        },
+        .Boosting { positive, negative, .. } => {
+            for c in positive {
+                if has_deferred_work(c) {
+                    return true
+                }
+            }
+            for c in negative {
+                if has_deferred_work(c) {
+                    return true
+                }
+            }
+            false
+        },
+        .Wrapper { inner } | .Named { inner, .. } => {
+            for c in inner {
+                if has_deferred_work(c) {
+                    return true
+                }
+            }
+            false
+        },
+        .QueryString { inner, .. } | .SimpleQueryString { inner, .. } => {
+            for c in inner {
+                if has_deferred_work(c) {
+                    return true
+                }
+            }
+            false
+        },
+        .Pinned { organic, .. } => {
+            for c in organic {
+                if has_deferred_work(c) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
 }
 
 priv fn scores_of(hits: Vec<Hit>) -> Map<u32, f64> {
@@ -1079,16 +1333,19 @@ priv fn bool_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within:
             mask = .Some(move bits)
         }
     }
-    // The doc set deferred clauses are narrowed to is only built when one exists.
-    let narrows = false
-    for c in clauses {
-        narrows = narrows || is_deferred(c.0)
-    }
-    for c in should {
-        narrows = narrows || is_deferred(c)
-    }
-    for c in must_not {
-        narrows = narrows || (!cacheable(c) && is_deferred(c))
+    // The doc set deferred clauses are narrowed to is only built when one exists (or when scoped by `within`).
+    let scoped = within is .Some(_)
+    let narrows = scoped
+    if !narrows {
+        for c in clauses {
+            narrows = narrows || is_deferred(c.0)
+        }
+        for c in should {
+            narrows = narrows || is_deferred(c)
+        }
+        for c in must_not {
+            narrows = narrows || (!cacheable(c) && is_deferred(c))
+        }
     }
     let narrow: Option<Set<u32>> = within.clone()
     if narrows && mask is .Some(m) {
@@ -1101,10 +1358,17 @@ priv fn bool_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within:
     }
     for late in [false, true] {
         for i in 0..clauses.len() {
-            if is_deferred(clauses[i].0) != late {
+            let defer_i = if scoped { has_deferred_work(clauses[i].0) } else { is_deferred(clauses[i].0) }
+            if defer_i != late {
                 continue
             }
-            let hits = if clauses[i].1 || is_deferred(clauses[i].0) { eval_clause(r, clauses[i].0, narrow, mut ctx)? } else { eval_unscored(r, clauses[i].0, mut ctx)? }
+            let hits = if scoped {
+                eval_within(r, clauses[i].0, narrow ?? Set.new(), mut ctx)?
+            } else if clauses[i].1 || is_deferred(clauses[i].0) {
+                eval_clause(r, clauses[i].0, narrow, mut ctx)?
+            } else {
+                eval_unscored(r, clauses[i].0, mut ctx)?
+            }
             if narrows {
                 narrow = .Some(narrowed(narrow, docs_of(hits)))
             }
@@ -1117,7 +1381,12 @@ priv fn bool_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within:
     }
     let optional: Vec<Vec<Hit>> = []
     for c in should {
-        optional.push(eval_clause(r, c, narrow, mut ctx)?)
+        let hits = if scoped {
+            eval_within(r, c, narrow ?? Set.new(), mut ctx)?
+        } else {
+            eval_clause(r, c, narrow, mut ctx)?
+        }
+        optional.push(hits)
     }
     let excluded: Set<u32> = Set.new()
     let barred: Vec<u64> = []
@@ -1126,7 +1395,13 @@ priv fn bool_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within:
         if cacheable(c) {
             bitset_or(mut barred, filter_bits(r, c, mut ctx)?)
         } else {
-            let hits = if is_deferred(c) { eval_clause(r, c, narrow, mut ctx)? } else { eval_unscored(r, c, mut ctx)? }
+            let hits = if scoped {
+                eval_within(r, c, narrow ?? Set.new(), mut ctx)?
+            } else if is_deferred(c) {
+                eval_clause(r, c, narrow, mut ctx)?
+            } else {
+                eval_unscored(r, c, mut ctx)?
+            }
             for h in hits {
                 let _ = excluded.insert(h.doc)
             }
@@ -1432,6 +1707,7 @@ priv fn eval<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx
                 }
             }
             let kept: Vec<Hit> = []
+            let script_prog: Option<Node> = if !msm_script.is_empty() { .Some(script_program(msm_script, mut ctx)?) } else { .None }
             for h in found {
                 let need: f64 = 1.0
                 if !msm_field.is_empty() {
@@ -1440,9 +1716,9 @@ priv fn eval<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx
                         continue
                     }
                     need = num_of(wanted[0]) ?? 1.0
-                } else if !msm_script.is_empty() {
+                } else if script_prog is .Some(prog) {
                     let params = seeker_core.json_obj([("num_terms", seeker_core.json_int(values.len().to_i64()))])
-                    let (result, _) = eval_painless(msm_script, source_of(r, h.doc), params, 0.0)?
+                    let (result, _) = run_script(prog, source_of(r, h.doc), params, 0.0)?
                     need = result.as_f64() ?? 1.0
                 }
                 if (counts.lookup(h.doc) ?? 0).to_f64() >= need {
@@ -1516,13 +1792,18 @@ priv fn eval<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx
         .Bool { .. } => bool_hits(r, q, .None, mut ctx)?,
         .Boosting { positive, negative, negative_boost, boost } => {
             let base = eval(r, positive[0], mut ctx)?
-            let demoted = scores_of(eval(r, negative[0], mut ctx)?)
-            let found: Vec<Hit> = []
-            for h in base {
-                let factor = if demoted.contains(h.doc) { negative_boost } else { 1.0 }
-                found.push(Hit { doc: h.doc, score: h.score * factor * boost })
+            if base.is_empty() {
+                check_query_shard(r, negative[0])?
+                []
+            } else {
+                let demoted = scores_of(eval_within(r, negative[0], set_of(docs_of(base)), mut ctx)?)
+                let found: Vec<Hit> = []
+                for h in base {
+                    let factor = if demoted.contains(h.doc) { negative_boost } else { 1.0 }
+                    found.push(Hit { doc: h.doc, score: h.score * factor * boost })
+                }
+                found
             }
-            found
         },
         .ConstantScore { filter, boost } => rescored(eval_unscored(r, filter[0], mut ctx)?, boost),
         .DisMax { queries, tie_breaker, boost } => {
@@ -1535,20 +1816,24 @@ priv fn eval<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx
         .FunctionScore { .. } => function_score(r, q, mut ctx)?,
         .ScriptScore { query, source, params, min_score, boost } => {
             let base = eval(r, query[0], mut ctx)?
-            let program = parse_script(source)?
-            let found: Vec<Hit> = []
-            for h in base {
-                let (result, _) = run_script(program, source_of(r, h.doc), params, h.score)?
-                let score = number(result)?
-                if !(score >= 0.0) {
-                    fail script_error("script_score must produce a non-negative score")
+            if base.is_empty() {
+                []
+            } else {
+                let program = script_program(source, mut ctx)?
+                let found: Vec<Hit> = []
+                for h in base {
+                    let (result, _) = run_script(program, source_of(r, h.doc), params, h.score)?
+                    let score = number(result)?
+                    if !(score >= 0.0) {
+                        fail script_error("script_score must produce a non-negative score")
+                    }
+                    if min_score is .Some(floor) && score < floor {
+                        continue
+                    }
+                    found.push(Hit { doc: h.doc, score: score * boost })
                 }
-                if min_score is .Some(floor) && score < floor {
-                    continue
-                }
-                found.push(Hit { doc: h.doc, score: score * boost })
+                found
             }
-            found
         },
         .Script { .. } => script_hits(r, q, .None, mut ctx)?,
         .Pinned { ids, organic } => {

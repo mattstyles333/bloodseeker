@@ -56,29 +56,38 @@ priv fn normalized_bound<R: ?Discard + seeker_core.ShardReader>(r: R, field: str
 priv fn normalized<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Query {
     match q {
         .Term { field, value, boost, ci } => {
-            if !has_normalizer(r, field, mut ctx) {
+            let target = real_field(r, field, mut ctx)
+            if !has_normalizer(r, target, mut ctx) {
                 return q.clone()
             }
-            .Term { field: field.clone(), value: seeker_core.json_str(keyword_term(r, field, scalar_text(value), mut ctx)), boost, ci }
+            .Term { field: field.clone(), value: seeker_core.json_str(keyword_term(r, target, scalar_text(value), mut ctx)), boost, ci }
         },
         .Terms { field, values, boost } => {
-            if !has_normalizer(r, field, mut ctx) {
+            let target = real_field(r, field, mut ctx)
+            if !has_normalizer(r, target, mut ctx) {
                 return q.clone()
             }
             let out: Vec<seeker_core.JsonVal> = []
             for v in values {
-                out.push(seeker_core.json_str(keyword_term(r, field, scalar_text(v), mut ctx)))
+                out.push(seeker_core.json_str(keyword_term(r, target, scalar_text(v), mut ctx)))
             }
             .Terms { field: field.clone(), values: move out, boost }
         },
         .Range { field, gt, gte, lt, lte, boost } => {
-            if !has_normalizer(r, field, mut ctx) {
+            let target = real_field(r, field, mut ctx)
+            if !has_normalizer(r, target, mut ctx) {
                 return q.clone()
             }
-            .Range { field: field.clone(), gt: normalized_bound(r, field, gt, mut ctx), gte: normalized_bound(r, field, gte, mut ctx), lt: normalized_bound(r, field, lt, mut ctx), lte: normalized_bound(r, field, lte, mut ctx), boost }
+            .Range { field: field.clone(), gt: normalized_bound(r, target, gt, mut ctx), gte: normalized_bound(r, target, gte, mut ctx), lt: normalized_bound(r, target, lt, mut ctx), lte: normalized_bound(r, target, lte, mut ctx), boost }
         },
-        .Prefix { field, value, boost, ci } => .Prefix { field: field.clone(), value: keyword_term(r, field, value, mut ctx), boost, ci },
-        .Wildcard { field, value, boost, ci } => .Wildcard { field: field.clone(), value: keyword_term(r, field, value, mut ctx), boost, ci },
+        .Prefix { field, value, boost, ci } => {
+            let target = real_field(r, field, mut ctx)
+            .Prefix { field: field.clone(), value: keyword_term(r, target, value, mut ctx), boost, ci }
+        },
+        .Wildcard { field, value, boost, ci } => {
+            let target = real_field(r, field, mut ctx)
+            .Wildcard { field: field.clone(), value: keyword_term(r, target, value, mut ctx), boost, ci }
+        },
         .Bool { must, filter, should, must_not, msm, boost } => .Bool { must: normalized_all(r, must, mut ctx), filter: normalized_all(r, filter, mut ctx), should: normalized_all(r, should, mut ctx), must_not: normalized_all(r, must_not, mut ctx), msm: msm.clone(), boost },
         .ConstantScore { filter, boost } => .ConstantScore { filter: normalized_all(r, filter, mut ctx), boost },
         .DisMax { queries, tie_breaker, boost } => .DisMax { queries: normalized_all(r, queries, mut ctx), tie_breaker, boost },
@@ -144,8 +153,14 @@ priv fn object_score<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, te
 }
 
 priv fn object_match_text<R: ?Discard + seeker_core.ShardReader>(r: R, obj: seeker_core.JsonVal, field: str, text: str, require_all: bool, msm: str, fuzziness: str, analyzer: str, boost: f64, prefix_last_term: bool, mut ctx: Ctx) -> Option<f64> fails { seeker_core.SeekerError } {
-    let tokens = object_tokens(r, obj, field, mut ctx)
-    let groups = term_groups(r, field, text, analyzer)?
+    let name = real_field(r, field, mut ctx)
+    if field_type(r, name, mut ctx) is .Some(t) && is_value_type(t) {
+        check_analyzer(r, analyzer)?
+        let term: Query = .Term { field: name.clone(), value: seeker_core.json_str(text), boost, ci: false }
+        return object_values(r, term, obj, name, boost, mut ctx)
+    }
+    let tokens = object_tokens(r, obj, name, mut ctx)
+    let groups = term_groups(r, name, text, analyzer)?
     let matched: u64 = 0
     let score: f64 = 0.0
     for i in 0..groups.len() {
@@ -160,7 +175,7 @@ priv fn object_match_text<R: ?Discard + seeker_core.ShardReader>(r: R, obj: seek
         }
         if found is .Some(term) {
             matched += 1
-            score += object_score(r, field, term, tokens, mut ctx)
+            score += object_score(r, name, term, tokens, mut ctx)
         }
     }
     if groups.is_empty() || matched < msm_need(require_all, msm, groups.len()) {
@@ -272,63 +287,258 @@ priv fn nested_score(mode: str, matches: Vec<(u64, seeker_core.JsonVal, f64)>) -
 
 /// Runs a query against one loose object (a nested element or a percolated document);
 /// `.Some(score)` when it matches.
+pub fn match_objects_for_docs<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, objs: [seeker_core.JsonVal], doc_ids: [u32], now_ms: i64) -> Vec<bool> fails { seeker_core.SeekerError } {
+    if objs.is_empty() {
+        check_query_shard(r, q)?
+        return []
+    }
+    let ctx = new_ctx(r, now_ms)
+    let out: Vec<bool> = []
+    for i in 0..objs.len() {
+        ctx.doc_id = if i < doc_ids.len() { .Some(doc_ids[i]) } else { .None }
+        let hit = object_match(r, q, objs[i], mut ctx)?
+        out.push(hit is .Some(_))
+    }
+    ctx.doc_id = .None
+    out
+}
+
 priv fn object_match<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, obj: seeker_core.JsonVal, mut ctx: Ctx) -> Option<f64> fails { seeker_core.SeekerError } {
+    match q {
+        .Match { analyzer, .. } | .MatchPhrase { analyzer, .. } => check_analyzer(r, analyzer)?,
+        .MatchPhrasePrefix { analyzer, .. } | .MatchBoolPrefix { analyzer, .. } => check_analyzer(r, analyzer)?,
+        .MultiMatch { analyzer, .. } | .SimpleQueryString { analyzer, .. } => check_analyzer(r, analyzer)?,
+        .Regexp { value, ci, .. } => {
+            let _ = compile_regexp(value, ci)?
+        },
+        _ => {},
+    }
+    if pattern_field(q) is .Some(pattern) {
+        let names = expand_fields(r, pattern, mut ctx)
+        let best: Option<f64> = .None
+        for n in names {
+            if object_match(r, with_field(q, n), obj, mut ctx)? is .Some(s) {
+                best = .Some(std.f64.max(best ?? 0.0, s))
+            }
+        }
+        return best
+    }
     match q {
         .MatchAll { boost } => .Some(boost),
         .MatchNone => .None,
-        .Term { field, boost, .. } | .Terms { field, boost, .. } => {
-            if field_type(r, field, mut ctx) is .Some(t) && is_value_type(t) {
-                object_values(r, q, obj, field, boost, mut ctx)
-            } else if any_token(r, normalized(r, q, mut ctx), obj, field, mut ctx)? {
+        .Term { field, value, boost, ci } => {
+            let name = real_field(r, field, mut ctx)
+            if name == "_id" {
+                if ctx.doc_id is .Some(doc_id) {
+                    let wanted = scalar_text(value)
+                    if r.doc_id_for_external_id(wanted) is .Some(found) && found == doc_id {
+                        return .Some(boost)
+                    }
+                    if ci && r.external_id(doc_id) is .Some(ext) && std.text.lower(ext) == std.text.lower(wanted) {
+                        return .Some(boost)
+                    }
+                }
+                return .None
+            }
+            if field_type(r, name, mut ctx) is .Some(t) && is_value_type(t) {
+                object_values(r, q, obj, name, boost, mut ctx)
+            } else if any_token(r, normalized(r, q, mut ctx), obj, name, mut ctx)? {
                 .Some(boost)
             } else {
                 .None
             }
         },
-        .Prefix { field, boost, .. } | .Wildcard { field, boost, .. } => if any_token(r, normalized(r, q, mut ctx), obj, field, mut ctx)? { .Some(boost) } else { .None },
-        .Regexp { field, boost, .. } => if any_token(r, q, obj, field, mut ctx)? { .Some(boost) } else { .None },
-        .Fuzzy { field, boost, .. } => if any_token(r, q, obj, field, mut ctx)? { .Some(boost) } else { .None },
-        .Exists { field, boost } => if source_values(obj, field).is_empty() { .None } else { .Some(boost) },
-        .Range { field, boost, .. } => if has_normalizer(r, field, mut ctx) {
-            let wanted = normalized(r, q, mut ctx)
-            let tokens = object_tokens(r, obj, field, mut ctx)
-            let hit: Option<f64> = .None
-            for t in tokens {
-                if leaf_test(r, wanted, field, field_type(r, field, mut ctx), seeker_core.json_str(t.0), ctx.now_ms) {
-                    hit = .Some(boost)
+        .Terms { field, values, boost } => {
+            let name = real_field(r, field, mut ctx)
+            if name == "_id" {
+                if ctx.doc_id is .Some(doc_id) {
+                    for v in values {
+                        if r.doc_id_for_external_id(scalar_text(v)) is .Some(found) && found == doc_id {
+                            return .Some(boost)
+                        }
+                    }
+                }
+                return .None
+            }
+            if field_type(r, name, mut ctx) is .Some(t) && is_value_type(t) {
+                object_values(r, q, obj, name, boost, mut ctx)
+            } else if any_token(r, normalized(r, q, mut ctx), obj, name, mut ctx)? {
+                .Some(boost)
+            } else {
+                .None
+            }
+        },
+        .TermsSet { field, values, msm_field, msm_script, boost } => {
+            let name = real_field(r, field, mut ctx)
+            let matched: u64 = 0
+            for v in values {
+                let term: Query = .Term { field: name.clone(), value: v.clone(), boost: 1.0, ci: false }
+                if object_match(r, term, obj, mut ctx)? is .Some(_) {
+                    matched += 1
                 }
             }
-            hit
-        } else {
-            object_values(r, q, obj, field, boost, mut ctx)
+            if matched == 0 {
+                return .None
+            }
+            let need: f64 = 1.0
+            if !msm_field.is_empty() {
+                let wanted = source_values(obj, real_field(r, msm_field, mut ctx))
+                if wanted.is_empty() {
+                    return .None
+                }
+                need = num_of(wanted[0]) ?? 1.0
+            } else if !msm_script.is_empty() {
+                let program = script_program(msm_script, mut ctx)?
+                let params = seeker_core.json_obj([("num_terms", seeker_core.json_int(values.len().to_i64()))])
+                let (result, _) = run_script(program, obj, params, 0.0)?
+                need = result.as_f64() ?? 1.0
+            }
+            if matched.to_f64() >= need { .Some(boost) } else { .None }
         },
-        .GeoBoundingBox { field, boost, .. } | .GeoDistance { field, boost, .. } => object_values(r, q, obj, field, boost, mut ctx),
-        .GeoPolygon { field, boost, .. } => object_values(r, q, obj, field, boost, mut ctx),
-        .GeoShape { field, boost, .. } => object_values(r, q, obj, field, boost, mut ctx),
+        .Ids { values, boost } => {
+            if ctx.doc_id is .Some(doc_id) {
+                for v in values {
+                    if r.doc_id_for_external_id(v) is .Some(found) && found == doc_id {
+                        return .Some(boost)
+                    }
+                }
+                .None
+            } else {
+                fail bad("this query type is not supported inside nested or percolate")
+            }
+        },
+        .Prefix { field, boost, .. } | .Wildcard { field, boost, .. } => {
+            let name = real_field(r, field, mut ctx)
+            if any_token(r, normalized(r, q, mut ctx), obj, name, mut ctx)? { .Some(boost) } else { .None }
+        },
+        .Regexp { field, boost, .. } => {
+            let name = real_field(r, field, mut ctx)
+            if any_token(r, q, obj, name, mut ctx)? { .Some(boost) } else { .None }
+        },
+        .Fuzzy { field, boost, .. } => {
+            let name = real_field(r, field, mut ctx)
+            if any_token(r, q, obj, name, mut ctx)? { .Some(boost) } else { .None }
+        },
+        .Exists { field, boost } => {
+            if field.contains("*") {
+                let names = expand_fields(r, field, mut ctx)
+                for n in names {
+                    let target = real_field(r, n, mut ctx)
+                    if !source_values(obj, target).is_empty() {
+                        return .Some(boost)
+                    }
+                }
+                .None
+            } else {
+                let name = real_field(r, field, mut ctx)
+                if source_values(obj, name).is_empty() { .None } else { .Some(boost) }
+            }
+        },
+        .Range { field, boost, .. } => {
+            let name = real_field(r, field, mut ctx)
+            if has_normalizer(r, name, mut ctx) {
+                let wanted = normalized(r, q, mut ctx)
+                let tokens = object_tokens(r, obj, name, mut ctx)
+                let hit: Option<f64> = .None
+                for t in tokens {
+                    if leaf_test(r, wanted, name, field_type(r, name, mut ctx), seeker_core.json_str(t.0), ctx.now_ms) {
+                        hit = .Some(boost)
+                    }
+                }
+                hit
+            } else {
+                object_values(r, q, obj, name, boost, mut ctx)
+            }
+        },
+        .GeoBoundingBox { field, boost, .. } | .GeoDistance { field, boost, .. } => object_values(r, q, obj, real_field(r, field, mut ctx), boost, mut ctx),
+        .GeoPolygon { field, boost, .. } => object_values(r, q, obj, real_field(r, field, mut ctx), boost, mut ctx),
+        .GeoShape { field, boost, .. } => object_values(r, q, obj, real_field(r, field, mut ctx), boost, mut ctx),
         .Match { field, text, require_all, msm, fuzziness, analyzer, boost, .. } => object_match_text(r, obj, field, text, require_all, msm, fuzziness, analyzer, boost, false, mut ctx)?,
         .MatchBoolPrefix { field, text, require_all, msm, analyzer, boost } => object_match_text(r, obj, field, text, require_all, msm, "", analyzer, boost, true, mut ctx)?,
-        .MatchPhrase { field, text, slop, analyzer, boost } => object_phrase(r, obj, field, text, slop, analyzer, boost, false, mut ctx)?,
-        .MatchPhrasePrefix { field, text, slop, analyzer, boost, .. } => object_phrase(r, obj, field, text, slop, analyzer, boost, true, mut ctx)?,
-        .MultiMatch { fields, text, require_all, msm, fuzziness, analyzer, boost, .. } => {
+        .MatchPhrase { field, text, slop, analyzer, boost } => object_phrase(r, obj, real_field(r, field, mut ctx), text, slop, analyzer, boost, false, mut ctx)?,
+        .MatchPhrasePrefix { field, text, slop, analyzer, boost, .. } => object_phrase(r, obj, real_field(r, field, mut ctx), text, slop, analyzer, boost, true, mut ctx)?,
+        .MultiMatch { fields, text, kind, require_all, msm, fuzziness, analyzer, slop, boost, .. } => {
             check_analyzer(r, analyzer)?
-            let best: Option<f64> = .None
             let targets = multi_fields(r, fields, mut ctx)
-            for f in targets {
-                if object_match_text(r, obj, f.0, text, require_all, msm, fuzziness, analyzer, f.1 * boost, false, mut ctx)? is .Some(s) {
-                    best = .Some(std.f64.max(best ?? 0.0, s))
-                }
+            if targets.is_empty() {
+                return .None
             }
-            best
+            if kind == "cross_fields" {
+                let first_field = real_field(r, targets[0].0, mut ctx)
+                let groups = term_groups(r, first_field, text, analyzer)?
+                if groups.is_empty() {
+                    return .None
+                }
+                let matched: u64 = 0
+                let score: f64 = 0.0
+                for g in groups {
+                    let group_best: Option<f64> = .None
+                    for f in targets {
+                        let fname = real_field(r, f.0, mut ctx)
+                        if field_type(r, fname, mut ctx) is .Some(t) && is_value_type(t) {
+                            for wanted in g.1 {
+                                let term: Query = .Term { field: fname.clone(), value: seeker_core.json_str(wanted), boost: f.1, ci: false }
+                                if object_values(r, term, obj, fname, f.1, mut ctx) is .Some(s) {
+                                    group_best = .Some(std.f64.max(group_best ?? 0.0, s))
+                                }
+                            }
+                        } else {
+                            let tokens = object_tokens(r, obj, fname, mut ctx)
+                            for wanted in g.1 {
+                                for tok in tokens {
+                                    let ok = tok.0 == wanted || (!fuzziness.is_empty() && edit_distance(wanted, tok.0) <= max_edits(fuzziness, wanted))
+                                    if ok {
+                                        let s = object_score(r, fname, tok.0, tokens, mut ctx) * f.1
+                                        group_best = .Some(std.f64.max(group_best ?? 0.0, s))
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if group_best is .Some(s) {
+                        matched += 1
+                        score += s
+                    }
+                }
+                if matched < msm_need(require_all, msm, groups.len()) { .None } else { .Some(score * boost) }
+            } else {
+                let best: Option<f64> = .None
+                for f in targets {
+                    let fname = real_field(r, f.0, mut ctx)
+                    let hit = if kind == "phrase" {
+                        object_phrase(r, obj, fname, text, slop, analyzer, f.1 * boost, false, mut ctx)?
+                    } else if kind == "phrase_prefix" {
+                        object_phrase(r, obj, fname, text, slop, analyzer, f.1 * boost, true, mut ctx)?
+                    } else if kind == "bool_prefix" {
+                        object_match_text(r, obj, fname, text, require_all, msm, "", analyzer, f.1 * boost, true, mut ctx)?
+                    } else {
+                        object_match_text(r, obj, fname, text, require_all, msm, fuzziness, analyzer, f.1 * boost, false, mut ctx)?
+                    }
+                    if hit is .Some(s) {
+                        best = .Some(std.f64.max(best ?? 0.0, s))
+                    }
+                }
+                best
+            }
         },
         .Bool { must, filter, should, must_not, msm, boost } => {
             let score: f64 = 0.0
-            for c in must {
-                let .Some(s) = object_match(r, c, obj, mut ctx)? else { return .None }
-                score += s
-            }
-            for c in filter {
-                if object_match(r, c, obj, mut ctx)? is .None {
-                    return .None
+            for late in [false, true] {
+                for c in filter {
+                    if has_deferred_work(c) != late {
+                        continue
+                    }
+                    if object_match(r, c, obj, mut ctx)? is .None {
+                        return .None
+                    }
+                }
+                for c in must {
+                    if has_deferred_work(c) != late {
+                        continue
+                    }
+                    let .Some(s) = object_match(r, c, obj, mut ctx)? else { return .None }
+                    score += s
                 }
             }
             for c in must_not {
@@ -382,12 +592,23 @@ priv fn object_match<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, obj:
         },
         .Wrapper { inner } => object_match(r, inner[0], obj, mut ctx)?,
         .Named { inner, .. } => object_match(r, inner[0], obj, mut ctx)?,
-        .FunctionScore { query, boost, .. } | .ScriptScore { query, boost, .. } => {
+        .FunctionScore { .. } => object_function_score(r, q, obj, mut ctx)?,
+        .ScriptScore { query, source, params, min_score, boost } => {
             let .Some(s) = object_match(r, query[0], obj, mut ctx)? else { return .None }
-            .Some(s * boost)
+            let program = script_program(source, mut ctx)?
+            let (result, _) = run_script(program, obj, params, s)?
+            let score = number(result)?
+            if !(score >= 0.0) {
+                fail script_error("script_score must produce a non-negative score")
+            }
+            if min_score is .Some(floor) && score < floor {
+                return .None
+            }
+            .Some(score * boost)
         },
         .Script { source, params, boost } => {
-            let (result, _) = eval_painless(source, obj, params, 0.0)?
+            let program = script_program(source, mut ctx)?
+            let (result, _) = run_script(program, obj, params, 0.0)?
             if truth(result) { .Some(boost) } else { .None }
         },
         .Nested { path, query, score_mode, boost, .. } => {
