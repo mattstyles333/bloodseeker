@@ -77,7 +77,7 @@ pub fn IndexState.close(move i: IndexState) {
 /// Prepares index `i` and takes its own snapshot. A closed index or one already pinned is left
 /// alone, and a failure leaves it unpinned. A failed shard is never captured: its memory may hold
 /// writes its WAL lost.
-fn BloodseekerEngine.hold_pin(mut e: BloodseekerEngine, i: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn BloodseekerEngine.hold_pin(mut e: BloodseekerEngine, i: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     if e.indices[i].closed || e.indices[i].pin is .Some(_) {
         return
     }
@@ -98,7 +98,7 @@ fn BloodseekerEngine.hold_pin(mut e: BloodseekerEngine, i: u64) needs { std.sys.
 }
 
 /// `hold_pin` for an index just opened, if its settings ask for one.
-fn BloodseekerEngine.pin_opened(mut e: BloodseekerEngine, i: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn BloodseekerEngine.pin_opened(mut e: BloodseekerEngine, i: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     if e.indices[i].settings.refresh_interval_ms < 0 {
         e.hold_pin(i)?
     }
@@ -124,7 +124,7 @@ fn BloodseekerEngine.pin_fits(e: BloodseekerEngine, i: u64) -> bool {
 /// Replaces index `i`'s pin, refreshing and capturing only the `marked` shards. False, with nothing
 /// done, on a closed or unpinned index, a pin of another index or shard count, or no mark naming a
 /// shard. A failure, a marked shard that has failed included, leaves the old pin.
-fn BloodseekerEngine.republish_pin(mut e: BloodseekerEngine, i: u64, marked: Set<u64>) -> bool needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn BloodseekerEngine.republish_pin(mut e: BloodseekerEngine, i: u64, marked: Set<u64>) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     if e.indices[i].closed {
         return false
     }
@@ -463,7 +463,7 @@ priv fn saved_graph(path: str, spec: seeker_core.FieldMapping, entries: Vec<(u32
 
 /// Refreshes the shard and rebuilds its HNSW graphs from the stored vectors. With `reuse`,
 /// a shard without uncommitted writes takes its saved `vec-<field>.vsk` graphs instead.
-pub fn BloodseekerEngine.rebuild_graphs(mut e: BloodseekerEngine, i: u64, reuse: bool) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.rebuild_graphs(mut e: BloodseekerEngine, i: u64, reuse: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let fields: Vec<(str, seeker_core.FieldMapping)> = []
     vector_fields(e.indices[i].mapping.properties, "", mut fields)
     for s in 0..e.indices[i].shards.len() {
@@ -519,7 +519,7 @@ priv fn open_shards(data_dir: str, name: str, count: u32, mapping: seeker_core.I
 }
 
 /// Loads one index from its directory; `false` when it has no metadata.
-pub fn BloodseekerEngine.load_index(mut e: BloodseekerEngine, name: str) -> bool needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.load_index(mut e: BloodseekerEngine, name: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let root = index_root(e.config.data_dir, name)
     try {
         std.sys.Fs.make_dir_all(root)?
@@ -576,7 +576,7 @@ fn template_name(index: str) -> str {
 }
 
 /// Creates an index from matching templates overlaid with the request body.
-pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body: seeker_core.JsonVal) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body: seeker_core.JsonVal) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     check_index_name(name)?
     if e.solo {
         fail seeker_core.SeekerError.internal("a single-index writer cannot create [$name]")
@@ -766,7 +766,7 @@ pub fn BloodseekerEngine.delete_index(mut e: BloodseekerEngine, name: str) needs
 }
 
 /// Makes buffered writes searchable.
-pub fn BloodseekerEngine.prepare(mut e: BloodseekerEngine, i: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.prepare(mut e: BloodseekerEngine, i: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     if e.indices[i].closed {
         let name = e.indices[i].name.clone()
         fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$name]")
@@ -777,7 +777,7 @@ pub fn BloodseekerEngine.prepare(mut e: BloodseekerEngine, i: u64) needs { std.s
 }
 
 /// `prepare` for one shard; the caller has checked that the index is open.
-fn BloodseekerEngine.prepare_shard(mut e: BloodseekerEngine, i: u64, s: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn BloodseekerEngine.prepare_shard(mut e: BloodseekerEngine, i: u64, s: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     if e.indices[i].shards[s].dirty {
         // It refreshes itself, and must see how many segments that adds.
         let analyzer = e.indices[i].analyzer.clone()
@@ -870,13 +870,13 @@ fn BloodseekerEngine.write_graph_files(e: BloodseekerEngine, i: u64, s: u64) nee
     }
 }
 
-pub fn BloodseekerEngine.flush_index(mut e: BloodseekerEngine, i: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.flush_index(mut e: BloodseekerEngine, i: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let _ = e.flush_index_checked(i)?
 }
 
 /// Flushes each shard that needs it, refusing a failed shard whatever its dirty state.
 /// Returns whether any shard committed.
-pub fn BloodseekerEngine.flush_index_checked(mut e: BloodseekerEngine, i: u64) -> bool needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.flush_index_checked(mut e: BloodseekerEngine, i: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let any_committed = false
     for s in 0..e.indices[i].shards.len() {
         e.indices[i].shards[s].shard.check_writable()?
@@ -991,7 +991,7 @@ fn check_delete_index_block(name: str, s: seeker_core.IndexSettings) fails { see
 }
 
 /// The concrete write index for `name`, created on first use.
-pub fn BloodseekerEngine.write_index(mut e: BloodseekerEngine, name: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.write_index(mut e: BloodseekerEngine, name: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let target = seeker_ingest.resolve_write_target(e.cm.cluster, name)?
     if e.find(target) is .None {
         e.create_index(target, jobj0())?
@@ -1037,7 +1037,7 @@ pub fn BloodseekerEngine.replicate_op(mut e: BloodseekerEngine, request: (str, s
 }
 
 /// Indexes one document; returns the response body and the HTTP status.
-pub fn BloodseekerEngine.index_document(mut e: BloodseekerEngine, a: WriteArgs, source: seeker_core.JsonVal) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.index_document(mut e: BloodseekerEngine, a: WriteArgs, source: seeker_core.JsonVal) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     a.check(a.op_type)?
     if !(source is .Object { .. }) {
         fail seeker_core.SeekerError.mapper_error("document must be a JSON object")
@@ -1072,7 +1072,7 @@ pub fn BloodseekerEngine.index_document(mut e: BloodseekerEngine, a: WriteArgs, 
 }
 
 /// The write itself, after any ingest pipeline.
-priv fn BloodseekerEngine.store_document(mut e: BloodseekerEngine, i: u64, a: WriteArgs, id: str, op: str, doc: seeker_core.JsonVal) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.store_document(mut e: BloodseekerEngine, i: u64, a: WriteArgs, id: str, op: str, doc: seeker_core.JsonVal) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let name = e.indices[i].name.clone()
     let fields = e.indices[i].vec_fields.clone()
     for f in fields {
@@ -1138,11 +1138,11 @@ priv fn BloodseekerEngine.is_plain_concrete_target(e: BloodseekerEngine, request
     true
 }
 
-pub fn BloodseekerEngine.delete_document(mut e: BloodseekerEngine, a: WriteArgs) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.delete_document(mut e: BloodseekerEngine, a: WriteArgs) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     e.delete_document_mode(a, false)?
 }
 
-fn BloodseekerEngine.delete_document_mode(mut e: BloodseekerEngine, a: WriteArgs, allow_missing_tombstone: bool) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+fn BloodseekerEngine.delete_document_mode(mut e: BloodseekerEngine, a: WriteArgs, allow_missing_tombstone: bool) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     a.check("delete")?
     let target = seeker_ingest.resolve_write_target(e.cm.cluster, a.index)?
     let eff_routing = seeker_ingest.resolve_alias_index_routing(e.cm.cluster, a.index, target, a.routing)?
@@ -1228,7 +1228,7 @@ priv fn update_bool(body: seeker_core.JsonVal, key: str, default: bool) -> bool 
 }
 
 /// The `_update` API: partial `doc`, `script`, `upsert` and `doc_as_upsert`.
-pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs, body: seeker_core.JsonVal) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs, body: seeker_core.JsonVal) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     a.check("update")?
     e.check_alias(a)?
     let target = seeker_ingest.resolve_write_target(e.cm.cluster, a.index)?

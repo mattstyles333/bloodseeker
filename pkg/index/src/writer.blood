@@ -267,28 +267,25 @@ fn SegWriter.field(mut w: SegWriter, f: FieldIndex) -> FieldRef needs { std.sys.
     w.field_with_buf(f, mut b)?
 }
 
-/// `field` into a caller-owned buffer that keeps its capacity between fields.
-fn SegWriter.field_with_buf(mut w: SegWriter, f: FieldIndex, mut b: std.bytes.Bytes) -> FieldRef needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+priv fn begin_field(mut b: std.bytes.Bytes, f: FieldIndex) -> FieldRef {
     b.clear()
-    let base = w.len
     let out = FieldRef.empty(f.name)
     out.term_count = f.term_count()
     out.posts_raw_len = f.posts.len()
     out.terms_blocked = out.term_count >= TERM_BLOCK
     out.posts_blocked = out.posts_raw_len >= POST_MIN
-    if out.terms_blocked {
-        put_term_blocks(mut b, base, f, mut out, mut w.lz4_sc)
-    } else {
-        out.term_bytes = put_raw(mut b, base, f.term_bytes.view_of())
-        out.term_off = put_u32s(mut b, base, f.term_off)
-        out.term_df = put_u32s(mut b, base, f.term_df)
-        out.term_start = put_u32s(mut b, base, f.term_start)
-    }
-    if out.posts_blocked {
-        put_post_blocks(mut b, base, f.posts.view_of(), mut out, mut w.lz4_sc)
-    } else {
-        out.posts = put_raw(mut b, base, f.posts.view_of())
-    }
+    out
+}
+
+priv fn put_raw_terms(mut b: std.bytes.Bytes, base: u64, f: FieldIndex, mut out: FieldRef) {
+    out.term_bytes = put_raw(mut b, base, f.term_bytes.view_of())
+    out.term_off = put_u32s(mut b, base, f.term_off)
+    out.term_df = put_u32s(mut b, base, f.term_df)
+    out.term_start = put_u32s(mut b, base, f.term_start)
+}
+
+priv fn SegWriter.finish_field(mut w: SegWriter, f: FieldIndex, mut b: std.bytes.Bytes, base: u64, move field_ref: FieldRef) -> FieldRef needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let out = field_ref
     let exists = put_u32s(mut b, base, f.exists)
     let len_doc = put_u32s(mut b, base, f.len_doc_id)
     let len_val = put_u32s(mut b, base, f.len_val)
@@ -339,6 +336,39 @@ fn SegWriter.field_with_buf(mut w: SegWriter, f: FieldIndex, mut b: std.bytes.By
     out.vec_docs = vec_docs
     out.vec_data = vec_data
     out
+}
+
+/// `field` into a caller-owned buffer that keeps its capacity between fields.
+fn SegWriter.field_with_buf(mut w: SegWriter, f: FieldIndex, mut b: std.bytes.Bytes) -> FieldRef needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let base = w.len
+    let out = begin_field(mut b, f)
+    if out.terms_blocked {
+        put_term_blocks(mut b, base, f, mut out, mut w.lz4_sc)
+    } else {
+        put_raw_terms(mut b, base, f, mut out)
+    }
+    if out.posts_blocked {
+        put_post_blocks(mut b, base, f.posts.view_of(), mut out, mut w.lz4_sc)
+    } else {
+        out.posts = put_raw(mut b, base, f.posts.view_of())
+    }
+    w.finish_field(f, mut b, base, move out)?
+}
+
+fn SegWriter.field_with_buf_par(mut w: SegWriter, f: FieldIndex, mut b: std.bytes.Bytes) -> FieldRef needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let base = w.len
+    let out = begin_field(mut b, f)
+    if out.terms_blocked {
+        put_term_blocks_par(mut b, base, f, mut out, mut w.lz4_sc)
+    } else {
+        put_raw_terms(mut b, base, f, mut out)
+    }
+    if out.posts_blocked {
+        put_post_blocks_par(mut b, base, f.posts.view_of(), mut out, mut w.lz4_sc)
+    } else {
+        out.posts = put_raw(mut b, base, f.posts.view_of())
+    }
+    w.finish_field(f, mut b, base, move out)?
 }
 
 /// Whether element `e` of the column holds exactly value `e`.
@@ -508,7 +538,7 @@ fn SegWriter.toc(mut w: SegWriter, toc: Toc) needs { std.sys.Fs } fails { seeker
 
 /// Writes a sealed segment (see `publish` on `durable`), freeing each field and table once
 /// written, and maps it back.
-fn write_segment(dir: str, move mem: MemSegment, durable: bool) -> std.sync.Shared<Segment> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn write_segment(dir: str, move mem: MemSegment, durable: bool) -> std.sync.Shared<Segment> needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let path = segment_path(dir, mem.seg_id)
     let w = SegWriter.create(path)?
     let filled: Result<(), seeker_core.SeekerError> = try { fill_sealed(mut w, move mem)? }
@@ -520,27 +550,69 @@ fn write_segment(dir: str, move mem: MemSegment, durable: bool) -> std.sync.Shar
     mapped_segment(path)?
 }
 
-fn fill_sealed(mut w: SegWriter, move mem: MemSegment) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
-    let s = mem
-    let table = DocTable.new()
-    let hdr = std.bytes.Bytes.with_capacity(RECORD)
+fn write_segment_serial(dir: str, move mem: MemSegment, durable: bool) -> std.sync.Shared<Segment> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let path = segment_path(dir, mem.seg_id)
+    let w = SegWriter.create(path)?
+    let filled: Result<(), seeker_core.SeekerError> = try { fill_sealed_serial(mut w, move mem)? }
+    if filled is .Err(e) {
+        SegWriter.discard(move w)
+        fail e.clone()
+    }
+    SegWriter.publish(move w, dir, path, durable)?
+    mapped_segment(path)?
+}
+
+priv fn write_sealed_docs(mut w: SegWriter, mut s: MemSegment, mut table: DocTable, mut hdr: std.bytes.Bytes) -> (u64, u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     for i in 0..s.docs.len() {
         let slot = write_doc_body(mut w, mut table, s.docs[i], mut hdr)?
         table.order.push((s.docs[i].id.clone(), slot))
         s.docs[i].source = []
     }
     s.docs = []
-    let at = w.doc_index(mut table)?
-    let scratch = std.bytes.Bytes.new()
-    let fields: Vec<FieldRef> = []
+    w.doc_index(mut table)?
+}
+
+priv fn sealed_prefix(mut w: SegWriter, move mem: MemSegment) -> (MemSegment, DocTable, (u64, u64), std.bytes.Bytes) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let s = mem
+    let table = DocTable.new()
+    let hdr = std.bytes.Bytes.with_capacity(RECORD)
+    let at = write_sealed_docs(mut w, mut s, mut table, mut hdr)?
+    (s, table, at, std.bytes.Bytes.new())
+}
+
+priv fn take_sealed_fields(mut s: MemSegment) -> Vec<FieldIndex> {
+    let out: Vec<FieldIndex> = Vec.with_capacity(s.fields.len())
     for i in 0..s.fields.len() {
-        let f = std.mem.replace(mut s.fields[i], FieldIndex.new(""))
-        fields.push(w.field_with_buf(f, mut scratch)?)
+        out.push(std.mem.replace(mut s.fields[i], FieldIndex.new("")))
     }
+    out
+}
+
+priv fn write_sealed_tail(mut w: SegWriter, mut s: MemSegment, mut table: DocTable, at: (u64, u64), move fields: Vec<FieldRef>, mut scratch: std.bytes.Bytes) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let tables: Vec<TableRef> = []
     for i in 0..s.nested_tables.len() {
         let t = std.mem.replace(mut s.nested_tables[i], NestedTable.new(""))
         tables.push(w.table_with_buf(t, mut scratch)?)
     }
     w.toc(Toc { seg_id: s.seg_id, doc_ids: std.mem.take(mut table.ids), bloom: s.bloom.clone(), records_off: at.0, sorted_off: at.1, fields, tables })?
+}
+
+fn fill_sealed(mut w: SegWriter, move mem: MemSegment) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let (s, table, at, scratch) = sealed_prefix(mut w, move mem)?
+    let input = take_sealed_fields(mut s)
+    let fields: Vec<FieldRef> = []
+    for f in move input {
+        fields.push(w.field_with_buf_par(f, mut scratch)?)
+    }
+    write_sealed_tail(mut w, mut s, mut table, at, move fields, mut scratch)?
+}
+
+fn fill_sealed_serial(mut w: SegWriter, move mem: MemSegment) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let (s, table, at, scratch) = sealed_prefix(mut w, move mem)?
+    let input = take_sealed_fields(mut s)
+    let fields: Vec<FieldRef> = []
+    for f in move input {
+        fields.push(w.field_with_buf(f, mut scratch)?)
+    }
+    write_sealed_tail(mut w, mut s, mut table, at, move fields, mut scratch)?
 }

@@ -3,7 +3,7 @@ namespace seeker_index
 /// Merges the live documents of `sources` into a new segment file without re-analysis;
 /// global doc ids are kept. `live[i]` belongs to `sources[i]`. Documents are streamed, and
 /// fields and nested tables are merged and written one at a time.
-fn merge_segments_to_disk(dir: str, sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, seg_id: u64, durable: bool) -> std.sync.Shared<Segment> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn merge_segments_to_disk(dir: str, sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, seg_id: u64, durable: bool) -> std.sync.Shared<Segment> needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let order: Vec<(u32, u64, u64)> = []
     let names: Vec<str> = []
     let seen: Set<str> = Set.new()
@@ -54,7 +54,7 @@ priv fn merge_scratch_cap(order_len: u64) -> u64 {
     if order_len > 256 { std.num.min(order_len * 128, 8 * 1024 * 1024) } else { 0 }
 }
 
-fn fill_merged(mut w: SegWriter, sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, order: Vec<(u32, u64, u64)>, names: Vec<str>, paths: Vec<str>, seg_id: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn fill_merged(mut w: SegWriter, sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, order: Vec<(u32, u64, u64)>, names: Vec<str>, paths: Vec<str>, seg_id: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let bloom = MemSegment.empty(seg_id, order.len())?
     let table = DocTable.new()
     table.records = std.bytes.Bytes.with_capacity(order.len() * RECORD)
@@ -134,7 +134,7 @@ fn fill_merged(mut w: SegWriter, sources: Vec<std.sync.Shared<Segment>>, live: V
             }
         } else {
             if merge_field(sources, live, name)? is .Some(merged) {
-                fields.push(w.field_with_buf(merged, mut scratch)?)
+                fields.push(w.field_with_buf_par(merged, mut scratch)?)
             }
         }
     }
@@ -186,6 +186,78 @@ fn fill_merged(mut w: SegWriter, sources: Vec<std.sync.Shared<Segment>>, live: V
 /// Refuses to copy a damaged section into a new segment.
 fn check_blob(src: [u8], blob: Span, crc: u32) -> bool {
     seeker_core.crc32c(src[blob.off..blob.off + blob.len]) == crc
+}
+
+priv fn should_parallel_load(present: u64, sum_blob: u64) -> bool {
+    present >= 2 && (sum_blob >= 262144 || (present >= 4 && sum_blob >= 32768))
+}
+
+priv fn unpack_loaded<T: std.Storable>(mut raw: Vec<Option<Result<(u64, Option<T>), seeker_core.SeekerError>>>) -> Vec<(u64, u64, T)> fails { seeker_core.SeekerError } {
+    let out: Vec<(u64, u64, T)> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let .Some(one) = std.mem.replace(mut raw[i], .None) else { continue }
+        let (seg_total, found) = match move one {
+            .Ok(x) => move x,
+            .Err(e) => fail e.clone(),
+        }
+        let .Some(value) = move found else { continue }
+        out.push((i, seg_total, move value))
+    }
+    out
+}
+
+priv fn load_fields_for_merge(sources: Vec<std.sync.Shared<Segment>>, name: str) -> Vec<(u64, u64, FieldIndex)> needs { std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let sum_blob: u64 = 0
+    let present: u64 = 0
+    for i in 0..sources.len() {
+        let size: Option<u64> = std.sync.Shared.with(sources[i], { g =>
+            if g.field_at.lookup(name) is .Some(j) { Option.Some(g.fields[j].blob.len) } else { Option.None }
+        })
+        if size is .Some(n) {
+            present += 1
+            sum_blob += n
+        }
+    }
+    let raw: Vec<Option<Result<(u64, Option<FieldIndex>), seeker_core.SeekerError>>> = []
+    if should_parallel_load(present, sum_blob) {
+        raw = std.tasks.par_map(sources.view_of(), { s =>
+            let one: Result<(u64, Option<FieldIndex>), seeker_core.SeekerError> = std.sync.Shared.with(s, { g => try { (g.doc_ids.len(), g.load_field(name)?) } })
+            Option.Some(move one)
+        })
+    } else {
+        for i in 0..sources.len() {
+            let one: Result<(u64, Option<FieldIndex>), seeker_core.SeekerError> = std.sync.Shared.with(sources[i], { g => try { (g.doc_ids.len(), g.load_field(name)?) } })
+            raw.push(Option.Some(move one))
+        }
+    }
+    unpack_loaded(mut raw)?
+}
+
+priv fn load_tables_for_merge(sources: Vec<std.sync.Shared<Segment>>, path: str) -> Vec<(u64, u64, NestedTable)> needs { std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let sum_blob: u64 = 0
+    let present: u64 = 0
+    for i in 0..sources.len() {
+        let size: Option<u64> = std.sync.Shared.with(sources[i], { g =>
+            if g.table_at.lookup(path) is .Some(j) { Option.Some(g.tables[j].blob.len) } else { Option.None }
+        })
+        if size is .Some(n) {
+            present += 1
+            sum_blob += n
+        }
+    }
+    let raw: Vec<Option<Result<(u64, Option<NestedTable>), seeker_core.SeekerError>>> = []
+    if should_parallel_load(present, sum_blob) {
+        raw = std.tasks.par_map(sources.view_of(), { s =>
+            let one: Result<(u64, Option<NestedTable>), seeker_core.SeekerError> = std.sync.Shared.with(s, { g => try { (g.doc_ids.len(), g.load_table(path)?) } })
+            Option.Some(move one)
+        })
+    } else {
+        for i in 0..sources.len() {
+            let one: Result<(u64, Option<NestedTable>), seeker_core.SeekerError> = std.sync.Shared.with(sources[i], { g => try { (g.doc_ids.len(), g.load_table(path)?) } })
+            raw.push(Option.Some(move one))
+        }
+    }
+    unpack_loaded(mut raw)?
 }
 
 /// Field `name` of a segment in memory, checksum verified.
@@ -635,17 +707,13 @@ priv fn merge_field_vectors(mut fields: Vec<FieldIndex>, live: [std.BitSet], sou
 }
 
 /// A field with no live document left is dropped.
-priv fn merge_field(sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, name: str) -> Option<FieldIndex> fails { seeker_core.SeekerError } {
+priv fn merge_field(sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, name: str) -> Option<FieldIndex> needs { std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let loaded = load_fields_for_merge(sources, name)?
     let fields: Vec<FieldIndex> = []
     let source_idx: Vec<u64> = []
     let untouched: Vec<bool> = []
-    for i in 0..sources.len() {
-        let read: Result<(u64, Option<FieldIndex>), seeker_core.SeekerError> = std.sync.Shared.with(sources[i], { g => try { (g.doc_ids.len(), g.load_field(name)?) } })
-        let (seg_total, found) = match move read {
-            .Ok(x) => move x,
-            .Err(e) => fail e.clone(),
-        }
-        let .Some(field) = move found else { continue }
+    for entry in move loaded {
+        let (i, seg_total, field) = move entry
         let live_in_exists: u64 = 0
         for doc_id in field.exists {
             if live[i].get(doc_id.to_u64()) {
@@ -818,20 +886,16 @@ priv fn merge_field(sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet
 }
 
 /// Copies the nested elements of the live documents, ascending by document.
-priv fn merge_table(sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, path: str) -> Option<NestedTable> fails { seeker_core.SeekerError } {
+priv fn merge_table(sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, path: str) -> Option<NestedTable> needs { std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let loaded = load_tables_for_merge(sources, path)?
     let tables: Vec<NestedTable> = []
     let order: Vec<(u32, u64, u64)> = []
     let t_untouched: Vec<bool> = []
     let sorted = true
     let have_prev = false
     let prev_doc: u32 = 0
-    for i in 0..sources.len() {
-        let read: Result<(u64, Option<NestedTable>), seeker_core.SeekerError> = std.sync.Shared.with(sources[i], { g => try { (g.doc_ids.len(), g.load_table(path)?) } })
-        let (seg_total, found) = match move read {
-            .Ok(x) => move x,
-            .Err(e) => fail e.clone(),
-        }
-        let .Some(table) = move found else { continue }
+    for entry in move loaded {
+        let (i, seg_total, table) = move entry
         let t_idx = tables.len()
         let live_slots: u64 = 0
         for slot in 0..table.doc_ids.len() {

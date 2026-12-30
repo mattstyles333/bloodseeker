@@ -14,7 +14,7 @@ fn lines_of(text: str) -> Vec<view str> {
 
 /// Honors `?refresh`: the written index becomes searchable before the reply.
 /// Open single-node disabled-refresh indices are never auto-prepared by unrelated writes.
-pub fn BloodseekerEngine.after_write(mut e: BloodseekerEngine, target: str, q: Vec<(str, str)>) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.after_write(mut e: BloodseekerEngine, target: str, q: Vec<(str, str)>) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     for i in 0..e.indices.len() {
         if flag(q, "refresh") && !e.indices[i].closed && !e.is_pinned_open(i) {
             e.prepare(i)?
@@ -41,7 +41,7 @@ fn check_by_query_refresh(q: Vec<(str, str)>) fails { seeker_core.SeekerError } 
 
 /// Honors `?refresh` after `_reindex`, `_update_by_query`, or `_delete_by_query`: prepares open
 /// live indices and refreshes all shards of touched open single-node disabled-refresh indices.
-fn BloodseekerEngine.after_by_query_write(mut e: BloodseekerEngine, target: str, q: Vec<(str, str)>) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn BloodseekerEngine.after_by_query_write(mut e: BloodseekerEngine, target: str, q: Vec<(str, str)>) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let refresh = last_param(q, "refresh") ?? "false"
     let wants_refresh = refresh == "true" || refresh.is_empty()
     for i in 0..e.indices.len() {
@@ -68,7 +68,7 @@ fn BloodseekerEngine.after_by_query_write(mut e: BloodseekerEngine, target: str,
 
 /// On `?refresh` true or bare, on a single node, republishes the marked shards of each open pinned
 /// -1 index. Every index is tried; the first failure is reported and that index keeps its old pin.
-priv fn BloodseekerEngine.publish_touched(mut e: BloodseekerEngine, q: Vec<(str, str)>) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.publish_touched(mut e: BloodseekerEngine, q: Vec<(str, str)>) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let refresh = param(q, "refresh") ?? "false"
     if (refresh != "true" && !refresh.is_empty()) || !e.cm.raft.peers.is_empty() {
         return
@@ -92,7 +92,7 @@ priv fn BloodseekerEngine.publish_touched(mut e: BloodseekerEngine, q: Vec<(str,
 /// After a refused write: publishes what it marked, unless the fault was the server's, which may
 /// have left a write unsynced. False when a publication failed, keeping the old pin; the caller
 /// reports the refusal either way.
-priv fn BloodseekerEngine.publish_refused(mut e: BloodseekerEngine, err: seeker_core.SeekerError, q: Vec<(str, str)>) -> bool needs { std.sys.Fs } {
+priv fn BloodseekerEngine.publish_refused(mut e: BloodseekerEngine, err: seeker_core.SeekerError, q: Vec<(str, str)>) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     if err.status >= 500 {
         return true
     }
@@ -101,7 +101,7 @@ priv fn BloodseekerEngine.publish_refused(mut e: BloodseekerEngine, err: seeker_
 }
 
 /// The reply of one direct write, refreshed and published as the request asked.
-pub fn BloodseekerEngine.finish_write(mut e: BloodseekerEngine, move result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError>, target: str, q: Vec<(str, str)>) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.finish_write(mut e: BloodseekerEngine, move result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError>, target: str, q: Vec<(str, str)>) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     match move result {
         .Ok(reply) => {
             e.after_write(target, q)?
@@ -563,7 +563,7 @@ priv fn BloodseekerEngine.bulk_target(e: BloodseekerEngine, op: BulkOp) -> Optio
     .Some(i)
 }
 
-priv fn BloodseekerEngine.bulk_one(mut e: BloodseekerEngine, op: BulkOp, lines: Vec<view str>, mut out: BulkReply, allow_missing_tombstone: bool) needs { std.sys.Fs, std.sys.Clock } {
+priv fn BloodseekerEngine.bulk_one(mut e: BloodseekerEngine, op: BulkOp, lines: Vec<view str>, mut out: BulkReply, allow_missing_tombstone: bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let source: view str = if op.verb == "delete" { "" } else { lines[op.source_at] }
     let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.bulk_item_mode(op.verb, op.args, source, allow_missing_tombstone)
     add_item(mut out, op, move result)
@@ -783,7 +783,7 @@ priv fn BulkResolveCache.resolve_target(mut c: BulkResolveCache, e: BloodseekerE
 }
 
 /// Writes a prepared document; one that brings new fields is indexed the ordinary way.
-priv fn BloodseekerEngine.apply_ready(mut e: BloodseekerEngine, i: u64, op: BulkOp, move ready: Ready, source: str, mut out: BulkReply, mut cache: BulkResolveCache) needs { std.sys.Fs, std.sys.Clock } {
+priv fn BloodseekerEngine.apply_ready(mut e: BloodseekerEngine, i: u64, op: BulkOp, move ready: Ready, source: str, mut out: BulkReply, mut cache: BulkResolveCache) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let Ready { uuid: _, schema: _, alias_gen: _, shard: ready_shard, id: chosen, doc, prepared } = move ready
     let eff_args = op.args.clone()
     let routed = cache.resolve_routing(e, op.args.index, op.args.routing)
@@ -820,7 +820,7 @@ priv fn BloodseekerEngine.apply_ready(mut e: BloodseekerEngine, i: u64, op: Bulk
     add_item(mut out, op, move result)
 }
 
-priv fn BloodseekerEngine.commit_prepared(mut e: BloodseekerEngine, i: u64, s: u64, id: str, a: WriteArgs, move prepared: seeker_index.PreparedBulkDoc) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.commit_prepared(mut e: BloodseekerEngine, i: u64, s: u64, id: str, a: WriteArgs, move prepared: seeker_index.PreparedBulkDoc) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     a.check(a.op_type)?
     let op_type: str = if a.id.is_empty() { "create" } else { a.op_type.clone() }
     e.indices[i].shards[s].restamp()
@@ -899,7 +899,7 @@ priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, checked: CheckedB
 }
 
 
-priv fn BloodseekerEngine.bulk_item_mode(mut e: BloodseekerEngine, verb: str, a: WriteArgs, source: str, allow_missing_tombstone: bool) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.bulk_item_mode(mut e: BloodseekerEngine, verb: str, a: WriteArgs, source: str, allow_missing_tombstone: bool) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     if a.index.is_empty() {
         fail bad("index is missing")
     }
@@ -969,7 +969,7 @@ fn mget_error(index: str, id: str, err: seeker_core.SeekerError) -> seeker_core.
     out
 }
 
-pub fn BloodseekerEngine.msearch(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.msearch(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let req_now = now_ms()
     let (eff_body, eff_q, _) = resolve_optional_source_payload(body, q, true)?
     let body_text = std.text.from_utf8_lossy(eff_body.view_of())
@@ -1345,7 +1345,7 @@ struct MsearchItemFlags {
     deferred_base: bool,
 }
 
-fn BloodseekerEngine.one_search_msearch(mut e: BloodseekerEngine, target: MsearchTarget, text: str, q: Vec<(str, str)>, item_options: LiteralTargetOptions, flags: MsearchItemFlags) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+fn BloodseekerEngine.one_search_msearch(mut e: BloodseekerEngine, target: MsearchTarget, text: str, q: Vec<(str, str)>, item_options: LiteralTargetOptions, flags: MsearchItemFlags) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let body = drop_empty_inner_hits(seeker_core.JsonVal.parse(text)?)
     let has_pit = body.get("pit") is .Some(_)
     match literal_targets_engine_msearch(e, target, item_options, MsearchDefer { deferred_base: flags.deferred_base, has_pit }) {
@@ -1503,7 +1503,7 @@ pub fn BloodseekerEngine.scroll(mut e: BloodseekerEngine, c: Call, body: [u8]) -
     json_reply(seeker_core.SearchResponse.to_es_json_bytes(resp, true))
 }
 
-pub fn BloodseekerEngine.explain(mut e: BloodseekerEngine, target: str, id: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.explain(mut e: BloodseekerEngine, target: str, id: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let i = e.single(target)?
     if e.indices[i].closed {
         let name = e.indices[i].name.clone()
@@ -1584,13 +1584,13 @@ fn check_inline_routing(shards: u64, routing: str) -> () fails { seeker_core.See
     }
 }
 
-pub fn BloodseekerEngine.termvectors(mut e: BloodseekerEngine, target: str, id: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.termvectors(mut e: BloodseekerEngine, target: str, id: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let totals: Map<str, Vec<u64>> = Map.new()
     e.one_termvectors(target, target, id, single_vector_body(body, q), q, mut totals)?
 }
 
 /// `totals` carries the stored-document field totals of one request.
-priv fn BloodseekerEngine.one_termvectors(mut e: BloodseekerEngine, orig_target: str, target: str, id: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, mut totals: Map<str, Vec<u64>>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.one_termvectors(mut e: BloodseekerEngine, orig_target: str, target: str, id: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, mut totals: Map<str, Vec<u64>>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
     let i = e.single(target)?
     let routing = if body.get("doc") is .None {
@@ -1679,7 +1679,7 @@ priv fn BloodseekerEngine.one_termvectors(mut e: BloodseekerEngine, orig_target:
     out
 }
 
-pub fn BloodseekerEngine.mtermvectors(mut e: BloodseekerEngine, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.mtermvectors(mut e: BloodseekerEngine, default_index: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let req_now = now_ms()
     let specs = mtermvector_specs(body, q)?
     check_vector_indices(specs.view_of(), default_index)?

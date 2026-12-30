@@ -78,7 +78,7 @@ fn prepare_bulk_doc_with_scratch<A: seeker_core.TextAnalyzer>(mapping: seeker_co
     // `parse_bytes` validated the UTF-8, so nothing is lost here.
     let source_json = std.text.from_utf8_lossy(raw_json)
     let source_lz4: Vec<u8> = []
-    let _ = lz4.compress_frame_with_scratch_into(raw_json, block_frame_opts(), mut sc, mut source_lz4)
+    let _ = lz4.compress_frame_with_scratch_into(raw_json, block_frame_options(), mut sc, mut source_lz4)
     let needs_dynamic = !added.is_empty()
     let kept = if needs_dynamic { move source } else { seeker_core.json_null() }
     (move kept, PreparedBulkDoc { parsed, needs_dynamic, source_json, source_lz4 })
@@ -470,7 +470,7 @@ pub fn Shard.flush_wal(mut s: Shard) needs { std.sys.Fs } fails { seeker_core.Se
 }
 
 /// Indexes or replaces a document. A rejected write changes nothing.
-pub fn Shard.index_doc<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A, id: str, routing: str, source: seeker_core.JsonVal, op_type: str, if_seq_no: Option<u64>, if_primary_term: Option<u64>, ext_version: Option<u64>, version_type: str) -> WriteOutcome needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn Shard.index_doc<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A, id: str, routing: str, source: seeker_core.JsonVal, op_type: str, if_seq_no: Option<u64>, if_primary_term: Option<u64>, ext_version: Option<u64>, version_type: str) -> WriteOutcome needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let next = s.next_write(id, op_type, if_seq_no, if_primary_term, ext_version, version_type)?
     let added: Vec<seeker_core.IndexMapping> = []
     let parsed = std.sync.Shared.with(s.meta, { m => try parse_document(m.mapping, m.field_table, mut added, analyzer, source) })?
@@ -481,7 +481,7 @@ pub fn Shard.index_doc<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A, i
 /// `index_doc` for a document from `prepare_bulk_doc`, neither serializing nor compressing
 /// it again. Refuses one that `needs_dynamic`. The caller must not change the mapping of
 /// existing fields between the two calls.
-pub fn Shard.index_doc_prepared(mut s: Shard, id: str, routing: str, move prepared: PreparedBulkDoc, op_type: str, if_seq_no: Option<u64>, if_primary_term: Option<u64>, ext_version: Option<u64>, version_type: str) -> WriteOutcome needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn Shard.index_doc_prepared(mut s: Shard, id: str, routing: str, move prepared: PreparedBulkDoc, op_type: str, if_seq_no: Option<u64>, if_primary_term: Option<u64>, ext_version: Option<u64>, version_type: str) -> WriteOutcome needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let doc = prepared
     if doc.needs_dynamic {
         fail seeker_core.SeekerError.internal("document needs dynamic fields; use index_doc")
@@ -581,7 +581,7 @@ fn Shard.next_version(s: Shard, id: str, current: Option<Current>, ext_version: 
     have + 1
 }
 
-fn Shard.write_parsed(mut s: Shard, id: str, routing: str, source: seeker_core.JsonVal, move parsed: ParsedDoc, move added: Vec<seeker_core.IndexMapping>, version: u64, live: bool) -> WriteOutcome needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn Shard.write_parsed(mut s: Shard, id: str, routing: str, source: seeker_core.JsonVal, move parsed: ParsedDoc, move added: Vec<seeker_core.IndexMapping>, version: u64, live: bool) -> WriteOutcome needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let op = WalOp { delete: false, doc_id: s.next_doc_id, id: id.clone(), routing: routing.clone(), version, seq_no: s.next_seq_no, primary_term: s.primary_term, source: source.to_json() }
     s.log(op)?
     s.adopt(move added)
@@ -802,7 +802,7 @@ pub fn Shard.replay_wal_with_analyzer<A: seeker_core.TextAnalyzer>(mut s: Shard,
 
 /// Seals the live buffered documents into a pending segment file and empties the buffer. On
 /// failure the buffer keeps every document, to be analyzed again.
-fn Shard.seal_buffer(mut s: Shard) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn Shard.seal_buffer(mut s: Shard) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let sealed = s.buffer_at.len() > 0
     if sealed {
         let segment = MemSegment.empty(s.next_seg_id, s.buffer_at.len())?
@@ -846,7 +846,7 @@ fn Shard.seal_buffer(mut s: Shard) needs { std.sys.Fs } fails { seeker_core.Seek
 
 /// Bounds the write buffer. The write is already logged and applied, so a failure to seal
 /// stops early sealing until `refresh`, which reports it.
-fn Shard.seal_if_full(mut s: Shard) needs { std.sys.Fs } {
+fn Shard.seal_if_full(mut s: Shard) needs { std.sys.Fs, std.tasks.Tasks } {
     if s.buffer.len() < BUFFER_DOCS || s.buffer_unparsed {
         return
     }
@@ -858,7 +858,7 @@ fn Shard.seal_if_full(mut s: Shard) needs { std.sys.Fs } {
 }
 
 /// Makes every write so far searchable.
-pub fn Shard.refresh<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn Shard.refresh<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     s.flush_wal()?
     s.replay_wal_with_analyzer(analyzer)?
     s.seal_buffer()?
@@ -924,7 +924,7 @@ fn Shard.push_segment(mut s: Shard, move h: std.sync.Shared<Segment>, move live:
 }
 
 /// Merges `sources` into a new segment file.
-fn Shard.merged(mut s: Shard, sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>) -> (std.sync.Shared<Segment>, std.BitSet) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn Shard.merged(mut s: Shard, sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>) -> (std.sync.Shared<Segment>, std.BitSet) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let made = merge_segments_to_disk(s.dir, sources, live, s.next_seg_id, false)?
     s.next_seg_id += 1
     let all = std.BitSet.new()
@@ -954,7 +954,7 @@ pub fn Shard.needs_commit(s: Shard) -> bool {
 }
 
 /// Writes new segments and a commit point, then starts an empty translog.
-pub fn Shard.flush<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn Shard.flush<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     s.check_writable()?
     if !s.needs_commit() {
         return
@@ -1101,7 +1101,7 @@ fn Shard.smallest(s: Shard, count: u64) -> Set<u64> {
 }
 
 /// Replaces the segments at positions `chosen` with their merge, appended last.
-fn Shard.merge_chosen(mut s: Shard, chosen: Set<u64>) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn Shard.merge_chosen(mut s: Shard, chosen: Set<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let sources: Vec<std.sync.Shared<Segment>> = Vec.new_linear()
     defer release_all(move sources)
     let live: Vec<std.BitSet> = []
@@ -1116,12 +1116,12 @@ fn Shard.merge_chosen(mut s: Shard, chosen: Set<u64>) needs { std.sys.Fs } fails
     s.push_segment(move m.0, m.1)
 }
 
-fn Shard.merge_smallest(mut s: Shard, count: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn Shard.merge_smallest(mut s: Shard, count: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     s.merge_chosen(s.smallest(count))?
 }
 
 /// Rewrites segments whose deleted share is above `percent`. Returns whether any was.
-fn Shard.expunge(mut s: Shard, percent: u64) -> bool needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn Shard.expunge(mut s: Shard, percent: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let changed = false
     let at: u64 = 0
     // A rewritten segment moves to the end, with nothing left to expunge.
@@ -1141,7 +1141,7 @@ fn Shard.expunge(mut s: Shard, percent: u64) -> bool needs { std.sys.Fs } fails 
 }
 
 /// Merges down to `max_num_segments` (at least 1), drops deleted documents and commits.
-pub fn Shard.force_merge<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A, max_num_segments: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn Shard.force_merge<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A, max_num_segments: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     s.check_writable()?
     s.refresh(analyzer)?
     let max = if max_num_segments == 0 { 1 } else { max_num_segments }
@@ -1158,7 +1158,7 @@ pub fn Shard.force_merge<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A,
 
 /// Refreshes, then merges when there are too many segments or one is mostly deleted. Commits after a merge,
 /// and once enough segments are uncommitted, which bounds the translog to replay.
-pub fn Shard.maybe_tiered_merge<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn Shard.maybe_tiered_merge<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let before = s.segments.len_linear()
     s.refresh(analyzer)?
     let burst = s.segments.len_linear() > before + MERGE_FACTOR
