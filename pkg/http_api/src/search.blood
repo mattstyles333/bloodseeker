@@ -983,7 +983,7 @@ fn BloodseekerEngine.search_targets(e: BloodseekerEngine, expr: str, req: seeker
 }
 
 /// Makes only the selected dirty shards of index `i` searchable.
-fn BloodseekerEngine.prepare_search_shards(mut e: BloodseekerEngine, i: u64, selection: ShardSelection) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn BloodseekerEngine.prepare_search_shards(mut e: BloodseekerEngine, i: u64, selection: ShardSelection) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let shards = e.indices[i].shards.len()
     let selected = selected_shards(selection, shards)?
     for s in selected {
@@ -1391,14 +1391,14 @@ fn finish_search(req: seeker_core.SearchRequest, index_count: u64, specs: Vec<se
 }
 
 /// Runs one search over every shard behind `expr` and reduces hits and aggregations.
-pub fn BloodseekerEngine.search(mut e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.search(mut e: BloodseekerEngine, expr: str, req: seeker_core.SearchRequest) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     e.search_with_batch(expr, req, .None, false)?
 }
 
 /// `search` for a scroll opening with its original effective batch size, refused per index
 /// after the per-index requests are built. `mapped` allows an ordinary HTTP read to use
 /// per-index simple sort preflight and execution.
-priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str, in_req: seeker_core.SearchRequest, scroll_batch: Option<u64>, mapped: bool) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str, in_req: seeker_core.SearchRequest, scroll_batch: Option<u64>, mapped: bool) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     if in_req.pit_id is .Some(_) {
         fail bad("point in time is only supported by _search")
     }
@@ -1533,16 +1533,16 @@ pub fn hit_source(h: seeker_core.SearchHit) -> Option<seeker_core.JsonVal> {
 }
 
 /// The `_search` endpoint as a JSON tree, strict for internal callers.
-pub fn BloodseekerEngine.search_api(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.search_api(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     e.search_api_doc(expr, body, q, false, false)?
 }
 
 /// The ordinary HTTP `_msearch` item search, eligible for simple sort preflight.
-pub fn BloodseekerEngine.search_http_api(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, allow_nested: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.search_http_api(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, allow_nested: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     e.search_api_doc(expr, body, q, allow_nested, true)?
 }
 
-priv fn BloodseekerEngine.search_api_doc(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, allow_nested: bool, mapped: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.search_api_doc(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, allow_nested: bool, mapped: bool) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let parsed = if allow_nested { arm_nested_count_read(move search_request(body, q)?, body, q) } else { search_request(body, q)? }
     let parsed = select_shards_from_query(move parsed, q)
     let req = if param(q, "scroll") is .Some(_) { scroll_open_request(body, q, parsed)? } else { parsed }
@@ -1550,7 +1550,7 @@ priv fn BloodseekerEngine.search_api_doc(mut e: BloodseekerEngine, expr: str, bo
     search_json(e.run_search(expr, body, move req, q, mapped)?, tracked)
 }
 
-priv fn BloodseekerEngine.search_api_bytes_reply(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, move req: seeker_core.SearchRequest, q: Vec<(str, str)>, mapped: bool) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.search_api_bytes_reply(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, move req: seeker_core.SearchRequest, q: Vec<(str, str)>, mapped: bool) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let profile = req.profile
     let size = req.size
     let tracked = req.track_total_hits
@@ -1560,7 +1560,7 @@ priv fn BloodseekerEngine.search_api_bytes_reply(mut e: BloodseekerEngine, expr:
 }
 
 /// The `_search` endpoint as wire bytes, strict for internal callers; stored `_source` is copied, not parsed.
-pub fn BloodseekerEngine.search_api_bytes(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.search_api_bytes(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let parsed = search_request(body, q)?
     let req = if param(q, "scroll") is .Some(_) { scroll_open_request(body, q, parsed)? } else { parsed }
     e.search_api_bytes_reply(expr, body, move req, q, false)?
@@ -1568,7 +1568,7 @@ pub fn BloodseekerEngine.search_api_bytes(mut e: BloodseekerEngine, expr: str, b
 
 /// Single GET/POST `_search` as wire bytes, applying a valid URL `stored_fields` override
 /// and arming nested count reads for an eligible isolated read.
-pub fn BloodseekerEngine.search_api_bytes_single(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.search_api_bytes_single(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let parsed = arm_nested_count_read(move single_search_request(body, q)?, body, q)
     let req = if param(q, "scroll") is .Some(_) { scroll_open_request(body, q, parsed)? } else { parsed }
     e.search_api_bytes_reply(expr, body, move req, q, true)?
@@ -1576,7 +1576,7 @@ pub fn BloodseekerEngine.search_api_bytes_single(mut e: BloodseekerEngine, expr:
 
 /// One `_search`, including hybrid RRF, scroll and PIT. Only the ordinary branch honours
 /// `mapped`; PIT, scroll and rank subrequests always run strict.
-priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, move req: seeker_core.SearchRequest, q: Vec<(str, str)>, mapped: bool) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, move req: seeker_core.SearchRequest, q: Vec<(str, str)>, mapped: bool) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     if req.pit_id is .Some(_) {
         if num_or_scroll(q) is .Some(_) {
             fail bad("using [point in time] is not allowed in a scroll context")
@@ -1673,7 +1673,7 @@ fn rrf_reply(req: seeker_core.SearchRequest, plan: RrfPlan, lists: Vec<Vec<seeke
 
 priv fn num_or_scroll(q: Vec<(str, str)>) -> Option<str> { param(q, "scroll") }
 
-pub fn BloodseekerEngine.count(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (u64, u32) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.count(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (u64, u32) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let req = count_request(body, q)?
     let resp = e.search(expr, req)?
     (resp.total_hits, resp.shards.total)
@@ -1699,7 +1699,7 @@ fn count_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.S
 }
 
 
-priv fn BloodseekerEngine.matching_spec(mut e: BloodseekerEngine, expr: str, query: seeker_core.JsonVal, sort: Vec<seeker_core.JsonVal>, routing: Option<str>, limit: u64, ignore_unavailable: bool) -> Vec<seeker_core.SearchHit> needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.matching_spec(mut e: BloodseekerEngine, expr: str, query: seeker_core.JsonVal, sort: Vec<seeker_core.JsonVal>, routing: Option<str>, limit: u64, ignore_unavailable: bool) -> Vec<seeker_core.SearchHit> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let req = seeker_core.SearchRequest.new([])
     req.query = query.clone()
     req.sort = sort.clone()
@@ -1717,7 +1717,7 @@ priv fn BloodseekerEngine.matching_spec(mut e: BloodseekerEngine, expr: str, que
     std.mem.replace(mut resp.hits, [])
 }
 
-pub fn BloodseekerEngine.by_query(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, delete: bool) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.by_query(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, delete: bool) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let preflight: Result<(ByQuerySpec, ByQueryTargets), seeker_core.SeekerError> = try {
         let s = validate_by_query_request(body, q, delete)?
         let t = by_query_resolve_targets(e, expr, q)?
@@ -1773,7 +1773,7 @@ pub fn BloodseekerEngine.by_query(mut e: BloodseekerEngine, expr: str, body: see
     applied?
 }
 
-priv fn BloodseekerEngine.apply_by_query(mut e: BloodseekerEngine, hits: Vec<seeker_core.SearchHit>, resolved_script: Option<(str, seeker_core.JsonVal)>, q: Vec<(str, str)>, delete: bool, conflicts: str) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.apply_by_query(mut e: BloodseekerEngine, hits: Vec<seeker_core.SearchHit>, resolved_script: Option<(str, seeker_core.JsonVal)>, q: Vec<(str, str)>, delete: bool, conflicts: str) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let deleted: u64 = 0
     let updated: u64 = 0
     let noops: u64 = 0
@@ -2027,7 +2027,7 @@ priv fn BloodseekerEngine.validate_reindex_plan(e: BloodseekerEngine, body: seek
     ReindexPlan { effective_expr, empty, target, dest, dest_routing, dest_version_type, source_query, source_sort, source_routing, require_alias, limit, conflicts }
 }
 
-pub fn BloodseekerEngine.reindex(mut e: BloodseekerEngine, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.reindex(mut e: BloodseekerEngine, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let checked: Result<ReindexPlan, seeker_core.SeekerError> = try e.validate_reindex_plan(body, q)
     let plan = match checked {
         .Ok(p) => p,
@@ -2079,7 +2079,7 @@ pub fn BloodseekerEngine.reindex(mut e: BloodseekerEngine, body: seeker_core.Jso
     copied?
 }
 
-priv fn BloodseekerEngine.copy_hits(mut e: BloodseekerEngine, hits: Vec<seeker_core.SearchHit>, target: str, dest: seeker_core.JsonVal, dest_routing: str, dest_version_type: str, resolved_script: Option<(str, seeker_core.JsonVal)>, require_alias: bool, conflicts: str) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.copy_hits(mut e: BloodseekerEngine, hits: Vec<seeker_core.SearchHit>, target: str, dest: seeker_core.JsonVal, dest_routing: str, dest_version_type: str, resolved_script: Option<(str, seeker_core.JsonVal)>, require_alias: bool, conflicts: str) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let created: u64 = 0
     let updated: u64 = 0
     let deleted: u64 = 0

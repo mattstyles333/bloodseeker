@@ -173,55 +173,88 @@ fn FieldIndex.add_term(mut f: FieldIndex, term: [u8], df: u32, data: [u8]) {
     f.posts.push_bytes(data)
 }
 
-/// Sorts the dictionary and the range arrays once all documents are in.
-fn MemSegment.seal(mut s: MemSegment) {
-    let building = std.mem.take(mut s.building)
-    for i in 0..building.len() {
-        // Moved out, so no term is copied; each entry's value is its index in `terms`.
-        let order = std.mem.take(mut building[i].term_at).into_entries()
-        if order.is_empty() {
-            continue
-        }
+priv fn seal_one_field(move f: FieldIndex, move b: FieldBuild) -> FieldIndex {
+    let out = f
+    // Moved out, so no term is copied; each entry's value is its index in `terms`.
+    let order = std.mem.take(mut b.term_at).into_entries()
+    if !order.is_empty() {
         let term_len: u64 = 0
         let post_len: u64 = 0
         for o in 0..order.len() {
             term_len += order[o].0.len()
             let t = order[o].1
-            post_len += if building[i].terms[t].df == 1 {
-                building[i].first_end(t) - building[i].terms[t].start
+            post_len += if b.terms[t].df == 1 {
+                b.first_end(t) - b.terms[t].start
             } else {
-                building[i].repeated[building[i].terms[t].more].len()
+                b.repeated[b.terms[t].more].len()
             }
         }
         order.sort_unstable()
-        s.fields[i].term_bytes = Vec.with_capacity(term_len)
-        s.fields[i].term_off = Vec.with_capacity(order.len() + 1)
-        s.fields[i].term_off.push(0)
-        s.fields[i].term_df = Vec.with_capacity(order.len())
-        s.fields[i].term_start = Vec.with_capacity(order.len())
-        s.fields[i].posts = Vec.with_capacity(post_len)
+        out.term_bytes = Vec.with_capacity(term_len)
+        out.term_off = Vec.with_capacity(order.len() + 1)
+        out.term_off.push(0)
+        out.term_df = Vec.with_capacity(order.len())
+        out.term_start = Vec.with_capacity(order.len())
+        out.posts = Vec.with_capacity(post_len)
         for o in 0..order.len() {
             let t = order[o].1
-            let df = building[i].terms[t].df
+            let df = b.terms[t].df
             let tb: [u8] = order[o].0
             if df == 1 {
-                let start = building[i].terms[t].start
-                let end = building[i].first_end(t)
-                s.fields[i].add_term(tb, df, building[i].first[start..end])
+                let start = b.terms[t].start
+                let end = b.first_end(t)
+                out.add_term(tb, df, b.first[start..end])
             } else {
                 // Taken, so each posting buffer is freed as soon as it is copied.
-                let data = std.mem.take(mut building[i].repeated[building[i].terms[t].more])
-                s.fields[i].add_term(tb, df, data.view_of())
+                let data = std.mem.take(mut b.repeated[b.terms[t].more])
+                out.add_term(tb, df, data.view_of())
             }
         }
-        building[i].terms = []
-        building[i].first = []
-        building[i].repeated = []
     }
-    for i in 0..s.fields.len() {
-        s.fields[i].order()
+    out.order()
+    out.dv.compact_to_ords()
+    out
+}
+
+/// Sorts the dictionary and the range arrays once all documents are in.
+fn MemSegment.seal(mut s: MemSegment) needs { std.tasks.Tasks } {
+    let building = std.mem.take(mut s.building)
+    let non_empty: u64 = 0
+    let total_terms: u64 = 0
+    for i in 0..building.len() {
+        let n = building[i].terms.len()
+        if n > 0 {
+            non_empty += 1
+            total_terms += n
+        }
     }
-    s.compact_columns()
+    if non_empty < 2 || total_terms < 4096 {
+        for i in 0..building.len() {
+            let f = std.mem.replace(mut s.fields[i], FieldIndex.new(""))
+            let b = std.mem.replace(mut building[i], FieldBuild { term_at: Map.new(), terms: [], first: [], repeated: [] })
+            s.fields[i] = seal_one_field(move f, move b)
+        }
+    } else {
+        let slots: Vec<std.sync.Shared<std.sync.Mutex<Option<(FieldIndex, FieldBuild)>>>> = Vec.with_capacity(s.fields.len())
+        for i in 0..s.fields.len() {
+            let f = std.mem.replace(mut s.fields[i], FieldIndex.new(""))
+            let b = std.mem.replace(mut building[i], FieldBuild { term_at: Map.new(), terms: [], first: [], repeated: [] })
+            slots.push(std.sync.Shared.new_mutex(Option.Some((f, b))))
+        }
+        let ran = std.tasks.par_map(slots.view_of(), { slot =>
+            std.sync.Shared.with_mutex(slot, { state =>
+                let .Some(pair) = std.mem.replace(mut state, Option.None) else { return Option.None }
+                let (f, b) = move pair
+                Option.Some(seal_one_field(move f, move b))
+            })
+        })
+        for i in 0..ran.len() {
+            let .Some(sealed) = std.mem.replace(mut ran[i], Option.None) else { continue }
+            s.fields[i] = move sealed
+        }
+        std.Vec.drain_with(move slots, { move h => std.sync.Shared.release_mutex(move h) })
+    }
+    s.compact_nested()
 }
 
 fn is_sorted_u32(v: [u32]) -> bool {
@@ -282,14 +315,18 @@ fn FieldIndex.order(mut f: FieldIndex) {
     }
 }
 
-/// Dictionary-encodes the repetitive string columns.
-fn MemSegment.compact_columns(mut s: MemSegment) {
-    for i in 0..s.fields.len() {
-        s.fields[i].dv.compact_to_ords()
-    }
+priv fn MemSegment.compact_nested(mut s: MemSegment) {
     for t in 0..s.nested_tables.len() {
         for c in 0..s.nested_tables[t].cols.len() {
             s.nested_tables[t].cols[c].data.compact_to_ords()
         }
     }
+}
+
+/// Dictionary-encodes the repetitive string columns.
+fn MemSegment.compact_columns(mut s: MemSegment) {
+    for i in 0..s.fields.len() {
+        s.fields[i].dv.compact_to_ords()
+    }
+    s.compact_nested()
 }

@@ -120,7 +120,7 @@ pub fn BloodseekerEngine.settings_json(e: BloodseekerEngine, expr: str, pattern:
 }
 
 /// `skip_missing` is the caller's `skips_missing_targets`: absent names in the list are passed over.
-pub fn BloodseekerEngine.put_mapping(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, skip_missing: bool) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.put_mapping(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, skip_missing: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     if body.as_object() is .None {
         fail bad("mapping request body must be an object")
     }
@@ -283,7 +283,7 @@ priv fn is_active_block_clear_patch(patch: seeker_core.JsonVal, s: seeker_core.I
     true
 }
 
-pub fn BloodseekerEngine.put_settings(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.put_settings(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     if body.as_object() is .None {
         fail bad("settings request body must be an object")
     }
@@ -358,7 +358,7 @@ priv fn solo_settings_blocked(e: BloodseekerEngine, name: str, cur: seeker_core.
     is_hidden_settings(next, e.cm.cluster, name) != is_hidden_settings(cur, e.cm.cluster, name)
 }
 
-priv fn BloodseekerEngine.apply_settings(mut e: BloodseekerEngine, names: Vec<str>, patch: seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.apply_settings(mut e: BloodseekerEngine, names: Vec<str>, patch: seeker_core.JsonVal) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     // Entering -1 pins what was searchable before the change, on every target before any changes.
     for name in names {
         let i = e.need(name)?
@@ -421,7 +421,7 @@ priv fn BloodseekerEngine.apply_settings(mut e: BloodseekerEngine, names: Vec<st
 }
 
 /// `_open`: every closed target takes its pin before any is left open, so a failure can be retried.
-pub fn BloodseekerEngine.open_indices(mut e: BloodseekerEngine, names: Vec<str>) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.open_indices(mut e: BloodseekerEngine, names: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let opening: Vec<u64> = []
     for name in names {
         let i = e.need(name)?
@@ -441,7 +441,7 @@ pub fn BloodseekerEngine.open_indices(mut e: BloodseekerEngine, names: Vec<str>)
     }
 }
 
-priv fn BloodseekerEngine.apply_open(mut e: BloodseekerEngine, names: Vec<str>, opening: Vec<u64>) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.apply_open(mut e: BloodseekerEngine, names: Vec<str>, opening: Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     for i in opening {
         // Ahead of the capture, which records it.
         e.indices[i].gen += 1
@@ -493,7 +493,7 @@ priv fn BloodseekerEngine.check_refresh(e: BloodseekerEngine, names: Vec<str>) f
 
 /// An explicit refresh of open index `i`: republishes every shard of its -1 pin, even a clean one.
 /// Nothing is done with a refresh interval or peers. A failure leaves the old pin.
-fn BloodseekerEngine.refresh_pin(mut e: BloodseekerEngine, i: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn BloodseekerEngine.refresh_pin(mut e: BloodseekerEngine, i: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     if e.indices[i].settings.refresh_interval_ms >= 0 || !e.cm.raft.peers.is_empty() {
         return
     }
@@ -536,7 +536,7 @@ priv fn clean_pin_matches_live(e: BloodseekerEngine, i: u64) -> bool {
 }
 
 /// `_refresh`, `_flush`, `_forcemerge` and `_cache/clear`.
-pub fn BloodseekerEngine.maintain(mut e: BloodseekerEngine, expr: str, op: str, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.maintain(mut e: BloodseekerEngine, expr: str, op: str, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let names = resolve_admin_targets_engine(e, expr, q, expand_open(), false)?
     let count: u64 = 0
     if op == "_cache" {
@@ -1141,7 +1141,7 @@ pub fn BloodseekerEngine.security_route(mut e: BloodseekerEngine, c: Call, body:
     ok(out)
 }
 
-pub fn BloodseekerEngine.snapshot_route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.snapshot_route(mut e: BloodseekerEngine, c: Call, body: [u8]) -> HttpResponseData needs { std.sys.Fs, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let repo: str = if c.segs.len() > 1 { c.segs[1].clone() } else { "" }
     let snap: str = if c.segs.len() > 2 { c.segs[2].clone() } else { "" }
     let request = parse_body(body)?
