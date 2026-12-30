@@ -56,14 +56,15 @@ priv fn strings_json(v: Vec<str>) -> seeker_core.JsonVal {
     ja(move out)
 }
 
-priv fn alias_defs(v: seeker_core.JsonVal) -> Vec<seeker_core.AliasDef> {
+priv fn alias_defs(v: seeker_core.JsonVal) -> Vec<seeker_core.AliasDef> fails { seeker_core.SeekerError } {
     let out: Vec<seeker_core.AliasDef> = []
     for a in fields_of(v) {
         let routing: Option<str> = .None
         if a.1.get("routing") is .Some(r) {
             routing = r.as_str()
         }
-        out.push(seeker_core.AliasDef { alias: a.0.clone(), index: "", filter: a.1.get("filter"), routing: move routing, is_write_index: (a.1.get("is_write_index") ?? jb(false)).as_bool() ?? false })
+        let (is_write, disabled) = seeker_ingest.parse_write_index(a.1)?
+        out.push(seeker_core.AliasDef { alias: a.0.clone(), index: "", filter: a.1.get("filter"), routing: move routing, is_write_index: is_write, write_index_disabled: disabled })
     }
     out
 }
@@ -74,6 +75,11 @@ priv fn aliases_of(defs: Vec<seeker_core.AliasDef>) -> seeker_core.JsonVal {
         let spec = jobj0()
         if a.filter is .Some(f) {
             spec.set_field("filter", f.clone())
+        }
+        if a.is_write_index {
+            spec.set_field("is_write_index", jb(true))
+        } else if a.write_index_disabled {
+            spec.set_field("is_write_index", jb(false))
         }
         out.push((a.alias.clone(), move spec))
     }
@@ -149,7 +155,7 @@ pub fn BloodseekerEngine.template_route(mut e: BloodseekerEngine, c: Call, body:
                     kept.push(t.clone())
                 }
             }
-            kept.push(seeker_core.ComponentTemplateDef { name: name.clone(), settings: move settings, mapping: move mapping, aliases: alias_defs(inner.get("aliases") ?? jobj0()) })
+            kept.push(seeker_core.ComponentTemplateDef { name: name.clone(), settings: move settings, mapping: move mapping, aliases: alias_defs(inner.get("aliases") ?? jobj0())? })
             for t in e.cm.cluster.index_templates {
                 if t.kind == .Composable && t.composed_of.contains(name) {
                     validate_composed_template(t, kept.view_of())?
@@ -180,7 +186,7 @@ pub fn BloodseekerEngine.template_route(mut e: BloodseekerEngine, c: Call, body:
                 composed_of: strings_of(request.get("composed_of")),
                 settings: move settings,
                 mapping: seeker_core.IndexMapping.from_json(inner.get("mappings") ?? jobj0())?,
-                aliases: alias_defs(inner.get("aliases") ?? jobj0()),
+                aliases: alias_defs(inner.get("aliases") ?? jobj0())?,
                 kind: template_kind,
             }
             validate_composed_template(def, e.cm.cluster.component_templates.view_of())?
@@ -322,6 +328,25 @@ pub fn BloodseekerEngine.rollover(mut e: BloodseekerEngine, target: str, new_nam
     let out = seeker_ingest.rollover_target(mut next, target, wanted, body, totals.0, totals.2, age, dry)?
     if !dry && ((out.get("rolled_over") ?? jb(false)).as_bool() ?? false) {
         let fresh = sget(out, "new_index")
+        let is_stream = false
+        for d in e.cm.cluster.data_streams {
+            if d.name == target {
+                is_stream = true
+            }
+        }
+        if !is_stream {
+            let resolved = seeker_ingest.resolve_templates(template_name(fresh), e.cm.cluster.index_templates, e.cm.cluster.component_templates)
+            for a in resolved.2 {
+                if a.alias == target {
+                    fail bad("Rollover alias [$target] can point to multiple indices, found duplicated alias [[$target]] in index template")
+                }
+            }
+            for a in fields_of(body.get("aliases") ?? jobj0()) {
+                if a.0 == target {
+                    fail bad("Rollover alias [$target] can point to multiple indices, found duplicated alias [[$target]] in rollover request")
+                }
+            }
+        }
         if e.find(fresh) is .None {
             e.create_index(fresh, body)?
         }

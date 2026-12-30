@@ -561,7 +561,7 @@ pub fn BloodseekerEngine.load_index(mut e: BloodseekerEngine, name: str) -> bool
 }
 
 /// Templates match a data stream's backing index `.ds-<stream>-<generation>` by the stream name.
-priv fn template_name(index: str) -> str {
+fn template_name(index: str) -> str {
     if !index.starts_with(".ds-") {
         return index.clone()
     }
@@ -623,6 +623,41 @@ pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body:
     if analyzer.has_custom_default() {
         seeker_core.IndexMapping.stamp_default_analyzer(mut mapping)
     }
+    let aliases = fields_of(body.get("aliases") ?? jobj0())
+    for a in aliases {
+        let _ = seeker_ingest.parse_write_index(a.1)?
+    }
+    let alias_actions: Vec<seeker_core.JsonVal> = []
+    if templated {
+        for a in resolved.2 {
+            let spec = jobj0()
+            spec.set_field("index", js(name))
+            spec.set_field("alias", js(a.alias))
+            if a.filter is .Some(f) {
+                spec.set_field("filter", f.clone())
+            }
+            if a.routing is .Some(r) {
+                spec.set_field("routing", js(r))
+            }
+            if a.is_write_index {
+                spec.set_field("is_write_index", jb(true))
+            } else if a.write_index_disabled {
+                spec.set_field("is_write_index", jb(false))
+            }
+            alias_actions.push(jo([("add", move spec)]))
+        }
+    }
+    for a in aliases {
+        let spec = a.1.clone()
+        spec.set_field("index", js(name))
+        spec.set_field("alias", js(a.0))
+        alias_actions.push(jo([("add", move spec)]))
+    }
+    if !alias_actions.is_empty() {
+        let preview = e.cm.cluster.clone()
+        preview.indices.push(name.clone())
+        seeker_ingest.apply_alias_actions(mut preview, jo([("actions", ja(alias_actions.clone()))]))?
+    }
     let now = now_ms()
     let uuid = seeker_core.sha256_hex(std.bytes.of_str("$name/$now/${e.cm.cluster.version}"))[0..22].clone()
     let root = index_root(e.config.data_dir, name)
@@ -656,21 +691,10 @@ pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body:
     }
     e.alias_gen += 1
     e.cm.allocate_index_shards(name, num_shards, replicas)
-    let aliases = fields_of(body.get("aliases") ?? jobj0())
-    if templated {
-        for a in resolved.2 {
-            let copy = a.clone()
-            copy.index = name.clone()
-            e.cm.cluster.aliases.push(move copy)
-        }
-    }
     let i = e.indices.len() - 1
     e.save_meta(i)?
-    for a in aliases {
-        let spec = a.1.clone()
-        spec.set_field("index", js(name))
-        spec.set_field("alias", js(a.0))
-        seeker_ingest.apply_alias_actions(mut e.cm.cluster, jo([("actions", ja([jo([("add", move spec)])]))]))?
+    if !alias_actions.is_empty() {
+        seeker_ingest.apply_alias_actions(mut e.cm.cluster, jo([("actions", ja(move alias_actions))]))?
     }
     e.cm.save_state()?
 }
@@ -1138,7 +1162,7 @@ pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs,
             args.routing = current.routing.clone()
         }
         if body.get("script") is .Some(script) {
-            let (code, params) = script_parts(script)
+            let (code, params) = check_update_script_exec(script)?
             let (op, after) = seeker_query.eval_update_painless(code, current.source, params, "index")?
             if op == "noop" || op == "none" {
                 if e.batching {
@@ -1169,7 +1193,7 @@ pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs,
             next = up.clone()
             if update_bool(body, "scripted_upsert", false) {
                 if body.get("script") is .Some(script) {
-                    let (code, params) = script_parts(script)
+                    let (code, params) = check_update_script_exec(script)?
                     let (op, after) = seeker_query.eval_update_painless(code, next, params, "create")?
                     if op == "noop" || op == "none" || op == "delete" {
                         return (jo([("_index", js(name)), ("_id", js(a.id)), ("_version", ji(0)), ("result", js("noop")), ("_seq_no", ji(-2)), ("_primary_term", ji(0))]), 200)
@@ -1187,6 +1211,25 @@ pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs,
         }
     }
     e.index_document(args, next)?
+}
+
+priv fn check_update_script_exec(script: seeker_core.JsonVal) -> (str, seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    if script is .Object { .. } {
+        if script.get("id") is .Some(_) {
+            fail bad("stored scripts are not supported")
+        }
+        if script.get("lang") is .Some(lv) {
+            let lang = lv.as_str() ?? ""
+            if lang != "painless" {
+                fail bad("unsupported script lang [${lv.as_str() ?? lv.to_json()}]")
+            }
+        }
+    }
+    let (code, params) = script_parts(script)
+    if code.trim().is_empty() {
+        fail bad("failed to execute script: script source is empty")
+    }
+    (move code, move params)
 }
 
 pub fn script_parts(script: seeker_core.JsonVal) -> (str, seeker_core.JsonVal) {

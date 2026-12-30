@@ -226,6 +226,7 @@ priv fn scan_update_object(mut cur: std.json.Pull, depth: u64, in_script: bool, 
     try {
         cur.enter_object()?
         let keys: Set<str> = Set.new()
+        let script_code_fields: u64 = 0
         while cur.next_field_key()? is .Some(raw) {
             let name = std.json.key_str(raw)?
             if !keys.insert(name.clone()) {
@@ -356,16 +357,42 @@ priv fn scan_update_object(mut cur: std.json.Pull, depth: u64, in_script: bool, 
                 } else if name != "_source" {
                     record_type_err(mut type_err, "[UpdateRequest] unknown field [$name]")
                 }
-            } else if in_script && name == "params" {
-                let kind = cur.peek_kind()?
-                if !(kind is .Object) && !(kind is .Null) {
-                    let token = json_token_name(kind)
-                    record_type_err(mut type_err, "[script] params doesn't support values of type: $token")
+            } else if in_script {
+                if name == "source" || name == "inline" || name == "id" {
+                    script_code_fields += 1
+                    let kind = cur.peek_kind()?
+                    if !(kind is .Str) {
+                        record_type_err(mut type_err, "[UpdateRequest] failed to parse field [script]")
+                    }
+                    if script_code_fields > 1 {
+                        record_type_err(mut type_err, "[UpdateRequest] failed to parse field [script]")
+                    }
+                } else if name == "lang" {
+                    let kind = cur.peek_kind()?
+                    if !(kind is .Str) {
+                        record_type_err(mut type_err, "[UpdateRequest] failed to parse field [script]")
+                    }
+                } else if name == "options" {
+                    let kind = cur.peek_kind()?
+                    if !(kind is .Object) {
+                        record_type_err(mut type_err, "[UpdateRequest] failed to parse field [script]")
+                    }
+                } else if name == "params" {
+                    let kind = cur.peek_kind()?
+                    if !(kind is .Object) && !(kind is .Null) {
+                        let token = json_token_name(kind)
+                        record_type_err(mut type_err, "[script] params doesn't support values of type: $token")
+                    }
+                } else {
+                    record_type_err(mut type_err, "[UpdateRequest] failed to parse field [script]")
                 }
             }
             if !handled {
                 scan_update_value(mut cur, depth + 1, mut facts, mut type_err)?
             }
+        }
+        if in_script && script_code_fields == 0 {
+            record_type_err(mut type_err, "[UpdateRequest] failed to parse field [script]")
         }
     } catch {
         std.json.Bad { at, expected, found } => fail update_source_bad(depth + 1, at, expected, found),
