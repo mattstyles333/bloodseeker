@@ -153,45 +153,6 @@ priv fn cmp_scroll(a: (u64, u64), b: (u64, u64), keys: [SortKey], scores: [Vec<f
     cmp_order(if c == 0 { cmp_position(a.0, a.1, b.0, b.1) } else { c })
 }
 
-/// Direction of each sort value as the shards already ordered it; ascending when no shard shows it.
-priv fn inferred_keys(responses: [seeker_core.SearchResponse]) -> Vec<SortKey> {
-    let width: u64 = 0
-    for r in responses {
-        for h in r.hits {
-            width = std.num.max(width, h.sort.len())
-        }
-    }
-    let keys: Vec<SortKey> = []
-    for k in 0..width {
-        let desc = false
-        let known = false
-        for r in responses {
-            let i: u64 = 1
-            while !known && i < r.hits.len() {
-                let same_prefix = true
-                for j in 0..k {
-                    let x = r.hits[i - 1].sort.get_cloned(j) ?? seeker_core.json_null()
-                    let y = r.hits[i].sort.get_cloned(j) ?? seeker_core.json_null()
-                    if !seeker_core.JsonVal.equals(x, y) {
-                        same_prefix = false
-                    }
-                }
-                let a = r.hits[i - 1].sort.get_cloned(k) ?? seeker_core.json_null()
-                let b = r.hits[i].sort.get_cloned(k) ?? seeker_core.json_null()
-                if same_prefix && !a.is_null() && !b.is_null() {
-                    let c = cmp_values(a, b)
-                    if c != 0 {
-                        desc = c > 0
-                        known = true
-                    }
-                }
-                i += 1
-            }
-        }
-        keys.push(SortKey { field: "", desc, missing_first: false })
-    }
-    keys
-}
 
 /// With `record`, `origins` gets the input response position of each returned hit. A non-empty
 /// `groups` holds each response's collapse keys in hit order: only the first hit of a key in
@@ -275,15 +236,6 @@ priv fn merge_with(responses: [seeker_core.SearchResponse], keys: [SortKey], fro
     out
 }
 
-/// Global merge of per-shard results. Each shard must supply its top `from + size` hits.
-/// Cross-shard aggregations are reduced by `seeker_agg`, not here.
-/// Prefer `merge_shard_responses_sorted` when the request has a `sort`: this form has to infer
-/// directions from the shard order.
-pub fn merge_shard_responses(responses: Vec<seeker_core.SearchResponse>, from: u64, size: u64, track_total_hits: i64) -> seeker_core.SearchResponse {
-    let unused: Vec<u64> = []
-    let none: Vec<str> = []
-    merge_with(responses, inferred_keys(responses), from, size, track_total_hits, [], false, mut unused, mut none)
-}
 
 pub fn merge_shard_responses_sorted(responses: Vec<seeker_core.SearchResponse>, sort: [seeker_core.JsonVal], from: u64, size: u64, track_total_hits: i64) -> seeker_core.SearchResponse {
     let unused: Vec<u64> = []

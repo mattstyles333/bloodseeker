@@ -84,16 +84,12 @@ fn FrozenScrollStore.new() -> FrozenScrollStore {
     FrozenScrollStore { contexts: Vec.new_linear(), counter: 0, rows_retained: 0, bytes_retained: 0 }
 }
 
-fn frozen_scroll_index_close(move i: PitIndex) {
-    let PitIndex { name: _, uuid: _, gen: _, schema: _, hidden: _, frozen } = move i
-    published_release(move frozen)
-}
 
 priv fn FrozenScroll.close(move c: FrozenScroll) {
     let FrozenScroll { id: _, created_ms: _, expires_ms: _, keep_alive_ms: _, page_size: _, meta_only: _, header: _, next_offset: _, members: _, mappings: _, indices, requests: _, targets: _, rows: _, names: _ } = move c
     std.Vec.drain_with(move indices, { move opt =>
         match move opt {
-            .Some(i) => frozen_scroll_index_close(move i),
+            .Some(i) => PitIndex.close(move i),
             .None => {},
         }
     })
@@ -106,9 +102,7 @@ fn FrozenScrollStore.close(move s: FrozenScrollStore) {
     std.Vec.drain_with(move contexts, { move c => FrozenScroll.close(move c) })
 }
 
-fn FrozenScrollStore.retained_rows(s: FrozenScrollStore) -> u64 { s.rows_retained }
 
-fn FrozenScrollStore.retained_bytes(s: FrozenScrollStore) -> u64 { s.bytes_retained }
 
 fn FrozenScrollStore.context_count(s: FrozenScrollStore) -> u64 { s.contexts.len() }
 
@@ -362,10 +356,6 @@ priv fn clear_frozen_context(mut s: FrozenScrollStore, id: str) -> (bool, u64) {
     (false, 0)
 }
 
-fn FrozenScrollStore.clear(mut s: FrozenScrollStore, id: str) -> bool {
-    let (removed, _) = clear_frozen_context(mut s, id)
-    removed
-}
 
 fn FrozenScrollStore.clear_count(mut s: FrozenScrollStore, id: str) -> u64 {
     let (_, freed) = clear_frozen_context(mut s, id)

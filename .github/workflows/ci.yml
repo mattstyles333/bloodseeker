@@ -11,6 +11,7 @@ permissions:
 
 env:
   BLOOD_VERSION: "0.0.28"
+  BANDAGE_VERSION: "0.3.0"
   BLOOD_CC: clang
 
 jobs:
@@ -22,9 +23,11 @@ jobs:
           - platform: linux-x86_64
             runner: ubuntu-24.04
             sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+            bandage_sha256: 4636d90674c002607208c80a74270d73a7b91409bac55cf9865ee30db2a3e6b3
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
             sha256: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
+            bandage_sha256: f0e00ca5d14d847265087a7892e39e14d99d50dfb757e5278efbba44ea352d13
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -41,6 +44,17 @@ jobs:
           mkdir -p "$RUNNER_TEMP/blood"
           tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Install Bandage (SHA-256 verified)
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          BANDAGE_SHA256: ${{ matrix.bandage_sha256 }}
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/bandage.tar.gz" \
+            "https://github.com/anveld-dev/bandage/releases/download/v${BANDAGE_VERSION}/bandage-${PLATFORM}.tar.gz"
+          echo "${BANDAGE_SHA256}  $RUNNER_TEMP/bandage.tar.gz" | sha256sum --strict -c -
+          mkdir -p "$RUNNER_TEMP/bandage"
+          tar -xzf "$RUNNER_TEMP/bandage.tar.gz" -C "$RUNNER_TEMP/bandage" bandage
+          echo "$RUNNER_TEMP/bandage" >> "$GITHUB_PATH"
       - uses: actions/cache@v4
         with:
           path: ~/.cache/blood
@@ -49,6 +63,7 @@ jobs:
       - run: ./tools/blood.sh pkg fetch
       - run: ./tools/blood.sh check .
       - run: ./tools/blood.sh lint .
+      - run: bandage . && bandage lint .
       - name: Build
         run: |
           mkdir -p build

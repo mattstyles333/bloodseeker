@@ -41,20 +41,12 @@ priv fn reindex_alias_writers(state: seeker_core.ClusterState, name: str) -> u64
     count
 }
 
-priv fn reindex_stream(state: seeker_core.ClusterState, name: str) -> Option<u64> {
-    for i in 0..state.data_streams.len() {
-        if state.data_streams[i].name == name {
-            return .Some(i)
-        }
-    }
-    .None
-}
 
 /// An exact existing data stream is never a reindex destination, whatever op_type the
 /// request carries. Namespace collisions keep the writer guard's collision refusal.
 pub fn BloodseekerEngine.reindex_reject_stream_destination(e: BloodseekerEngine, dest: str) fails { seeker_core.SeekerError } {
     let state = e.cm.cluster
-    if reindex_stream(state, dest).is_none() {
+    if seeker_ingest.stream_at(state, dest).is_none() {
         return
     }
     if state.indices.contains(dest) || reindex_alias_members(state, dest) > 0 {
@@ -72,7 +64,7 @@ priv fn reindex_index_known(e: BloodseekerEngine, name: str) -> bool {
 priv fn reindex_check_destination(e: BloodseekerEngine, dest: str) fails { seeker_core.SeekerError } {
     let state = e.cm.cluster
     let concrete = state.indices.contains(dest)
-    let stream = reindex_stream(state, dest).is_some()
+    let stream = seeker_ingest.stream_at(state, dest).is_some()
     let aliases = reindex_alias_members(state, dest)
     let kinds: u64 = (if concrete { 1 } else { 0 }) + (if stream { 1 } else { 0 }) + (if aliases > 0 { 1 } else { 0 })
     if kinds > 1 {
@@ -110,7 +102,7 @@ priv fn reindex_check_writer(e: BloodseekerEngine, writer: str, sources: Vec<str
     if reindex_alias_members(state, writer) > 0 {
         fail reindex_refusal("an alias is also named for the reindex writer [$writer]")
     }
-    if reindex_stream(state, writer).is_some() {
+    if seeker_ingest.stream_at(state, writer).is_some() {
         fail reindex_refusal("a data stream is also named for the reindex writer [$writer]")
     }
     let listed = state.indices.contains(writer)
@@ -170,7 +162,7 @@ priv fn reindex_check_template_aliases(e: BloodseekerEngine, writer: str) fails 
         if state.indices.contains(name) {
             fail reindex_refusal("auto-created writer [$writer] template alias [$name] collides with an existing index")
         }
-        if reindex_stream(state, name).is_some() {
+        if seeker_ingest.stream_at(state, name).is_some() {
             fail reindex_refusal("auto-created writer [$writer] template alias [$name] collides with a data stream")
         }
         let duplicate = false
