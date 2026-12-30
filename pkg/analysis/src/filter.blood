@@ -182,49 +182,81 @@ priv fn ngram_tokens(tokens: Vec<seeker_core.Token>, min: u64, max: u64, edge: b
     out
 }
 
-/// Joins runs of up to `max` tokens, as Lucene's `ShingleFilter`: stacked tokens follow one
-/// another, gaps left by removed tokens become `filler`, and positions count the starts.
-fn shingles(tokens: Vec<seeker_core.Token>, min: u64, max: u64, unigrams: bool, separator: str, filler: str) -> Vec<seeker_core.Token> {
-    let slots: Vec<seeker_core.Token> = []
+/// Fills position gaps with `filler` tokens; returns `tokens` unchanged when there are none.
+priv fn shingle_slots(move tokens: Vec<seeker_core.Token>, max: u64, filler: str) -> Vec<seeker_core.Token> {
+    let max_gap: u64 = if max > 1 { max - 1 } else { 0 }
     let next: u64 = 0
-    for t in tokens {
-        if !slots.is_empty() && t.position > next {
+    let extra_fillers: u64 = 0
+    for i in 0..tokens.len() {
+        if i > 0 && tokens[i].position > next {
             // No shingle is wider than `max`, so a longer run of fillers adds nothing.
-            for gap in 0..std.num.min(t.position - next, max - 1) {
+            extra_fillers += std.num.min(tokens[i].position - next, max_gap)
+        }
+        next = std.num.max(next, tokens[i].position + 1)
+    }
+    if extra_fillers == 0 {
+        return move tokens
+    }
+    let slots: Vec<seeker_core.Token> = Vec.with_capacity(tokens.len() + extra_fillers)
+    next = 0
+    for t in move tokens {
+        if !slots.is_empty() && t.position > next {
+            for gap in 0..std.num.min(t.position - next, max_gap) {
                 slots.push(seeker_core.Token { term: filler.clone(), start_offset: t.start_offset, end_offset: t.start_offset, position: next + gap, position_length: 1, token_type: "filler" })
             }
         }
-        slots.push(t.clone())
         next = std.num.max(next, t.position + 1)
+        slots.push(move t)
     }
-    let out: Vec<seeker_core.Token> = []
-    let position: u64 = 0
-    for i in 0..slots.len() {
-        let real = slots[i].token_type != "filler"
-        let before = out.len()
-        if unigrams && real {
-            let single = slots[i].clone()
-            single.position = position
-            single.position_length = 1
-            out.push(move single)
+    slots
+}
+
+/// Emits the unigram and shingles starting at `i`, stopping at `MAX_GRAMS`.
+priv fn emit_shingles_at(slots: [seeker_core.Token], i: u64, min: u64, max: u64, unigrams: bool, separator: str, position: u64, mut out: Vec<seeker_core.Token>) {
+    let real = slots[i].token_type != "filler"
+    if unigrams && real {
+        let single = slots[i].clone()
+        single.position = position
+        single.position_length = 1
+        out.push(move single)
+    }
+    let max_size = std.num.min(max, slots.len() - i)
+    if max_size < 2 || out.len() >= MAX_GRAMS {
+        return
+    }
+    let term = slots[i].term.clone()
+    let has_word = real
+    for size in 2..=max_size {
+        if out.len() >= MAX_GRAMS {
+            break
         }
-        let term = slots[i].term.clone()
-        let has_word = real
-        for size in 2..=max {
-            if i + size > slots.len() || out.len() >= MAX_GRAMS {
+        let last = i + size - 1
+        term.push(separator)
+        term.push(slots[last].term)
+        has_word = has_word || slots[last].token_type != "filler"
+        if size >= min && has_word {
+            let start = slots[i].start_offset
+            // Without unigrams Lucene counts lengths from the smallest shingle.
+            let length = if unigrams { size } else { size - min + 1 }
+            if size == max_size || out.len() + 1 >= MAX_GRAMS {
+                out.push(seeker_core.Token { term: std.mem.take(mut term), start_offset: start, end_offset: std.num.max(start, slots[last].end_offset), position, position_length: length, token_type: "shingle" })
                 break
             }
-            let last = i + size - 1
-            term.push(separator)
-            term.push(slots[last].term)
-            has_word = has_word || slots[last].token_type != "filler"
-            if size >= min && has_word {
-                let start = slots[i].start_offset
-                // Without unigrams Lucene counts lengths from the smallest shingle.
-                let length = if unigrams { size } else { size - min + 1 }
-                out.push(seeker_core.Token { term: term.clone(), start_offset: start, end_offset: std.num.max(start, slots[last].end_offset), position, position_length: length, token_type: "shingle" })
-            }
+            out.push(seeker_core.Token { term: term.clone(), start_offset: start, end_offset: std.num.max(start, slots[last].end_offset), position, position_length: length, token_type: "shingle" })
         }
+    }
+}
+
+/// Joins runs of up to `max` tokens, as Lucene's `ShingleFilter`: stacked tokens follow one
+/// another, gaps left by removed tokens become `filler`, and positions count the starts.
+fn shingles(move tokens: Vec<seeker_core.Token>, min: u64, max: u64, unigrams: bool, separator: str, filler: str) -> Vec<seeker_core.Token> {
+    let slots = shingle_slots(move tokens, max, filler)
+    let per: u64 = (if unigrams { 1 } else { 0 }) + (if max >= min && max >= 2 { max - std.num.max(min, 2) + 1 } else { 0 })
+    let out: Vec<seeker_core.Token> = Vec.with_capacity(std.num.min(MAX_GRAMS, slots.len() * per))
+    let position: u64 = 0
+    for i in 0..slots.len() {
+        let before = out.len()
+        emit_shingles_at(slots.view_of(), i, min, max, unigrams, separator, position, mut out)
         if out.len() > before {
             position += 1
         }
@@ -525,14 +557,8 @@ fn TokenFilter.apply(f: TokenFilter, move tokens: Vec<seeker_core.Token>) -> Vec
             out
         },
         .Stop { words, fold } => {
-            let out: Vec<seeker_core.Token> = Vec.with_capacity(tokens.len())
-            for t in tokens {
-                let stopped = if fold { words.contains(lower_text(t.term)) } else { words.contains(t.term) }
-                if !stopped {
-                    out.push(t.clone())
-                }
-            }
-            out
+            tokens.retain({ t => !(if fold { words.contains(lower_text(t.term)) } else { words.contains(t.term) }) })
+            tokens
         },
         .Porter { lucene } => stem_each(move tokens, { s => porter(s, lucene) }),
         .Porter2 => stem_each(move tokens, { s => porter2(s) }),
@@ -553,7 +579,7 @@ fn TokenFilter.apply(f: TokenFilter, move tokens: Vec<seeker_core.Token>) -> Vec
             tokens
         },
         .Synonym { rules, graph } => rules.apply(tokens, graph),
-        .Shingle { min, max, unigrams, separator, filler } => shingles(tokens, min, max, unigrams, separator, filler),
+        .Shingle { min, max, unigrams, separator, filler } => shingles(move tokens, min, max, unigrams, separator, filler),
         .NGram { min, max, edge, preserve } => ngram_tokens(tokens, min, max, edge, preserve),
         .Length { min, max } => {
             let out: Vec<seeker_core.Token> = []

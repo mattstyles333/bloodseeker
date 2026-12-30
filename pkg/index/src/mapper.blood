@@ -58,10 +58,10 @@ fn collect_fields(mut out: Map<str, seeker_core.FieldMapping>, prefix: str, fiel
 /// Parses `source` against `base`. `added` stays empty unless dynamic fields are needed,
 /// and then holds the one extended copy of `base`; `table` is `field_table(base)`.
 fn parse_document<A: seeker_core.TextAnalyzer>(base: seeker_core.IndexMapping, table: Map<str, seeker_core.FieldMapping>, mut added: Vec<seeker_core.IndexMapping>, analyzer: A, source: seeker_core.JsonVal) -> ParsedDoc fails { seeker_core.SeekerError } {
-    let .Some(entries) = source.as_object() else { fail mapper_fail("document source must be an object") }
+    let .Object { fields } = source else { fail mapper_fail("document source must be an object") }
     let doc = ParsedDoc.new()
     let copies: Vec<(str, seeker_core.JsonVal)> = []
-    walk_object(base, table, mut added, analyzer, mut doc, mut copies, "", entries, 0)?
+    walk_object(base, table, mut added, analyzer, mut doc, mut copies, "", fields.view_of(), 0)?
     for c in copies {
         let ignored: Vec<(str, seeker_core.JsonVal)> = []
         walk_member(base, table, mut added, analyzer, mut doc, mut ignored, c.0, c.1, 0)?
@@ -75,13 +75,17 @@ fn leaf_name(path: str) -> str {
     parts[parts.len() - 1].clone()
 }
 
-fn walk_object<A: seeker_core.TextAnalyzer>(base: seeker_core.IndexMapping, table: Map<str, seeker_core.FieldMapping>, mut added: Vec<seeker_core.IndexMapping>, analyzer: A, mut doc: ParsedDoc, mut copies: Vec<(str, seeker_core.JsonVal)>, prefix: str, entries: Vec<(str, seeker_core.JsonVal)>, depth: u64) fails { seeker_core.SeekerError } {
+fn walk_object<A: seeker_core.TextAnalyzer>(base: seeker_core.IndexMapping, table: Map<str, seeker_core.FieldMapping>, mut added: Vec<seeker_core.IndexMapping>, analyzer: A, mut doc: ParsedDoc, mut copies: Vec<(str, seeker_core.JsonVal)>, prefix: str, entries: [(str, seeker_core.JsonVal)], depth: u64) fails { seeker_core.SeekerError } {
     if depth > MAX_DEPTH {
         fail mapper_fail("document is nested too deeply")
     }
-    for e in entries {
-        let path = if prefix.is_empty() { e.0.clone() } else { "$prefix.${e.0}" }
-        walk_member(base, table, mut added, analyzer, mut doc, mut copies, path, e.1, depth)?
+    for i in 0..entries.len() {
+        if prefix.is_empty() {
+            walk_member(base, table, mut added, analyzer, mut doc, mut copies, entries[i].0, entries[i].1, depth)?
+        } else {
+            let path = "$prefix.${entries[i].0}"
+            walk_member(base, table, mut added, analyzer, mut doc, mut copies, path, entries[i].1, depth)?
+        }
     }
 }
 
@@ -124,7 +128,7 @@ fn walk_member<A: seeker_core.TextAnalyzer>(base: seeker_core.IndexMapping, tabl
 }
 
 fn first_value(v: seeker_core.JsonVal) -> seeker_core.JsonVal {
-    if v.as_array() is .Some(items) {
+    if v is .Array { items } {
         for item in items {
             let inner = first_value(item)
             if !(inner is .Null) {
@@ -269,7 +273,7 @@ fn index_value<A: seeker_core.TextAnalyzer>(base: seeker_core.IndexMapping, tabl
     if f.field_type == .GeoPoint && !(value is .Null) && is_single_point(value) {
         return index_scalar(analyzer, mut doc, path, f, value, false)?
     }
-    if value.as_array() is .Some(items) {
+    if value is .Array { items } {
         for item in items {
             index_value(base, table, mut added, analyzer, mut doc, mut copies, path, f, item, depth + 1)?
         }
@@ -279,38 +283,43 @@ fn index_value<A: seeker_core.TextAnalyzer>(base: seeker_core.IndexMapping, tabl
         if value is .Null {
             return
         }
-        let .Some(entries) = value.as_object() else { fail mapper_fail("object mapping for [$path] tried to parse a concrete value") }
+        let .Object { fields } = value else { fail mapper_fail("object mapping for [$path] tried to parse a concrete value") }
         let _ = doc.slot(path)
         if f.field_type == .Nested {
             doc.open_element(path)
         }
-        walk_object(base, table, mut added, analyzer, mut doc, mut copies, path, entries, depth + 1)?
+        walk_object(base, table, mut added, analyzer, mut doc, mut copies, path, fields.view_of(), depth + 1)?
         if f.field_type == .Nested {
             doc.close_element()
         }
         return
     }
-    let actual = value.clone()
     if value is .Null {
         let .Some(fallback) = f.null_value else { return }
-        actual = fallback.clone()
+        for target in f.copy_to {
+            copies.push((target.clone(), fallback.clone()))
+        }
+        index_scalar(analyzer, mut doc, path, f, fallback, false)?
+        return
     }
     for target in f.copy_to {
-        copies.push((target.clone(), actual.clone()))
+        copies.push((target.clone(), value.clone()))
     }
-    index_scalar(analyzer, mut doc, path, f, actual, false)?
+    index_scalar(analyzer, mut doc, path, f, value, false)?
 }
 
 fn is_single_point(v: seeker_core.JsonVal) -> bool {
-    let .Some(items) = v.as_array() else { return true }
-    if items.len() != 2 {
-        return false
+    if v is .Array { items } {
+        if items.len() != 2 {
+            return false
+        }
+        return items[0].as_f64() is .Some(_) && items[1].as_f64() is .Some(_)
     }
-    items[0].as_f64() is .Some(_) && items[1].as_f64() is .Some(_)
+    true
 }
 
 fn index_vector(mut doc: ParsedDoc, path: str, f: seeker_core.FieldMapping, value: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
-    let .Some(items) = value.as_array() else { fail mapper_fail("dense_vector [$path] must be an array of numbers") }
+    let .Array { items } = value else { fail mapper_fail("dense_vector [$path] must be an array of numbers") }
     let out: Vec<f32> = []
     for item in items {
         let .Some(x) = item.as_f64() else { fail mapper_fail("dense_vector [$path] must be an array of numbers") }
@@ -443,36 +452,67 @@ fn text_value<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, slot
     }
 }
 
+priv fn index_flattened<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, path: str, f: seeker_core.FieldMapping, value: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let slot = doc.slot(path)
+    if value is .Object { .. } {
+        for leaf in value.flatten_leaves(path) {
+            let child = doc.slot(leaf.0)
+            if leaf.1 is .Array { items } {
+                for item in items {
+                    let text = scalar_text(item, leaf.0)?
+                    keyword_value(analyzer, mut doc, slot, f, text)
+                    keyword_value(analyzer, mut doc, child, f, text)
+                }
+            } else {
+                let text = scalar_text(leaf.1, leaf.0)?
+                keyword_value(analyzer, mut doc, slot, f, text)
+                keyword_value(analyzer, mut doc, child, f, text)
+            }
+        }
+    } else {
+        keyword_value(analyzer, mut doc, slot, f, scalar_text(value, path)?)
+    }
+}
+
+priv fn index_completion<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, slot: u64, path: str, f: seeker_core.FieldMapping, value: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    if value is .Object { fields } {
+        for i in 0..fields.len() {
+            if fields[i].0 == "input" {
+                let input = fields[i].1
+                if input is .Array { items } {
+                    for item in items {
+                        keyword_value(analyzer, mut doc, slot, f, scalar_text(item, path)?)
+                    }
+                } else {
+                    keyword_value(analyzer, mut doc, slot, f, scalar_text(input, path)?)
+                }
+                return
+            }
+        }
+        keyword_value(analyzer, mut doc, slot, f, scalar_text(value, path)?)
+        return
+    }
+    if value is .Array { items } {
+        for item in items {
+            keyword_value(analyzer, mut doc, slot, f, scalar_text(item, path)?)
+        }
+        return
+    }
+    keyword_value(analyzer, mut doc, slot, f, scalar_text(value, path)?)
+}
+
 fn index_scalar<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, path: str, f: seeker_core.FieldMapping, value: seeker_core.JsonVal, echoed: bool) fails { seeker_core.SeekerError } {
     if f.field_type == .Alias {
         return
     }
     if f.field_type == .Flattened {
-        let slot = doc.slot(path)
-        if value.as_object() is .Some(_) {
-            for leaf in value.flatten_leaves(path) {
-                let child = doc.slot(leaf.0)
-                for item in leaf.1.as_array() ?? [leaf.1.clone()] {
-                    let text = scalar_text(item, leaf.0)?
-                    keyword_value(analyzer, mut doc, slot, f, text)
-                    keyword_value(analyzer, mut doc, child, f, text)
-                }
-            }
-        } else {
-            keyword_value(analyzer, mut doc, slot, f, scalar_text(value, path)?)
-        }
-        return
+        return index_flattened(analyzer, mut doc, path, f, value)?
     }
     let slot = doc.slot(path)
     match f.field_type {
         .Text => text_value(analyzer, mut doc, slot, f, scalar_text(value, path)?, echoed),
         .Keyword => keyword_value(analyzer, mut doc, slot, f, scalar_text(value, path)?),
-        .Completion => {
-            let inputs = value.get("input") ?? value.clone()
-            for item in inputs.as_array() ?? [inputs.clone()] {
-                keyword_value(analyzer, mut doc, slot, f, scalar_text(item, path)?)
-            }
-        },
+        .Completion => index_completion(analyzer, mut doc, slot, path, f, value)?,
         .Long => add_int(mut doc, slot, f, integer_value(value, path, std.i64.MIN, std.i64.MAX)?),
         .Integer => add_int(mut doc, slot, f, integer_value(value, path, -2147483648, 2147483647)?),
         .Short => add_int(mut doc, slot, f, integer_value(value, path, -32768, 32767)?),

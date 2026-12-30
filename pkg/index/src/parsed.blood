@@ -69,12 +69,11 @@ fn ParsedDoc.slot(mut p: ParsedDoc, name: str) -> u64 {
 }
 
 fn ParsedDoc.add_term(mut p: ParsedDoc, field: u64, term: str, position: u32, start: u64, end: u64) {
-    let at: u64 = p.fields[field].terms.len()
-    if p.fields[field].term_at.lookup(term) is .Some(i) {
-        at = i
-    } else {
-        p.fields[field].terms.push(TermOcc { term: term.clone(), tf: 0, positions: [], offsets: [] })
-        p.fields[field].term_at.insert(term.clone(), at)
+    let next = p.fields[field].terms.len()
+    let at = p.fields[field].term_at.ensure_str(term, next)
+    if at == next {
+        p.fields[field].terms.push(TermOcc { term: term.clone(), tf: 1, positions: [position], offsets: [(start, end)] })
+        return
     }
     p.fields[field].terms[at].tf += 1
     p.fields[field].terms[at].positions.push(position)
@@ -142,11 +141,18 @@ fn ParsedDoc.pack(mut p: ParsedDoc) {
     for i in 0..p.fields.len() {
         let terms = std.mem.take(mut p.fields[i].terms)
         p.fields[i].term_at = Map.new()
-        for t in terms {
-            p.fields[i].keys.push(t.term.clone())
+        if terms.is_empty() {
+            continue
+        }
+        p.fields[i].keys = Vec.with_capacity(terms.len())
+        p.fields[i].key_start = Vec.with_capacity(terms.len())
+        for j in 0..terms.len() {
+            let term = std.mem.take(mut terms[j].term)
+            let tlen = term.len()
+            p.fields[i].keys.push(move term)
             let start = p.fields[i].packed.len().to_u32()
             p.fields[i].key_start.push(start)
-            encode_payload(mut p.fields[i].packed, t.term.len(), t.tf, t.positions, t.offsets)
+            encode_payload(mut p.fields[i].packed, tlen, terms[j].tf, terms[j].positions, terms[j].offsets)
         }
     }
 }
