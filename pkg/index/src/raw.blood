@@ -78,6 +78,55 @@ struct TableRef {
     pub col_at: Map<str, u64>,
 }
 
+const BP_INT_EQ: u8 = 1
+const BP_INT_RANGE: u8 = 2
+const BP_FLOAT_EQ: u8 = 3
+const BP_FLOAT_RANGE: u8 = 4
+const BP_ORD_EQ: u8 = 5
+const BP_STR_EQ: u8 = 6
+const BP_BOOL_EQ: u8 = 7
+
+/// A scalar nested predicate compiled to direct reads over one column's bytes.
+priv struct BoundPred {
+    kind: u8,
+    col: ColRef,
+    i_lo: i64,
+    i_hi: i64,
+    f_lo: f64,
+    f_hi: f64,
+    has_lo: bool,
+    has_hi: bool,
+    lo_inc: bool,
+    hi_inc: bool,
+    ord: u32,
+    want_bool: bool,
+    want_bytes: Vec<u8>,
+}
+
+enum BindResult {
+    Matched(BoundPred),
+    Impossible,
+    Unsupported,
+}
+
+fn base_bound(c: ColRef) -> BoundPred {
+    BoundPred {
+        kind: 0,
+        col: ColRef { kind: c.kind, count: c.count, dict_count: c.dict_count, vals: c.vals, offs: c.offs, bytes: c.bytes },
+        i_lo: 0,
+        i_hi: 0,
+        f_lo: 0.0,
+        f_hi: 0.0,
+        has_lo: false,
+        has_hi: false,
+        lo_inc: false,
+        hi_inc: false,
+        ord: 0,
+        want_bool: false,
+        want_bytes: Vec.new(),
+    }
+}
+
 fn le32(src: [u8], at: u64) -> u32 {
     src[at].to_u32() | (src[at + 1].to_u32() << 8) | (src[at + 2].to_u32() << 16) | (src[at + 3].to_u32() << 24)
 }
@@ -193,6 +242,32 @@ fn ColRef.dictionary(c: ColRef, src: [u8]) -> Vec<str> {
         out.push(c.word(src, w))
     }
     out
+}
+
+/// Ordinal of `want` in the sorted dictionary, without decoding the other words.
+fn ColRef.find_word(c: ColRef, src: [u8], want: [u8]) -> Option<u32> {
+    let lo: u64 = 0
+    let hi = c.dict_count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let s = slice_at(src, c.offs, c.bytes, mid)
+        let order = compare_bytes(src[s.off..s.off + s.len], want)
+        if order == 0 {
+            return .Some(mid.to_u32())
+        }
+        if order < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Whether word `i` equals `want` byte for byte, without allocating.
+fn ColRef.str_eq_at(c: ColRef, src: [u8], i: u64, want: [u8]) -> bool {
+    let s = slice_at(src, c.offs, c.bytes, i)
+    compare_bytes(src[s.off..s.off + s.len], want) == 0
 }
 
 fn ColRef.mixed_at(c: ColRef, src: [u8], i: u64) -> seeker_core.DocValue {
@@ -471,6 +546,49 @@ fn RangeBits.into_ids(move b: RangeBits) -> Vec<u32> {
     out
 }
 
+/// Marks the live documents of points `a..end` in `seen` without decoding their values.
+fn mark_points_span(points: [u8], a: u64, end: u64, live: std.BitSet, untouched: bool, mut seen: RangeBits) {
+    if untouched {
+        if seen.words.is_empty() {
+            seen.words = Vec.filled(seen.n_words, 0)
+        }
+        let hit = false
+        let min_w: u64 = 0
+        let max_w: u64 = 0
+        let words_len = seen.words.len()
+        for j in a..end {
+            let doc_id = le32(points, j * 12 + 8).to_u64()
+            let w = doc_id >> 6
+            if w < words_len {
+                seen.words[w] = seen.words[w] | (1u64 << (doc_id & 63))
+                if !hit || w < min_w {
+                    min_w = w
+                }
+                if !hit || w > max_w {
+                    max_w = w
+                }
+                hit = true
+            }
+        }
+        if hit {
+            if !seen.any || min_w < seen.min_word {
+                seen.min_word = min_w
+            }
+            if !seen.any || max_w > seen.max_word {
+                seen.max_word = max_w
+            }
+            seen.any = true
+        }
+        return
+    }
+    for j in a..end {
+        let d = le32(points, j * 12 + 8)
+        if live.get(d.to_u64()) {
+            seen.mark(d)
+        }
+    }
+}
+
 fn FieldRef.ints_within_bits(f: FieldRef, src: [u8], live: std.BitSet, untouched: bool, range: RangeI64, mut seen: RangeBits) {
     let points = src[f.ints.off..f.ints.off + f.ints.len]
     let all = Span { off: 0, len: f.ints.len }
@@ -486,14 +604,23 @@ fn FieldRef.ints_within_bits(f: FieldRef, src: [u8], live: std.BitSet, untouched
             b = mid
         }
     }
-    for j in a..count {
-        let point = point_at(points, all, j)
-        if int_above(std.u64.cast_signed(point.0), range.hi, range.hi_inc) {
-            break
+    // And for the first point above the upper bound.
+    let end = count
+    if range.hi is .Some(_) {
+        let lo = a
+        let hi_b = count
+        while lo < hi_b {
+            let mid = lo + (hi_b - lo) / 2
+            if int_above(std.u64.cast_signed(point_at(points, all, mid).0), range.hi, range.hi_inc) {
+                hi_b = mid
+            } else {
+                lo = mid + 1
+            }
         }
-        if untouched || live.get(point.1.to_u64()) {
-            seen.mark(point.1)
-        }
+        end = lo
+    }
+    if a < end {
+        mark_points_span(points, a, end, live, untouched, mut seen)
     }
 }
 
@@ -511,14 +638,22 @@ fn FieldRef.floats_within_bits(f: FieldRef, src: [u8], live: std.BitSet, untouch
             b = mid
         }
     }
-    for j in a..count {
-        let point = point_at(points, all, j)
-        if above(std.f64.from_bits(point.0), range.hi, range.hi_inc) {
-            break
+    let end = count
+    if range.hi is .Some(_) {
+        let lo = a
+        let hi_b = count
+        while lo < hi_b {
+            let mid = lo + (hi_b - lo) / 2
+            if above(std.f64.from_bits(point_at(points, all, mid).0), range.hi, range.hi_inc) {
+                hi_b = mid
+            } else {
+                lo = mid + 1
+            }
         }
-        if untouched || live.get(point.1.to_u64()) {
-            seen.mark(point.1)
-        }
+        end = lo
+    }
+    if a < end {
+        mark_points_span(points, a, end, live, untouched, mut seen)
     }
     // Integer fields answer fractional bounds too.
     let ints = src[f.ints.off..f.ints.off + f.ints.len]
@@ -535,15 +670,23 @@ fn FieldRef.floats_within_bits(f: FieldRef, src: [u8], live: std.BitSet, untouch
             ib = mid
         }
     }
-    for j in ia..int_count {
-        let point = point_at(ints, whole, j)
-        let x = std.u64.cast_signed(point.0).to_f64()
-        if above(x, range.hi, range.hi_inc) {
-            break
+    let iend = int_count
+    if range.hi is .Some(_) {
+        let lo = ia
+        let hi_b = int_count
+        while lo < hi_b {
+            let mid = lo + (hi_b - lo) / 2
+            let x = std.u64.cast_signed(point_at(ints, whole, mid).0).to_f64()
+            if above(x, range.hi, range.hi_inc) {
+                hi_b = mid
+            } else {
+                lo = mid + 1
+            }
         }
-        if untouched || live.get(point.1.to_u64()) {
-            seen.mark(point.1)
-        }
+        iend = lo
+    }
+    if ia < iend {
+        mark_points_span(ints, ia, iend, live, untouched, mut seen)
     }
 }
 
@@ -900,6 +1043,271 @@ fn NestedColRef.gather_elems(c: NestedColRef, src: [u8], rows: Vec<(u64, u64)>, 
         }
     }
     Gather.finish(move g, c.col, src)
+}
+
+fn compile_num_eq(c: ColRef, val: f64) -> BindResult {
+    if !std.f64.is_finite(val) {
+        return .Unsupported
+    }
+    if c.kind == COL_FLOATS {
+        let p = base_bound(c)
+        p.kind = BP_FLOAT_EQ
+        p.f_lo = val
+        return .Matched(move p)
+    }
+    if c.kind == COL_INTS {
+        if !(val > -9.0e15 && val < 9.0e15) {
+            return .Unsupported
+        }
+        let whole = val.to_i64()
+        if whole.to_f64() != val {
+            return .Impossible
+        }
+        let p = base_bound(c)
+        p.kind = BP_INT_EQ
+        p.i_lo = whole
+        return .Matched(move p)
+    }
+    .Unsupported
+}
+
+priv fn compile_num_range(c: ColRef, has_lo: bool, lo: f64, lo_inc: bool, has_hi: bool, hi: f64, hi_inc: bool) -> BindResult {
+    if (has_lo && !std.f64.is_finite(lo)) || (has_hi && !std.f64.is_finite(hi)) || (!has_lo && !has_hi) {
+        return .Unsupported
+    }
+    if c.kind == COL_FLOATS {
+        let p = base_bound(c)
+        p.kind = BP_FLOAT_RANGE
+        p.has_lo = has_lo
+        p.f_lo = lo
+        p.lo_inc = lo_inc
+        p.has_hi = has_hi
+        p.f_hi = hi
+        p.hi_inc = hi_inc
+        return .Matched(move p)
+    }
+    if c.kind == COL_INTS {
+        if (has_lo && !(lo > -9.0e15 && lo < 9.0e15)) || (has_hi && !(hi > -9.0e15 && hi < 9.0e15)) {
+            return .Unsupported
+        }
+        let i_lo: i64 = 0
+        if has_lo {
+            i_lo = if lo_inc { std.f64.ceil(lo).to_i64() } else { std.f64.floor(lo).to_i64() + 1 }
+        }
+        let i_hi: i64 = 0
+        if has_hi {
+            i_hi = if hi_inc { std.f64.floor(hi).to_i64() } else { std.f64.ceil(hi).to_i64() - 1 }
+        }
+        if has_lo && has_hi && i_lo > i_hi {
+            return .Impossible
+        }
+        let p = base_bound(c)
+        p.kind = BP_INT_RANGE
+        p.has_lo = has_lo
+        p.i_lo = i_lo
+        p.lo_inc = true
+        p.has_hi = has_hi
+        p.i_hi = i_hi
+        p.hi_inc = true
+        return .Matched(move p)
+    }
+    .Unsupported
+}
+
+/// Compiles one nested predicate for direct element matching, or says to fall back.
+fn compile_bound_pred(c: NestedColRef, src: [u8], pred: seeker_core.NestedPred) -> BindResult {
+    if !c.dense_one {
+        return .Unsupported
+    }
+    match pred {
+        .NumEq { val, .. } => compile_num_eq(c.col, val),
+        .NumRange { has_lo, lo, lo_inc, has_hi, hi, hi_inc, .. } => compile_num_range(c.col, has_lo, lo, lo_inc, has_hi, hi, hi_inc),
+        .DateEq { ms, .. } => {
+            if c.col.kind != COL_INTS {
+                return .Unsupported
+            }
+            let p = base_bound(c.col)
+            p.kind = BP_INT_EQ
+            p.i_lo = ms
+            .Matched(move p)
+        },
+        .DateRange { has_lo, lo, lo_inc, has_hi, hi, hi_inc, .. } => {
+            if c.col.kind != COL_INTS || (!has_lo && !has_hi) {
+                return .Unsupported
+            }
+            let p = base_bound(c.col)
+            p.kind = BP_INT_RANGE
+            p.has_lo = has_lo
+            p.i_lo = lo
+            p.lo_inc = lo_inc
+            p.has_hi = has_hi
+            p.i_hi = hi
+            p.hi_inc = hi_inc
+            .Matched(move p)
+        },
+        .StrEq { val, .. } => {
+            if c.col.kind == COL_ORDS {
+                let want = std.bytes.of_str(val)
+                let .Some(ord) = c.col.find_word(src, want.view_of()) else { return .Impossible }
+                let p = base_bound(c.col)
+                p.kind = BP_ORD_EQ
+                p.ord = ord
+                return .Matched(move p)
+            }
+            if c.col.kind == COL_STRS {
+                let p = base_bound(c.col)
+                p.kind = BP_STR_EQ
+                p.want_bytes = std.bytes.of_str(val)
+                return .Matched(move p)
+            }
+            .Unsupported
+        },
+        .BoolEq { val, .. } => {
+            if c.col.kind != COL_BOOLS {
+                return .Unsupported
+            }
+            let p = base_bound(c.col)
+            p.kind = BP_BOOL_EQ
+            p.want_bool = val
+            .Matched(move p)
+        },
+    }
+}
+
+/// The nested field a predicate tests.
+fn pred_field(pred: seeker_core.NestedPred) -> str {
+    match pred {
+        .NumEq { field, .. } => field.clone(),
+        .NumRange { field, .. } => field.clone(),
+        .DateEq { field, .. } => field.clone(),
+        .DateRange { field, .. } => field.clone(),
+        .StrEq { field, .. } => field.clone(),
+        .BoolEq { field, .. } => field.clone(),
+    }
+}
+
+/// Evaluates one compiled predicate at element `e` straight from the mapped bytes.
+fn eval_bound_pred(p: BoundPred, src: [u8], e: u64) -> bool {
+    if e >= p.col.count {
+        return false
+    }
+    if p.kind == BP_INT_EQ || p.kind == BP_INT_RANGE {
+        return eval_int_bound(p, src, e)
+    }
+    if p.kind == BP_FLOAT_EQ || p.kind == BP_FLOAT_RANGE {
+        return eval_float_bound(p, src, e)
+    }
+    eval_other_bound(p, src, e)
+}
+
+fn eval_int_bound(p: BoundPred, src: [u8], e: u64) -> bool {
+    let v = std.u64.cast_signed(le64(src, p.col.vals.off + e * 8))
+    if p.kind == BP_INT_EQ {
+        return v == p.i_lo
+    }
+    if p.has_lo && (v < p.i_lo || (!p.lo_inc && v == p.i_lo)) {
+        return false
+    }
+    if p.has_hi && (v > p.i_hi || (!p.hi_inc && v == p.i_hi)) {
+        return false
+    }
+    true
+}
+
+fn eval_float_bound(p: BoundPred, src: [u8], e: u64) -> bool {
+    let v = std.f64.from_bits(le64(src, p.col.vals.off + e * 8))
+    if p.kind == BP_FLOAT_EQ {
+        return !(v < p.f_lo) && !(v > p.f_lo)
+    }
+    if p.has_lo {
+        let ok = if p.lo_inc { !(v < p.f_lo) } else { v > p.f_lo }
+        if !ok {
+            return false
+        }
+    }
+    if p.has_hi {
+        let ok = if p.hi_inc { !(v > p.f_hi) } else { v < p.f_hi }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn eval_other_bound(p: BoundPred, src: [u8], e: u64) -> bool {
+    let vals_off = p.col.vals.off
+    if p.kind == BP_ORD_EQ {
+        let o = le32(src, vals_off + e * 4)
+        return (if o.to_u64() < p.col.dict_count { o } else { 0 }) == p.ord
+    }
+    if p.kind == BP_STR_EQ {
+        return p.col.str_eq_at(src, e, p.want_bytes.view_of())
+    }
+    if p.kind == BP_BOOL_EQ {
+        return (src[vals_off + e] != 0) == p.want_bool
+    }
+    false
+}
+
+/// Direct zero-copy match of `preds` for `doc_ids`, or `.None` when a predicate cannot be
+/// answered from the dense column bytes.
+fn TableRef.match_docs(t: TableRef, src: [u8], live: std.BitSet, preds: [seeker_core.NestedPred], cols: [u64], doc_ids: [u32]) -> Option<Vec<u32>> {
+    let eq_preds: Vec<BoundPred> = Vec.with_capacity(preds.len())
+    let range_preds: Vec<BoundPred> = Vec.with_capacity(preds.len())
+    let impossible = false
+    for i in 0..preds.len() {
+        let compiled = compile_bound_pred(t.cols[cols[i]], src, preds[i])
+        if compiled is .Unsupported {
+            return .None
+        }
+        if compiled is .Impossible {
+            impossible = true
+            continue
+        }
+        if compiled is .Matched(p) {
+            if p.kind == BP_INT_RANGE || p.kind == BP_FLOAT_RANGE {
+                range_preds.push(move p)
+            } else {
+                eq_preds.push(move p)
+            }
+        }
+    }
+    if impossible {
+        return .Some([])
+    }
+    let bound: Vec<BoundPred> = eq_preds
+    for p in move range_preds {
+        bound.push(move p)
+    }
+    let out: Vec<u32> = []
+    let ids = src[t.doc_ids.off..t.doc_ids.off + t.doc_ids.len]
+    let starts = src[t.elem_start.off..t.elem_start.off + t.elem_start.len]
+    let counts = src[t.elem_count.off..t.elem_count.off + t.elem_count.len]
+    let all = Span { off: 0, len: t.doc_ids.len }
+    let cursor: u64 = 0
+    for i in 0..doc_ids.len() {
+        let doc_id = doc_ids[i]
+        if !live.get(doc_id.to_u64()) {
+            continue
+        }
+        let .Some(slot) = seek_raw(ids, all, doc_id, mut cursor) else { continue }
+        let first = le32(starts, slot * 4).to_u64()
+        let cnt = le32(counts, slot * 4).to_u64()
+        for e in first..first + cnt {
+            let ok = for p in bound {
+                if !eval_bound_pred(p, src, e) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                out.push(doc_id)
+                break
+            }
+        }
+    }
+    .Some(move out)
 }
 
 /// The whole table in memory, for a merge.

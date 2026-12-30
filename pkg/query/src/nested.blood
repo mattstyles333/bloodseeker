@@ -357,6 +357,68 @@ priv fn simple_count_nested<R: ?Discard + seeker_core.ShardReader>(r: R, path: s
     }
 }
 
+/// Directly answers a columnar `nested` over a small `within` set, `.None` to fall through.
+priv fn try_narrowed_nested<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, q: Query, within: Option<Set<u32>>, score_mode: str, boost: f64, has_marks: bool, has_inner_hits: bool, mut ctx: Ctx) -> Option<Vec<Hit>> {
+    if has_inner_hits || has_marks || !r.has_nested_columns(path) {
+        return .None
+    }
+    let .Some(w) = within else { return .None }
+    if !can_eval_columnar(r, path, q, mut ctx) {
+        return .None
+    }
+    if w.is_empty() {
+        return .Some([])
+    }
+    if w.len() * 4 > r.doc_count() {
+        return .None
+    }
+    let narrow_docs: Vec<u32> = Vec.with_capacity(w.len())
+    for d in w.items_view() {
+        narrow_docs.push(d)
+    }
+    narrow_docs.sort()
+    try_direct_nested_hits(r, path, q, narrow_docs.view_of(), score_mode, boost, mut ctx)
+}
+
+/// Fallback `nested` evaluation for documents the index could not answer alone.
+priv fn nested_fallback_hits<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, q: Query, inner_hits: Option<seeker_core.JsonVal>, score_mode: str, boost: f64, within: Option<Set<u32>>, named: Vec<(str, Query)>, mut marks: Vec<Vec<u64>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let candidates = nested_candidates(r, q, path, mut ctx) ?? r.live_doc_ids()
+    let docs: Vec<u32> = []
+    for d in candidates {
+        if within is .Some(w) && !w.contains(d) {
+            continue
+        }
+        docs.push(d)
+    }
+    // `inner_hits` needs the element JSON later, so it keeps the `_source` path.
+    if docs.is_empty() {
+        return []
+    }
+    if inner_hits is .None && r.has_nested_columns(path) && can_eval_columnar(r, path, q, mut ctx) {
+        return batch_nested_hits(r, path, q, docs, score_mode, boost, mut ctx, mut marks)?
+    }
+    let found: Vec<Hit> = []
+    for d in docs {
+        let .Some(record) = take_record(r, d, mut ctx) else { continue }
+        let matches = nested_matches(r, record.source, path, q, mut ctx)?
+        if !matches.is_empty() {
+            found.push(Hit { doc: d, score: nested_score(score_mode, matches) * boost })
+            for i in 0..named.len() {
+                for m in matches {
+                    let wrapped = seeker_core.json_obj([])
+                    wrapped.set_path(path, m.1.clone())
+                    if object_match(r, named[i].1, wrapped, mut ctx)? is .Some(_) {
+                        bitset_add(mut marks[i], d)
+                        break
+                    }
+                }
+            }
+        }
+        keep_record(move record, mut ctx)
+    }
+    found
+}
+
 /// A `nested` query over the shard, or over `within` only; records one set per inner `_name`.
 priv fn nested_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let .Nested { path, query, score_mode, inner_hits, boost } = q else { return [] }
@@ -399,38 +461,11 @@ priv fn nested_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, withi
                 }
             }
         } else {
-            let candidates = nested_candidates(r, query[0], path, mut ctx) ?? r.live_doc_ids()
-            let docs: Vec<u32> = []
-            for d in candidates {
-                if within is .Some(w) && !w.contains(d) {
-                    continue
-                }
-                docs.push(d)
-            }
-            // `inner_hits` needs the element JSON later, so it keeps the `_source` path.
-            if docs.is_empty() {
-                found = []
-            } else if inner_hits is .None && r.has_nested_columns(path) && can_eval_columnar(r, path, query[0], mut ctx) {
-                found = batch_nested_hits(r, path, query[0], docs, score_mode, boost, mut ctx, mut marks)?
+            let narrowed_hits = try_narrowed_nested(r, path, query[0], within.clone(), score_mode, boost, !named.is_empty(), inner_hits is .Some(_), mut ctx)
+            if narrowed_hits is .Some(hits) {
+                found = move hits
             } else {
-                for d in docs {
-                    let .Some(record) = take_record(r, d, mut ctx) else { continue }
-                    let matches = nested_matches(r, record.source, path, query[0], mut ctx)?
-                    if !matches.is_empty() {
-                        found.push(Hit { doc: d, score: nested_score(score_mode, matches) * boost })
-                        for i in 0..named.len() {
-                            for m in matches {
-                                let wrapped = seeker_core.json_obj([])
-                                wrapped.set_path(path, m.1.clone())
-                                if object_match(r, named[i].1, wrapped, mut ctx)? is .Some(_) {
-                                    bitset_add(mut marks[i], d)
-                                    break
-                                }
-                            }
-                        }
-                    }
-                    keep_record(move record, mut ctx)
-                }
+                found = nested_fallback_hits(r, path, query[0], inner_hits, score_mode, boost, within, named, mut marks, mut ctx)?
             }
         }
         }

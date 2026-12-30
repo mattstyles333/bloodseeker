@@ -43,6 +43,7 @@ fn Shard.reader_copy(s: Shard) -> Shard {
         bulk_mode: false,
         wal_pending: std.bytes.Bytes.new(),
         wal_pending_ops: 0,
+        seals_since_trim: 0,
         failed: true,
         meta_dirty: false,
     }
@@ -587,6 +588,42 @@ fn Shard.nested_batch_one(s: Shard, src: [u8], t: TableRef, fields: [str], doc_i
     seeker_core.NestedBatch { doc_elem_off, cols }
 }
 
+/// Direct zero-copy match of nested predicates over `doc_ids` for a one-segment shard.
+pub fn Shard.r_nested_match_docs(s: Shard, path: str, preds: [seeker_core.NestedPred], doc_ids: [u32]) -> Option<Vec<u32>> {
+    if preds.is_empty() {
+        return .None
+    }
+    if doc_ids.is_empty() {
+        return .Some([])
+    }
+    if s.segments.len_linear() != 1 {
+        return .None
+    }
+    let result: Option<Vec<u32>> = .None
+    std.sync.Shared.with(s.segments[0], { seg =>
+        if seg.table_at.lookup(path) is .Some(k) {
+            let cols: Vec<u64> = Vec.with_capacity(preds.len())
+            let missing = for i in 0..preds.len() {
+                if s.nested_col(seg.tables[k].col_at, pred_field(preds[i])) is .Some(c) {
+                    cols.push(c)
+                } else {
+                    break true
+                }
+            } else {
+                false
+            }
+            if missing {
+                result = .None
+            } else {
+                result = seg.reading({ m => seg.tables[k].match_docs(m.view_of(), s.seg_live[0], preds, cols.view_of(), doc_ids) })
+            }
+        } else {
+            result = .Some([])
+        }
+    })
+    result
+}
+
 /// `(row, first element, element count)` of each row of segment `g` that has elements.
 fn TableRef.spans(t: TableRef, src: [u8], doc_ids: [u32], rows: Vec<u64>, g: u64) -> Vec<(u64, u64, u64)> {
     let out: Vec<(u64, u64, u64)> = []
@@ -791,6 +828,7 @@ impl<A: seeker_core.TextAnalyzer> seeker_core.ShardReader for ShardView<A> {
     fn nested_elem_count_row(r: ShardView<A>, path: str, doc_id: u32) -> Option<u32> { r.shard.r_nested_elem_count_row(path, doc_id) }
     fn nested_elem_values(r: ShardView<A>, path: str, doc_id: u32, elem_idx: u32, field: str) -> Vec<seeker_core.DocValue> { r.shard.r_nested_elem_values(path, doc_id, elem_idx, field) }
     fn nested_batch(r: ShardView<A>, path: str, fields: [str], doc_ids: [u32]) -> seeker_core.NestedBatch { r.shard.r_nested_batch(path, fields, doc_ids) }
+    fn nested_match_docs(r: ShardView<A>, path: str, preds: [seeker_core.NestedPred], doc_ids: [u32]) -> Option<Vec<u32>> { r.shard.r_nested_match_docs(path, preds, doc_ids) }
     fn range_i64(r: ShardView<A>, field: str, lo: Option<i64>, lo_inc: bool, hi: Option<i64>, hi_inc: bool) -> Vec<u32> { r.shard.r_range_i64(field, RangeI64 { lo, lo_inc, hi, hi_inc }) }
     fn range_f64(r: ShardView<A>, field: str, lo: Option<f64>, lo_inc: bool, hi: Option<f64>, hi_inc: bool) -> Vec<u32> { r.shard.r_range_f64(field, RangeF64 { lo, lo_inc, hi, hi_inc }) }
     fn field_exists_docs(r: ShardView<A>, field: str) -> Vec<u32> { r.shard.r_field_exists_docs(field) }

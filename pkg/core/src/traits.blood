@@ -68,6 +68,16 @@ pub struct NestedBatch {
     pub cols: Vec<TypedCol>,
 }
 
+/// One scalar predicate over a nested column for zero-copy element matching.
+pub enum NestedPred {
+    NumEq { field: str, val: f64 },
+    NumRange { field: str, has_lo: bool, lo: f64, lo_inc: bool, has_hi: bool, hi: f64, hi_inc: bool },
+    DateEq { field: str, ms: i64 },
+    DateRange { field: str, has_lo: bool, lo: i64, lo_inc: bool, has_hi: bool, hi: i64, hi_inc: bool },
+    StrEq { field: str, val: str },
+    BoolEq { field: str, val: bool },
+}
+
 /// Document metadata without a parsed `_source` AST.
 pub struct DocMeta {
     pub doc_id: u32,
@@ -147,6 +157,10 @@ pub trait ShardReader {
     fn nested_elem_values(r: Self, path: str, doc_id: u32, elem_idx: u32, field: str) -> Vec<DocValue>;
     /// Columnar nested subfield values for every doc_id in `doc_ids` (in the same order as `doc_ids`).
     fn nested_batch(r: Self, path: str, fields: [str], doc_ids: [u32]) -> NestedBatch;
+    /// Direct zero-copy match of a pure conjunction of scalar nested predicates over `doc_ids`.
+    /// Returns `.Some(matched_doc_ids)` in input order on fast path, or `.None` when the caller
+    /// must fall back to `nested_batch`.
+    fn nested_match_docs(r: Self, path: str, preds: [NestedPred], doc_ids: [u32]) -> Option<Vec<u32>>;
     fn range_i64(r: Self, field: str, lo: Option<i64>, lo_inc: bool, hi: Option<i64>, hi_inc: bool) -> Vec<u32>;
     fn range_f64(r: Self, field: str, lo: Option<f64>, lo_inc: bool, hi: Option<f64>, hi_inc: bool) -> Vec<u32>;
     fn field_exists_docs(r: Self, field: str) -> Vec<u32>;

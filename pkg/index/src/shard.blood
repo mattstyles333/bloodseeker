@@ -10,6 +10,9 @@ const BURST_SEGMENTS: u64 = 32
 /// Buffered documents beyond this count are sealed early, freeing their analyzed form.
 const BUFFER_DOCS: u64 = 1000
 
+/// Bulk seals between `std.mem.trim_heap` calls; a refresh trims any remaining count.
+const TRIM_EVERY_SEALS: u64 = 4
+
 /// The highest version a caller may supply; one below `i64::MAX`, so it can still be deleted.
 const MAX_EXTERNAL_VERSION: u64 = 9223372036854775806
 
@@ -107,6 +110,8 @@ pub struct Shard {
     wal_ops: u64,
     /// While set, records are buffered and reach the translog on `flush_wal`.
     bulk_mode: bool,
+    /// Bulk seals since the last heap trim.
+    seals_since_trim: u64,
     wal_pending: std.bytes.Bytes,
     wal_pending_ops: u64,
     /// Set when the disk state is unknown; writes stop until the shard is reopened.
@@ -117,7 +122,7 @@ pub struct Shard {
 
 /// Releases the shard. Unsynced bulk records are dropped; `flush_wal` first to keep them.
 pub fn Shard.close(move s: Shard) {
-    let Shard { dir: _, index_name: _, shard_id: _, meta, settings: _, primary_term: _, next_seq_no: _, next_doc_id: _, next_seg_id: _, segments, seg_live: _, committed: _, pending_segments, pending_live: _, buffer_unparsed: _, buffer: _, buffer_at: _, tombstones: _, commit_gen: _, wal_gen: _, wal_bytes: _, wal_size: _, wal_ops: _, bulk_mode: _, wal_pending: _, wal_pending_ops: _, failed: _, meta_dirty: _ } = move s
+    let Shard { dir: _, index_name: _, shard_id: _, meta, settings: _, primary_term: _, next_seq_no: _, next_doc_id: _, next_seg_id: _, segments, seg_live: _, committed: _, pending_segments, pending_live: _, buffer_unparsed: _, buffer: _, buffer_at: _, tombstones: _, commit_gen: _, wal_gen: _, wal_bytes: _, wal_size: _, wal_ops: _, bulk_mode: _, seals_since_trim: _, wal_pending: _, wal_pending_ops: _, failed: _, meta_dirty: _ } = move s
     release_all(move segments)
     release_all(move pending_segments)
     std.sync.Shared.release(move meta)
@@ -155,6 +160,7 @@ pub fn Shard.open(dir: str, index_name: str, shard_id: u32, mapping: seeker_core
         wal_size: 0,
         wal_ops: 0,
         bulk_mode: false,
+        seals_since_trim: 0,
         wal_pending: std.bytes.Bytes.new(),
         wal_pending_ops: 0,
         failed: false,
@@ -180,7 +186,7 @@ pub fn Shard.open(dir: str, index_name: str, shard_id: u32, mapping: seeker_core
     let used = s.segment_ids()
     for name in names {
         let orphan = name_number(name, "seg-", ".bsk") is .Some(id) && !used.contains(id)
-        if orphan || name_number(name, "seg-", ".bsk.tmp") is .Some(_) {
+        if orphan || name_number(name, "seg-", ".bsk.tmp") is .Some(_) || name_number(name, "translog-", ".wal.tmp") is .Some(_) {
             let _ = try_remove("$dir/$name")
         }
     }
@@ -796,7 +802,11 @@ fn Shard.seal_buffer(mut s: Shard) needs { std.sys.Fs } fails { seeker_core.Seek
     s.buffer = []
     s.buffer_at = Map.new()
     if sealed {
-        let _ = std.mem.trim_heap()
+        s.seals_since_trim += 1
+        if !s.bulk_mode || s.seals_since_trim >= TRIM_EVERY_SEALS {
+            s.seals_since_trim = 0
+            let _ = std.mem.trim_heap()
+        }
     }
 }
 
@@ -850,6 +860,10 @@ pub fn Shard.refresh<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A) nee
         }
     }
     release_all(move handles)
+    if s.seals_since_trim > 0 {
+        s.seals_since_trim = 0
+        let _ = std.mem.trim_heap()
+    }
 }
 
 fn pop_segment(mut v: Vec<std.sync.Shared<Segment>>) -> Option<std.sync.Shared<Segment>> {
@@ -884,6 +898,11 @@ fn Shard.merged(mut s: Shard, sources: Vec<std.sync.Shared<Segment>>, live: Vec<
         let _ = all.set(d.to_u64())
     }
     (made, all)
+}
+
+/// Whether any write is still buffered, unparsed, or waiting in pending segments or WAL.
+pub fn Shard.has_unrefreshed(s: Shard) -> bool {
+    s.buffer_unparsed || !s.buffer.is_empty() || s.pending_segments.len_linear() > 0 || !s.wal_pending.is_empty() || s.wal_pending_ops > 0
 }
 
 /// Whether a commit would write anything new: buffered or uncommitted work, unsaved
@@ -921,10 +940,10 @@ fn Shard.commit(mut s: Shard) needs { std.sys.Fs } fails { seeker_core.SeekerErr
     if empty.len() > 0 {
         s.drop_segments(empty)
     }
-    s.sync_uncommitted()?
     let wal_gen = s.wal_gen + 1
     let empty: Vec<u8> = []
-    write_file(wal_path(s.dir, wal_gen), empty.view_of())?
+    write_file_synced_nodir(wal_path(s.dir, wal_gen), empty.view_of())?
+    s.sync_uncommitted_and_dir()?
     let gen = s.commit_gen + 1
     let b = std.bytes.Bytes.new()
     b.push_str("BSKC")
@@ -974,17 +993,15 @@ fn Shard.commit(mut s: Shard) needs { std.sys.Fs } fails { seeker_core.SeekerErr
 }
 
 /// Segments are written without `fsync`; those the next commit point newly names are synced
-/// here, before it is written. A failed sync may have lost pages, so it stops the shard.
-fn Shard.sync_uncommitted(mut s: Shard) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+/// here, before it is written, and the directory entries of those and the new translog are
+/// made durable. A failed sync may have lost pages, so it stops the shard.
+fn Shard.sync_uncommitted_and_dir(mut s: Shard) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let fresh: Vec<str> = []
     for i in 0..s.segments.len_linear() {
         let seg_id = std.sync.Shared.with(s.segments[i], { g => g.seg_id })
         if !s.committed.contains(seg_id) {
             fresh.push(segment_path(s.dir, seg_id))
         }
-    }
-    if fresh.is_empty() {
-        return
     }
     try {
         for path in fresh {
@@ -1008,6 +1025,8 @@ fn Shard.remove_obsolete(s: Shard) needs { std.sys.Fs } fails { seeker_core.Seek
             gen < s.commit_gen
         } else if name_number(name, "translog-", ".wal") is .Some(gen) {
             gen < s.wal_gen
+        } else if name_number(name, "translog-", ".wal.tmp") is .Some(_) {
+            true
         } else {
             false
         }
@@ -1099,6 +1118,7 @@ pub fn Shard.force_merge<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A,
     if s.needs_commit() {
         s.commit()?
     }
+    s.seals_since_trim = 0
     let _ = std.mem.trim_heap()
 }
 
@@ -1122,6 +1142,7 @@ pub fn Shard.maybe_tiered_merge<A: seeker_core.TextAnalyzer>(mut s: Shard, analy
         s.commit()?
     }
     if changed {
+        s.seals_since_trim = 0
         let _ = std.mem.trim_heap()
     }
 }

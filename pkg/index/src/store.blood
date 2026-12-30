@@ -29,6 +29,34 @@ fn write_file(path: str, data: [u8]) needs { std.sys.Fs } fails { seeker_core.Se
     }
 }
 
+/// Synced replacement of a file without a directory sync; the caller syncs the directory once.
+fn write_file_synced_nodir(path: str, data: [u8]) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let temp = "$path.tmp"
+    let _ = try_remove(temp)
+    let fd = try {
+        std.sys.Fs.open(temp, .CreateNew)?
+    } catch {
+        std.sys.IoError { .. } => fail io_fail("write $path"),
+    }
+    let written: Result<(), std.sys.IoError> = try {
+        if !data.is_empty() {
+            std.sys.Fs.write_all(fd, data)?
+        }
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    if written is .Err(_) {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try_remove(temp)
+        fail io_fail("write $path")
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+        std.sys.Fs.rename(temp, path)?
+    } catch {
+        std.sys.IoError { .. } => fail io_fail("write $path"),
+    }
+}
+
 fn file_exists(path: str) -> bool needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     try {
         std.sys.Fs.exists(path)?
