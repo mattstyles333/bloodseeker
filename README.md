@@ -8,7 +8,7 @@
   A distributed search, analytics and vector engine with an Elasticsearch 8.x / OpenSearch 2.x style REST API, written from scratch in <a href="https://github.com/anomalyco/blood">Blood</a> <code>0.0.28</code>.
 </p>
 
-**Benchmark (`09ac117`, Blood `0.0.28`):** **33 ms** cold startup, **643 MiB** peak RSS (**5.4× lower** than OpenSearch 2.19.2), **2.7×–3.5×** faster indexing, **1.6×–5.8×** lower search/aggregation p50 latency across the published query patterns, and exact totals across 12/12 catalogue queries with **1.000** BM25 score parity on all 11 matching queries ([full benchmark method, breakdown and limits](docs/benchmarks.md)).
+**Benchmark (`84c1104`, Blood `0.0.28`):** **27 ms** cold startup, **708 MiB** peak RSS (**4.9× lower** than OpenSearch 2.19.2), **3.6×–4.0×** faster indexing, **1.2×–5.4×** lower search/aggregation p50 latency across the published query patterns, and exact totals across 12/12 catalogue queries with **1.000** BM25 score parity on all 11 matching queries ([full benchmark method, breakdown and limits](docs/benchmarks.md)).
 
 > **Status: young.** `v1.0.0` is tagged and `main` has moved on since. It is not a full drop-in replacement for OpenSearch or Elasticsearch: some routes and options differ or are missing, and Blood itself is young. Keep your source cluster and data until you have checked your own workload. Read [the destructive gaps](docs/api-compatibility.md#destructive-gaps-read-before-writing) and [the limits](docs/api-compatibility.md#known-limits) first.
 >
@@ -30,18 +30,18 @@ In a single ~9.2 MiB native binary:
 
 ## Benchmarks
 
-Matched single-store catalogue benchmark (`09ac117`, Blood `0.0.28`, 12,338 documents / 333,521 indexed incl. nested, 4 CPUs / 8 GiB RAM, 3 GiB JVM heaps):
+Matched single-store catalogue benchmark (`84c1104`, Blood `0.0.28`, 12,338 documents / 333,521 indexed incl. nested, 4 CPUs / 8 GiB RAM, 3 GiB JVM heaps):
 
-| Metric | Bloodseeker `09ac117` | OpenSearch `2.19.2` | Elasticsearch `8.17.4` |
+| Metric | Bloodseeker `84c1104` | OpenSearch `2.19.2` | Elasticsearch `8.17.4` |
 | --- | ---: | ---: | ---: |
-| Cold startup | **33.4 ms** | 10,110.9 ms | 21,662.4 ms |
-| Full indexing | **31.10 s** | 109.92 s | 84.41 s |
-| Peak RSS (`VmHWM`) | **643 MiB** | 3,456 MiB | —\* |
-| Faceted grid, 2 filters (p50 / p95 ms) | **8.88 / 12.65** | 26.26 / 30.60 | 24.79 / 33.83 |
-| Search without aggs (p50 / p95 ms) | **2.26 / 3.33** | 12.30 / 20.02 | 13.09 / 19.74 |
-| `_count` (p50 / p95 ms) | **1.69 / 2.05** | 6.35 / 8.99 | 7.01 / 8.18 |
-| Unseen nested range (first / repeat p50 ms) | **9.23 / 8.98** | 34.08 / 22.51 | 24.07 / 24.86 |
-| Cached repeat (runs 2–5 ms) | **0.98–1.04** | 13.98–27.61 | 16.22–30.96 |
+| Cold startup | **27.4 ms** | 11,042.2 ms | 23,042.9 ms |
+| Full indexing | **26.86 s** | 97.94 s | 107.34 s |
+| Peak RSS (`VmHWM`) | **708 MiB** | 3,453 MiB | —\* |
+| Faceted grid, 2 filters (p50 / p95 ms) | **8.76 / 12.40** | 19.03 / 30.43 | 23.07 / 43.31 |
+| Search without aggs (p50 / p95 ms) | **2.84 / 3.37** | 12.79 / 16.26 | 15.47 / 19.68 |
+| `_count` (p50 / p95 ms) | **1.52 / 1.81** | 7.23 / 9.30 | 7.03 / 10.15 |
+| Unseen nested range (first / repeat p50 ms) | **10.86 / 11.91** | 21.86 / 20.98 | 31.32 / 42.98 |
+| Cached repeat (runs 2–5 ms) | **1.36–1.89** | 14.59–15.66 | 21.25–36.36 |
 | BM25 score parity (12 queries) | **1.000** (12/12 exact hits) | baseline | — |
 
 \* Launcher wrapper did not expose child JVM peak RSS; both Java engines used `3 GiB` heaps.
