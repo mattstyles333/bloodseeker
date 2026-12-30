@@ -285,7 +285,7 @@ fn req_expand_wildcards(req: seeker_core.SearchRequest) -> DiscoveryWildcards fa
     }
 }
 
-priv fn search_expand_part(cluster: seeker_core.ClusterState, infos: [IndexVisInfo], part: str, expand: DiscoveryWildcards, sole_all_part: bool) -> (Vec<str>, bool) {
+priv fn search_expand_part(cluster: seeker_core.ClusterState, infos: [IndexVisInfo], part: str, expand: DiscoveryWildcards, sole_all_part: bool, expand_indirect_on_all: bool) -> (Vec<str>, bool) {
     let is_wild = part == "_all" || part.contains("*")
     let pat = if part == "_all" { "*" } else { part.clone() }
     let matched: Vec<str> = []
@@ -302,24 +302,26 @@ priv fn search_expand_part(cluster: seeker_core.ClusterState, infos: [IndexVisIn
                 matched.push(info.name.clone())
             }
         }
-        for a in cluster.aliases {
-            let alias_vis = !a.alias.starts_with(".") || expand.hidden || dot_pat
-            if star_glob(pat, a.alias) && alias_vis {
-                if find_vis_info(infos, a.index) is .Some(info) {
-                    let state_ok = if info.closed { expand.closed } else { expand.open }
-                    if state_ok && !matched.contains(info.name) {
-                        matched.push(info.name.clone())
-                    }
-                }
-            }
-        }
-        for ds in cluster.data_streams {
-            if star_glob(pat, ds.name) {
-                for backing in ds.indices {
-                    if find_vis_info(infos, backing) is .Some(info) {
+        if !sole_all_part || expand_indirect_on_all {
+            for a in cluster.aliases {
+                let alias_vis = !a.alias.starts_with(".") || expand.hidden || dot_pat
+                if star_glob(pat, a.alias) && alias_vis {
+                    if find_vis_info(infos, a.index) is .Some(info) {
                         let state_ok = if info.closed { expand.closed } else { expand.open }
                         if state_ok && !matched.contains(info.name) {
                             matched.push(info.name.clone())
+                        }
+                    }
+                }
+            }
+            for ds in cluster.data_streams {
+                if star_glob(pat, ds.name) {
+                    for backing in ds.indices {
+                        if find_vis_info(infos, backing) is .Some(info) {
+                            let state_ok = if info.closed { expand.closed } else { expand.open }
+                            if state_ok && !matched.contains(info.name) {
+                                matched.push(info.name.clone())
+                            }
                         }
                     }
                 }
@@ -354,18 +356,17 @@ priv fn search_expand_part(cluster: seeker_core.ClusterState, infos: [IndexVisIn
     (move matched, had_match)
 }
 
-/// Unified metadata-based `index.hidden` + `expand_wildcards` target resolution shared by
-/// `_search`, `_count`, `_msearch`, scroll, PIT, request cache, and `viewread`.
-fn resolve_search_indices(
+priv fn resolve_indices_vis(
     cluster: seeker_core.ClusterState,
     infos: [IndexVisInfo],
     expr: str,
     expand: DiscoveryWildcards,
     options: LiteralTargetOptions,
+    allow_closed: bool,
+    expand_indirect_on_all: bool,
 ) -> Vec<str> fails { seeker_core.SeekerError } {
     let LiteralTargetOptions { ignore_unavailable, allow_no_indices } = options
     let raw_expr = if expr.is_empty() { "_all" } else { expr.clone() }
-    let sole_all = expr.is_empty() || expr.trim() == "_all"
     let wild_enabled = expand.open || expand.closed
     let parts: Vec<str> = []
     for raw in raw_expr.split(",") {
@@ -374,6 +375,7 @@ fn resolve_search_indices(
             parts.push(move part)
         }
     }
+    let sole_all = parts.len() == 1 && (parts[0] == "_all" || parts[0] == "*")
     let saw_wildcard = false
     let out: Vec<str> = []
     let first_missing: Option<str> = .None
@@ -381,7 +383,7 @@ fn resolve_search_indices(
     for part in parts {
         if saw_wildcard && part.starts_with("-") {
             let excl = part[1..part.len()].clone()
-            let (excl_matched, _) = search_expand_part(cluster, infos, excl, expand, false)
+            let (excl_matched, _) = search_expand_part(cluster, infos, excl, expand, false, expand_indirect_on_all)
             if !excl_matched.is_empty() {
                 let kept: Vec<str> = []
                 for name in out {
@@ -409,7 +411,7 @@ fn resolve_search_indices(
         if is_wild {
             saw_wildcard = true
         }
-        let (matched, had_match) = search_expand_part(cluster, infos, part, expand, sole_all && part == "_all")
+        let (matched, had_match) = search_expand_part(cluster, infos, part, expand, sole_all && (part == "_all" || part == "*"), expand_indirect_on_all)
         if !had_match {
             if !is_wild {
                 if first_missing is .None {
@@ -434,22 +436,76 @@ fn resolve_search_indices(
     if !allow_no_indices && first_wild_miss is .Some(wmiss) {
         fail seeker_core.SeekerError.index_not_found(wmiss)
     }
-    let open_out: Vec<str> = []
-    for name in out {
-        if find_vis_info(infos, name) is .Some(info) && info.closed {
-            if !ignore_unavailable {
-                fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$name]")
+    if !allow_closed {
+        let open_out: Vec<str> = []
+        for name in out {
+            if find_vis_info(infos, name) is .Some(info) && info.closed {
+                if !ignore_unavailable {
+                    fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$name]")
+                }
+                continue
             }
-            continue
+            open_out.push(name.clone())
         }
-        open_out.push(name.clone())
+        out = open_out
     }
-    out = open_out
     if out.is_empty() && !allow_no_indices && !parts.is_empty() {
         let label = first_wild_miss ?? (first_missing ?? (if expr.is_empty() { "_all" } else { expr.clone() }))
         fail seeker_core.SeekerError.index_not_found(label)
     }
     out
+}
+
+/// Unified metadata-based `index.hidden` + `expand_wildcards` target resolution shared by
+/// `_search`, `_count`, `_msearch`, scroll, PIT, request cache, and `viewread`.
+fn resolve_search_indices(
+    cluster: seeker_core.ClusterState,
+    infos: [IndexVisInfo],
+    expr: str,
+    expand: DiscoveryWildcards,
+    options: LiteralTargetOptions,
+) -> Vec<str> fails { seeker_core.SeekerError } {
+    resolve_indices_vis(cluster, infos, expr, expand, options, false, true)?
+}
+
+/// Metadata-based `index.hidden` + `expand_wildcards` target resolution for `_cat/*` and
+/// index admin/metadata/stats/maintenance APIs. Trivial empty/`_all`/`*` does not expand
+/// aliases or data streams so hidden backing indices are never leaked indirectly.
+fn resolve_admin_indices(
+    cluster: seeker_core.ClusterState,
+    infos: [IndexVisInfo],
+    expr: str,
+    expand: DiscoveryWildcards,
+    options: LiteralTargetOptions,
+    allow_closed: bool,
+) -> Vec<str> fails { seeker_core.SeekerError } {
+    resolve_indices_vis(cluster, infos, expr, expand, options, allow_closed, false)?
+}
+
+fn resolve_admin_targets_engine(
+    e: BloodseekerEngine,
+    expr: str,
+    q: Vec<(str, str)>,
+    default_expand: DiscoveryWildcards,
+    allow_closed: bool,
+) -> Vec<str> fails { seeker_core.SeekerError } {
+    let expand = parse_expand_wildcards_default(q, default_expand)?
+    let opts = literal_options(q)?
+    let infos = engine_vis_infos(e)
+    resolve_admin_indices(e.cm.cluster, infos.view_of(), expr, expand, opts, allow_closed)?
+}
+
+fn resolve_admin_targets_view(
+    v: View,
+    expr: str,
+    q: Vec<(str, str)>,
+    default_expand: DiscoveryWildcards,
+    allow_closed: bool,
+) -> Vec<str> fails { seeker_core.SeekerError } {
+    let expand = parse_expand_wildcards_default(q, default_expand)?
+    let opts = literal_options(q)?
+    let infos = view_vis_infos(v)
+    resolve_admin_indices(v.cluster, infos.view_of(), expr, expand, opts, allow_closed)?
 }
 
 /// Whether `expr` matches at least one closed concrete index (including via alias/stream)
@@ -468,7 +524,7 @@ fn has_closed_search_match(cluster: seeker_core.ClusterState, infos: [IndexVisIn
         }
         if saw_wildcard && part.starts_with("-") {
             let excl = part[1..part.len()].clone()
-            let (excl_matched, _) = search_expand_part(cluster, infos, excl, expand, false)
+            let (excl_matched, _) = search_expand_part(cluster, infos, excl, expand, false, true)
             if !excl_matched.is_empty() {
                 let kept: Vec<str> = []
                 for name in closed_hits {
@@ -483,7 +539,7 @@ fn has_closed_search_match(cluster: seeker_core.ClusterState, infos: [IndexVisIn
         if part == "_all" || part.contains("*") {
             saw_wildcard = true
         }
-        let (matched, _) = search_expand_part(cluster, infos, part, expand, sole_all && part == "_all")
+        let (matched, _) = search_expand_part(cluster, infos, part, expand, sole_all && part == "_all", true)
         for name in matched {
             if find_vis_info(infos, name) is .Some(info) && info.closed && !closed_hits.contains(name) {
                 closed_hits.push(name.clone())

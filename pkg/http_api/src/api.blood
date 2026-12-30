@@ -91,10 +91,26 @@ fn action_of(c: Call) -> (str, str) {
     if first == "_security" {
         return ("manage_security", "")
     }
-    let reads: Vec<str> = ["_search", "_msearch", "_render", "_count", "_mget", "_analyze", "_sql", "_ppl", "_plugins", "_eql", "_knn_search", "_explain", "_termvectors", "_mtermvectors", "_field_caps", "_validate", "_pit"]
+    let reads: Vec<str> = ["_search", "_msearch", "_render", "_count", "_mget", "_analyze", "_sql", "_ppl", "_plugins", "_eql", "_knn_search", "_explain", "_termvectors", "_mtermvectors", "_field_caps", "_validate", "_pit", "_search_shards"]
     let second = seg(c, 1)
+    if first == "_all" {
+        if second.is_empty() {
+            let action = if read { "read" } else if c.method == "DELETE" { "delete_index" } else { "create_index" }
+            return (action, "*")
+        }
+        if second == "_settings" && !read {
+            return ("manage", "")
+        }
+        if read || one_of(second, reads.view_of()) {
+            return ("read", "*")
+        }
+        if second == "_delete_by_query" || second == "_update_by_query" {
+            return ("write", "*")
+        }
+        return ("manage", "*")
+    }
     if first.starts_with("_") {
-        if one_of(first, reads.view_of()) || (first == "_all" && (second == "_search" || second == "_msearch") && seg(c, 2) == "template") {
+        if one_of(first, reads.view_of()) {
             return ("read", "*")
         }
         if first == "_bulk" || first == "_reindex" || first == "_aliases" {
@@ -166,7 +182,7 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
             fail err.clone()
         },
     }
-    if !first.starts_with("_") || (first == "_all" && seg(c, 1) == "_settings") || (first == "_all" && seg(c, 1) == "_search_shards") || (first == "_all" && (seg(c, 1) == "_search" || seg(c, 1) == "_msearch") && seg(c, 2) == "template") {
+    if !first.starts_with("_") || first == "_all" {
         return e.index_route_planned(c, body, checked, false, external_http, true)?
     }
     match first {
@@ -243,7 +259,7 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
             ok(ack())
         },
         "_alias" => e.alias_reply(c, "", seg(c, 1))?,
-        "_mapping" => ok(e.mapping_json("")?),
+        "_mapping" => ok(e.mapping_json_q("", c.q)?),
         "_settings" => {
             if c.method == "PUT" {
                 let request = parse_body(body)?
@@ -253,7 +269,7 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
             }
             ok(e.settings_json("", seg(c, 1), c.q)?)
         },
-        "_stats" => ok(e.stats_json("")?),
+        "_stats" => ok(e.stats_json_q("", c.q)?),
         "_refresh" | "_flush" | "_forcemerge" | "_cache" => ok(e.maintain("", first, c.q)?),
         "_field_caps" => ok(e.field_caps("", c.q, parse_body(body)?)?),
         "_search_shards" => ok(e.search_shards_json("", body, c.q)?),
@@ -359,6 +375,19 @@ priv fn push_clauses(mut all: Vec<seeker_core.JsonVal>, filter: seeker_core.Json
     all.push(filter.clone())
 }
 
+priv fn admin_replay_query(q: Vec<(str, str)>) -> str {
+    let out = ""
+    for key in ["expand_wildcards", "ignore_unavailable", "allow_no_indices"] {
+        if last_param(q, key) is .Some(v) {
+            if !out.is_empty() {
+                out.push("&")
+            }
+            out.push("$key=${encode_part(v)}")
+        }
+    }
+    out
+}
+
 fn exists(found: bool) -> HttpResponseData {
     reply(if found { 200 } else { 404 }, "application/json", "")
 }
@@ -419,8 +448,19 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
             return ok(ack())
         }
         if c.method == "HEAD" {
-            let found: Option<Vec<str>> = try e.resolve(target)
-            let names = found ?? []
+            let expand = parse_expand_wildcards_default(c.q, expand_all())?
+            let opts = literal_options(c.q)?
+            let infos = engine_vis_infos(e)
+            let res: Result<Vec<str>, seeker_core.SeekerError> = try resolve_admin_indices(e.cm.cluster, infos.view_of(), target, expand, opts, true)
+            let names = match res {
+                .Ok(found) => found,
+                .Err(err) => {
+                    if err.status == 404 {
+                        return exists(false)
+                    }
+                    fail err.clone()
+                },
+            }
             for n in names {
                 let i = e.need(n)?
                 check_metadata_read_block(n, e.indices[i].settings)?
@@ -428,7 +468,7 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
             return exists(!names.is_empty())
         }
         if c.method == "GET" {
-            return ok(e.index_json(target)?)
+            return ok(e.index_json_q(target, c.q)?)
         }
         fail not_allowed()
     }
@@ -633,7 +673,7 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
                 e.replicate_op(("PUT", "/$target/_mapping", query), request.to_json())
                 return ok(ack())
             }
-            ok(e.mapping_json(target)?)
+            ok(e.mapping_json_q(target, c.q)?)
         },
         "_settings" => {
             if c.method == "PUT" {
@@ -644,14 +684,14 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
             }
             ok(e.settings_json(target, id, c.q)?)
         },
-        "_stats" => ok(e.stats_json(target)?),
-        "_segments" => ok(e.segments_json(target)?),
+        "_stats" => ok(e.stats_json_q(target, c.q)?),
+        "_segments" => ok(e.segments_json_q(target, c.q)?),
         "_refresh" | "_flush" | "_forcemerge" | "_cache" => ok(e.maintain(target, op, c.q)?),
         "_open" | "_close" => {
             if op == "_open" {
-                e.open_indices(e.resolve(target)?)?
+                e.open_indices(resolve_admin_targets_engine(e, target, c.q, expand_open_closed(), true)?)?
             } else {
-                let names = e.resolve(target)?
+                let names = resolve_admin_targets_engine(e, target, c.q, expand_open(), true)?
                 for n in names {
                     let i = e.need(n)?
                     check_metadata_write_block(n, e.indices[i].settings)?
@@ -668,12 +708,12 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
                     e.save_meta(i)?
                 }
             }
-            e.replicate_op(("POST", "/$target/$op", ""), "")
+            e.replicate_op(("POST", "/$target/$op", admin_replay_query(c.q)), "")
             ok(jo([("acknowledged", jb(true)), ("shards_acknowledged", jb(true))]))
         },
         "_field_caps" => ok(e.field_caps(target, c.q, parse_body(body)?)?),
         "_validate" => {
-            let names = e.resolve(target)?
+            let names = resolve_admin_targets_engine(e, target, c.q, expand_open(), true)?
             let request = parse_body(body)?
             let req_q = search_request(request, c.q)?.query
             let (query, _) = resolve_query_scripts_top(req_q, e.cm.cluster.stored_scripts.view_of(), !names.is_empty())?
@@ -840,9 +880,13 @@ priv fn BloodseekerEngine.index_or_cluster_planned(mut e: BloodseekerEngine, c: 
         e.put_settings("", request)?
         return ok(ack())
     }
-    if first == "_all" && seg(c, 1) == "_settings" {
+    if first == "_all" {
         check_shape(c)?
-        if c.method != "PUT" {
+        let second = seg(c, 1)
+        let allowed = (second == "_settings" && c.method == "PUT")
+            || ((second == "_mapping" || second == "_mappings") && writes(c.method))
+            || ((second == "_open" || second == "_close") && c.method == "POST")
+        if !allowed {
             fail not_allowed()
         }
         return e.index_route_planned(c, body, checked, replay_doc, false, false)?
