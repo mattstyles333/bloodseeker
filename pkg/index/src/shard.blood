@@ -111,11 +111,13 @@ pub struct Shard {
     wal_pending_ops: u64,
     /// Set when the disk state is unknown; writes stop until the shard is reopened.
     failed: bool,
+    /// Set when the mapping or settings may differ from the last commit point.
+    meta_dirty: bool,
 }
 
 /// Releases the shard. Unsynced bulk records are dropped; `flush_wal` first to keep them.
 pub fn Shard.close(move s: Shard) {
-    let Shard { dir: _, index_name: _, shard_id: _, meta, settings: _, primary_term: _, next_seq_no: _, next_doc_id: _, next_seg_id: _, segments, seg_live: _, committed: _, pending_segments, pending_live: _, buffer_unparsed: _, buffer: _, buffer_at: _, tombstones: _, commit_gen: _, wal_gen: _, wal_bytes: _, wal_size: _, wal_ops: _, bulk_mode: _, wal_pending: _, wal_pending_ops: _, failed: _ } = move s
+    let Shard { dir: _, index_name: _, shard_id: _, meta, settings: _, primary_term: _, next_seq_no: _, next_doc_id: _, next_seg_id: _, segments, seg_live: _, committed: _, pending_segments, pending_live: _, buffer_unparsed: _, buffer: _, buffer_at: _, tombstones: _, commit_gen: _, wal_gen: _, wal_bytes: _, wal_size: _, wal_ops: _, bulk_mode: _, wal_pending: _, wal_pending_ops: _, failed: _, meta_dirty: _ } = move s
     release_all(move segments)
     release_all(move pending_segments)
     std.sync.Shared.release(move meta)
@@ -156,6 +158,7 @@ pub fn Shard.open(dir: str, index_name: str, shard_id: u32, mapping: seeker_core
         wal_pending: std.bytes.Bytes.new(),
         wal_pending_ops: 0,
         failed: false,
+        meta_dirty: true,
     }
     errdefer Shard.close(move s)
     let names = list_names(dir)?
@@ -224,11 +227,15 @@ fn Shard.load_commit(mut s: Shard, incoming: seeker_core.IndexMapping) needs { s
     s.next_seq_no = get_n(src, mut pos)?
     s.next_seg_id = get_n(src, mut pos)?
     s.primary_term = get_n(src, mut pos)?
-    let stored = seeker_core.IndexMapping.from_json(seeker_core.JsonVal.parse(seeker_core.get_str(src, mut pos)?)?)?
+    let stored_mapping_json = seeker_core.get_str(src, mut pos)?
+    let stored = seeker_core.IndexMapping.from_json(seeker_core.JsonVal.parse(stored_mapping_json)?)?
     // The stored mapping holds the dynamic fields; a caller that retypes one is refused.
     stored.merge(incoming)?
     s.set_mapping(move stored)
-    let _ = seeker_core.get_str(src, mut pos)?
+    let stored_settings_json = seeker_core.get_str(src, mut pos)?
+    let merged_mapping_json = seeker_core.IndexMapping.to_json(s.current_mapping()).to_json()
+    let current_settings_json = seeker_core.IndexSettings.to_storage_json(s.settings).to_json()
+    s.meta_dirty = merged_mapping_json != stored_mapping_json || current_settings_json != stored_settings_json
     let segments = get_n(src, mut pos)?
     let mapping = s.current_mapping()
     for _ in 0..segments {
@@ -879,10 +886,26 @@ fn Shard.merged(mut s: Shard, sources: Vec<std.sync.Shared<Segment>>, live: Vec<
     (made, all)
 }
 
+/// Whether a commit would write anything new: buffered or uncommitted work, unsaved
+/// mapping or settings, or an empty segment to drop.
+pub fn Shard.needs_commit(s: Shard) -> bool {
+    if s.buffer_unparsed || !s.buffer.is_empty() || s.pending_segments.len_linear() > 0 || s.wal_size > 0 || s.wal_ops > 0 || !s.wal_pending.is_empty() || s.wal_pending_ops > 0 || s.uncommitted() > 0 || s.meta_dirty {
+        return true
+    }
+    for i in 0..s.seg_live.len() {
+        if s.seg_live[i].len() == 0 {
+            return true
+        }
+    }
+    false
+}
+
 /// Writes new segments and a commit point, then starts an empty translog.
 pub fn Shard.flush<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     s.check_writable()?
-    s.flush_wal()?
+    if !s.needs_commit() {
+        return
+    }
     s.refresh(analyzer)?
     s.commit()?
 }
@@ -947,6 +970,7 @@ fn Shard.commit(mut s: Shard) needs { std.sys.Fs } fails { seeker_core.SeekerErr
     }
     s.committed = committed
     s.remove_obsolete()?
+    s.meta_dirty = false
 }
 
 /// Segments are written without `fsync`; those the next commit point newly names are synced
@@ -1066,14 +1090,15 @@ fn Shard.expunge(mut s: Shard, percent: u64) -> bool needs { std.sys.Fs } fails 
 /// Merges down to `max_num_segments` (at least 1), drops deleted documents and commits.
 pub fn Shard.force_merge<A: seeker_core.TextAnalyzer>(mut s: Shard, analyzer: A, max_num_segments: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     s.check_writable()?
-    s.flush_wal()?
     s.refresh(analyzer)?
     let max = if max_num_segments == 0 { 1 } else { max_num_segments }
     if s.segments.len_linear() > max {
         s.merge_smallest(s.segments.len_linear() - max + 1)?
     }
     let _ = s.expunge(0)?
-    s.commit()?
+    if s.needs_commit() {
+        s.commit()?
+    }
     let _ = std.mem.trim_heap()
 }
 
@@ -1127,6 +1152,7 @@ pub fn Shard.update_mapping(mut s: Shard, incoming: seeker_core.IndexMapping) fa
 fn Shard.set_mapping(mut s: Shard, move mapping: seeker_core.IndexMapping) {
     let old = std.mem.replace(mut s.meta, mapping_meta(move mapping))
     std.sync.Shared.release(move old)
+    s.meta_dirty = true
 }
 
 /// Installs the mapping `parse_document` extended, if it did.
@@ -1138,6 +1164,7 @@ fn Shard.adopt(mut s: Shard, move added: Vec<seeker_core.IndexMapping>) {
 
 pub fn Shard.update_settings(mut s: Shard, incoming: seeker_core.IndexSettings) {
     s.settings = incoming.clone()
+    s.meta_dirty = true
 }
 
 
