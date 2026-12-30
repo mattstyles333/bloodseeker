@@ -171,9 +171,72 @@ priv fn scopes_of(options: seeker_core.JsonVal) -> Vec<Scope> fails { seeker_cor
     out
 }
 
+/// The global `_shard_doc` value: the shard ordinal in the high 32 bits, the local doc id below.
+priv fn shard_doc_id(shard_ordinal: u32, doc_id: u32) -> i64 {
+    ((shard_ordinal.to_u64() << 32) | doc_id.to_u64()).to_i64()
+}
+
+/// Parses a `_shard_doc` sort option value; returns whether it sorts descending.
+priv fn validate_shard_doc_options(raw_opt: seeker_core.JsonVal) -> bool fails { seeker_core.SeekerError } {
+    match raw_opt {
+        .Null => false,
+        .Str { val } => {
+            let lower = std.text.lower(val)
+            if lower == "asc" {
+                false
+            } else if lower == "desc" {
+                true
+            } else {
+                fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[_shard_doc] failed to parse field [order]")
+            }
+        },
+        .Object { fields } => {
+            let desc = false
+            for f in fields {
+                if f.0 != "order" {
+                    fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[_shard_doc] unknown field [${f.0}]")
+                }
+                if f.1 is .Str { val } {
+                    let lower = std.text.lower(val)
+                    if lower == "asc" {
+                        desc = false
+                    } else if lower == "desc" {
+                        desc = true
+                    } else {
+                        fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[_shard_doc] failed to parse field [order]")
+                    }
+                } else {
+                    fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[_shard_doc] failed to parse field [order]")
+                }
+            }
+            desc
+        },
+        _ => fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[_shard_doc] failed to parse field [order]"),
+    }
+}
+
+/// Whether any sort item names `_shard_doc`, validating its options along the way.
+pub fn check_shard_doc_sort_items(specs: [seeker_core.JsonVal]) -> bool fails { seeker_core.SeekerError } {
+    let found = false
+    for spec in specs {
+        if spec is .Str { val } {
+            if val == "_shard_doc" {
+                found = true
+            }
+        } else if spec.as_object() is .Some(entries) {
+            if entries.len() == 1 && entries[0].0 == "_shard_doc" {
+                let _ = validate_shard_doc_options(entries[0].1.clone())?
+                found = true
+            }
+        }
+    }
+    found
+}
+
 priv fn sort_key(spec: seeker_core.JsonVal) -> SortKey fails { seeker_core.SeekerError } {
     let field: str = ""
     let options = seeker_core.json_obj([])
+    let raw_opt = seeker_core.json_null()
     if spec is .Str { .. } {
         field = scalar_text(spec)
     } else {
@@ -182,12 +245,17 @@ priv fn sort_key(spec: seeker_core.JsonVal) -> SortKey fails { seeker_core.Seeke
             fail bad("each sort element must name exactly one field")
         }
         field = entries[0].0.clone()
+        raw_opt = entries[0].1.clone()
         options = entries[0].1.clone()
         if options is .Str { .. } {
             options = seeker_core.json_obj([("order", options.clone())])
         }
     }
-    let kind: str = if field == "_score" { "score" } else if field == "_doc" || field == "_shard_doc" { "doc" } else if field == "_id" { "id" } else if field == "_geo_distance" { "geo" } else if field == "_script" { "script" } else { "field" }
+    let kind: str = if field == "_score" { "score" } else if field == "_doc" { "doc" } else if field == "_shard_doc" { "shard_doc" } else if field == "_id" { "id" } else if field == "_geo_distance" { "geo" } else if field == "_script" { "script" } else { "field" }
+    if kind == "shard_doc" {
+        let desc = validate_shard_doc_options(raw_opt)?
+        return SortKey { kind: move kind, field: move field, desc, missing_first: false, missing: seeker_core.json_str("_last"), mode: "min", scopes: [], origin: [], unit: 1.0, script: "", params: seeker_core.json_obj([]), as_double: false, as_long: false, numeric_double: false, numeric_type: "", unmapped_type: .None, defaulted: false }
+    }
     let default_order: str = if kind == "score" { "desc" } else { "asc" }
     let desc = std.text.lower(opt_str(options, "order", default_order)) == "desc"
     let missing = options.get("missing") ?? seeker_core.json_str("_last")
@@ -333,6 +401,9 @@ priv fn sort_value<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey, doc:
     }
     if k.kind == "doc" {
         return .Some(seeker_core.json_int(doc.doc_id.to_i64()))
+    }
+    if k.kind == "shard_doc" {
+        return .Some(seeker_core.json_int(shard_doc_id(ctx.shard_ordinal, doc.doc_id)))
     }
     if k.kind == "id" {
         let .Some(record) = r.doc_by_id(doc.doc_id) else { return .None }
@@ -614,16 +685,18 @@ priv fn long_column(move col: FastSortCol, count: u64) -> FastSortCol {
 
 /// One key's values where a column cannot give them.
 priv fn each_value<R: ?Discard + seeker_core.ShardReader>(r: R, k: SortKey, docs: Vec<ScoredDoc>, mut ctx: Ctx) -> FastSortCol fails { seeker_core.SeekerError } {
-    if k.kind == "score" || k.kind == "doc" {
+    if k.kind == "score" || k.kind == "doc" || k.kind == "shard_doc" {
         let out = Numbers { has: [], vals: [], ints: [] }
         for d in docs {
             if k.kind == "score" {
                 push_float(mut out, .Some(d.score))
+            } else if k.kind == "shard_doc" {
+                push_int(mut out, .Some(shard_doc_id(ctx.shard_ordinal, d.doc_id)))
             } else {
                 push_int(mut out, .Some(d.doc_id.to_i64()))
             }
         }
-        return numbers_col(move out, k.kind == "doc")
+        return numbers_col(move out, k.kind == "doc" || k.kind == "shard_doc")
     }
     let out: Vec<Option<seeker_core.JsonVal>> = []
     for d in docs {
@@ -1382,6 +1455,20 @@ priv fn request_sort_keys<R: ?Discard + seeker_core.ShardReader>(r: R, req: seek
         k.as_long = sorts_as_long(r, k, mapping, fields, mut ctx)
         keys.push(move k)
     }
+    let has_shard_doc = false
+    for k in keys {
+        if k.kind == "shard_doc" {
+            has_shard_doc = true
+        }
+    }
+    if has_shard_doc {
+        if req.scroll_ttl_ms is .Some(_) {
+            fail seeker_core.SeekerError.new(400, "action_request_validation_exception", "Validation Failed: 1: _shard_doc cannot be used with scroll. Use PIT + search_after instead.;2: _shard_doc is only supported with point-in-time (PIT). Add a PIT or remove _shard_doc.;")
+        }
+        if req.pit_id is .None {
+            fail seeker_core.SeekerError.new(400, "action_request_validation_exception", "Validation Failed: 1: _shard_doc is only supported with point-in-time (PIT). Add a PIT or remove _shard_doc.;")
+        }
+    }
     keys
 }
 
@@ -1586,6 +1673,7 @@ pub fn describe_query(req: seeker_core.SearchRequest) -> (str, str) {
 priv fn run_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, now_ms: i64, mapping: seeker_core.IndexMapping, fields: SearchFields) -> ShardSearchOutput fails { seeker_core.SeekerError } {
     let ctx = new_ctx(r, now_ms)
     ctx.nested_count_read = req.nested_count_read
+    ctx.shard_ordinal = req.shard_ordinal
     check_docvalue_formats(r, req, mut ctx)?
     let (query, hits, allowed) = select_docs(r, req, mut ctx)?
     let matched_count: u64 = hits.len()

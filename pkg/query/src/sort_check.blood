@@ -280,7 +280,30 @@ priv fn after_values<R: ?Discard + seeker_core.ShardReader>(r: R, keys: Vec<Sort
             }
         }
         let numeric = kind == "score" || kind == "doc" || kind == "geo" || (ftype is .Some(t) && is_number_type(t))
-        if value.is_null() {
+        if kind == "shard_doc" {
+            if value is .Int { .. } {
+                // Exact 64-bit integer cursor.
+            } else if value is .Float { val } {
+                if !std.f64.is_finite(val) {
+                    fail seeker_core.SeekerError.bad_request("Failed to parse search_after value for field [_shard_doc].")
+                }
+            } else if value is .Str { val } {
+                let whole: Option<i64> = try std.num.parse_i64(val)
+                if whole is .Some(n) {
+                    value = seeker_core.json_int(n)
+                } else if num_of(value) is .Some(n) {
+                    if std.f64.is_finite(n) || val == "Infinity" || val == "+Infinity" || val == "-Infinity" {
+                        value = seeker_core.json_float(n)
+                    } else {
+                        fail seeker_core.SeekerError.bad_request("Failed to parse search_after value for field [_shard_doc].")
+                    }
+                } else {
+                    fail seeker_core.SeekerError.bad_request("Failed to parse search_after value for field [_shard_doc].")
+                }
+            } else {
+                fail seeker_core.SeekerError.bad_request("Failed to parse search_after value for field [_shard_doc].")
+            }
+        } else if value.is_null() {
             if kind == "score" {
                 fail seeker_core.SeekerError.bad_request("search_after on a score sort needs a number")
             }

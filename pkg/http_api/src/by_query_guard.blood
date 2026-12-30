@@ -141,6 +141,10 @@ priv fn validate_sort_item(item: seeker_core.JsonVal) -> seeker_core.JsonVal fai
         if fields.len() != 1 {
             fail by_query_parse_err("[sort] object must have exactly one field")
         }
+        if fields[0].0 == "_shard_doc" {
+            let _ = seeker_query.check_shard_doc_sort_items([item.clone()])?
+            return item.clone()
+        }
         let spec = fields[0].1.clone()
         if spec.as_str() is .Some(order) {
             if order != "asc" && order != "desc" {
@@ -162,14 +166,18 @@ priv fn validate_sort_item(item: seeker_core.JsonVal) -> seeker_core.JsonVal fai
 }
 
 priv fn validate_sort_spec(v: seeker_core.JsonVal) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let out: Vec<seeker_core.JsonVal> = []
     if v.as_array() is .Some(items) {
-        let out: Vec<seeker_core.JsonVal> = []
         for item in items {
             out.push(validate_sort_item(item)?)
         }
-        return out
+    } else {
+        out.push(validate_sort_item(v)?)
     }
-    [validate_sort_item(v)?]
+    if seeker_query.check_shard_doc_sort_items(out.view_of())? {
+        fail seeker_core.SeekerError.new(400, "action_request_validation_exception", "Validation Failed: 1: _shard_doc cannot be used with scroll. Use PIT + search_after instead.;2: _shard_doc is only supported with point-in-time (PIT). Add a PIT or remove _shard_doc.;")
+    }
+    out
 }
 
 priv fn validate_script_field(body: seeker_core.JsonVal, is_reindex: bool) fails { seeker_core.SeekerError } {

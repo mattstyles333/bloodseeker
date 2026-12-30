@@ -153,9 +153,32 @@ priv fn apply_url_stored_fields(body: seeker_core.JsonVal, q: Vec<(str, str)>) -
     selected
 }
 
+/// Parses every `_shard_doc` sort option, then refuses `_shard_doc` where it is not allowed.
+priv fn check_shard_doc_request(req: seeker_core.SearchRequest, has_scroll: bool) fails { seeker_core.SeekerError } {
+    let has_top = seeker_query.check_shard_doc_sort_items(req.sort.view_of())?
+    let has_inner = false
+    if req.collapse is .Some(collapse) {
+        for exp in seeker_query.expansion_specs(collapse) {
+            if seeker_query.check_shard_doc_sort_items(exp.sort.view_of())? {
+                has_inner = true
+            }
+        }
+    }
+    if has_top && req.pit_id is .None {
+        if has_scroll || req.scroll_ttl_ms is .Some(_) {
+            fail seeker_core.SeekerError.new(400, "action_request_validation_exception", "Validation Failed: 1: _shard_doc cannot be used with scroll. Use PIT + search_after instead.;2: _shard_doc is only supported with point-in-time (PIT). Add a PIT or remove _shard_doc.;")
+        }
+        fail seeker_core.SeekerError.new(400, "action_request_validation_exception", "Validation Failed: 1: _shard_doc is only supported with point-in-time (PIT). Add a PIT or remove _shard_doc.;")
+    }
+    if has_inner {
+        fail seeker_core.SeekerError.new(400, "action_request_validation_exception", "Validation Failed: 1: _shard_doc is only supported with point-in-time (PIT). Add a PIT or remove _shard_doc.;")
+    }
+}
+
 priv fn finish_search_request(selected: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
     let _ = resolve_search_body_scripts(selected, [], false)?
     let req = uri_request(source_fetch_body(selected), q)?
+    check_shard_doc_request(req, param(q, "scroll") is .Some(_))?
     req.read_view = true
     if last_param(q, "allow_partial_search_results") is .Some(v) {
         if !v.is_empty() && v != "true" && v != "false" {
@@ -998,6 +1021,7 @@ fn check_search_dsl(req: seeker_core.SearchRequest) fails { seeker_core.SeekerEr
         let (f_check, _) = resolve_query_scripts_top(filter, [], false)?
         let _ = seeker_query.parse_query(f_check)?
     }
+    check_shard_doc_request(req, req.scroll_ttl_ms is .Some(_))?
 }
 
 /// The request one index's shards run: its own window, and the alias filter if it has one.
