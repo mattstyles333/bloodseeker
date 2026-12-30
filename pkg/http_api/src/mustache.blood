@@ -1,0 +1,342 @@
+namespace seeker_http
+
+const MAX_MUSTACHE_DEPTH: u64 = 64
+const MAX_MUSTACHE_OUTPUT: u64 = 16777216
+const MAX_MUSTACHE_STEPS: u64 = 1000000
+
+priv enum MustacheNode {
+    Text { text: str },
+    Var { path: str },
+    Section { name: str, inverted: bool, raw_body: str, body: Vec<MustacheNode> },
+}
+
+priv fn mustache_err(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "script_exception", reason)
+}
+
+priv fn find_sub_from(s: str, needle: str, from: u64) -> Option<u64> {
+    let found: Option<u64> = try s.find_from(needle, from)
+    found
+}
+
+/// Compiles a Mustache template into an AST before rendering so syntax errors inside falsy
+/// branches still fail with `400 script_exception`.
+priv fn compile_mustache(src: str) -> Vec<MustacheNode> fails { seeker_core.SeekerError } {
+    let (nodes, _, _) = parse_mustache_nodes(src, 0, 0, .None)?
+    move nodes
+}
+
+priv fn parse_mustache_nodes(src: str, start: u64, depth: u64, open_name: Option<str>) -> (Vec<MustacheNode>, u64, u64) fails { seeker_core.SeekerError } {
+    let nodes: Vec<MustacheNode> = []
+    let n = src.len()
+    let pos: u64 = start
+    let text_start: u64 = start
+    while pos < n {
+        if src.byte(pos) == '{' && pos + 1 < n && src.byte(pos + 1) == '{' {
+            if pos > text_start {
+                nodes.push(.Text { text: src[text_start..pos].clone() })
+            }
+            if pos + 2 < n && src.byte(pos + 2) == '{' {
+                let .Some(close_at) = find_sub_from(src, "}}}", pos + 3) else {
+                    fail mustache_err("Improperly closed variable")
+                }
+                let inner = src[pos + 3..close_at].trim().clone()
+                if !inner.is_empty() {
+                    nodes.push(.Var { path: move inner })
+                }
+                pos = close_at + 3
+                text_start = pos
+                continue
+            }
+            let .Some(close_at) = find_sub_from(src, "}}", pos + 2) else {
+                fail mustache_err("Improperly closed variable")
+            }
+            let raw_tag = src[pos + 2..close_at]
+            if raw_tag.is_empty() {
+                fail mustache_err("Empty mustache")
+            }
+            let tag = raw_tag.trim().clone()
+            let next_pos = close_at + 2
+            if tag.is_empty() {
+                pos = next_pos
+                text_start = pos
+                continue
+            }
+            let sigil = tag.byte(0)
+            if sigil == '!' {
+                pos = next_pos
+                text_start = pos
+                continue
+            }
+            if sigil == '&' {
+                let var_path = tag[1..tag.len()].trim().clone()
+                if !var_path.is_empty() {
+                    nodes.push(.Var { path: move var_path })
+                }
+                pos = next_pos
+                text_start = pos
+                continue
+            }
+            if sigil == '#' || sigil == '^' {
+                if depth >= MAX_MUSTACHE_DEPTH {
+                    fail mustache_err("mustache template nesting exceeds maximum depth")
+                }
+                let name = tag[1..tag.len()].trim().clone()
+                let inverted = sigil == '^'
+                let (body, after_close, close_tag_start) = parse_mustache_nodes(src, next_pos, depth + 1, .Some(name.clone()))?
+                let raw_body = src[next_pos..close_tag_start].clone()
+                nodes.push(.Section { name: move name, inverted, raw_body: move raw_body, body: move body })
+                pos = after_close
+                text_start = pos
+                continue
+            }
+            if sigil == '/' {
+                let close_name = tag[1..tag.len()].trim().clone()
+                let .Some(expected) = open_name else {
+                    fail mustache_err("Mismatched start/end tags: unexpected close tag [$close_name]")
+                }
+                if close_name != expected {
+                    fail mustache_err("Mismatched start/end tags: $expected != $close_name")
+                }
+                return (move nodes, next_pos, pos)
+            }
+            nodes.push(.Var { path: move tag })
+            pos = next_pos
+            text_start = pos
+            continue
+        }
+        pos += 1
+    }
+    if open_name is .Some(expected) {
+        fail mustache_err("Failed to close '$expected' tag")
+    }
+    if pos > text_start {
+        nodes.push(.Text { text: src[text_start..pos].clone() })
+    }
+    (move nodes, pos, pos)
+}
+
+priv fn parse_array_index(part: str, len: u64) -> Option<u64> {
+    if part.is_empty() {
+        return .None
+    }
+    let idx: Option<u64> = try std.num.parse_u64(part)
+    if idx is .Some(i) && i < len {
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn step_value(cur: seeker_core.JsonVal, part: str) -> Option<seeker_core.JsonVal> {
+    match cur {
+        .Object { .. } => {
+            if cur.get(part) is .Some(next) {
+                return .Some(next.clone())
+            }
+            .None
+        },
+        .Array { items } => {
+            let .Some(i) = parse_array_index(part, items.len()) else { return .None }
+            .Some(items[i].clone())
+        },
+        _ => .None,
+    }
+}
+
+priv fn lookup_path(scopes: [seeker_core.JsonVal], path: str) -> Option<seeker_core.JsonVal> {
+    if path.is_empty() || scopes.is_empty() {
+        return .None
+    }
+    if path == "." {
+        return .Some(scopes[scopes.len() - 1].clone())
+    }
+    let parts = path.split(".")
+    let first = parts[0]
+    let matched: Option<seeker_core.JsonVal> = .None
+    let idx = scopes.len()
+    while idx > 0 {
+        idx -= 1
+        if step_value(scopes[idx], first) is .Some(val) {
+            matched = .Some(move val)
+            break
+        }
+    }
+    let .Some(cur) = move matched else { return .None }
+    for k in 1..parts.len() {
+        let .Some(next) = step_value(cur, parts[k]) else { return .None }
+        cur = move next
+    }
+    .Some(move cur)
+}
+
+priv fn is_truthy(opt: Option<seeker_core.JsonVal>) -> bool {
+    match opt {
+        .None | .Some(.Null) | .Some(.Bool { val: false }) => false,
+        .Some(.Str { val }) => !val.is_empty(),
+        .Some(.Array { items }) => !items.is_empty(),
+        _ => true,
+    }
+}
+
+priv fn bump_step(mut steps: u64) fails { seeker_core.SeekerError } {
+    steps += 1
+    if steps > MAX_MUSTACHE_STEPS {
+        fail mustache_err("mustache template execution exceeds maximum steps")
+    }
+}
+
+priv fn append_out(mut out: str, chunk: str, max_out: u64) fails { seeker_core.SeekerError } {
+    if chunk.len() > max_out || out.len() > max_out - chunk.len() {
+        fail mustache_err("rendered template exceeds maximum size")
+    }
+    out.push(chunk)
+}
+
+priv fn format_var_value(v: seeker_core.JsonVal) -> str {
+    match v {
+        .Null => "",
+        .Str { val } => val.clone(),
+        _ => v.to_json(),
+    }
+}
+
+priv fn parse_join_delimiter(name: str) -> Option<str> {
+    if name == "join" {
+        return .Some(",")
+    }
+    let rest = name[5..name.len()].trim()
+    if rest.starts_with("delimiter='") && rest.ends_with("'") && rest.len() >= 12 {
+        return .Some(rest[11..rest.len() - 1].clone())
+    }
+    .None
+}
+
+priv fn hex_upper(n: u8) -> str {
+    match n {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "A",
+        11 => "B",
+        12 => "C",
+        13 => "D",
+        14 => "E",
+        _ => "F",
+    }
+}
+
+priv fn is_url_safe_byte(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '*'
+}
+
+priv fn append_url_encoded(inner: str, mut out: str, mut steps: u64, max_out: u64) fails { seeker_core.SeekerError } {
+    let bytes = std.bytes.of_str(inner)
+    for i in 0..bytes.len() {
+        bump_step(mut steps)?
+        let c = bytes[i]
+        if c == ' ' {
+            append_out(mut out, "+", max_out)?
+        } else if is_url_safe_byte(c) {
+            append_out(mut out, inner[i..i + 1], max_out)?
+        } else {
+            let hi = hex_upper(c / 16)
+            let lo = hex_upper(c % 16)
+            append_out(mut out, "%$hi$lo", max_out)?
+        }
+    }
+}
+
+priv fn render_nodes(nodes: [MustacheNode], mut scopes: Vec<seeker_core.JsonVal>, mut out: str, mut steps: u64, max_out: u64) fails { seeker_core.SeekerError } {
+    for node in nodes {
+        bump_step(mut steps)?
+        match node {
+            .Text { text } => append_out(mut out, text, max_out)?,
+            .Var { path } => {
+                if lookup_path(scopes.view_of(), path) is .Some(v) {
+                    append_out(mut out, format_var_value(v), max_out)?
+                }
+            },
+            .Section { name, inverted, raw_body, body } => {
+                if inverted {
+                    if !is_truthy(lookup_path(scopes.view_of(), name)) {
+                        render_nodes(body.view_of(), mut scopes, mut out, mut steps, max_out)?
+                    }
+                    continue
+                }
+                if name == "toJson" {
+                    let target = raw_body.trim()
+                    if lookup_path(scopes.view_of(), target) is .Some(v) {
+                        match v {
+                            .Null => {},
+                            .Str { val } => append_out(mut out, val, max_out)?,
+                            _ => append_out(mut out, v.to_json(), max_out)?,
+                        }
+                    }
+                    continue
+                }
+                if name == "join" || name.starts_with("join ") {
+                    let .Some(delim) = parse_join_delimiter(name) else {
+                        continue
+                    }
+                    let target = raw_body.trim()
+                    match lookup_path(scopes.view_of(), target) {
+                        .Some(.Array { items }) => {
+                            for i in 0..items.len() {
+                                bump_step(mut steps)?
+                                if i > 0 {
+                                    append_out(mut out, delim, max_out)?
+                                }
+                                append_out(mut out, format_var_value(items[i]), max_out)?
+                            }
+                        },
+                        _ => append_out(mut out, raw_body, max_out)?,
+                    }
+                    continue
+                }
+                if name == "url" {
+                    let remaining = if out.len() >= max_out { 0 } else { max_out - out.len() }
+                    let inner: str = ""
+                    render_nodes(body.view_of(), mut scopes, mut inner, mut steps, remaining)?
+                    append_url_encoded(inner, mut out, mut steps, max_out)?
+                    continue
+                }
+                let val = lookup_path(scopes.view_of(), name)
+                if !is_truthy(val) {
+                    continue
+                }
+                match move val {
+                    .Some(.Array { items }) => {
+                        for item in items {
+                            bump_step(mut steps)?
+                            scopes.push(item.clone())
+                            render_nodes(body.view_of(), mut scopes, mut out, mut steps, max_out)?
+                            let _ = scopes.pop() catch { std.NotFound { .. } => seeker_core.json_null() }
+                        }
+                    },
+                    .Some(v) => {
+                        scopes.push(move v)
+                        render_nodes(body.view_of(), mut scopes, mut out, mut steps, max_out)?
+                        let _ = scopes.pop() catch { std.NotFound { .. } => seeker_core.json_null() }
+                    },
+                    .None => {},
+                }
+            },
+        }
+    }
+}
+
+fn render_mustache(src: str, params: seeker_core.JsonVal) -> str fails { seeker_core.SeekerError } {
+    let nodes = compile_mustache(src)?
+    let scopes: Vec<seeker_core.JsonVal> = [params.clone()]
+    let out: str = ""
+    let steps: u64 = 0
+    render_nodes(nodes.view_of(), mut scopes, mut out, mut steps, MAX_MUSTACHE_OUTPUT)?
+    move out
+}

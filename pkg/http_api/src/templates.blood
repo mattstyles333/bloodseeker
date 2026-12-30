@@ -1,0 +1,236 @@
+namespace seeker_http
+
+struct TemplateWrapper {
+    pub is_id: bool,
+    pub template: str,
+    pub params: seeker_core.JsonVal,
+    pub explain: Option<bool>,
+    pub profile: Option<bool>,
+}
+
+priv fn template_source_media_allowed(media: str, allow_ndjson: bool) -> bool {
+    if media == "application/json" || media == "application/vnd.opensearch+json" {
+        return true
+    }
+    allow_ndjson && (media == "application/x-ndjson" || media == "application/vnd.opensearch+x-ndjson")
+}
+
+/// Resolves the raw request payload for template endpoints: non-empty HTTP body wins; else
+/// `?source=` paired with a valid `?source_content_type=`.
+priv fn resolve_template_payload(body: [u8], q: Vec<(str, str)>, allow_ndjson: bool) -> Vec<u8> fails { seeker_core.SeekerError } {
+    if !body.is_empty() {
+        let buf = std.bytes.Bytes.new()
+        buf.push_bytes(body)
+        return std.bytes.Bytes.into_vec(move buf)
+    }
+    let .Some(source) = last_param(q, "source") else {
+        fail seeker_core.SeekerError.new(400, "parse_exception", "request body or source parameter is required")
+    }
+    let .Some(source_type) = last_param(q, "source_content_type") else {
+        fail seeker_core.SeekerError.new(500, "illegal_state_exception", "source and source_content_type parameters are required")
+    }
+    let parsed: Result<MediaHeader, seeker_core.SeekerError> = try parse_media_header(source_type)
+    let .Ok(ct) = move parsed else {
+        fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "invalid Content-Type header [$source_type]")
+    }
+    if !mget_media_valid(ct.media) {
+        fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "invalid Content-Type header [$source_type]")
+    }
+    if !template_source_media_allowed(ct.media, allow_ndjson) {
+        fail seeker_core.SeekerError.new(500, "illegal_state_exception", "Unknown value for source_content_type [$source_type]")
+    }
+    std.bytes.of_str(source)
+}
+
+priv fn strip_source_params(q: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in q {
+        if p.0 != "source" && p.0 != "source_content_type" {
+            out.push(p.clone())
+        }
+    }
+    move out
+}
+
+priv fn parse_wrapper_bool(field: str, v: seeker_core.JsonVal) -> bool fails { seeker_core.SeekerError } {
+    match v {
+        .Bool { val } => val,
+        .Str { val } => {
+            if val == "true" {
+                true
+            } else if val == "false" {
+                false
+            } else {
+                fail script_xcontent_err("[search_template] failed to parse field [$field]")
+            }
+        },
+        _ => fail script_xcontent_err("[search_template] $field doesn't support values of type: ${script_json_token(v)}"),
+    }
+}
+
+priv fn parse_template_wrapper(raw: [u8], path_id: str) -> TemplateWrapper fails { seeker_core.SeekerError } {
+    if is_blank_bytes(raw) {
+        fail script_xcontent_err("[search_template] Expected START_OBJECT but was: null")
+    }
+    let val = seeker_core.JsonVal.parse_bytes(raw)?
+    let .Object { fields } = val else {
+        fail script_parse_err("Expected [START_OBJECT]")
+    }
+    let has_template = false
+    let is_id = false
+    let template = ""
+    let params = jobj0()
+    let explain: Option<bool> = .None
+    let profile: Option<bool> = .None
+    for entry in fields {
+        let key = entry.0
+        let v = entry.1
+        match key {
+            "id" => {
+                let .Str { val: s } = v else {
+                    fail script_xcontent_err("[search_template] id doesn't support values of type: ${script_json_token(v)}")
+                }
+                has_template = true
+                is_id = true
+                template = s.clone()
+            },
+            "source" => {
+                match v {
+                    .Str { val: s } => template = s.clone(),
+                    .Object { .. } => template = v.to_json(),
+                    _ => fail script_xcontent_err("[search_template] source doesn't support values of type: ${script_json_token(v)}"),
+                }
+                has_template = true
+                is_id = false
+            },
+            "params" => {
+                if !(v is .Object { .. }) {
+                    fail script_xcontent_err("[search_template] params doesn't support values of type: ${script_json_token(v)}")
+                }
+                params = v.clone()
+            },
+            "explain" => explain = .Some(parse_wrapper_bool("explain", v)?),
+            "profile" => profile = .Some(parse_wrapper_bool("profile", v)?),
+            _ => fail script_xcontent_err("[search_template] unknown field [$key]"),
+        }
+    }
+    if !path_id.is_empty() {
+        has_template = true
+        is_id = true
+        template = path_id.clone()
+    }
+    if !has_template {
+        fail seeker_core.SeekerError.new(400, "action_request_validation_exception", "Validation Failed: 1: template is missing;2: template's script type is missing;")
+    }
+    if template.is_empty() {
+        fail seeker_core.SeekerError.new(400, "action_request_validation_exception", "Validation Failed: 1: template is missing;")
+    }
+    TemplateWrapper { is_id, template: move template, params: move params, explain, profile }
+}
+
+priv fn BloodseekerEngine.render_wrapper(e: BloodseekerEngine, w: TemplateWrapper) -> str fails { seeker_core.SeekerError } {
+    let src: str = if w.is_id {
+        let .Some(sc) = find_stored_script(e.cm.cluster.stored_scripts.view_of(), w.template) else {
+            fail seeker_core.SeekerError.not_found("unable to find script [${w.template}] in cluster state")
+        }
+        if sc.lang != "mustache" {
+            fail seeker_core.SeekerError.new(400, "script_exception", "compile error: [${sc.lang}] script is not supported as a mustache search template")
+        }
+        sc.source.clone()
+    } else {
+        w.template.clone()
+    }
+    render_mustache(src, w.params)?
+}
+
+priv fn BloodseekerEngine.render_search_body(e: BloodseekerEngine, w: TemplateWrapper) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let rendered = e.render_wrapper(w)?
+    let rendered_bytes = std.bytes.of_str(rendered)
+    if is_blank_bytes(rendered_bytes.view_of()) {
+        fail script_parse_err("Expected [START_OBJECT] but found [null]")
+    }
+    let parsed_res: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse(rendered)
+    let parsed = match move parsed_res {
+        .Ok(v) => move v,
+        .Err(err) => fail seeker_core.SeekerError.new(400, "json_parse_exception", err.reason),
+    }
+    if !(parsed is .Object { .. }) {
+        fail script_parse_err("Expected [START_OBJECT]")
+    }
+    if w.explain is .Some(v) {
+        parsed.set_field("explain", jb(v))
+    }
+    if w.profile is .Some(v) {
+        parsed.set_field("profile", jb(v))
+    }
+    move parsed
+}
+
+priv fn check_render_params(req_path: str, q: Vec<(str, str)>) fails { seeker_core.SeekerError } {
+    for p in q {
+        let name = p.0
+        if !is_global_rest_param(name) && name != "source" && name != "source_content_type" {
+            fail bad("request [$req_path] contains unrecognized parameter: [$name]")
+        }
+    }
+}
+
+pub fn BloodseekerEngine.render_template_reply(e: BloodseekerEngine, req_path: str, path_id: str, body: [u8], q: Vec<(str, str)>) -> HttpResponseData fails { seeker_core.SeekerError } {
+    check_render_params(req_path, q)?
+    let raw = resolve_template_payload(body, q, false)?
+    let w = parse_template_wrapper(raw.view_of(), path_id)?
+    let rendered = e.render_wrapper(w)?
+    reply(200, "application/json", "{\"template_output\":$rendered}")
+}
+
+pub fn BloodseekerEngine.search_template_reply(mut e: BloodseekerEngine, expr: str, body: [u8], q: Vec<(str, str)>) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let raw = resolve_template_payload(body, q, false)?
+    let w = parse_template_wrapper(raw.view_of(), "")?
+    let search_obj = e.render_search_body(w)?
+    let search_bytes = std.bytes.of_str(search_obj.to_json())
+    let cleaned_q = strip_source_params(q)
+    e.search_reply(expr, search_bytes.view_of(), cleaned_q)?
+}
+
+pub fn BloodseekerEngine.msearch_template(mut e: BloodseekerEngine, default_index: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let raw = resolve_template_payload(body, q, true)?
+    let cleaned_q = strip_source_params(q)
+    let body_text = std.text.from_utf8_lossy(raw.view_of())
+    let lines = lines_of(body_text)
+    check_msearch_frame(raw.view_of(), lines)?
+    let pairs: Vec<(seeker_core.JsonVal, TemplateWrapper)> = []
+    let at: u64 = 0
+    while at + 1 < lines.len() {
+        check_msearch_header_line(lines[at])?
+        let header = seeker_core.JsonVal.parse_bytes(std.bytes.of_str(lines[at]).view_of())?
+        let w = parse_template_wrapper(std.bytes.of_str(lines[at + 1]).view_of(), "")?
+        pairs.push((move header, move w))
+        at += 2
+    }
+    if !pairs.is_empty() {
+        check_url_window(cleaned_q)?
+    }
+    let (params, url_options) = msearch_params(default_index, cleaned_q)?
+    let responses: Vec<seeker_core.JsonVal> = []
+    for pair in pairs {
+        let header = pair.0
+        let w = pair.1
+        let target = msearch_target(header, default_index)
+        let item_options = msearch_item_options(header, url_options)
+        let deferred_base = param(cleaned_q, "scroll") is .Some(_) || param(cleaned_q, "expand_wildcards") is .Some(_) || header_has_expand_wildcards(header)
+        let allow_nested = param(cleaned_q, "scroll") is .None && param(cleaned_q, "scroll_id") is .None && param(cleaned_q, "pit") is .None
+        let (line_params, header_nested) = msearch_line_params(header, params)
+        let result: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try {
+            let search_obj = e.render_search_body(w)?
+            check_body_window_mode(drop_empty_inner_hits(search_obj), true)?
+            check_stored_fields(search_obj)?
+            check_include_unmapped(search_obj)?
+            e.one_search_msearch(target, search_obj.to_json(), line_params, item_options, MsearchItemFlags { allow_nested: allow_nested && header_nested, deferred_base })?
+        }
+        match result {
+            .Ok(v) => responses.push(msearch_item(.Ok(v.clone()))),
+            .Err(err) => responses.push(msearch_item(.Err(err.clone()))),
+        }
+    }
+    jo([("took", ji(0)), ("responses", ja(move responses))])
+}
