@@ -181,6 +181,25 @@ priv fn view_doc(v: View, c: Call) -> Option<HttpResponseData> fails { seeker_co
         check_source_fields(c.q, c.path)?
     }
     let i = v.single(target)?
+    if c.segs[1] == "_source" {
+        let spec = endpoint_source(c.q)?
+        let d_name = ""
+        let d_closed = false
+        let d_read_blocked = false
+        std.sync.Shared.with(v.indices[i], { x =>
+            d_name = x.name.clone()
+            d_closed = x.closed
+            std.sync.Shared.with(x.settings, { s => d_read_blocked = s.read_blocked })
+        })
+        if d_closed {
+            fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$d_name]")
+        }
+        check_read_blocked(d_name, d_read_blocked)?
+        let .Some(read) = view_realtime(v, i, id, param(c.q, "routing") ?? "")? else { return .None }
+        let (_, found) = move read
+        return .Some(source_get_reply(target, id, found, spec, c.method == "HEAD")?)
+    }
+    let options = doc_read_options(c.q)?
     let d_name = ""
     let d_closed = false
     let d_read_blocked = false
@@ -193,13 +212,6 @@ priv fn view_doc(v: View, c: Call) -> Option<HttpResponseData> fails { seeker_co
         fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$d_name]")
     }
     check_read_blocked(d_name, d_read_blocked)?
-    if c.segs[1] == "_source" {
-        let spec = endpoint_source(c.q)?
-        let .Some(read) = view_realtime(v, i, id, param(c.q, "routing") ?? "")? else { return .None }
-        let (_, found) = move read
-        return .Some(source_get_reply(target, id, found, spec, c.method == "HEAD")?)
-    }
-    let options = doc_read_options(c.q)?
     let project = c.method == "GET" && options.needs_mapping
     let .Some(read) = view_realtime_projected(v, i, id, param(c.q, "routing") ?? "", options.stored, project)? else { return .None }
     let (name, found, fields) = move read
@@ -212,6 +224,8 @@ priv fn view_mget_item(v: View, index: str, w: seeker_core.JsonVal, base: UrlRea
     mget_check_index(index)?
     let target = mget_resolve_target(v.cluster, index)?
     let i = v.need(target)?
+    let id = sget(w, "_id")
+    mget_check_id(id)?
     let m_name = ""
     let m_closed = false
     let m_read_blocked = false
@@ -224,8 +238,6 @@ priv fn view_mget_item(v: View, index: str, w: seeker_core.JsonVal, base: UrlRea
         fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$m_name]")
     }
     check_read_blocked(m_name, m_read_blocked)?
-    let id = sget(w, "_id")
-    mget_check_id(id)?
     // A versioned read checks the live version before projecting stored fields, as the engine
     // does, so a conflict wins over a projection refusal on either path.
     let versioned = selector.version is .Some(_)
