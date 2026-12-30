@@ -1,0 +1,440 @@
+namespace seeker_http
+
+/// Maps a string list into a JSON array of strings.
+fn str_list_json(v: Vec<str>) -> seeker_core.JsonVal {
+    let items: Vec<seeker_core.JsonVal> = []
+    for s in v {
+        items.push(js(s))
+    }
+    ja(move items)
+}
+
+/// Parses a strict boolean query parameter (`"true"` / `"false"` verbatim).
+/// Absent or blank/whitespace-only values return `default`.
+fn parse_strict_bool(q: Vec<(str, str)>, key: str, default: bool) -> bool fails { seeker_core.SeekerError } {
+    let .Some(raw) = last_param(q, key) else { return default }
+    if raw.trim().is_empty() {
+        return default
+    }
+    if raw == "true" {
+        return true
+    }
+    if raw == "false" {
+        return false
+    }
+    fail bad("Could not convert [$key] to boolean")
+}
+
+/// Parsed `expand_wildcards` flags for discovery endpoints.
+@derive(Copy)
+struct DiscoveryWildcards {
+    pub open: bool,
+    pub closed: bool,
+    pub hidden: bool,
+}
+
+/// Parses `expand_wildcards` for discovery endpoints (OpenSearch semantics).
+fn parse_discovery_wildcards(q: Vec<(str, str)>) -> DiscoveryWildcards fails { seeker_core.SeekerError } {
+    let .Some(raw) = last_param(q, "expand_wildcards") else {
+        return DiscoveryWildcards { open: true, closed: false, hidden: false }
+    }
+    let s: str = raw.clone()
+    while s.ends_with(",") {
+        s = s[0..s.len() - 1].clone()
+    }
+    if s.is_empty() {
+        return DiscoveryWildcards { open: false, closed: false, hidden: false }
+    }
+    let open = false
+    let closed = false
+    let hidden = false
+    for tok in s.split(",") {
+        match tok {
+            "open" => open = true,
+            "closed" => closed = true,
+            "hidden" => hidden = true,
+            "all" => {
+                open = true
+                closed = true
+                hidden = true
+            },
+            "none" => {
+                open = false
+                closed = false
+                hidden = false
+            },
+            _ => fail bad("No valid expand wildcard value [$tok]"),
+        }
+    }
+    DiscoveryWildcards { open, closed, hidden }
+}
+
+/// Returns the backing data stream name for a concrete index, if any.
+fn backing_stream_of(state: seeker_core.ClusterState, index_name: str) -> Option<str> {
+    for ds in state.data_streams {
+        if ds.indices.contains(index_name) {
+            return .Some(ds.name.clone())
+        }
+    }
+    .None
+}
+
+/// Metadata-only check for `index.hidden`, falling back to data stream membership.
+fn is_hidden_index(e: BloodseekerEngine, i: u64) -> bool {
+    if e.indices[i].settings.extra.get("hidden") is .Some(v) {
+        match v {
+            .Bool { val } => return val,
+            .Str { val } => {
+                if val == "true" {
+                    return true
+                }
+                if val == "false" {
+                    return false
+                }
+            },
+            _ => {},
+        }
+    }
+    backing_stream_of(e.cm.cluster, e.indices[i].name).is_some()
+}
+
+struct LiveStream {
+    pub name: str,
+    pub timestamp_field: str,
+    pub backing_indices: Vec<str>,
+}
+
+struct ResolveMatches {
+    pub indices: Vec<u64>,
+    pub aliases: Vec<str>,
+    pub streams: Vec<u64>,
+}
+
+priv fn dedup_sort_strs(move xs: Vec<str>) -> Vec<str> {
+    xs.sort_by({ a, b => a.cmp(b) })
+    let out: Vec<str> = []
+    for x in xs {
+        if out.is_empty() || out[out.len() - 1] != x {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+priv fn find_alias_idx(aliases: Vec<(str, Vec<str>)>, name: str) -> Option<u64> {
+    for i in 0..aliases.len() {
+        if aliases[i].0 == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_stream_idx(streams: Vec<LiveStream>, name: str) -> Option<u64> {
+    for i in 0..streams.len() {
+        if streams[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn check_resolve_params(expr: str, q: Vec<(str, str)>) -> () fails { seeker_core.SeekerError } {
+    let allowed: [str] = [
+        "ignore_unavailable",
+        "allow_no_indices",
+        "expand_wildcards",
+        "ignore_throttled",
+        "pretty",
+        "human",
+        "error_trace",
+        "filter_path",
+        "format",
+    ]
+    for p in q {
+        let ok = for k in allowed {
+            if p.0 == k {
+                break true
+            }
+        } else {
+            false
+        }
+        if !ok {
+            fail bad("request [/_resolve/index/$expr] contains unrecognized parameter: [${p.0}]")
+        }
+    }
+}
+
+priv fn collect_live_aliases(e: BloodseekerEngine) -> Vec<(str, Vec<str>)> {
+    let grouped: Vec<(str, Vec<str>)> = []
+    for a in e.cm.cluster.aliases {
+        if e.find(a.index) is .None {
+            continue
+        }
+        match find_alias_idx(grouped, a.alias) {
+            .Some(idx) => grouped[idx].1.push(a.index.clone()),
+            .None => grouped.push((a.alias.clone(), [a.index.clone()])),
+        }
+    }
+    let out: Vec<(str, Vec<str>)> = []
+    for g in grouped {
+        out.push((g.0.clone(), dedup_sort_strs(g.1.clone())))
+    }
+    out.sort_by({ a, b => a.0.cmp(b.0) })
+    out
+}
+
+priv fn collect_live_streams(e: BloodseekerEngine) -> Vec<LiveStream> {
+    let out: Vec<LiveStream> = []
+    for ds in e.cm.cluster.data_streams {
+        let live: Vec<str> = []
+        for b in ds.indices {
+            if e.find(b) is .Some(_) {
+                live.push(b.clone())
+            }
+        }
+        out.push(LiveStream {
+            name: ds.name.clone(),
+            timestamp_field: ds.timestamp_field.clone(),
+            backing_indices: dedup_sort_strs(move live),
+        })
+    }
+    out
+}
+
+priv fn visible_resolve_matches(
+    e: BloodseekerEngine,
+    pat: str,
+    expand: DiscoveryWildcards,
+    live_aliases: Vec<(str, Vec<str>)>,
+    live_streams: Vec<LiveStream>,
+) -> ResolveMatches {
+    let vis_indices: Vec<u64> = []
+    for i in 0..e.indices.len() {
+        let name = e.indices[i].name.clone()
+        let state_ok = if e.indices[i].closed { expand.closed } else { expand.open }
+        let hidden_ok = !is_hidden_index(e, i) || expand.hidden || pat.starts_with(".")
+        if star_glob(pat, name) && state_ok && hidden_ok {
+            vis_indices.push(i)
+        }
+    }
+    let vis_aliases: Vec<str> = []
+    for a in live_aliases {
+        if star_glob(pat, a.0) {
+            vis_aliases.push(a.0.clone())
+        }
+    }
+    let vis_streams: Vec<u64> = []
+    for si in 0..live_streams.len() {
+        if star_glob(pat, live_streams[si].name) {
+            vis_streams.push(si)
+        }
+    }
+    ResolveMatches {
+        indices: move vis_indices,
+        aliases: move vis_aliases,
+        streams: move vis_streams,
+    }
+}
+
+priv fn remove_all_u64(xs: Vec<u64>, drop_set: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in xs {
+        let drop = for d in drop_set {
+            if x == d {
+                break true
+            }
+        } else {
+            false
+        }
+        if !drop {
+            out.push(x)
+        }
+    }
+    out
+}
+
+priv fn remove_all_str(xs: Vec<str>, drop_set: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs {
+        let drop = for d in drop_set {
+            if x == d {
+                break true
+            }
+        } else {
+            false
+        }
+        if !drop {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+priv fn remove_first_u64(xs: Vec<u64>, target: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let removed = false
+    for x in xs {
+        if !removed && x == target {
+            removed = true
+            continue
+        }
+        out.push(x)
+    }
+    out
+}
+
+priv fn remove_first_str(xs: Vec<str>, target: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let removed = false
+    for x in xs {
+        if !removed && x == target {
+            removed = true
+            continue
+        }
+        out.push(x.clone())
+    }
+    out
+}
+
+/// Implements `GET /_resolve/index/{name}`.
+pub fn BloodseekerEngine.resolve_index_json(e: BloodseekerEngine, expr: str, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    check_resolve_params(expr, q)?
+    let _ = parse_strict_bool(q, "ignore_unavailable", false)?
+    let allow_no_indices = parse_strict_bool(q, "allow_no_indices", true)?
+    let _ = parse_strict_bool(q, "ignore_throttled", false)?
+    let expand = parse_discovery_wildcards(q)?
+    let wildcard_enabled = expand.open || expand.closed
+
+    let live_aliases = collect_live_aliases(e)
+    let live_streams = collect_live_streams(e)
+
+    let matched_indices: Vec<u64> = []
+    let matched_aliases: Vec<str> = []
+    let matched_streams: Vec<u64> = []
+    let has_wildcard = false
+
+    for raw in expr.split(",") {
+        let part: str = raw.clone()
+        if part.is_empty() {
+            continue
+        }
+        let is_excl = has_wildcard && part.starts_with("-")
+        if is_excl {
+            let excl: str = part[1..part.len()].clone()
+            if excl.contains("*") {
+                let rem = visible_resolve_matches(e, excl, expand, live_aliases, live_streams)
+                if rem.indices.is_empty() && rem.aliases.is_empty() && rem.streams.is_empty() && !allow_no_indices {
+                    fail seeker_core.SeekerError.index_not_found(excl)
+                }
+                matched_indices = remove_all_u64(matched_indices, rem.indices)
+                matched_aliases = remove_all_str(matched_aliases, rem.aliases)
+                matched_streams = remove_all_u64(matched_streams, rem.streams)
+            } else if e.find(excl) is .Some(idx) {
+                matched_indices = remove_first_u64(matched_indices, idx)
+            } else if find_alias_idx(live_aliases, excl).is_some() {
+                matched_aliases = remove_first_str(matched_aliases, excl)
+            } else if find_stream_idx(live_streams, excl) is .Some(sidx) {
+                matched_streams = remove_first_u64(matched_streams, sidx)
+            }
+            continue
+        }
+        if part.contains("*") && wildcard_enabled {
+            has_wildcard = true
+            let add = visible_resolve_matches(e, part, expand, live_aliases, live_streams)
+            if add.indices.is_empty() && add.aliases.is_empty() && add.streams.is_empty() && !allow_no_indices {
+                fail seeker_core.SeekerError.index_not_found(part)
+            }
+            for i in add.indices {
+                matched_indices.push(i)
+            }
+            for a in add.aliases {
+                matched_aliases.push(a.clone())
+            }
+            for si in add.streams {
+                matched_streams.push(si)
+            }
+            continue
+        }
+        if e.find(part) is .Some(idx) {
+            matched_indices.push(idx)
+        } else if find_alias_idx(live_aliases, part).is_some() {
+            matched_aliases.push(part.clone())
+        } else if find_stream_idx(live_streams, part) is .Some(sidx) {
+            matched_streams.push(sidx)
+        }
+    }
+
+    let index_entries: Vec<(str, u64)> = []
+    for i in matched_indices {
+        index_entries.push((e.indices[i].name.clone(), i))
+    }
+    index_entries.sort_by({ a, b => a.0.cmp(b.0) })
+
+    matched_aliases.sort_by({ a, b => a.cmp(b) })
+
+    let stream_entries: Vec<(str, u64)> = []
+    for si in matched_streams {
+        stream_entries.push((live_streams[si].name.clone(), si))
+    }
+    stream_entries.sort_by({ a, b => a.0.cmp(b.0) })
+
+    let indices_json: Vec<seeker_core.JsonVal> = []
+    for entry in index_entries {
+        let idx = entry.1
+        let name = entry.0.clone()
+        let attrs: Vec<str> = []
+        if e.indices[idx].closed {
+            attrs.push("closed")
+        }
+        if is_hidden_index(e, idx) {
+            attrs.push("hidden")
+        }
+        if !e.indices[idx].closed {
+            attrs.push("open")
+        }
+        attrs.sort_by({ a, b => a.cmp(b) })
+
+        let idx_aliases: Vec<str> = []
+        for a in live_aliases {
+            if a.1.contains(name) {
+                idx_aliases.push(a.0.clone())
+            }
+        }
+        let obj = jo([("name", js(name))])
+        if !idx_aliases.is_empty() {
+            obj.set_field("aliases", str_list_json(dedup_sort_strs(move idx_aliases)))
+        }
+        obj.set_field("attributes", str_list_json(attrs))
+        if backing_stream_of(e.cm.cluster, name) is .Some(ds_name) {
+            obj.set_field("data_stream", js(ds_name))
+        }
+        indices_json.push(move obj)
+    }
+
+    let aliases_json: Vec<seeker_core.JsonVal> = []
+    for alias_name in matched_aliases {
+        if find_alias_idx(live_aliases, alias_name) is .Some(ai) {
+            aliases_json.push(jo([
+                ("name", js(alias_name)),
+                ("indices", str_list_json(live_aliases[ai].1.clone())),
+            ]))
+        }
+    }
+
+    let streams_json: Vec<seeker_core.JsonVal> = []
+    for se in stream_entries {
+        let ds = live_streams[se.1]
+        streams_json.push(jo([
+            ("name", js(ds.name)),
+            ("backing_indices", str_list_json(ds.backing_indices)),
+            ("timestamp_field", js(ds.timestamp_field)),
+        ]))
+    }
+
+    jo([
+        ("indices", ja(move indices_json)),
+        ("aliases", ja(move aliases_json)),
+        ("data_streams", ja(move streams_json)),
+    ])
+}
