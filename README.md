@@ -8,7 +8,7 @@
   A distributed search, analytics and vector engine with an Elasticsearch 8.x / OpenSearch 2.x style REST API, written from scratch in <a href="https://github.com/anomalyco/blood">Blood</a> <code>0.0.28</code>.
 </p>
 
-**Benchmark (`02d1b27`, Blood `0.0.26`):** **31 ms** cold startup, **694 MiB** peak RSS (**5× lower** than OpenSearch 2.19.2), **2.8×–3.1×** faster indexing, **1.7×–6.8×** lower search/aggregation p50 latency, and exact totals across 12/12 catalogue queries with **1.000** BM25 score parity on all 11 matching queries ([full benchmark method, breakdown and limits](docs/benchmarks.md)).
+**Benchmark (`09ac117`, Blood `0.0.28`):** **33 ms** cold startup, **643 MiB** peak RSS (**5.4× lower** than OpenSearch 2.19.2), **2.7×–3.5×** faster indexing, **1.6×–5.8×** lower search/aggregation p50 latency, and exact totals across 12/12 catalogue queries with **1.000** BM25 score parity on all 11 matching queries ([full benchmark method, breakdown and limits](docs/benchmarks.md)).
 
 > **Status: young.** `v1.0.0` is tagged and `main` has moved on since. It is not a full drop-in replacement for OpenSearch or Elasticsearch: some routes and options differ or are missing, and Blood itself is young. Keep your source cluster and data until you have checked your own workload. Read [the destructive gaps](docs/api-compatibility.md#destructive-gaps-read-before-writing) and [the limits](docs/api-compatibility.md#known-limits) first.
 >
@@ -18,7 +18,7 @@ Bloodseeker is an independent project. It is not affiliated with or endorsed by 
 
 ## Capabilities
 
-In a single ~8.9 MiB native binary:
+In a single ~9.2 MiB native binary:
 
 - Query DSL with Lucene-parity BM25 and graph-aware `match` / `match_phrase` scoring, OpenSearch analyzer defaults and query-time overrides, highlighting, suggesters, and `_termvectors` / `_mtermvectors`.
 - Full metric, bucket, nested, and pipeline aggregations with shard-exact reduction and shared filter caching.
@@ -30,17 +30,18 @@ In a single ~8.9 MiB native binary:
 
 ## Benchmarks
 
-Matched single-store catalogue benchmark (`02d1b27`, Blood `0.0.26`, 12,338 documents / 333,521 indexed incl. nested, 4 CPUs / 8 GiB RAM, 3 GiB JVM heaps):
+Matched single-store catalogue benchmark (`09ac117`, Blood `0.0.28`, 12,338 documents / 333,521 indexed incl. nested, 4 CPUs / 8 GiB RAM, 3 GiB JVM heaps):
 
-| Metric | Bloodseeker `02d1b27` | OpenSearch `2.19.2` | Elasticsearch `8.17.4` |
+| Metric | Bloodseeker `09ac117` | OpenSearch `2.19.2` | Elasticsearch `8.17.4` |
 | --- | ---: | ---: | ---: |
-| Cold startup | **31.2 ms** | 11,040.7 ms | 22,741.1 ms |
-| Full indexing | **33.71 s** | 93.83 s | 103.01 s |
-| Peak RSS (`VmHWM`) | **694 MiB** | 3,460 MiB | —\* |
-| Faceted grid, 2 filters (p50 / p95 ms) | **6.45 / 13.00** | 25.18 / 30.83 | 21.49 / 31.12 |
-| Search without aggs (p50 / p95 ms) | **2.00 / 3.29** | 13.65 / 16.66 | 13.47 / 18.81 |
-| `_count` (p50 / p95 ms) | **1.06 / 1.45** | 6.77 / 8.28 | 6.48 / 10.05 |
-| Cached repeat (runs 2–5 ms) | **0.65–1.04** | 13.77–21.78 | 23.02–31.66 |
+| Cold startup | **33.4 ms** | 10,110.9 ms | 21,662.4 ms |
+| Full indexing | **31.10 s** | 109.92 s | 84.41 s |
+| Peak RSS (`VmHWM`) | **643 MiB** | 3,456 MiB | —\* |
+| Faceted grid, 2 filters (p50 / p95 ms) | **8.88 / 12.65** | 26.26 / 30.60 | 24.79 / 33.83 |
+| Search without aggs (p50 / p95 ms) | **2.26 / 3.33** | 12.30 / 20.02 | 13.09 / 19.74 |
+| `_count` (p50 / p95 ms) | **1.69 / 2.05** | 6.35 / 8.99 | 7.01 / 8.18 |
+| Unseen nested range (first / repeat p50 ms) | **9.23 / 8.98** | 34.08 / 22.51 | 24.07 / 24.86 |
+| Cached repeat (runs 2–5 ms) | **0.98–1.04** | 13.98–27.61 | 16.22–30.96 |
 | BM25 score parity (12 queries) | **1.000** (12/12 exact hits) | baseline | — |
 
 \* Launcher wrapper did not expose child JVM peak RSS; both Java engines used `3 GiB` heaps.
