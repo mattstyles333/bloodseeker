@@ -1153,32 +1153,68 @@ priv fn merge_table(sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet
     .Some(move out)
 }
 
-priv fn term_less(fields: [FieldIndex], next: [u64], a: u64, b: u64) -> bool {
-    let ia = next[a]
-    let ib = next[b]
-    let a_from = fields[a].term_off[ia].to_u64()
-    let a_to = fields[a].term_off[ia + 1].to_u64()
-    let b_from = fields[b].term_off[ib].to_u64()
-    let b_to = fields[b].term_off[ib + 1].to_u64()
-    let cmp = compare_bytes(fields[a].term_bytes[a_from..a_to], fields[b].term_bytes[b_from..b_to])
+const MERGE_PAR_TERMS: u64 = 32768
+const MERGE_PAR_PARTS: u64 = 4
+
+@derive(Copy)
+priv struct TermCursor {
+    idx: u64,
+    end: u64,
+    from: u64,
+    to: u64,
+    prefix: u64,
+}
+
+/// Packs up to eight bytes from `from` into the high bytes, zero-padded on the right.
+priv fn prefix_be64(bytes: [u8], from: u64, to: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..8 {
+        out = out << 8
+        if from + i < to {
+            out |= bytes[from + i].to_u64()
+        }
+    }
+    out
+}
+
+priv fn load_cursor(field: FieldIndex, idx: u64, end: u64) -> TermCursor {
+    if idx >= end {
+        return TermCursor { idx, end, from: 0, to: 0, prefix: 0 }
+    }
+    let from = field.term_off[idx].to_u64()
+    let to = field.term_off[idx + 1].to_u64()
+    let prefix = prefix_be64(field.term_bytes.view_of(), from, to)
+    TermCursor { idx, end, from, to, prefix }
+}
+
+priv fn term_less(fields: [FieldIndex], cur: [TermCursor], a: u64, b: u64) -> bool {
+    let ca = cur[a]
+    let cb = cur[b]
+    if ca.prefix != cb.prefix {
+        return ca.prefix < cb.prefix
+    }
+    let cmp = compare_bytes(fields[a].term_bytes[ca.from..ca.to], fields[b].term_bytes[cb.from..cb.to])
     cmp < 0 || (cmp == 0 && a < b)
 }
 
-priv fn term_eq(fields: [FieldIndex], next: [u64], a: u64, b: u64) -> bool {
-    let ia = next[a]
-    let ib = next[b]
-    let a_from = fields[a].term_off[ia].to_u64()
-    let a_to = fields[a].term_off[ia + 1].to_u64()
-    let b_from = fields[b].term_off[ib].to_u64()
-    let b_to = fields[b].term_off[ib + 1].to_u64()
-    compare_bytes(fields[a].term_bytes[a_from..a_to], fields[b].term_bytes[b_from..b_to]) == 0
+priv fn term_eq(fields: [FieldIndex], cur: [TermCursor], a: u64, b: u64) -> bool {
+    let ca = cur[a]
+    let cb = cur[b]
+    let len = ca.to - ca.from
+    if ca.prefix != cb.prefix || len != cb.to - cb.from {
+        return false
+    }
+    if len <= 8 {
+        return true
+    }
+    compare_bytes(fields[a].term_bytes[ca.from..ca.to], fields[b].term_bytes[cb.from..cb.to]) == 0
 }
 
-priv fn term_heap_up(fields: [FieldIndex], next: [u64], mut heap: Vec<u64>, at: u64) {
+priv fn term_heap_up(fields: [FieldIndex], cur: [TermCursor], mut heap: Vec<u64>, at: u64) {
     let pos = at
     while pos > 0 {
         let parent = (pos - 1) / 2
-        if term_less(fields, next, heap[pos], heap[parent]) {
+        if term_less(fields, cur, heap[pos], heap[parent]) {
             heap.swap(pos, parent)
             pos = parent
         } else {
@@ -1187,7 +1223,7 @@ priv fn term_heap_up(fields: [FieldIndex], next: [u64], mut heap: Vec<u64>, at: 
     }
 }
 
-priv fn term_heap_down(fields: [FieldIndex], next: [u64], mut heap: Vec<u64>, at: u64) {
+priv fn term_heap_down(fields: [FieldIndex], cur: [TermCursor], mut heap: Vec<u64>, at: u64) {
     let pos = at
     while true {
         let left = pos * 2 + 1
@@ -1196,10 +1232,10 @@ priv fn term_heap_down(fields: [FieldIndex], next: [u64], mut heap: Vec<u64>, at
         }
         let right = left + 1
         let smallest = left
-        if right < heap.len() && term_less(fields, next, heap[right], heap[left]) {
+        if right < heap.len() && term_less(fields, cur, heap[right], heap[left]) {
             smallest = right
         }
-        if term_less(fields, next, heap[smallest], heap[pos]) {
+        if term_less(fields, cur, heap[smallest], heap[pos]) {
             heap.swap(smallest, pos)
             pos = smallest
         } else {
@@ -1208,7 +1244,7 @@ priv fn term_heap_down(fields: [FieldIndex], next: [u64], mut heap: Vec<u64>, at
     }
 }
 
-priv fn term_heap_pop(fields: [FieldIndex], next: [u64], mut heap: Vec<u64>) -> u64 {
+priv fn term_heap_pop(fields: [FieldIndex], cur: [TermCursor], mut heap: Vec<u64>) -> u64 {
     let top = heap[0]
     let last = heap.len() - 1
     if last > 0 {
@@ -1216,9 +1252,109 @@ priv fn term_heap_pop(fields: [FieldIndex], next: [u64], mut heap: Vec<u64>) -> 
     }
     heap.truncate(last)
     if last > 0 {
-        term_heap_down(fields, next, mut heap, 0)
+        term_heap_down(fields, cur, mut heap, 0)
     }
     top
+}
+
+/// The first term of `field` not below `pivot`.
+priv fn field_lower_bound(field: FieldIndex, pivot: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi = field.term_count()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let from = field.term_off[mid].to_u64()
+        let to = field.term_off[mid + 1].to_u64()
+        if compare_bytes(field.term_bytes.view_of()[from..to], pivot) < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Quantile boundaries sampled from the largest source dictionary.
+priv fn pick_merge_pivots(field: FieldIndex) -> Vec<Vec<u8>> {
+    let pivots: Vec<Vec<u8>> = []
+    let n = field.term_count()
+    if n == 0 {
+        return pivots
+    }
+    for q in 1..=3 {
+        let idx = n * q / 4
+        if idx >= n {
+            continue
+        }
+        let from = field.term_off[idx].to_u64()
+        let to = field.term_off[idx + 1].to_u64()
+        let key = field.term_bytes.view_of()[from..to]
+        let increasing = pivots.is_empty() || compare_bytes(pivots[pivots.len() - 1].view_of(), key) < 0
+        if increasing {
+            let owned: Vec<u8> = []
+            owned.push_bytes(key)
+            pivots.push(move owned)
+        }
+    }
+    pivots
+}
+
+priv fn merge_anchor(fields: [FieldIndex]) -> u64 {
+    let best: u64 = 0
+    let best_n: u64 = 0
+    for k in 0..fields.len() {
+        let n = fields[k].term_count()
+        if k == 0 || n > best_n {
+            best = k
+            best_n = n
+        }
+    }
+    best
+}
+
+/// Disjoint `[lo, hi)` term ranges for every source under `pivots`.
+priv fn merge_range_specs(fields: [FieldIndex], pivots: [Vec<u8>]) -> Vec<(Vec<u64>, Vec<u64>)> {
+    let specs: Vec<(Vec<u64>, Vec<u64>)> = Vec.with_capacity(pivots.len() + 1)
+    for r in 0..pivots.len() + 1 {
+        let lo: Vec<u64> = Vec.with_capacity(fields.len())
+        let hi: Vec<u64> = Vec.with_capacity(fields.len())
+        for k in 0..fields.len() {
+            let a = if r == 0 { 0 } else { field_lower_bound(fields[k], pivots[r - 1].view_of()) }
+            let b = if r == pivots.len() { fields[k].term_count() } else { field_lower_bound(fields[k], pivots[r].view_of()) }
+            lo.push(a)
+            hi.push(b)
+        }
+        specs.push((move lo, move hi))
+    }
+    specs
+}
+
+priv fn init_term_buffers(fields: [FieldIndex], lo: [u64], hi: [u64], mut out: FieldIndex) {
+    let total_terms: u64 = 0
+    let total_term_bytes: u64 = 0
+    let total_posts: u64 = 0
+    for k in 0..fields.len() {
+        let a = lo[k]
+        let b = hi[k]
+        if a >= b {
+            continue
+        }
+        total_terms += b - a
+        total_term_bytes += fields[k].term_off[b].to_u64() - fields[k].term_off[a].to_u64()
+        total_posts += fields[k].term_end(b - 1) - fields[k].term_start[a].to_u64()
+    }
+    out.term_bytes = Vec.with_capacity(total_term_bytes)
+    out.term_off = Vec.with_capacity(total_terms + 1)
+    out.term_off.push(0)
+    out.term_df = Vec.with_capacity(total_terms)
+    out.term_start = Vec.with_capacity(total_terms)
+    out.posts = Vec.with_capacity(total_posts)
+}
+
+priv fn advance_source(fields: [FieldIndex], mut cursors: Vec<TermCursor>, mut next: Vec<u64>, k: u64) {
+    next[k] += 1
+    let end = cursors[k].end
+    cursors[k] = load_cursor(fields[k], next[k], end)
 }
 
 /// Whether source field ranges are strictly ascending, allowing the disjoint merge fast path.
@@ -1379,31 +1515,19 @@ priv fn merge_terms_fallback(fields: [FieldIndex], live: [std.BitSet], source_id
 }
 
 /// Walks the sorted dictionaries together and copies live postings without decoding them.
-priv fn merge_terms(fields: [FieldIndex], live: [std.BitSet], source_idx: [u64], untouched: [bool], mut out: FieldIndex) {
-    let total_terms: u64 = 0
-    let total_term_bytes: u64 = 0
-    let total_posts: u64 = 0
-    for f in fields {
-        total_terms += f.term_df.len()
-        total_term_bytes += f.term_bytes.len()
-        total_posts += f.posts.len()
-    }
-    out.term_bytes = Vec.with_capacity(total_term_bytes)
-    out.term_off = Vec.with_capacity(total_terms + 1)
-    out.term_off.push(0)
-    out.term_df = Vec.with_capacity(total_terms)
-    out.term_start = Vec.with_capacity(total_terms)
-    out.posts = Vec.with_capacity(total_posts)
-    let disjoint_ascending = fields_disjoint_rising(fields)
-    let next: Vec<u64> = []
-    for _ in fields {
-        next.push(0)
+priv fn merge_terms_range(fields: [FieldIndex], live: [std.BitSet], source_idx: [u64], untouched: [bool], disjoint_ascending: bool, lo: [u64], hi: [u64], mut out: FieldIndex) {
+    init_term_buffers(fields, lo, hi, mut out)
+    let cursors: Vec<TermCursor> = Vec.with_capacity(fields.len())
+    let next: Vec<u64> = Vec.with_capacity(fields.len())
+    for k in 0..fields.len() {
+        cursors.push(load_cursor(fields[k], lo[k], hi[k]))
+        next.push(lo[k])
     }
     let heap: Vec<u64> = Vec.with_capacity(fields.len())
     for k in 0..fields.len() {
-        if fields[k].term_count() > 0 {
+        if next[k] < hi[k] {
             heap.push(k)
-            term_heap_up(fields, next.view_of(), mut heap, heap.len() - 1)
+            term_heap_up(fields, cursors.view_of(), mut heap, heap.len() - 1)
         }
     }
     let matched: Vec<u64> = []
@@ -1412,38 +1536,107 @@ priv fn merge_terms(fields: [FieldIndex], live: [std.BitSet], source_idx: [u64],
     let data: Vec<u8> = []
     while !heap.is_empty() {
         let win_k = heap[0]
-        let win_idx = next[win_k]
-        let win_from = fields[win_k].term_off[win_idx].to_u64()
-        let win_to = fields[win_k].term_off[win_idx + 1].to_u64()
-        let win_bytes = fields[win_k].term_bytes[win_from..win_to]
-        let has_tie = (heap.len() > 1 && term_eq(fields, next.view_of(), heap[1], win_k)) || (heap.len() > 2 && term_eq(fields, next.view_of(), heap[2], win_k))
+        let win_cur = cursors[win_k]
+        let win_bytes = fields[win_k].term_bytes[win_cur.from..win_cur.to]
+        let has_tie = (heap.len() > 1 && term_eq(fields, cursors.view_of(), heap[1], win_k)) || (heap.len() > 2 && term_eq(fields, cursors.view_of(), heap[2], win_k))
         if !has_tie {
-            if !emit_single_term(fields, live, source_idx, untouched, win_k, win_idx, win_bytes, mut data, mut out) {
+            if !emit_single_term(fields, live, source_idx, untouched, win_k, win_cur.idx, win_bytes, mut data, mut out) {
                 matched.clear()
                 matched.push(win_k)
                 merge_terms_fallback(fields, live, source_idx, untouched, matched.view_of(), next.view_of(), win_bytes, mut hits, mut data, mut out)
             }
-            next[win_k] += 1
-            if next[win_k] < fields[win_k].term_count() {
-                term_heap_down(fields, next.view_of(), mut heap, 0)
+            advance_source(fields, mut cursors, mut next, win_k)
+            if next[win_k] < hi[win_k] {
+                term_heap_down(fields, cursors.view_of(), mut heap, 0)
             } else {
-                let _ = term_heap_pop(fields, next.view_of(), mut heap)
+                let _ = term_heap_pop(fields, cursors.view_of(), mut heap)
             }
         } else {
             matched.clear()
-            while !heap.is_empty() && term_eq(fields, next.view_of(), heap[0], win_k) {
-                matched.push(term_heap_pop(fields, next.view_of(), mut heap))
+            while !heap.is_empty() && term_eq(fields, cursors.view_of(), heap[0], win_k) {
+                matched.push(term_heap_pop(fields, cursors.view_of(), mut heap))
             }
             if !(disjoint_ascending && try_merge_disjoint_terms(fields, live, source_idx, untouched, matched.view_of(), next.view_of(), win_bytes, mut data, mut out)) {
                 merge_terms_fallback(fields, live, source_idx, untouched, matched.view_of(), next.view_of(), win_bytes, mut hits, mut data, mut out)
             }
             for k in matched {
-                next[k] += 1
-                if next[k] < fields[k].term_count() {
+                advance_source(fields, mut cursors, mut next, k)
+                if next[k] < hi[k] {
                     heap.push(k)
-                    term_heap_up(fields, next.view_of(), mut heap, heap.len() - 1)
+                    term_heap_up(fields, cursors.view_of(), mut heap, heap.len() - 1)
                 }
             }
         }
     }
+}
+
+priv fn merge_terms_serial(fields: [FieldIndex], live: [std.BitSet], source_idx: [u64], untouched: [bool], disjoint_ascending: bool, mut out: FieldIndex) {
+    let lo: Vec<u64> = Vec.filled(fields.len(), 0)
+    let hi: Vec<u64> = Vec.with_capacity(fields.len())
+    for f in fields {
+        hi.push(f.term_count())
+    }
+    merge_terms_range(fields, live, source_idx, untouched, disjoint_ascending, lo.view_of(), hi.view_of(), mut out)
+}
+
+priv fn merge_terms_part(fields: [FieldIndex], live: [std.BitSet], source_idx: [u64], untouched: [bool], disjoint_ascending: bool, lo: [u64], hi: [u64]) -> FieldIndex {
+    let out = FieldIndex.new("")
+    merge_terms_range(fields, live, source_idx, untouched, disjoint_ascending, lo, hi, mut out)
+    out
+}
+
+priv fn concat_term_parts(parts: [FieldIndex], mut out: FieldIndex) {
+    let sum_terms: u64 = 0
+    let sum_term_bytes: u64 = 0
+    let sum_posts: u64 = 0
+    for part in parts {
+        sum_terms += part.term_df.len()
+        sum_term_bytes += part.term_bytes.len()
+        sum_posts += part.posts.len()
+    }
+    assert sum_term_bytes <= 0xFFFFFFFF && sum_posts <= 0xFFFFFFFF
+    out.term_bytes = Vec.with_capacity(sum_term_bytes)
+    out.term_off = Vec.with_capacity(sum_terms + 1)
+    out.term_off.push(0)
+    out.term_df = Vec.with_capacity(sum_terms)
+    out.term_start = Vec.with_capacity(sum_terms)
+    out.posts = Vec.with_capacity(sum_posts)
+    for part in parts {
+        let base_tb = out.term_bytes.len().to_u32()
+        let base_posts = out.posts.len().to_u32()
+        out.term_bytes.push_bytes(part.term_bytes.view_of())
+        out.posts.push_bytes(part.posts.view_of())
+        for i in 0..part.term_df.len() {
+            out.term_off.push(base_tb + part.term_off[i + 1])
+            out.term_df.push(part.term_df[i])
+            out.term_start.push(base_posts + part.term_start[i])
+        }
+    }
+}
+
+priv fn merge_terms(fields: [FieldIndex], live: [std.BitSet], source_idx: [u64], untouched: [bool], mut out: FieldIndex) needs { std.tasks.Tasks } {
+    let total_terms: u64 = 0
+    for f in fields {
+        total_terms += f.term_df.len()
+    }
+    let disjoint_ascending = fields_disjoint_rising(fields)
+    if fields.len() < 2 || total_terms < MERGE_PAR_TERMS {
+        merge_terms_serial(fields, live, source_idx, untouched, disjoint_ascending, mut out)
+        return
+    }
+    let anchor = merge_anchor(fields)
+    if fields[anchor].term_count() < MERGE_PAR_PARTS * 2 {
+        merge_terms_serial(fields, live, source_idx, untouched, disjoint_ascending, mut out)
+        return
+    }
+    let pivots = pick_merge_pivots(fields[anchor])
+    if pivots.is_empty() {
+        merge_terms_serial(fields, live, source_idx, untouched, disjoint_ascending, mut out)
+        return
+    }
+    let specs = merge_range_specs(fields, pivots.view_of())
+    let parts = std.tasks.par_map(specs.view_of(), { spec =>
+        merge_terms_part(fields, live, source_idx, untouched, disjoint_ascending, spec.0.view_of(), spec.1.view_of())
+    })
+    concat_term_parts(parts.view_of(), mut out)
 }

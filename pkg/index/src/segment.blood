@@ -100,6 +100,10 @@ fn MemSegment.add_doc(mut s: MemSegment, move d: StoredDoc) {
     s.docs.push(d)
 }
 
+fn MemSegment.note_doc_id(mut s: MemSegment, id: str) {
+    s.bloom.insert_bytes(std.bytes.of_str(id).view_of())
+}
+
 /// Documents must be added in ascending `doc_id` order.
 fn MemSegment.add_posting(mut s: MemSegment, field: u64, term: str, doc_id: u32, payload: [u8]) {
     let next = s.building[field].terms.len()
@@ -173,70 +177,168 @@ fn FieldIndex.add_term(mut f: FieldIndex, term: [u8], df: u32, data: [u8]) {
     f.posts.push_bytes(data)
 }
 
-priv fn seal_one_field(move f: FieldIndex, move b: FieldBuild) -> FieldIndex {
+const SEAL_PAR_TERMS: u64 = 16384
+const SEAL_PAR_BUCKETS: u64 = 4
+
+priv fn prep_term_output(entries: [(str, u64)], b: FieldBuild, mut out: FieldIndex) {
+    let total_terms = entries.len()
+    let term_len: u64 = 0
+    let post_len: u64 = 0
+    for o in 0..total_terms {
+        term_len += entries[o].0.len()
+        let t = entries[o].1
+        post_len += if b.terms[t].df == 1 {
+            b.first_end(t) - b.terms[t].start
+        } else {
+            b.repeated[b.terms[t].more].len()
+        }
+    }
+    out.term_bytes = Vec.with_capacity(term_len)
+    out.term_off = Vec.with_capacity(total_terms + 1)
+    out.term_off.push(0)
+    out.term_df = Vec.with_capacity(total_terms)
+    out.term_start = Vec.with_capacity(total_terms)
+    out.posts = Vec.with_capacity(post_len)
+}
+
+priv fn emit_ordered_entries(entries: [(str, u64)], mut b: FieldBuild, mut out: FieldIndex) {
+    for o in 0..entries.len() {
+        let t = entries[o].1
+        let df = b.terms[t].df
+        let tb: [u8] = entries[o].0
+        if df == 1 {
+            let start = b.terms[t].start
+            let end = b.first_end(t)
+            out.add_term(tb, df, b.first[start..end])
+        } else {
+            // Taken, so each posting buffer is freed as soon as it is copied.
+            let data = std.mem.take(mut b.repeated[b.terms[t].more])
+            out.add_term(tb, df, data.view_of())
+        }
+    }
+}
+
+priv fn finish_sealed_field(move out: FieldIndex) -> FieldIndex {
+    let f = out
+    f.order()
+    f.dv.compact_to_ords()
+    f
+}
+
+priv fn finish_serial_order(move order: Vec<(str, u64)>, move b: FieldBuild, move out: FieldIndex) -> FieldIndex {
+    if !order.is_empty() {
+        prep_term_output(order.view_of(), b, mut out)
+        order.sort_unstable()
+        emit_ordered_entries(order.view_of(), mut b, mut out)
+    }
+    finish_sealed_field(move out)
+}
+
+fn seal_one_field_serial(move f: FieldIndex, move b: FieldBuild) -> FieldIndex {
     let out = f
     // Moved out, so no term is copied; each entry's value is its index in `terms`.
     let order = std.mem.take(mut b.term_at).into_entries()
-    if !order.is_empty() {
-        let term_len: u64 = 0
-        let post_len: u64 = 0
-        for o in 0..order.len() {
-            term_len += order[o].0.len()
-            let t = order[o].1
-            post_len += if b.terms[t].df == 1 {
-                b.first_end(t) - b.terms[t].start
-            } else {
-                b.repeated[b.terms[t].more].len()
-            }
+    finish_serial_order(move order, move b, move out)
+}
+
+priv fn pick_seal_pivots(order: [(str, u64)]) -> Vec<str> {
+    let n = order.len()
+    let count = std.num.min(64, n)
+    let idxs: Vec<u64> = Vec.with_capacity(count)
+    for s in 0..count {
+        idxs.push(s * n / count)
+    }
+    idxs.sort_by({ a, b => std.text.cmp(order[a].0, order[b].0) })
+    let pivots: Vec<str> = []
+    for q in 1..SEAL_PAR_BUCKETS {
+        let pos = count * q / SEAL_PAR_BUCKETS
+        if pos >= count {
+            continue
         }
-        order.sort_unstable()
-        out.term_bytes = Vec.with_capacity(term_len)
-        out.term_off = Vec.with_capacity(order.len() + 1)
-        out.term_off.push(0)
-        out.term_df = Vec.with_capacity(order.len())
-        out.term_start = Vec.with_capacity(order.len())
-        out.posts = Vec.with_capacity(post_len)
-        for o in 0..order.len() {
-            let t = order[o].1
-            let df = b.terms[t].df
-            let tb: [u8] = order[o].0
-            if df == 1 {
-                let start = b.terms[t].start
-                let end = b.first_end(t)
-                out.add_term(tb, df, b.first[start..end])
-            } else {
-                // Taken, so each posting buffer is freed as soon as it is copied.
-                let data = std.mem.take(mut b.repeated[b.terms[t].more])
-                out.add_term(tb, df, data.view_of())
-            }
+        let key = order[idxs[pos]].0
+        if pivots.is_empty() || std.text.cmp(pivots[pivots.len() - 1], key) is .Less {
+            pivots.push(key.clone())
         }
     }
-    out.order()
-    out.dv.compact_to_ords()
-    out
+    pivots
+}
+
+priv fn seal_bucket_of(key: str, pivots: [str]) -> u64 {
+    let b: u64 = 0
+    for p in 0..pivots.len() {
+        if std.text.cmp(key, pivots[p]) is .Less {
+            break
+        }
+        b = p + 1
+    }
+    b
+}
+
+priv fn partition_terms(mut order: Vec<(str, u64)>, pivots: [str]) -> Vec<Vec<(str, u64)>> {
+    let buckets: Vec<Vec<(str, u64)>> = Vec.with_capacity(pivots.len() + 1)
+    for _ in 0..pivots.len() + 1 {
+        buckets.push([])
+    }
+    for i in 0..order.len() {
+        let which = seal_bucket_of(order[i].0, pivots)
+        let entry = std.mem.replace(mut order[i], ("", 0))
+        buckets[which].push(move entry)
+    }
+    buckets
+}
+
+fn seal_one_field_par(move f: FieldIndex, move b: FieldBuild) -> FieldIndex needs { std.tasks.Tasks } {
+    let out = f
+    let order = std.mem.take(mut b.term_at).into_entries()
+    if order.len() < SEAL_PAR_TERMS {
+        return finish_serial_order(move order, move b, move out)
+    }
+    prep_term_output(order.view_of(), b, mut out)
+    let pivots = pick_seal_pivots(order.view_of())
+    let buckets = partition_terms(mut order, pivots.view_of())
+    let slots: Vec<std.sync.Shared<std.sync.Mutex<Option<Vec<(str, u64)>>>>> = Vec.with_capacity(buckets.len())
+    for i in 0..buckets.len() {
+        let bucket = std.mem.replace(mut buckets[i], [])
+        slots.push(std.sync.Shared.new_mutex(Option.Some(move bucket)))
+    }
+    let ran = std.tasks.par_map(slots.view_of(), { slot =>
+        std.sync.Shared.with_mutex(slot, { state =>
+            let .Some(bucket) = std.mem.replace(mut state, Option.None) else { return Option.None }
+            bucket.sort_unstable()
+            Option.Some(move bucket)
+        })
+    })
+    std.Vec.drain_with(move slots, { move h => std.sync.Shared.release_mutex(move h) })
+    for i in 0..ran.len() {
+        let .Some(bucket) = std.mem.replace(mut ran[i], Option.None) else { continue }
+        emit_ordered_entries(bucket.view_of(), mut b, mut out)
+    }
+    finish_sealed_field(move out)
 }
 
 /// Sorts the dictionary and the range arrays once all documents are in.
 fn MemSegment.seal(mut s: MemSegment) needs { std.tasks.Tasks } {
     let building = std.mem.take(mut s.building)
-    let non_empty: u64 = 0
-    let total_terms: u64 = 0
+    let small_indices: Vec<u64> = []
+    let huge_indices: Vec<u64> = []
+    let small_non_empty: u64 = 0
+    let small_total_terms: u64 = 0
     for i in 0..building.len() {
         let n = building[i].terms.len()
-        if n > 0 {
-            non_empty += 1
-            total_terms += n
+        if n >= SEAL_PAR_TERMS {
+            huge_indices.push(i)
+        } else {
+            small_indices.push(i)
+            if n > 0 {
+                small_non_empty += 1
+                small_total_terms += n
+            }
         }
     }
-    if non_empty < 2 || total_terms < 4096 {
-        for i in 0..building.len() {
-            let f = std.mem.replace(mut s.fields[i], FieldIndex.new(""))
-            let b = std.mem.replace(mut building[i], FieldBuild { term_at: Map.new(), terms: [], first: [], repeated: [] })
-            s.fields[i] = seal_one_field(move f, move b)
-        }
-    } else {
-        let slots: Vec<std.sync.Shared<std.sync.Mutex<Option<(FieldIndex, FieldBuild)>>>> = Vec.with_capacity(s.fields.len())
-        for i in 0..s.fields.len() {
+    if small_non_empty >= 2 && small_total_terms >= 4096 {
+        let slots: Vec<std.sync.Shared<std.sync.Mutex<Option<(FieldIndex, FieldBuild)>>>> = Vec.with_capacity(small_indices.len())
+        for k in 0..small_indices.len() {
+            let i = small_indices[k]
             let f = std.mem.replace(mut s.fields[i], FieldIndex.new(""))
             let b = std.mem.replace(mut building[i], FieldBuild { term_at: Map.new(), terms: [], first: [], repeated: [] })
             slots.push(std.sync.Shared.new_mutex(Option.Some((f, b))))
@@ -245,14 +347,27 @@ fn MemSegment.seal(mut s: MemSegment) needs { std.tasks.Tasks } {
             std.sync.Shared.with_mutex(slot, { state =>
                 let .Some(pair) = std.mem.replace(mut state, Option.None) else { return Option.None }
                 let (f, b) = move pair
-                Option.Some(seal_one_field(move f, move b))
+                Option.Some(seal_one_field_serial(move f, move b))
             })
         })
-        for i in 0..ran.len() {
-            let .Some(sealed) = std.mem.replace(mut ran[i], Option.None) else { continue }
-            s.fields[i] = move sealed
-        }
         std.Vec.drain_with(move slots, { move h => std.sync.Shared.release_mutex(move h) })
+        for k in 0..ran.len() {
+            let .Some(sealed) = std.mem.replace(mut ran[k], Option.None) else { continue }
+            s.fields[small_indices[k]] = move sealed
+        }
+    } else {
+        for k in 0..small_indices.len() {
+            let i = small_indices[k]
+            let f = std.mem.replace(mut s.fields[i], FieldIndex.new(""))
+            let b = std.mem.replace(mut building[i], FieldBuild { term_at: Map.new(), terms: [], first: [], repeated: [] })
+            s.fields[i] = seal_one_field_serial(move f, move b)
+        }
+    }
+    for k in 0..huge_indices.len() {
+        let i = huge_indices[k]
+        let f = std.mem.replace(mut s.fields[i], FieldIndex.new(""))
+        let b = std.mem.replace(mut building[i], FieldBuild { term_at: Map.new(), terms: [], first: [], repeated: [] })
+        s.fields[i] = seal_one_field_par(move f, move b)
     }
     s.compact_nested()
 }
