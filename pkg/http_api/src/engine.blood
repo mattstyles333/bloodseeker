@@ -636,8 +636,11 @@ pub fn BloodseekerEngine.create_index(mut e: BloodseekerEngine, name: str, body:
             if a.filter is .Some(f) {
                 spec.set_field("filter", f.clone())
             }
-            if a.routing is .Some(r) {
-                spec.set_field("routing", js(r))
+            if a.index_routing is .Some(r) {
+                spec.set_field("index_routing", js(r))
+            }
+            if a.search_routing is .Some(r) {
+                spec.set_field("search_routing", js(r))
             }
             if a.is_write_index {
                 spec.set_field("is_write_index", jb(true))
@@ -780,9 +783,9 @@ fn BloodseekerEngine.touch(mut e: BloodseekerEngine, i: u64, s: u64) {
     let _ = e.indices[i].touched.insert(s)
 }
 
-/// The existing index a refused explicit-id `index` write was routed to. `None` when the write
-/// would have been turned away before a shard, or takes a pipeline. Creates nothing.
-priv fn BloodseekerEngine.refused_target(e: BloodseekerEngine, a: WriteArgs) -> Option<u64> {
+/// The existing index and effective routing for a refused explicit-id `index` write.
+/// `None` when the write would have been turned away before a shard, fails alias routing, or takes a pipeline. Creates nothing.
+priv fn BloodseekerEngine.refused_target(e: BloodseekerEngine, a: WriteArgs) -> Option<(u64, str)> {
     if a.id.is_empty() || a.id.len() > 512 || a.op_type != "index" || !e.alias_allows(a) {
         return .None
     }
@@ -792,6 +795,8 @@ priv fn BloodseekerEngine.refused_target(e: BloodseekerEngine, a: WriteArgs) -> 
     }
     let resolved: Option<str> = try seeker_ingest.resolve_write_target(e.cm.cluster, a.index)
     let .Some(target) = resolved else { return .None }
+    let eff_r: Option<str> = try seeker_ingest.resolve_alias_index_routing(e.cm.cluster, a.index, target, a.routing)
+    let .Some(eff_routing) = eff_r else { return .None }
     let .Some(i) = e.find(target) else { return .None }
     if e.indices[i].closed || e.indices[i].settings.write_blocked || e.indices[i].settings.read_only || e.indices[i].settings.read_only_allow_delete {
         return .None
@@ -800,22 +805,22 @@ priv fn BloodseekerEngine.refused_target(e: BloodseekerEngine, a: WriteArgs) -> 
     if !pipeline.is_empty() && pipeline != "_none" {
         return .None
     }
-    .Some(i)
+    .Some((i, move eff_routing))
 }
 
 /// Records the shard of a refused write whose source was not JSON.
 fn BloodseekerEngine.touch_unparsed(mut e: BloodseekerEngine, a: WriteArgs) {
-    if e.refused_target(a) is .Some(i) {
-        e.touch(i, shard_of(e, i, a.id, a.routing))
+    if e.refused_target(a) is .Some((i, eff_routing)) {
+        e.touch(i, shard_of(e, i, a.id, eff_routing))
     }
 }
 
 /// Records the shard of a refused write whose source is not an object, or has a vector of the
 /// wrong length. Other refusals are left to the marks made at the shard.
 fn BloodseekerEngine.touch_refused(mut e: BloodseekerEngine, a: WriteArgs, doc: seeker_core.JsonVal) {
-    let .Some(i) = e.refused_target(a) else { return }
+    let .Some((i, eff_routing)) = e.refused_target(a) else { return }
     if !(doc is .Object { .. }) {
-        e.touch(i, shard_of(e, i, a.id, a.routing))
+        e.touch(i, shard_of(e, i, a.id, eff_routing))
         return
     }
     // In `store_document`'s order, so only the refusal it reported counts.
@@ -827,7 +832,7 @@ fn BloodseekerEngine.touch_refused(mut e: BloodseekerEngine, a: WriteArgs, doc: 
         let .Some(v) = vector_of(raw) else { return }
         let expected = e.expected_dims(i, f.0, f.1.dims)
         if v.len() != 0 && v.len() <= 65536 && expected != 0 && v.len() != expected {
-            e.touch(i, shard_of(e, i, a.id, a.routing))
+            e.touch(i, shard_of(e, i, a.id, eff_routing))
             return
         }
         let checked: Result<(), seeker_core.SeekerError> = try e.check_vector(i, f.0, f.1.dims, v.view_of())
@@ -1010,25 +1015,29 @@ pub fn BloodseekerEngine.index_document(mut e: BloodseekerEngine, a: WriteArgs, 
         fail bad("_id is too long, must be no longer than 512 bytes")
     }
     e.check_alias(a)?
+    let target = seeker_ingest.resolve_write_target(e.cm.cluster, a.index)?
+    let eff_routing = seeker_ingest.resolve_alias_index_routing(e.cm.cluster, a.index, target, a.routing)?
+    let eff_args = a.clone()
+    eff_args.routing = eff_routing
     let i = e.write_index(a.index)?
-    let id = a.id.clone()
-    let op = a.op_type.clone()
+    let id = eff_args.id.clone()
+    let op = eff_args.op_type.clone()
     if id.is_empty() {
         id = e.new_id()
         op = "create"
     }
-    let pipeline = a.pipeline.clone()
+    let pipeline = eff_args.pipeline.clone()
     if pipeline.is_empty() {
         pipeline = sget(e.indices[i].settings.extra, "default_pipeline")
     }
     if pipeline.is_empty() || pipeline == "_none" {
-        return e.store_document(i, a, id, op, source)?
+        return e.store_document(i, eff_args, id, op, source)?
     }
     let out = seeker_ingest.execute_pipeline(e.pipes, pipeline, source, now_ms(), e.cm.cluster.stored_scripts.view_of())?
     let .Some(changed) = out else {
         return (jo([("_index", js(e.indices[i].name)), ("_id", js(id)), ("result", js("noop"))]), 200)
     }
-    e.store_document(i, a, id, op, changed)?
+    e.store_document(i, eff_args, id, op, changed)?
 }
 
 /// The write itself, after any ingest pipeline.
@@ -1105,9 +1114,10 @@ pub fn BloodseekerEngine.delete_document(mut e: BloodseekerEngine, a: WriteArgs)
 fn BloodseekerEngine.delete_document_mode(mut e: BloodseekerEngine, a: WriteArgs, allow_missing_tombstone: bool) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     a.check("delete")?
     let target = seeker_ingest.resolve_write_target(e.cm.cluster, a.index)?
+    let eff_routing = seeker_ingest.resolve_alias_index_routing(e.cm.cluster, a.index, target, a.routing)?
     let _ = e.need(target)?
     let i = e.write_index(target)?
-    let s = shard_of(e, i, a.id, a.routing)
+    let s = shard_of(e, i, a.id, eff_routing)
     e.touch(i, s)
     let missing_tombstone = allow_missing_tombstone && e.cm.raft.peers.is_empty() && e.is_plain_concrete_target(a.index, target) && a.if_seq_no.is_none() && a.if_primary_term.is_none() && a.version.is_none() && !a.version_type_given && a.version_type == "internal" && !e.indices[i].shards[s].shard.exists_doc(a.id)
     if missing_tombstone {
@@ -1132,7 +1142,7 @@ fn BloodseekerEngine.delete_document_mode(mut e: BloodseekerEngine, a: WriteArgs
             e.indices[i].shards[s].graphs[g].1.delete(d)
         }
     }
-    e.replicate_op(("DELETE", "/${encode_part(target)}/_doc/${encode_part(a.id)}", replica_query(a.routing, a)), "")
+    e.replicate_op(("DELETE", "/${encode_part(target)}/_doc/${encode_part(a.id)}", replica_query(eff_routing, a)), "")
     let status: u16 = if outcome.result == "not_found" { 404 } else { 200 }
     (write_json(target, outcome), status)
 }
@@ -1188,17 +1198,20 @@ priv fn update_bool(body: seeker_core.JsonVal, key: str, default: bool) -> bool 
 pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs, body: seeker_core.JsonVal) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     a.check("update")?
     e.check_alias(a)?
+    let target = seeker_ingest.resolve_write_target(e.cm.cluster, a.index)?
+    let eff_routing = seeker_ingest.resolve_alias_index_routing(e.cm.cluster, a.index, target, a.routing)?
     let i = e.write_index(a.index)?
     let name = e.indices[i].name.clone()
-    let found = e.get_record_shard(i, a.id, a.routing)
+    let found = e.get_record_shard(i, a.id, eff_routing)
     let args = a.clone()
+    args.routing = eff_routing.clone()
     args.op_type = "index"
     let next = jobj0()
     if found is .Some((selected, current)) {
         if a.if_seq_no is .Some(n) {
             if n != current.seq_no {
                 if e.batching {
-                    let routing = if a.routing.is_empty() { current.routing.clone() } else { a.routing.clone() }
+                    let routing = if eff_routing.is_empty() { current.routing.clone() } else { eff_routing.clone() }
                     e.touch(i, shard_of(e, i, a.id, routing))
                 }
                 fail seeker_core.SeekerError.version_conflict(name, a.id, "required seqNo [$n], current [${current.seq_no}]")
@@ -1207,7 +1220,7 @@ pub fn BloodseekerEngine.update_document(mut e: BloodseekerEngine, a: WriteArgs,
         if a.if_primary_term is .Some(t) {
             if t != current.primary_term {
                 if e.batching {
-                    let routing = if a.routing.is_empty() { current.routing.clone() } else { a.routing.clone() }
+                    let routing = if eff_routing.is_empty() { current.routing.clone() } else { eff_routing.clone() }
                     e.touch(i, shard_of(e, i, a.id, routing))
                 }
                 fail seeker_core.SeekerError.version_conflict(name, a.id, "required primary term [$t], current [${current.primary_term}]")

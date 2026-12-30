@@ -804,8 +804,40 @@ pub fn BloodseekerEngine.search_shards_json(e: BloodseekerEngine, expr: str, bod
         indices_json.push((name.clone(), move idx_obj))
 
         // Routing & `_shards:` selection.
+        let alias_r: Option<Vec<str>> = if resolved_exprs.contains(name) || alias_names.is_empty() {
+            .None
+        } else {
+            let unrouted = false
+            let tokens: Vec<str> = []
+            for a in e.cm.cluster.aliases {
+                if a.index == name && resolved_exprs.contains(a.alias) {
+                    match a.search_routing {
+                        .None => {
+                            unrouted = true
+                            tokens.clear()
+                        },
+                        .Some(sr) => {
+                            let added: u64 = 0
+                            for tok in sr.split(",") {
+                                if !tok.is_empty() {
+                                    added += 1
+                                    if !unrouted && !tokens.contains(tok) {
+                                        tokens.push(tok.clone())
+                                    }
+                                }
+                            }
+                            if added == 0 {
+                                unrouted = true
+                                tokens.clear()
+                            }
+                        },
+                    }
+                }
+            }
+            if unrouted || tokens.is_empty() { .None } else { .Some(move tokens) }
+        }
         let selected = selected_shards(
-            ShardSelection { opt_in: true, preference: pref.clone(), routing: url_routing.clone() },
+            ShardSelection { opt_in: true, preference: pref.clone(), routing: combine_search_routing(url_routing, alias_r) },
             e.indices[i].shards.len(),
         )?
 

@@ -40,20 +40,38 @@ priv fn alias_to_json(a: seeker_core.AliasDef, stored: bool) -> seeker_core.Json
     if a.filter is .Some(f) {
         out.push(("filter", f.clone()))
     }
-    if a.routing is .Some(r) {
-        out.push(("routing", seeker_core.json_str(r)))
+    if a.index_routing is .Some(r) {
+        out.push(("index_routing", seeker_core.json_str(r)))
+    }
+    if a.search_routing is .Some(r) {
+        out.push(("search_routing", seeker_core.json_str(r)))
     }
     seeker_core.json_obj(move out)
 }
 
-priv fn alias_from_json(v: seeker_core.JsonVal) -> seeker_core.AliasDef {
-    let routing: Option<str> = match v.get("routing") {
-        .Some(r) => r.as_str(),
+priv fn non_empty_str(v: seeker_core.JsonVal, key: str) -> Option<str> {
+    match v.get(key) {
+        .Some(r) => match r.as_str() {
+            .Some(s) if !s.is_empty() => .Some(s),
+            _ => .None,
+        },
         .None => .None,
+    }
+}
+
+priv fn alias_from_json(v: seeker_core.JsonVal) -> seeker_core.AliasDef {
+    let legacy = non_empty_str(v, "routing")
+    let index_routing: Option<str> = match non_empty_str(v, "index_routing") {
+        .Some(s) => .Some(s),
+        .None => legacy.clone(),
+    }
+    let search_routing: Option<str> = match non_empty_str(v, "search_routing") {
+        .Some(s) => .Some(s),
+        .None => legacy,
     }
     let is_write = flag_at(v, "is_write_index", false)
     let disabled = !is_write && flag_at(v, "write_index_disabled", false)
-    seeker_core.AliasDef { alias: text_at(v, "alias"), index: text_at(v, "index"), filter: v.get("filter"), routing, is_write_index: is_write, write_index_disabled: disabled }
+    seeker_core.AliasDef { alias: text_at(v, "alias"), index: text_at(v, "index"), filter: v.get("filter"), index_routing, search_routing, is_write_index: is_write, write_index_disabled: disabled }
 }
 
 priv fn aliases_to_json(items: [seeker_core.AliasDef], stored: bool) -> seeker_core.JsonVal {

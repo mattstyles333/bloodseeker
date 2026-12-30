@@ -85,7 +85,7 @@ priv fn check_frozen_scroll_req(req: seeker_core.SearchRequest) fails { seeker_c
 fn BloodseekerEngine.open_frozen_scroll(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, in_req: seeker_core.SearchRequest, q: Vec<(str, str)>, keep: i64, now: i64) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
     let (names, selection, nested_ok) = e.search_names(expr, in_req)?
-    let req = if has_open_selected_shards(e, names.view_of(), selection)? {
+    let req = if has_open_selected_shards(e, expr, names.view_of(), selection)? {
         resolve_search_request_scripts(in_req, e.cm.cluster.stored_scripts.view_of())?
     } else {
         let r = in_req.clone()
@@ -97,7 +97,8 @@ fn BloodseekerEngine.open_frozen_scroll(mut e: BloodseekerEngine, expr: str, bod
     for name in names {
         let i = e.need(name)?
         if !e.indices[i].closed && !e.is_pinned_open(i) {
-            e.prepare_search_shards(i, selection)?
+            let eff_sel = effective_shard_selection(selection, e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name)
+            e.prepare_search_shards(i, eff_sel)?
         }
     }
     let (locals, targets, base_refusals, _, pinned_mappings, _) = e.search_targets(expr, req, names, specs.view_of(), selection, SearchTargetFlags { nested_ok, mapped: false })?
