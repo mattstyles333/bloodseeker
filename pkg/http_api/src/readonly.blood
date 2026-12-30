@@ -94,6 +94,10 @@ priv fn BloodseekerEngine.route_read(e: BloodseekerEngine, aux: std.sync.Shared<
             if c.method == "HEAD" {
                 let found: Option<Vec<str>> = try e.resolve(target)
                 let names = found ?? []
+                for name in names {
+                    let i = e.need(name)?
+                    check_metadata_read_block(name, e.indices[i].settings)?
+                }
                 exists(!names.is_empty())
             } else {
                 ok(e.index_json(target)?)
@@ -252,6 +256,14 @@ priv fn BloodseekerEngine.run_search_read(e: BloodseekerEngine, aux: std.sync.Sh
     }
     let .Some(rank) = req.rank else { return e.search_readonly(aux, expr, req, mapped)? }
     let plan = rrf_plan(body, req, rank)
+    if plan.requests.is_empty() {
+        for name in e.resolve(expr)? {
+            let i = e.need(name)?
+            if !e.indices[i].closed {
+                check_read_block(name, e.indices[i].settings)?
+            }
+        }
+    }
     let lists: Vec<Vec<seeker_core.SearchHit>> = []
     let sub_profiles: Vec<Option<seeker_core.JsonVal>> = []
     for one in plan.requests {

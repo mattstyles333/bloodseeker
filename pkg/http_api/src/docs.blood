@@ -535,7 +535,7 @@ priv fn BloodseekerEngine.bulk_target(e: BloodseekerEngine, op: BulkOp) -> Optio
     let resolved: Option<str> = try seeker_ingest.resolve_write_target(e.cm.cluster, a.index)
     let .Some(target) = resolved else { return .None }
     let .Some(i) = e.find(target) else { return .None }
-    if e.indices[i].closed || e.indices[i].settings.write_blocked || e.indices[i].settings.read_only || !e.indices[i].vec_fields.is_empty() {
+    if e.indices[i].closed || e.indices[i].settings.write_blocked || e.indices[i].settings.read_only || e.indices[i].settings.read_only_allow_delete || !e.indices[i].vec_fields.is_empty() {
         return .None
     }
     let fallback = sget(e.indices[i].settings.extra, "default_pipeline")
@@ -1244,6 +1244,11 @@ pub fn BloodseekerEngine.scroll(mut e: BloodseekerEngine, c: Call, body: [u8]) -
 
 pub fn BloodseekerEngine.explain(mut e: BloodseekerEngine, target: str, id: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let i = e.single(target)?
+    if e.indices[i].closed {
+        let name = e.indices[i].name.clone()
+        fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$name]")
+    }
+    check_read_block(e.indices[i].name, e.indices[i].settings)?
     if e.is_pinned_open(i) {
         let _ = e.engine_pin_validate(i)?
         let (resolved_q, _) = resolve_query_scripts_top(search_request(body, q)?.query, e.cm.cluster.stored_scripts.view_of(), true)?
@@ -1324,6 +1329,11 @@ pub fn BloodseekerEngine.termvectors(mut e: BloodseekerEngine, target: str, id: 
 priv fn BloodseekerEngine.one_termvectors(mut e: BloodseekerEngine, target: str, id: str, body: seeker_core.JsonVal, q: Vec<(str, str)>, mut totals: Map<str, Vec<u64>>) -> seeker_core.JsonVal needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
     let i = e.single(target)?
+    if e.indices[i].closed {
+        let name = e.indices[i].name.clone()
+        fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$name]")
+    }
+    check_read_block(e.indices[i].name, e.indices[i].settings)?
     if e.is_pinned_open(i) && !vector_realtime(body, q) {
         let _ = e.engine_pin_validate(i)?
         let routing = vector_routing(body, q)
@@ -1414,7 +1424,19 @@ pub fn BloodseekerEngine.mtermvectors(mut e: BloodseekerEngine, default_index: s
     let totals: Map<str, Vec<u64>> = Map.new()
     for k in 0..specs.len() {
         match targets[k] {
-            .Index(name) => docs.push(e.one_termvectors(name, sget(specs[k], "_id"), specs[k], q, mut totals)?),
+            .Index(name) => {
+                let res: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try e.one_termvectors(name, sget(specs[k], "_id"), specs[k], q, mut totals)
+                match move res {
+                    .Ok(item) => docs.push(move item),
+                    .Err(err) => {
+                        if err.err_type == "cluster_block_exception" {
+                            docs.push(failed_vectors(name, specs[k], err))
+                        } else {
+                            fail err.clone()
+                        }
+                    },
+                }
+            },
             .Failed(item) => docs.push(item.clone()),
         }
     }

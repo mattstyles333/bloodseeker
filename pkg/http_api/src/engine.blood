@@ -793,7 +793,7 @@ priv fn BloodseekerEngine.refused_target(e: BloodseekerEngine, a: WriteArgs) -> 
     let resolved: Option<str> = try seeker_ingest.resolve_write_target(e.cm.cluster, a.index)
     let .Some(target) = resolved else { return .None }
     let .Some(i) = e.find(target) else { return .None }
-    if e.indices[i].closed || e.indices[i].settings.write_blocked || e.indices[i].settings.read_only {
+    if e.indices[i].closed || e.indices[i].settings.write_blocked || e.indices[i].settings.read_only || e.indices[i].settings.read_only_allow_delete {
         return .None
     }
     let pipeline = if a.pipeline.is_empty() { sget(e.indices[i].settings.extra, "default_pipeline") } else { a.pipeline.clone() }
@@ -894,6 +894,66 @@ pub fn BloodseekerEngine.end_batch(mut e: BloodseekerEngine) needs { std.sys.Fs 
     }
 }
 
+/// Enforces document write/delete index blocks in precedence order.
+fn check_write_block(name: str, s: seeker_core.IndexSettings) fails { seeker_core.SeekerError } {
+    if s.read_only {
+        fail seeker_core.SeekerError.cluster_block("index [$name] blocked by: [FORBIDDEN/5/index read-only (api)];")
+    }
+    if s.read_only_allow_delete {
+        fail seeker_core.SeekerError.cluster_block_429("index [$name] blocked by: [TOO_MANY_REQUESTS/12/disk usage exceeded flood-stage watermark, index has read-only-allow-delete block];")
+    }
+    if s.write_blocked {
+        fail seeker_core.SeekerError.cluster_block("index [$name] blocked by: [FORBIDDEN/8/index write (api)];")
+    }
+}
+
+/// Enforces `index.blocks.read` from a pre-extracted flag (usable outside `Shared.with`).
+fn check_read_blocked(name: str, blocked: bool) fails { seeker_core.SeekerError } {
+    if blocked {
+        fail seeker_core.SeekerError.cluster_block("index [$name] blocked by: [FORBIDDEN/7/index read (api)];")
+    }
+}
+
+/// Enforces `index.blocks.read`.
+fn check_read_block(name: str, s: seeker_core.IndexSettings) fails { seeker_core.SeekerError } {
+    check_read_blocked(name, s.read_blocked)?
+}
+
+/// Enforces `index.blocks.metadata` on metadata reads from a pre-extracted flag (usable outside `Shared.with`).
+fn check_metadata_read_blocked(name: str, blocked: bool) fails { seeker_core.SeekerError } {
+    if blocked {
+        fail seeker_core.SeekerError.cluster_block("index [$name] blocked by: [FORBIDDEN/9/index metadata (api)];")
+    }
+}
+
+/// Enforces `index.blocks.metadata` on metadata reads.
+fn check_metadata_read_block(name: str, s: seeker_core.IndexSettings) fails { seeker_core.SeekerError } {
+    check_metadata_read_blocked(name, s.metadata_blocked)?
+}
+
+/// Enforces metadata-write blocks (`metadata`, `read_only`, `read_only_allow_delete`).
+fn check_metadata_write_block(name: str, s: seeker_core.IndexSettings) fails { seeker_core.SeekerError } {
+    if s.metadata_blocked {
+        fail seeker_core.SeekerError.cluster_block("index [$name] blocked by: [FORBIDDEN/9/index metadata (api)];")
+    }
+    if s.read_only {
+        fail seeker_core.SeekerError.cluster_block("index [$name] blocked by: [FORBIDDEN/5/index read-only (api)];")
+    }
+    if s.read_only_allow_delete {
+        fail seeker_core.SeekerError.cluster_block_429("index [$name] blocked by: [TOO_MANY_REQUESTS/12/disk usage exceeded flood-stage watermark, index has read-only-allow-delete block];")
+    }
+}
+
+/// Enforces index deletion blocks (`metadata`, `read_only`). Allows `read_only_allow_delete`, `write`, `read`.
+fn check_delete_index_block(name: str, s: seeker_core.IndexSettings) fails { seeker_core.SeekerError } {
+    if s.metadata_blocked {
+        fail seeker_core.SeekerError.cluster_block("index [$name] blocked by: [FORBIDDEN/9/index metadata (api)];")
+    }
+    if s.read_only {
+        fail seeker_core.SeekerError.cluster_block("index [$name] blocked by: [FORBIDDEN/5/index read-only (api)];")
+    }
+}
+
 /// The concrete write index for `name`, created on first use.
 pub fn BloodseekerEngine.write_index(mut e: BloodseekerEngine, name: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let target = seeker_ingest.resolve_write_target(e.cm.cluster, name)?
@@ -904,9 +964,7 @@ pub fn BloodseekerEngine.write_index(mut e: BloodseekerEngine, name: str) -> u64
     if e.indices[i].closed {
         fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$target]")
     }
-    if e.indices[i].settings.write_blocked || e.indices[i].settings.read_only {
-        fail seeker_core.SeekerError.cluster_block("index [$target] blocked by: [FORBIDDEN/8/index write (api)]")
-    }
+    check_write_block(target, e.indices[i].settings)?
     i
 }
 

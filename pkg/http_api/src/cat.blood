@@ -47,6 +47,7 @@ pub fn BloodseekerEngine.cat(e: BloodseekerEngine, c: Call) -> HttpResponseData 
             out = cat_indices_table()
             for name in e.resolve(filter)? {
                 let i = e.need(name)?
+                check_metadata_read_block(name, e.indices[i].settings)?
                 let docs = e.cat_docs(i)
                 let totals = e.totals(i)
                 out.rows.push(cat_indices_row(e.cm.health_status(.Some(name.clone())), e.indices[i].closed, name, e.indices[i].uuid, e.indices[i].settings, (docs.0, docs.1, totals.2, totals.3)))
@@ -91,12 +92,23 @@ pub fn BloodseekerEngine.cat(e: BloodseekerEngine, c: Call) -> HttpResponseData 
         },
         "aliases" => {
             out = table("alias index filter routing.index routing.search is_write_index")
+            if filter.is_empty() {
+                for name in e.resolve("")? {
+                    let i = e.need(name)?
+                    check_metadata_read_block(name, e.indices[i].settings)?
+                }
+            }
             for a in e.cm.cluster.aliases {
                 let wanted = filter.is_empty()
                 for pattern in filter.split(",") {
                     wanted = wanted || seeker_query.glob_match(pattern, a.alias)
                 }
                 if wanted {
+                    if !filter.is_empty() {
+                        if e.find(a.index) is .Some(i) {
+                            check_metadata_read_block(a.index, e.indices[i].settings)?
+                        }
+                    }
                     let routing = a.routing ?? "-"
                     let write_idx = if a.is_write_index { "true" } else if a.write_index_disabled { "false" } else { "-" }
                     out.rows.push([a.alias.clone(), a.index.clone(), if a.filter is .Some(_) { "*" } else { "-" }, routing.clone(), routing.clone(), write_idx])
@@ -107,6 +119,9 @@ pub fn BloodseekerEngine.cat(e: BloodseekerEngine, c: Call) -> HttpResponseData 
             let total: u64 = 0
             for name in e.resolve(filter)? {
                 let i = e.need(name)?
+                if !e.indices[i].closed {
+                    check_read_block(name, e.indices[i].settings)?
+                }
                 if e.is_pinned_open(i) {
                     if e.indices[i].pin is .Some(pin) {
                         std.sync.Shared.with(pin, { p =>

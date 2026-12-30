@@ -143,7 +143,10 @@ pub struct IndexSettings {
     pub bm25_k1: f64,
     pub bm25_b: f64,
     pub read_only: bool,
+    pub read_only_allow_delete: bool,
+    pub read_blocked: bool,
     pub write_blocked: bool,
+    pub metadata_blocked: bool,
     pub analysis: AnalysisSettings,
     pub extra: JsonVal,
 }
@@ -287,6 +290,25 @@ priv fn bool_of(v: JsonVal, key: str, fallback: bool) -> bool {
         .Bool { val } => val,
         .Str { val } => val == "true",
         _ => fallback,
+    }
+}
+
+/// Strict boolean parser for index settings: accepts `bool`, `"true"`, `"false"`, or `null`.
+priv fn bool_setting_of(v: JsonVal, key: str, fallback: bool) -> bool fails { SeekerError } {
+    let .Some(x) = v.get(key) else { return fallback }
+    match x {
+        .Null => fallback,
+        .Bool { val } => val,
+        .Str { val } => {
+            if val == "true" {
+                true
+            } else if val == "false" {
+                false
+            } else {
+                fail SeekerError.bad_request("Failed to parse value [$val] as only [true] or [false] are allowed.")
+            }
+        },
+        _ => fail SeekerError.bad_request("Failed to parse value [${x.to_json()}] as only [true] or [false] are allowed."),
     }
 }
 
@@ -879,7 +901,10 @@ pub fn IndexSettings.default() -> IndexSettings {
         bm25_k1: 1.2,
         bm25_b: 0.75,
         read_only: false,
+        read_only_allow_delete: false,
+        read_blocked: false,
         write_blocked: false,
+        metadata_blocked: false,
         analysis: AnalysisSettings.new(),
         extra: json_obj([]),
     }
@@ -985,9 +1010,20 @@ pub fn IndexSettings.from_json(v: JsonVal) -> IndexSettings fails { SeekerError 
     let similarity = flat.get_path("similarity.default") ?? json_obj([])
     s.bm25_k1 = number_of(similarity, "k1", 1.2)?
     s.bm25_b = number_of(similarity, "b", 0.75)?
-    let blocks = flat.get("blocks") ?? json_obj([])
-    s.read_only = bool_of(blocks, "read_only", false)
-    s.write_blocked = bool_of(blocks, "write", false)
+    let blocks: JsonVal = match flat.get("blocks") {
+        .Some(bv) => {
+            if bv.as_object() is .None {
+                fail SeekerError.bad_request("setting [index.blocks] must be an object")
+            }
+            bv
+        },
+        .None => json_obj([]),
+    }
+    s.read_only = bool_setting_of(blocks, "read_only", false)?
+    s.read_only_allow_delete = bool_setting_of(blocks, "read_only_allow_delete", false)?
+    s.read_blocked = bool_setting_of(blocks, "read", false)?
+    s.write_blocked = bool_setting_of(blocks, "write", false)?
+    s.metadata_blocked = bool_setting_of(blocks, "metadata", false)?
     s.analysis = AnalysisSettings.from_json(flat.get("analysis") ?? json_obj([]))
     for known in ["number_of_shards", "number_of_replicas", "refresh_interval", "max_result_window", "codec", "analysis"] {
         let _ = flat.remove_field(known)
@@ -995,7 +1031,15 @@ pub fn IndexSettings.from_json(v: JsonVal) -> IndexSettings fails { SeekerError 
     let _ = flat.remove_path("similarity.default.k1")
     let _ = flat.remove_path("similarity.default.b")
     let _ = flat.remove_path("blocks.read_only")
+    let _ = flat.remove_path("blocks.read_only_allow_delete")
+    let _ = flat.remove_path("blocks.read")
     let _ = flat.remove_path("blocks.write")
+    let _ = flat.remove_path("blocks.metadata")
+    if flat.get("blocks") is .Some(bv) {
+        if bv.as_object() is .Some(bf) && bf.is_empty() {
+            let _ = flat.remove_field("blocks")
+        }
+    }
     s.extra = flat
     s
 }
@@ -1055,7 +1099,13 @@ pub fn IndexSettings.to_json(s: IndexSettings) -> JsonVal {
         ("refresh_interval", json_str(refresh)),
         ("codec", json_str(s.codec)),
         ("similarity", json_obj([("default", json_obj([("k1", json_float(s.bm25_k1)), ("b", json_float(s.bm25_b))]))])),
-        ("blocks", json_obj([("read_only", json_bool(s.read_only)), ("write", json_bool(s.write_blocked))])),
+        ("blocks", json_obj([
+            ("read_only", json_bool(s.read_only)),
+            ("read_only_allow_delete", json_bool(s.read_only_allow_delete)),
+            ("read", json_bool(s.read_blocked)),
+            ("write", json_bool(s.write_blocked)),
+            ("metadata", json_bool(s.metadata_blocked)),
+        ])),
     ])
     match s.window_origin {
         .Missing => {},

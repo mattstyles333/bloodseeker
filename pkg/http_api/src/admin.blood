@@ -4,6 +4,7 @@ pub fn BloodseekerEngine.index_json(e: BloodseekerEngine, expr: str) -> seeker_c
     let out: Vec<(str, seeker_core.JsonVal)> = []
     for name in e.resolve(expr)? {
         let i = e.need(name)?
+        check_metadata_read_block(name, e.indices[i].settings)?
         let aliases = e.aliases_json(name, "")?.get(name) ?? jo([("aliases", jobj0())])
         out.push((name.clone(), jo([
             ("aliases", aliases.get("aliases") ?? jobj0()),
@@ -19,6 +20,7 @@ pub fn BloodseekerEngine.mapping_json(e: BloodseekerEngine, expr: str) -> seeker
     let out: Vec<(str, seeker_core.JsonVal)> = []
     for name in e.resolve(expr)? {
         let i = e.need(name)?
+        check_metadata_read_block(name, e.indices[i].settings)?
         out.push((name.clone(), jo([("mappings", seeker_core.IndexMapping.to_json(e.merged_mapping(i)))])))
     }
     jo(move out)
@@ -107,6 +109,7 @@ pub fn BloodseekerEngine.settings_json(e: BloodseekerEngine, expr: str, pattern:
     let out: Vec<(str, seeker_core.JsonVal)> = []
     for name in e.resolve(expr)? {
         let i = e.need(name)?
+        check_metadata_read_block(name, e.indices[i].settings)?
         if settings_entry(e.settings_of(i), pattern, flags) is .Some(entry) {
             out.push((name.clone(), entry.clone()))
         }
@@ -135,6 +138,7 @@ pub fn BloodseekerEngine.put_mapping(mut e: BloodseekerEngine, expr: str, body: 
     // A refused `term_vector`, `_source` or analyzer change must leave every target untouched, so all are checked first.
     for name in names {
         let i = e.need(name)?
+        check_metadata_write_block(name, e.indices[i].settings)?
         validate_mapping_analyzers(incoming, e.indices[i].analyzer)?
         seeker_core.IndexMapping.check_analyzers(e.indices[i].mapping, incoming)?
         seeker_core.IndexMapping.check_term_vectors(e.indices[i].mapping, incoming)?
@@ -254,6 +258,29 @@ priv fn BloodseekerEngine.check_named_targets(e: BloodseekerEngine, expr: str) f
     }
 }
 
+priv fn is_active_block_clear_patch(patch: seeker_core.JsonVal, s: seeker_core.IndexSettings) -> bool {
+    let .Some(top) = patch.as_object() else { return false }
+    if top.len() != 1 || top[0].0 != "blocks" {
+        return false
+    }
+    let .Some(bf) = top[0].1.as_object() else { return false }
+    if bf.is_empty() {
+        return false
+    }
+    for kv in bf {
+        if kv.1.as_object() is .Some(_) {
+            return false
+        }
+        let allowed = (kv.0 == "metadata" && s.metadata_blocked)
+            || (kv.0 == "read_only" && s.read_only)
+            || (kv.0 == "read_only_allow_delete" && s.read_only_allow_delete)
+        if !allowed {
+            return false
+        }
+    }
+    true
+}
+
 pub fn BloodseekerEngine.put_settings(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     if body.as_object() is .None {
         fail bad("settings request body must be an object")
@@ -275,6 +302,10 @@ pub fn BloodseekerEngine.put_settings(mut e: BloodseekerEngine, expr: str, body:
     // A refused change must leave every target untouched, so all are checked first.
     for name in names {
         let i = e.need(name)?
+        let has_meta_write_block = e.indices[i].settings.metadata_blocked || e.indices[i].settings.read_only || e.indices[i].settings.read_only_allow_delete
+        if has_meta_write_block && !is_active_block_clear_patch(patch, e.indices[i].settings) {
+            check_metadata_write_block(e.indices[i].name, e.indices[i].settings)?
+        }
         let _ = e.settings_after(i, patch)?
     }
     let done: Result<(), seeker_core.SeekerError> = try e.apply_settings(names, patch)
@@ -380,6 +411,7 @@ pub fn BloodseekerEngine.open_indices(mut e: BloodseekerEngine, names: Vec<str>)
     let opening: Vec<u64> = []
     for name in names {
         let i = e.need(name)?
+        check_metadata_write_block(name, e.indices[i].settings)?
         if e.indices[i].closed {
             opening.push(i)
         }
@@ -665,6 +697,8 @@ priv fn alias_spec(a: seeker_core.AliasDef) -> seeker_core.JsonVal {
 pub fn BloodseekerEngine.aliases_json(e: BloodseekerEngine, expr: str, name: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let out: Vec<(str, seeker_core.JsonVal)> = []
     for index in e.resolve(expr)? {
+        let i = e.need(index)?
+        check_metadata_read_block(index, e.indices[i].settings)?
         let aliases: Vec<(str, seeker_core.JsonVal)> = []
         for a in e.cm.cluster.aliases {
             if a.index == index && alias_wanted(name, a.alias) {
@@ -676,6 +710,86 @@ pub fn BloodseekerEngine.aliases_json(e: BloodseekerEngine, expr: str, name: str
         }
     }
     jo(move out)
+}
+
+priv fn push_alias_targets(v: seeker_core.JsonVal, mut out: Vec<str>) {
+    match v {
+        .Str { val } => {
+            if !val.is_empty() {
+                out.push(val.clone())
+            }
+        },
+        .Array { items } => {
+            for item in items {
+                if item.as_str() is .Some(s) && !s.is_empty() {
+                    out.push(s.clone())
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn BloodseekerEngine.alias_target_names(e: BloodseekerEngine, expr: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if expr.contains("*") || expr == "_all" {
+        let pattern: str = if expr == "_all" { "*" } else { expr.clone() }
+        let hidden = pattern.starts_with(".")
+        for index in e.cm.cluster.indices {
+            if seeker_query.glob_match(pattern, index) && (hidden || !index.starts_with(".")) && !out.contains(index) {
+                out.push(index.clone())
+            }
+        }
+        for a in e.cm.cluster.aliases {
+            if seeker_query.glob_match(pattern, a.alias) && (hidden || !a.alias.starts_with(".")) && !out.contains(a.index) {
+                out.push(a.index.clone())
+            }
+        }
+        for s in e.cm.cluster.data_streams {
+            if seeker_query.glob_match(pattern, s.name) {
+                for index in s.indices {
+                    if !out.contains(index) {
+                        out.push(index.clone())
+                    }
+                }
+            }
+        }
+    } else if e.cm.cluster.indices.contains(expr) {
+        out.push(expr.clone())
+    }
+    out
+}
+
+priv fn BloodseekerEngine.check_alias_action_blocks(e: BloodseekerEngine, body: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    let .Some(actions_val) = body.get("actions") else { return }
+    let .Some(actions) = actions_val.as_array() else { return }
+    for entry in actions {
+        let .Some(pairs) = entry.as_object() else { continue }
+        for kv in pairs {
+            let kind = kv.0
+            if kind != "add" && kind != "remove" && kind != "remove_index" {
+                continue
+            }
+            let exprs: Vec<str> = []
+            if kv.1.get("index") is .Some(v) {
+                push_alias_targets(v, mut exprs)
+            }
+            if kv.1.get("indices") is .Some(v) {
+                push_alias_targets(v, mut exprs)
+            }
+            for expr in exprs {
+                for name in e.alias_target_names(expr) {
+                    if e.find(name) is .Some(i) {
+                        if kind == "remove_index" {
+                            check_delete_index_block(name, e.indices[i].settings)?
+                        } else {
+                            check_metadata_write_block(name, e.indices[i].settings)?
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Applies `_aliases` actions atomically: all of them, or none.
@@ -693,6 +807,14 @@ pub fn BloodseekerEngine.alias_actions(mut e: BloodseekerEngine, body: seeker_co
     if seeker_ingest.is_destructive_aliases(body) && !e.cm.raft.peers.is_empty() {
         e.pre_effect_refused = true
         fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "destructive alias action [remove_index] is not supported with configured Raft peers")
+    }
+    let blk: Result<(), seeker_core.SeekerError> = try e.check_alias_action_blocks(body)
+    match blk {
+        .Ok(_) => {},
+        .Err(err) => {
+            e.pre_effect_refused = true
+            fail err.clone()
+        },
     }
     let next = e.cm.cluster.clone()
     let applied: Result<(), seeker_core.SeekerError> = try seeker_ingest.apply_alias_actions(mut next, body)
