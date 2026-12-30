@@ -215,27 +215,33 @@ fn with_took(move reply: Vec<u8>, ms: u64) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+/// The request path a `_count` URL refusal names.
+fn count_url_path(expr: str) -> str {
+    if expr.is_empty() { "/_count" } else { "/$expr/_count" }
+}
+
 /// `_search` through the request cache, timed.
 pub fn BloodseekerEngine.search_reply(mut e: BloodseekerEngine, expr: str, body: [u8], q: Vec<(str, str)>) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
-    let raw = parse_body(body)?
+    let (eff_body, eff_q, _) = resolve_optional_source_payload(body, q, false)?
+    let raw = parse_body(eff_body.view_of())?
     check_stored_fields(raw)?
     check_include_unmapped(raw)?
-    check_search_url(expr, q)?
+    check_search_url(expr, eff_q)?
     let deferred = raw.get("pit") is .Some(_)
-    let (targets, bool_err) = literal_targets_engine_direct(e, expr, q, deferred)
+    let (targets, bool_err) = literal_targets_engine_direct(e, expr, eff_q, deferred)
     if bool_err is .Some(_) || targets is .Empty || targets is .Missing(_) || targets is .Closed(_) || targets is .NoIndices {
         let err = match move bool_err { .Some(berr) => Option.Some(berr), .None => literal_error(move targets) }
         let parsed = drop_empty_inner_hits(raw)
-        check_window(parsed, q)?
-        check_search_flags(parsed, q)?
-        let req = single_search_request(parsed, q)?
-        let req = if param(q, "scroll") is .Some(_) { scroll_open_request(parsed, q, req)? } else { req }
+        check_window(parsed, eff_q)?
+        check_search_flags(parsed, eff_q)?
+        let req = single_search_request(parsed, eff_q)?
+        let req = if param(eff_q, "scroll") is .Some(_) { scroll_open_request(parsed, eff_q, req)? } else { req }
         check_search_dsl(req)?
         req.aggs = resolve_aggs_scripts_top(req.aggs, [], false)?.0
         let _ = seeker_agg.parse_aggs(req.aggs)?
         let .Some(err) = err else {
-            if param(q, "scroll") is .Some(_) && req.rank is .None {
+            if param(eff_q, "scroll") is .Some(_) && req.rank is .None {
                 if req.collapse is .Some(_) {
                     fail bad("collapse is not supported in a scroll context")
                 }
@@ -251,7 +257,7 @@ pub fn BloodseekerEngine.search_reply(mut e: BloodseekerEngine, expr: str, body:
         fail err
     }
     let target_expr = literal_expr(move targets, expr)
-    let key: Option<str> = if is_profile_true(raw) || body_has_stored_script(raw) { .None } else { e.cache_key("search", target_expr, body, q) }
+    let key: Option<str> = if is_profile_true(raw) || body_has_stored_script(raw) { .None } else { e.cache_key("search", target_expr, eff_body.view_of(), eff_q) }
     if e.cached(key) is .Some(found) {
         e.search_total += 1
         let ns = std.sys.Clock.now() - started
@@ -259,9 +265,9 @@ pub fn BloodseekerEngine.search_reply(mut e: BloodseekerEngine, expr: str, body:
         return json_reply(with_took(move found, ns / 1_000_000))
     }
     let parsed = drop_empty_inner_hits(raw)
-    check_window(parsed, q)?
-    check_search_flags(parsed, q)?
-    let (bytes, keep) = e.search_api_bytes_single(target_expr, parsed, q)?
+    check_window(parsed, eff_q)?
+    check_search_flags(parsed, eff_q)?
+    let (bytes, keep) = e.search_api_bytes_single(target_expr, parsed, eff_q)?
     let out = json_reply(move bytes)
     if keep {
         e.remember(key, out.body)
@@ -276,21 +282,23 @@ fn count_json(total: u64, shards: u32) -> HttpResponseData {
 
 /// `_count` through the request cache.
 pub fn BloodseekerEngine.count_reply(mut e: BloodseekerEngine, expr: str, body: [u8], q: Vec<(str, str)>) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let raw = parse_body(body)?
-    let (targets, bool_err) = literal_targets_engine_direct(e, expr, q, false)
+    let (eff_body, eff_q, _) = resolve_optional_source_payload(body, q, false)?
+    let raw = parse_body(eff_body.view_of())?
+    check_unconsumed_source_params(count_url_path(expr), eff_q)?
+    let (targets, bool_err) = literal_targets_engine_direct(e, expr, eff_q, false)
     if bool_err is .Some(_) || targets is .Empty || targets is .Missing(_) || targets is .Closed(_) || targets is .NoIndices {
         let err = match move bool_err { .Some(berr) => Option.Some(berr), .None => literal_error(move targets) }
-        let req = count_request(raw, q)?
+        let req = count_request(raw, eff_q)?
         check_search_dsl(req)?
         let .Some(err) = err else { return count_json(0, 0) }
         fail err
     }
     let target_expr = literal_expr(move targets, expr)
-    let key: Option<str> = if body_has_stored_script(raw) { .None } else { e.cache_key("count", target_expr, body, q) }
+    let key: Option<str> = if body_has_stored_script(raw) { .None } else { e.cache_key("count", target_expr, eff_body.view_of(), eff_q) }
     if e.cached(key) is .Some(found) {
         return json_reply(move found)
     }
-    let (total, shards) = e.count(target_expr, raw, q)?
+    let (total, shards) = e.count(target_expr, raw, eff_q)?
     let out = count_json(total, shards)
     e.remember(key, out.body)
     out

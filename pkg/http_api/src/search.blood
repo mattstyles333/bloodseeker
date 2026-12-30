@@ -1675,6 +1675,7 @@ priv fn BloodseekerEngine.matching_spec(mut e: BloodseekerEngine, expr: str, que
     req.track_total_hits = std.i64.MAX
     req.scroll_ttl_ms = .Some(60000)
     req.seq_no_primary_term = true
+    req.version = true
     req.ignore_unavailable = ignore_unavailable
     if routing is .Some(r) {
         req.routing = .Some(r.clone())
@@ -1722,7 +1723,7 @@ pub fn BloodseekerEngine.by_query(mut e: BloodseekerEngine, expr: str, body: see
                 continue
             }
             let i = e.need(h.index)?
-            if e.get_record_shard(i, h.id, "") is .Some((s, _)) && source_disabled(e, i, s) {
+            if e.get_record_shard(i, h.id, h.routing ?? "") is .Some((s, _)) && source_disabled(e, i, s) {
                 fail seeker_core.SeekerError.new(400, "document_source_missing_exception", "[${h.id}]: document source missing").with_index(h.index).with_shard(s.to_u32())
             }
         }
@@ -1752,7 +1753,7 @@ priv fn BloodseekerEngine.apply_by_query(mut e: BloodseekerEngine, hits: Vec<see
         }
         let i = e.need(h.index)?
         let a = WriteArgs.new(h.index, h.id)
-        let .Some((_, current)) = e.get_record_shard(i, h.id, "") else {
+        let .Some((_, current)) = e.get_record_shard(i, h.id, h.routing ?? "") else {
             if h.seq_no is .Some(_) {
                 version_conflicts += 1
                 let err = seeker_core.SeekerError.version_conflict(h.index, h.id, "version conflict, document already deleted")
@@ -1833,6 +1834,8 @@ struct ReindexPlan {
     pub empty: bool,
     pub target: str,
     pub dest: seeker_core.JsonVal,
+    pub dest_routing: str,
+    pub dest_version_type: str,
     pub source_query: seeker_core.JsonVal,
     pub source_sort: Vec<seeker_core.JsonVal>,
     pub source_routing: Option<str>,
@@ -1861,10 +1864,42 @@ priv fn BloodseekerEngine.validate_reindex_plan(e: BloodseekerEngine, body: seek
     let dest = match body.get("dest") {
         .Some(dv) => {
             let .Some(df) = dv.as_object() else { fail by_query_parse_err("[dest] must be an object") }
-            check_allowed_keys(df, ["index", "op_type", "pipeline", "require_alias"], "dest")?
+            check_allowed_keys(df, ["index", "op_type", "pipeline", "require_alias", "routing", "version_type"], "dest")?
             dv.clone()
         },
         .None => jobj0(),
+    }
+    let dest_routing = match dest.get("routing") {
+        .Some(rv) => {
+            if rv.is_null() {
+                "keep"
+            } else if rv.as_str() is .Some(rs) {
+                if rs == "keep" || rs == "discard" || rs.starts_with("=") {
+                    rs.clone()
+                } else {
+                    fail invalid_guard("routing must be unset, [keep], [discard] or [=<some new value>]")
+                }
+            } else {
+                fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[reindex] failed to parse field [dest.routing]")
+            }
+        },
+        .None => "keep",
+    }
+    let dest_version_type = match dest.get("version_type") {
+        .Some(vv) => {
+            if vv.is_null() {
+                "internal"
+            } else if vv.as_str() is .Some(vs) {
+                if vs == "internal" || vs == "external" || vs == "external_gt" || vs == "external_gte" {
+                    vs.clone()
+                } else {
+                    fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[reindex] failed to parse field [dest.version_type]")
+                }
+            } else {
+                fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[reindex] failed to parse field [dest.version_type]")
+            }
+        },
+        .None => "internal",
     }
     let from = source.get("index") ?? js("")
     let expr: str = if from.as_array() is .Some(list) {
@@ -1893,6 +1928,9 @@ priv fn BloodseekerEngine.validate_reindex_plan(e: BloodseekerEngine, body: seek
         if op_s != "index" && op_s != "create" {
             fail bad("Invalid op_type [$op_s], expected [index] or [create]")
         }
+    }
+    if sget(dest, "op_type") == "create" && dest_version_type != "internal" {
+        fail invalid_guard("create operations only support internal versioning")
     }
     let require_alias = false
     if dest.get("require_alias") is .Some(rv) && !rv.is_null() {
@@ -1950,7 +1988,7 @@ priv fn BloodseekerEngine.validate_reindex_plan(e: BloodseekerEngine, body: seek
         }
     }
     e.reindex_writer_guard(dest, source, target, sources)?
-    ReindexPlan { effective_expr, empty, target, dest, source_query, source_sort, source_routing, require_alias, limit, conflicts }
+    ReindexPlan { effective_expr, empty, target, dest, dest_routing, dest_version_type, source_query, source_sort, source_routing, require_alias, limit, conflicts }
 }
 
 pub fn BloodseekerEngine.reindex(mut e: BloodseekerEngine, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
@@ -1984,7 +2022,7 @@ pub fn BloodseekerEngine.reindex(mut e: BloodseekerEngine, body: seeker_core.Jso
         let src_i = e.need(h.index)?
         let disabled = !e.indices[src_i].mapping.source_enabled || hit_source(h) is .None
         if !disabled {
-            if e.get_record_shard(src_i, h.id, "") is .Some((s, _)) && source_disabled(e, src_i, s) {
+            if e.get_record_shard(src_i, h.id, h.routing ?? "") is .Some((s, _)) && source_disabled(e, src_i, s) {
                 disabled = true
             }
         }
@@ -1999,12 +2037,12 @@ pub fn BloodseekerEngine.reindex(mut e: BloodseekerEngine, body: seeker_core.Jso
         }
     }
     e.batching = true
-    let copied: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.copy_hits(hits, plan.target, plan.dest, resolved_script, plan.require_alias, plan.conflicts)
+    let copied: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.copy_hits(hits, plan.target, plan.dest, plan.dest_routing, plan.dest_version_type, resolved_script, plan.require_alias, plan.conflicts)
     e.end_batch()?
     copied?
 }
 
-priv fn BloodseekerEngine.copy_hits(mut e: BloodseekerEngine, hits: Vec<seeker_core.SearchHit>, target: str, dest: seeker_core.JsonVal, resolved_script: Option<(str, seeker_core.JsonVal)>, require_alias: bool, conflicts: str) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.copy_hits(mut e: BloodseekerEngine, hits: Vec<seeker_core.SearchHit>, target: str, dest: seeker_core.JsonVal, dest_routing: str, dest_version_type: str, resolved_script: Option<(str, seeker_core.JsonVal)>, require_alias: bool, conflicts: str) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let created: u64 = 0
     let updated: u64 = 0
     let deleted: u64 = 0
@@ -2019,6 +2057,23 @@ priv fn BloodseekerEngine.copy_hits(mut e: BloodseekerEngine, hits: Vec<seeker_c
         a.pipeline = sget(dest, "pipeline")
         a.op_type = op_type.clone()
         a.require_alias = require_alias
+        let eff_routing = if dest_routing == "keep" {
+            (h.routing ?? "").clone()
+        } else if dest_routing == "discard" {
+            ""
+        } else {
+            dest_routing[1..dest_routing.len()].clone()
+        }
+        a.routing = eff_routing
+        if dest_version_type == "internal" {
+            a.version = .None
+            a.version_type = "internal"
+            a.version_type_given = false
+        } else {
+            a.version = .Some(h.version ?? 1)
+            a.version_type = dest_version_type.clone()
+            a.version_type_given = true
+        }
         if resolved_script is .Some((code, params)) {
             let (op, after) = seeker_query.eval_update_painless(code, doc, params, "index")?
             if op == "noop" || op == "none" {

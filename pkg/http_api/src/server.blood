@@ -310,7 +310,19 @@ priv fn is_pit_search(r: Inbound, body: [u8]) -> bool {
     if r.call.segs.len() != 1 || r.call.segs[0] != "_search" {
         return false
     }
-    let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = if r.unpacked is .Some(bytes) { try parse_body(bytes.view_of()) } else { try parse_body(body) }
+    let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = if r.unpacked is .Some(bytes) {
+        if bytes.is_empty() {
+            let .Some(source) = last_param(r.call.q, "source") else { return false }
+            try parse_body(std.bytes.of_str(source).view_of())
+        } else {
+            try parse_body(bytes.view_of())
+        }
+    } else if body.is_empty() {
+        let .Some(source) = last_param(r.call.q, "source") else { return false }
+        try parse_body(std.bytes.of_str(source).view_of())
+    } else {
+        try parse_body(body)
+    }
     let .Ok(value) = parsed else { return false }
     value.get("pit") is .Some(_)
 }
