@@ -40,11 +40,33 @@ priv struct Cache {
     req_filters: Map<str, Vec<u64>>,
 }
 
+/// Compiled Painless script attached to an aggregation field spec.
+priv struct AggScript {
+    program: seeker_query.CompiledPainless,
+    params: seeker_core.JsonVal,
+}
+
 /// How one field is read.
 priv struct Field {
     name: str,
     ftype: Option<seeker_core.FieldType>,
+    output_ftype: Option<seeker_core.FieldType>,
     missing: Option<seeker_core.DocValue>,
+    script: Option<AggScript>,
+}
+
+priv fn parse_agg_script_compiled(params: seeker_core.JsonVal) -> Option<AggScript> fails { seeker_core.SeekerError } {
+    let .Some(sc) = params.get("script") else { return .None }
+    let src = if sc.as_str() is .Some(s) {
+        s.clone()
+    } else {
+        p_str(sc, "source", p_str(sc, "inline", ""))
+    }
+    let sc_params = match sc.get("params") {
+        .Some(p) if !p.is_null() => p.clone(),
+        _ => seeker_core.json_obj([]),
+    }
+    .Some(AggScript { program: seeker_query.compile_painless(src)?, params: move sc_params })
 }
 
 priv fn lookup_type<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, name: str) -> Option<seeker_core.FieldType> {
@@ -59,14 +81,22 @@ priv fn lookup_type<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cach
     out
 }
 
-priv fn field_of<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, params: seeker_core.JsonVal) -> Field fails { seeker_core.SeekerError } {
+priv fn field_of_typed<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, params: seeker_core.JsonVal, default_ftype: Option<seeker_core.FieldType>) -> Field fails { seeker_core.SeekerError } {
     let name = p_str(params, "field", "")
     let ftype = lookup_type(r, mut cache, name)
+    if ftype is .None {
+        ftype = default_ftype
+    }
     let missing: Option<seeker_core.DocValue> = .None
     if params.get("missing") is .Some(v) {
         missing = convert(ftype, v)?
     }
-    Field { name, ftype, missing }
+    let script = parse_agg_script_compiled(params)?
+    Field { name, ftype, output_ftype: default_ftype, missing, script }
+}
+
+priv fn field_of<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, params: seeker_core.JsonVal) -> Field fails { seeker_core.SeekerError } {
+    field_of_typed(r, mut cache, params, .None)?
 }
 
 priv fn named_field<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, name: str) -> Field fails { seeker_core.SeekerError } {
@@ -74,7 +104,7 @@ priv fn named_field<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cach
 }
 
 priv fn is_date(f: Field) -> bool {
-    f.ftype is .Some(t) && t == .Date
+    f.output_ftype is .Some(.Date) || (f.script is .None && f.ftype is .Some(.Date))
 }
 
 /// A JSON source or query value as the doc value its field type would hold.
@@ -157,8 +187,8 @@ priv fn collect_leaves(v: seeker_core.JsonVal, path: str, mut out: Vec<seeker_co
     }
 }
 
-/// Every value of the field for one document, or the `missing` substitute.
-priv fn values<R: ?Discard + seeker_core.ShardReader>(r: R, d: Doc, f: Field) -> Vec<seeker_core.DocValue> fails { seeker_core.SeekerError } {
+/// Every raw value of the field for one document (without `missing` fallback).
+priv fn raw_values<R: ?Discard + seeker_core.ShardReader>(r: R, d: Doc, f: Field) -> Vec<seeker_core.DocValue> fails { seeker_core.SeekerError } {
     let out: Vec<seeker_core.DocValue> = []
     let prefix = "${d.path}."
     if d.columnar && f.name.starts_with(prefix) {
@@ -186,8 +216,123 @@ priv fn values<R: ?Discard + seeker_core.ShardReader>(r: R, d: Doc, f: Field) ->
             }
         }
     }
+    out
+}
+
+/// Every value of the field for one document, or the `missing` substitute.
+priv fn values<R: ?Discard + seeker_core.ShardReader>(r: R, d: Doc, f: Field) -> Vec<seeker_core.DocValue> fails { seeker_core.SeekerError } {
+    let out = raw_values(r, d, f)?
     if out.is_empty() && f.missing is .Some(m) {
         out.push(m.clone())
+    }
+    out
+}
+
+priv fn script_doc_of<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, d: Doc) -> seeker_core.JsonVal {
+    if d.path.is_empty() {
+        if fetch(r, mut cache, d.id) {
+            if cache.sources.get_view(d.id) is .Some(src) {
+                return src.to_owned()
+            }
+        }
+        return seeker_core.json_obj([])
+    }
+    let elem_obj = if d.columnar {
+        match materialize(r, mut cache, d) {
+            .Some(m) => m.obj,
+            .None => seeker_core.json_obj([]),
+        }
+    } else {
+        d.obj.clone()
+    }
+    let root = seeker_core.json_obj([])
+    root.set_path(d.path, move elem_obj)
+    root
+}
+
+priv fn doc_value_to_json(v: seeker_core.DocValue) -> seeker_core.JsonVal {
+    match v {
+        .Int { val } => seeker_core.json_int(val),
+        .Float { val } => seeker_core.json_float(val),
+        .Str { val } => seeker_core.json_str(val),
+        .Bool { val } => seeker_core.json_bool(val),
+        .Geo { pt } => seeker_core.json_obj([("lat", seeker_core.json_float(pt.lat)), ("lon", seeker_core.json_float(pt.lon))]),
+        .Ip { hi, lo } => seeker_core.json_str(format_ip(hi, lo)),
+        .Bytes { data } => seeker_core.json_str(std.enc.hex_str(data)),
+        .Missing => seeker_core.json_null(),
+    }
+}
+
+priv fn push_script_value(output_ftype: Option<seeker_core.FieldType>, res: seeker_core.JsonVal, mut out: Vec<seeker_core.DocValue>) fails { seeker_core.SeekerError } {
+    if res.is_null() {
+        return
+    }
+    if res is .Array { items } {
+        if output_ftype is .Some(.GeoPoint) && items.len() == 2 && items[0].as_f64() is .Some(_) && items[1].as_f64() is .Some(_) {
+            if convert(.Some(.GeoPoint), res)? is .Some(dv) {
+                out.push(dv.clone())
+            }
+            return
+        }
+        for item in items {
+            if !item.is_null() {
+                if convert(output_ftype, item)? is .Some(dv) {
+                    out.push(dv.clone())
+                }
+            }
+        }
+        return
+    }
+    if convert(output_ftype, res)? is .Some(dv) {
+        out.push(dv.clone())
+    }
+}
+
+priv fn eval_values<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, d: Doc, f: Field) -> Vec<seeker_core.DocValue> fails { seeker_core.SeekerError } {
+    let .Some(sc) = f.script else { return values(r, d, f)? }
+    let out: Vec<seeker_core.DocValue> = []
+    if f.name.is_empty() {
+        let doc_src = script_doc_of(r, mut cache, d)
+        let res = seeker_query.eval_compiled_painless(sc.program, doc_src, sc.params, d.score, .None)?
+        push_script_value(f.output_ftype, res, mut out)?
+        if out.is_empty() && f.missing is .Some(m) {
+            out.push(m.clone())
+        }
+        return out
+    }
+    let raw = raw_values(r, d, f)?
+    if raw.is_empty() {
+        if f.missing is .Some(m) {
+            out.push(m.clone())
+        }
+        return out
+    }
+    let doc_src = script_doc_of(r, mut cache, d)
+    for v in raw {
+        let res = seeker_query.eval_compiled_painless(sc.program, doc_src, sc.params, d.score, .Some(doc_value_to_json(v)))?
+        push_script_value(f.output_ftype, res, mut out)?
+    }
+    out
+}
+
+priv fn eval_numbers<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, d: Doc, f: Field) -> Vec<f64> fails { seeker_core.SeekerError } {
+    let out: Vec<f64> = []
+    for v in eval_values(r, mut cache, d, f)? {
+        if as_number(f, v) is .Some(x) && std.f64.is_finite(x) {
+            out.push(x)
+        }
+    }
+    out
+}
+
+priv fn eval_keys<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, d: Doc, f: Field) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let out: Vec<seeker_core.JsonVal> = []
+    let seen: Set<str> = Set.new()
+    for v in eval_values(r, mut cache, d, f)? {
+        let k = key_of(f, v)
+        if seen.insert(k.to_json()) {
+            out.push(k)
+        }
     }
     out
 }
@@ -284,6 +429,9 @@ priv fn keys<R: ?Discard + seeker_core.ShardReader>(r: R, d: Doc, f: Field) -> V
 
 /// `"date"` or `"bool"` when keys need a `key_as_string`, else `""`.
 priv fn key_kind(f: Field) -> str {
+    if f.script is .Some(_) {
+        return ""
+    }
     let .Some(t) = f.ftype else { return "" }
     if t == .Date { "date" } else if t == .Boolean { "bool" } else { "" }
 }

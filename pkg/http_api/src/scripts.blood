@@ -997,7 +997,10 @@ priv fn is_stats_metric_agg(kind: str) -> bool {
 }
 
 priv fn is_other_script_agg(kind: str) -> bool {
-    kind == "percentiles" || kind == "terms" || kind == "histogram" || kind == "date_histogram" || kind == "cardinality" || kind == "weighted_avg" || kind == "top_hits"
+    match kind {
+        "percentiles" | "percentile_ranks" | "median_absolute_deviation" | "boxplot" | "string_stats" | "geo_bounds" | "geo_centroid" | "cardinality" | "terms" | "significant_terms" | "rare_terms" | "histogram" | "date_histogram" | "auto_date_histogram" | "range" | "date_range" | "ip_range" | "geo_distance" | "geohash_grid" | "geotile_grid" | "rate" | "top_hits" => true,
+        _ => false,
+    }
 }
 
 priv fn resolve_aggs_scripts(aggs: seeker_core.JsonVal, scripts: [seeker_core.StoredScriptDef], resolve_ids: bool, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
@@ -1095,6 +1098,92 @@ priv fn resolve_aggs_scripts(aggs: seeker_core.JsonVal, scripts: [seeker_core.St
                     if c {
                         let sub = v.clone()
                         sub.set_field("script", move r)
+                        agg_obj.set_field(kind, move sub)
+                        agg_changed = true
+                    }
+                }
+            } else if kind == "weighted_avg" && v is .Object { .. } {
+                let sub = v.clone()
+                let sub_changed = false
+                for slot in ["value", "weight"] {
+                    if v.get(slot) is .Some(sv) && sv is .Object { .. } && sv.get("script") is .Some(sc) {
+                        let (r, c) = resolve_search_script_obj(sc, "aggs", scripts, resolve_ids)?
+                        if c {
+                            let ssub = sv.clone()
+                            ssub.set_field("script", move r)
+                            sub.set_field(slot, move ssub)
+                            sub_changed = true
+                        }
+                    }
+                }
+                if sub_changed {
+                    agg_obj.set_field(kind, move sub)
+                    agg_changed = true
+                }
+            } else if kind == "multi_terms" && v is .Object { .. } {
+                if v.get("terms") is .Some(tv) && tv is .Array { items } {
+                    let arr: Vec<seeker_core.JsonVal> = []
+                    let arr_changed = false
+                    for item in items {
+                        if item is .Object { .. } && item.get("script") is .Some(sc) {
+                            let (r, c) = resolve_search_script_obj(sc, "aggs", scripts, resolve_ids)?
+                            if c {
+                                let isub = item.clone()
+                                isub.set_field("script", move r)
+                                arr.push(move isub)
+                                arr_changed = true
+                                continue
+                            }
+                        }
+                        arr.push(item.clone())
+                    }
+                    if arr_changed {
+                        let sub = v.clone()
+                        sub.set_field("terms", ja(move arr))
+                        agg_obj.set_field(kind, move sub)
+                        agg_changed = true
+                    }
+                }
+            } else if kind == "composite" && v is .Object { .. } {
+                if v.get("sources") is .Some(sv) && sv is .Array { items } {
+                    let arr: Vec<seeker_core.JsonVal> = []
+                    let arr_changed = false
+                    for item in items {
+                        if item is .Object { .. } {
+                            let item_out = item.clone()
+                            let item_changed = false
+                            for se in fields_of(item) {
+                                if se.1 is .Object { .. } {
+                                    let sdef = se.1.clone()
+                                    let sdef_changed = false
+                                    for ke in fields_of(se.1) {
+                                        if (ke.0 == "terms" || ke.0 == "histogram" || ke.0 == "date_histogram") && ke.1 is .Object { .. } {
+                                            if ke.1.get("script") is .Some(sc) {
+                                                let (r, c) = resolve_search_script_obj(sc, "aggs", scripts, resolve_ids)?
+                                                if c {
+                                                    let ksub = ke.1.clone()
+                                                    ksub.set_field("script", move r)
+                                                    sdef.set_field(ke.0, move ksub)
+                                                    sdef_changed = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if sdef_changed {
+                                        item_out.set_field(se.0, move sdef)
+                                        item_changed = true
+                                    }
+                                }
+                            }
+                            arr.push(if item_changed { move item_out } else { item.clone() })
+                            arr_changed = arr_changed || item_changed
+                        } else {
+                            arr.push(item.clone())
+                        }
+                    }
+                    if arr_changed {
+                        let sub = v.clone()
+                        sub.set_field("sources", ja(move arr))
                         agg_obj.set_field(kind, move sub)
                         agg_changed = true
                     }
@@ -1681,6 +1770,38 @@ priv fn aggs_has_stored_script_at(aggs: seeker_core.JsonVal, depth: u64) -> bool
                     for fe in fields_of(fv) {
                         if query_has_stored_script_at(fe.1, depth + 1) {
                             return true
+                        }
+                    }
+                }
+            } else if kind == "weighted_avg" && v is .Object { .. } {
+                for slot in ["value", "weight"] {
+                    if v.get(slot) is .Some(sv) && sv is .Object { .. } && sv.get("script") is .Some(sc) && script_obj_has_stored_id(sc) {
+                        return true
+                    }
+                }
+            } else if kind == "multi_terms" && v is .Object { .. } {
+                if v.get("terms") is .Some(tv) && tv is .Array { items } {
+                    for item in items {
+                        if item is .Object { .. } && item.get("script") is .Some(sc) && script_obj_has_stored_id(sc) {
+                            return true
+                        }
+                    }
+                }
+            } else if kind == "composite" && v is .Object { .. } {
+                if v.get("sources") is .Some(sv) && sv is .Array { items } {
+                    for item in items {
+                        if item is .Object { .. } {
+                            for se in fields_of(item) {
+                                if se.1 is .Object { .. } {
+                                    for ke in fields_of(se.1) {
+                                        if (ke.0 == "terms" || ke.0 == "histogram" || ke.0 == "date_histogram") && ke.1 is .Object { .. } {
+                                            if ke.1.get("script") is .Some(sc) && script_obj_has_stored_id(sc) {
+                                                return true
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
