@@ -45,7 +45,7 @@ pub fn BloodseekerEngine.cat(e: BloodseekerEngine, c: Call) -> HttpResponseData 
         },
         "indices" => {
             out = cat_indices_table()
-            for name in e.resolve(filter)? {
+            for name in resolve_admin_targets_engine(e, filter, c.q, expand_open_closed(), true)? {
                 let i = e.need(name)?
                 check_metadata_read_block(name, e.indices[i].settings)?
                 let docs = e.cat_docs(i)
@@ -54,8 +54,11 @@ pub fn BloodseekerEngine.cat(e: BloodseekerEngine, c: Call) -> HttpResponseData 
             }
         },
         "shards" => {
+            if last_param(c.q, "expand_wildcards") is .Some(_) {
+                fail bad("request [${c.path}] contains unrecognized parameter: [expand_wildcards]")
+            }
             out = table("index shard prirep state docs store node")
-            let names = e.resolve(filter)?
+            let names = resolve_admin_targets_engine(e, filter, c.q, expand_open(), false)?
             for r in e.cm.cluster.routing {
                 if !names.contains(r.index) {
                     continue
@@ -114,8 +117,11 @@ pub fn BloodseekerEngine.cat(e: BloodseekerEngine, c: Call) -> HttpResponseData 
             }
         },
         "count" => {
+            if last_param(c.q, "expand_wildcards") is .Some(_) {
+                fail bad("request [${c.path}] contains unrecognized parameter: [expand_wildcards]")
+            }
             let total: u64 = 0
-            for name in e.resolve(filter)? {
+            for name in resolve_admin_targets_engine(e, filter, c.q, expand_open(), false)? {
                 let i = e.need(name)?
                 if !e.indices[i].closed {
                     check_read_block(name, e.indices[i].settings)?
@@ -137,8 +143,11 @@ pub fn BloodseekerEngine.cat(e: BloodseekerEngine, c: Call) -> HttpResponseData 
             out.rows.push(["$now", "$total"])
         },
         "segments" => {
+            if last_param(c.q, "expand_wildcards") is .Some(_) {
+                fail bad("request [${c.path}] contains unrecognized parameter: [expand_wildcards]")
+            }
             out = table("index shard segment docs.count docs.deleted size committed")
-            for name in e.resolve(filter)? {
+            for name in resolve_admin_targets_engine(e, filter, c.q, expand_open(), false)? {
                 let i = e.need(name)?
                 for s in 0..e.indices[i].shards.len() {
                     for g in e.indices[i].shards[s].shard.segments() {

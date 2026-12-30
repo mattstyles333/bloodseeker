@@ -1,8 +1,8 @@
 namespace seeker_http
 
-pub fn BloodseekerEngine.index_json(e: BloodseekerEngine, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.index_json_q(e: BloodseekerEngine, expr: str, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let out: Vec<(str, seeker_core.JsonVal)> = []
-    for name in e.resolve(expr)? {
+    for name in resolve_admin_targets_engine(e, expr, q, expand_open(), true)? {
         let i = e.need(name)?
         check_metadata_read_block(name, e.indices[i].settings)?
         let aliases = e.aliases_json(name, "")?.get(name) ?? jo([("aliases", jobj0())])
@@ -15,15 +15,24 @@ pub fn BloodseekerEngine.index_json(e: BloodseekerEngine, expr: str) -> seeker_c
     jo(move out)
 }
 
+pub fn BloodseekerEngine.index_json(e: BloodseekerEngine, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    e.index_json_q(expr, [])?
+}
+
 /// Keyed by concrete index name, also when `expr` is an alias.
-pub fn BloodseekerEngine.mapping_json(e: BloodseekerEngine, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.mapping_json_q(e: BloodseekerEngine, expr: str, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let out: Vec<(str, seeker_core.JsonVal)> = []
-    for name in e.resolve(expr)? {
+    for name in resolve_admin_targets_engine(e, expr, q, expand_open(), true)? {
         let i = e.need(name)?
         check_metadata_read_block(name, e.indices[i].settings)?
         out.push((name.clone(), jo([("mappings", seeker_core.IndexMapping.to_json(e.merged_mapping(i)))])))
     }
     jo(move out)
+}
+
+/// Keyed by concrete index name, also when `expr` is an alias.
+pub fn BloodseekerEngine.mapping_json(e: BloodseekerEngine, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    e.mapping_json_q(expr, [])?
 }
 
 pub fn BloodseekerEngine.settings_of(e: BloodseekerEngine, i: u64) -> seeker_core.JsonVal {
@@ -107,7 +116,7 @@ fn settings_entry(full: seeker_core.JsonVal, pattern: str, flags: SettingsFlags)
 pub fn BloodseekerEngine.settings_json(e: BloodseekerEngine, expr: str, pattern: str, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let flags = settings_flags(q)?
     let out: Vec<(str, seeker_core.JsonVal)> = []
-    for name in e.resolve(expr)? {
+    for name in resolve_admin_targets_engine(e, expr, q, expand_open(), true)? {
         let i = e.need(name)?
         check_metadata_read_block(name, e.indices[i].settings)?
         if settings_entry(e.settings_of(i), pattern, flags) is .Some(entry) {
@@ -502,11 +511,11 @@ fn BloodseekerEngine.refresh_pin(mut e: BloodseekerEngine, i: u64) needs { std.s
 
 /// `_refresh`, `_flush`, `_forcemerge` and `_cache/clear`.
 pub fn BloodseekerEngine.maintain(mut e: BloodseekerEngine, expr: str, op: str, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let names = resolve_admin_targets_engine(e, expr, q, expand_open(), false)?
     let count: u64 = 0
     if op == "_cache" {
         e.req_cache.clear()
     }
-    let names = e.resolve(expr)?
     if op == "_refresh" {
         e.check_refresh(names)?
     }
@@ -548,9 +557,9 @@ pub fn BloodseekerEngine.maintain(mut e: BloodseekerEngine, expr: str, op: str, 
     jo([("_shards", shards_ok(count))])
 }
 
-pub fn BloodseekerEngine.stats_json(e: BloodseekerEngine, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.stats_json_q(e: BloodseekerEngine, expr: str, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let rows: Vec<IndexFigures> = []
-    for name in e.resolve(expr)? {
+    for name in resolve_admin_targets_engine(e, expr, q, expand_open(), false)? {
         let i = e.need(name)?
         let totals = e.totals(i)
         let docs: u64 = 0
@@ -575,6 +584,10 @@ pub fn BloodseekerEngine.stats_json(e: BloodseekerEngine, expr: str) -> seeker_c
         rows.push(IndexFigures { name: name.clone(), uuid: e.indices[i].uuid.clone(), shards: e.indices[i].shards.len(), totals: (docs, deleted, totals.2, totals.3) })
     }
     stats_body(rows)
+}
+
+pub fn BloodseekerEngine.stats_json(e: BloodseekerEngine, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    e.stats_json_q(expr, [])?
 }
 
 /// What `_stats` reports about one index.
@@ -619,10 +632,10 @@ pub fn BloodseekerEngine.totals(e: BloodseekerEngine, i: u64) -> (u64, u64, u64,
     (docs, deleted, bytes, segments)
 }
 
-pub fn BloodseekerEngine.segments_json(e: BloodseekerEngine, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.segments_json_q(e: BloodseekerEngine, expr: str, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let indices: Vec<(str, seeker_core.JsonVal)> = []
     let count: u64 = 0
-    for name in e.resolve(expr)? {
+    for name in resolve_admin_targets_engine(e, expr, q, expand_open(), false)? {
         let i = e.need(name)?
         let shards: Vec<(str, seeker_core.JsonVal)> = []
         for s in 0..e.indices[i].shards.len() {
@@ -636,6 +649,10 @@ pub fn BloodseekerEngine.segments_json(e: BloodseekerEngine, expr: str) -> seeke
         indices.push((name.clone(), jo([("shards", jo(move shards))])))
     }
     jo([("_shards", shards_ok(count)), ("indices", jo(move indices))])
+}
+
+pub fn BloodseekerEngine.segments_json(e: BloodseekerEngine, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    e.segments_json_q(expr, [])?
 }
 
 priv fn collect_caps(fields: Vec<seeker_core.FieldMapping>, prefix: str, patterns: str, mut out: seeker_core.JsonVal) {
@@ -669,7 +686,7 @@ pub fn BloodseekerEngine.field_caps(e: BloodseekerEngine, expr: str, q: Vec<(str
     }
     let fields = jobj0()
     let indices: Vec<seeker_core.JsonVal> = []
-    for name in e.resolve(expr)? {
+    for name in resolve_admin_targets_engine(e, expr, q, expand_open(), false)? {
         let i = e.need(name)?
         indices.push(js(name))
         collect_caps(e.merged_mapping(i).properties, "", patterns, mut fields)
@@ -696,9 +713,9 @@ priv fn alias_spec(a: seeker_core.AliasDef) -> seeker_core.JsonVal {
     spec
 }
 
-pub fn BloodseekerEngine.aliases_json(e: BloodseekerEngine, expr: str, name: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+pub fn BloodseekerEngine.aliases_json_q(e: BloodseekerEngine, expr: str, name: str, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let out: Vec<(str, seeker_core.JsonVal)> = []
-    for index in e.resolve(expr)? {
+    for index in resolve_admin_targets_engine(e, expr, q, expand_all(), true)? {
         let i = e.need(index)?
         check_metadata_read_block(index, e.indices[i].settings)?
         let aliases: Vec<(str, seeker_core.JsonVal)> = []
@@ -712,6 +729,10 @@ pub fn BloodseekerEngine.aliases_json(e: BloodseekerEngine, expr: str, name: str
         }
     }
     jo(move out)
+}
+
+pub fn BloodseekerEngine.aliases_json(e: BloodseekerEngine, expr: str, name: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    e.aliases_json_q(expr, name, [])?
 }
 
 priv fn push_alias_targets(v: seeker_core.JsonVal, mut out: Vec<str>) {

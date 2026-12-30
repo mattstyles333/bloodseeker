@@ -17,13 +17,6 @@ fn check_shape(c: Call) -> () fails { seeker_core.SeekerError } {
     fail seeker_core.SeekerError.new(405, "method_not_allowed_exception", "incorrect HTTP method for uri [${c.path}] and method [${c.method}], allowed: [$methods]")
 }
 
-/// `GET /_all/_settings[/{name}]`, the one settings read that names indices with `_all`. Other
-/// methods stay unlisted.
-fn is_all_settings(c: Call) -> bool {
-    let n = c.segs.len()
-    c.method == "GET" && (n == 2 || n == 3) && c.segs[0] == "_all" && c.segs[1] == "_settings"
-}
-
 /// The methods a path takes, space separated; empty when the path is not one we serve. A
 /// document id is any segment, including one that starts with `_`.
 priv fn shape_methods(segs: [str]) -> str {
@@ -31,15 +24,37 @@ priv fn shape_methods(segs: [str]) -> str {
         return "GET HEAD"
     }
     let first = segs[0].clone()
-    if first == "_all" && segs.len() >= 2 && segs[1] == "_settings" {
-        return if segs.len() == 2 { "GET PUT" } else if segs.len() == 3 { "GET" } else { "" }
+    if first == "_all" {
+        return all_shape(segs)
     }
-    // `_all` names indices only for the by-query actions, `_search_shards`, and search templates.
-    let by_query = first == "_all" && ((segs.len() == 2 && (segs[1] == "_delete_by_query" || segs[1] == "_update_by_query" || segs[1] == "_search_shards")) || (segs.len() == 3 && (segs[1] == "_search" || segs[1] == "_msearch") && segs[2] == "template"))
-    if first.starts_with("_") && !by_query {
+    if first.starts_with("_") {
         return cluster_shape(segs)
     }
     index_shape(segs)
+}
+
+priv fn all_shape(segs: [str]) -> str {
+    let n = segs.len()
+    if n == 1 {
+        return "GET HEAD"
+    }
+    let third: str = if n > 2 { segs[2].clone() } else { "" }
+    match segs[1] {
+        "_search" => if n == 2 { "GET POST" } else if n == 3 && third == "point_in_time" { "POST" } else if n == 3 && third == "template" { "GET POST" } else { "" },
+        "_msearch" => if n == 2 || (n == 3 && third == "template") { "GET POST" } else { "" },
+        "_mget" | "_knn_search" | "_count" | "_mtermvectors" | "_field_caps" | "_search_shards" => if n == 2 { "GET POST" } else { "" },
+        "_pit" | "_update_by_query" | "_delete_by_query" | "_open" | "_close" | "_forcemerge" => if n == 2 { "POST" } else { "" },
+        "_refresh" | "_flush" => if n == 2 { "GET POST" } else { "" },
+        "_cache" => if n == 3 && third == "clear" { "POST" } else { "" },
+        "_mapping" | "_mappings" => if n == 2 { "GET HEAD PUT POST" } else if n == 4 && third == "field" { "GET" } else { "" },
+        "_settings" => if n == 2 { "GET PUT" } else if n == 3 { "GET" } else { "" },
+        "_stats" => if n <= 3 { "GET" } else { "" },
+        "_segments" => if n == 2 { "GET" } else { "" },
+        "_validate" => if n == 3 && third == "query" { "GET POST" } else { "" },
+        "_alias" | "_aliases" => if n == 2 { "GET HEAD" } else if n == 3 { "GET HEAD PUT POST DELETE" } else { "" },
+        "_eql" => if n == 3 && third == "search" { "GET POST" } else { "" },
+        _ => "",
+    }
 }
 
 priv fn index_shape(segs: [str]) -> str {

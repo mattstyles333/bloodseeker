@@ -14,7 +14,7 @@ fn is_view_read(c: Call) -> bool {
         return false
     }
     let op: str = if n == 1 { c.segs[0].clone() } else { c.segs[1].clone() }
-    if n == 2 && c.segs[0].starts_with("_") {
+    if n == 2 && c.segs[0].starts_with("_") && c.segs[0] != "_all" {
         return false
     }
     match op {
@@ -31,8 +31,9 @@ fn is_point_read(c: Call) -> bool {
     if n == 0 || n > 3 {
         return false
     }
-    let index = !c.segs[0].starts_with("_")
-    if n == 3 && index && (c.segs[1] == "_doc" || c.segs[1] == "_source") {
+    let concrete = !c.segs[0].starts_with("_")
+    let index = concrete || c.segs[0] == "_all"
+    if n == 3 && concrete && (c.segs[1] == "_doc" || c.segs[1] == "_source") {
         return c.method == "GET" || c.method == "HEAD"
     }
     if c.segs[n - 1] == "_mget" && n <= 2 {
@@ -47,7 +48,7 @@ fn is_point_read(c: Call) -> bool {
     if c.segs[0] == "_settings" {
         return n <= 2
     }
-    if is_all_settings(c) || (n > 1 && index && c.segs[1] == "_settings") {
+    if n > 1 && index && c.segs[1] == "_settings" {
         return true
     }
     (n == 1 && c.segs[0] == "_stats") || (n == 2 && index && c.segs[1] == "_stats")
@@ -284,7 +285,7 @@ priv fn view_mget(v: View, default_index: str, body: seeker_core.JsonVal, raw: [
 priv fn view_cat_indices(v: View, c: Call) -> HttpResponseData fails { seeker_core.SeekerError } {
     let out = cat_indices_table()
     let filter: str = if c.segs.len() > 2 { c.segs[2].clone() } else { "" }
-    for name in v.resolve(filter)? {
+    for name in resolve_admin_targets_view(v, filter, c.q, expand_open_closed(), true)? {
         let i = v.need(name)?
         let meta_blocked = false
         std.sync.Shared.with(v.indices[i], { x =>
@@ -324,9 +325,9 @@ priv fn view_cat_indices(v: View, c: Call) -> HttpResponseData fails { seeker_co
 
 /// Document counts come from the published snapshot (or held pin for disabled-refresh indices),
 /// so roots and nested rows agree with each other and publishing a write never walks the nested tables.
-priv fn view_stats(v: View, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+priv fn view_stats(v: View, expr: str, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let rows: Vec<IndexFigures> = []
-    for name in v.resolve(expr)? {
+    for name in resolve_admin_targets_view(v, expr, q, expand_open(), false)? {
         let i = v.need(name)?
         let pinned_open = view_index_is_pinned_open(v, i)
         std.sync.Shared.with(v.indices[i], { x =>
@@ -361,7 +362,7 @@ priv fn view_stats(v: View, expr: str) -> seeker_core.JsonVal fails { seeker_cor
 priv fn view_settings(v: View, expr: str, pattern: str, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let flags = settings_flags(q)?
     let out: Vec<(str, seeker_core.JsonVal)> = []
-    for name in v.resolve(expr)? {
+    for name in resolve_admin_targets_view(v, expr, q, expand_open(), true)? {
         let i = v.need(name)?
         let meta_blocked = false
         std.sync.Shared.with(v.indices[i], { x =>
@@ -383,7 +384,7 @@ priv fn view_settings(v: View, expr: str, pattern: str, q: Vec<(str, str)>) -> s
 
 priv fn point_route(v: View, c: Call, body: [u8]) -> Option<HttpResponseData> fails { seeker_core.SeekerError } {
     let n = c.segs.len()
-    let index: str = if c.segs[0].starts_with("_") { "" } else { c.segs[0].clone() }
+    let index: str = if c.segs[0].starts_with("_") && c.segs[0] != "_all" { "" } else { c.segs[0].clone() }
     if c.segs[n - 1] == "_mget" && n <= 2 {
         return match mget_prepared(c, body, true)? {
             .Reply { out } => .Some(out),
@@ -397,10 +398,10 @@ priv fn point_route(v: View, c: Call, body: [u8]) -> Option<HttpResponseData> fa
         return .Some(ok(view_settings(v, "", if n > 1 { c.segs[1].clone() } else { "" }, c.q)?))
     }
     if n == 1 {
-        return .Some(ok(view_stats(v, "")?))
+        return .Some(ok(view_stats(v, "", c.q)?))
     }
     match c.segs[1] {
-        "_stats" => .Some(ok(view_stats(v, index)?)),
+        "_stats" => .Some(ok(view_stats(v, index, c.q)?)),
         "_settings" => .Some(ok(view_settings(v, index, if n > 2 { c.segs[2].clone() } else { "" }, c.q)?)),
         _ => view_doc(v, c)?,
     }
@@ -1232,7 +1233,7 @@ priv fn view_route(v: View, ctx: ReadContext, c: Call, body: [u8]) -> Option<Htt
         },
         "_mapping" | "_mappings" => {
             let out: Vec<(str, seeker_core.JsonVal)> = []
-            let names = v.resolve(target)?
+            let names = resolve_admin_targets_view(v, target, c.q, expand_open(), true)?
             if !readable(v, names, ctx)? {
                 return .None
             }
