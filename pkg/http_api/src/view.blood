@@ -836,6 +836,109 @@ fn BloodseekerEngine.publish_one(mut e: BloodseekerEngine, hub: std.sync.Shared<
     std.Vec.drain_with(move made, { move x => std.sync.Shared.release_with(move x, { move i => ViewIndex.close(move i) }) })
 }
 
+/// The concrete target of `raw` when its view entry can prepare ahead.
+priv fn ahead_eligible_target(v: View, raw: str) -> Option<(u64, u64, str)> {
+    let resolved: Option<str> = try seeker_ingest.resolve_write_target(v.cluster, raw)
+    let .Some(target) = resolved else { return .None }
+    let .Some(idx) = v.find(target) else { return .None }
+    let ok = false
+    let shards: u64 = 0
+    std.sync.Shared.with(v.indices[idx], { x =>
+        let schema_ok = false
+        std.sync.Shared.with(x.published, { p => schema_ok = p.schema == x.schema })
+        ok = x.plain && x.capture is .Some(_) && schema_ok
+        shards = view_shard_count(x)
+    })
+    if !ok {
+        return .None
+    }
+    .Some((idx, shards, target))
+}
+
+/// Cached eligible target for one raw bulk index.
+priv fn ahead_target(v: View, raw: str, mut cache: Map<str, Option<(u64, u64, str)>>) -> Option<(u64, u64, str)> {
+    if cache.lookup(raw) is .Some(cached) {
+        return cached
+    }
+    let found = ahead_eligible_target(v, raw)
+    cache.insert(raw.clone(), found.clone())
+    found
+}
+
+/// Cached effective routing for one raw index/routing pair.
+priv fn ahead_routing(cluster: seeker_core.ClusterState, raw: str, routing: str, concrete: str, mut cache: Map<(str, str), Option<str>>) -> Option<str> {
+    let key = (raw.clone(), routing.clone())
+    if cache.lookup(key) is .Some(cached) {
+        return cached
+    }
+    let resolved: Option<str> = try seeker_ingest.resolve_alias_index_routing(cluster, raw, concrete, routing)
+    cache.insert(move key, resolved.clone())
+    resolved
+}
+
+/// Collects off-lock preparation work per eligible target index in one pass.
+priv fn collect_ahead(v: View, checked: CheckedBulk, lines: Vec<view str>) -> Vec<(u64, Vec<Todo>)> {
+    let resolved_idx: Map<str, Option<(u64, u64, str)>> = Map.new()
+    let routing_cache: Map<(str, str), Option<str>> = Map.new()
+    let groups: Vec<Vec<Todo>> = []
+    for _ in 0..v.indices.len() {
+        groups.push([])
+    }
+    let bytes: u64 = 0
+    let total: u64 = 0
+    for k in 0..checked.ops.len() {
+        if total >= PREPARE_BATCH || (total >= 1 && bytes >= PREPARE_MAX_BYTES) {
+            break
+        }
+        if !is_document(checked.ops[k]) || (!checked.ops[k].args.pipeline.is_empty() && checked.ops[k].args.pipeline != "_none") || checked.ops[k].args.id.len() > 512 {
+            continue
+        }
+        let .Some(info) = ahead_target(v, checked.ops[k].args.index, mut resolved_idx) else { continue }
+        let (idx, shards, concrete) = info
+        // With several shards the mapping depends on an id not yet generated.
+        if checked.ops[k].args.id.is_empty() && shards > 1 {
+            continue
+        }
+        let .Some(eff_routing) = ahead_routing(v.cluster, checked.ops[k].args.index, checked.ops[k].args.routing, concrete, mut routing_cache) else { continue }
+        let shard = if shards > 1 { shard_at(shards, checked.ops[k].args.id, eff_routing) } else { 0 }
+        let source_len = lines[checked.ops[k].source_at].len()
+        groups[idx].push(Todo { op: k, shard, id: checked.ops[k].args.id.clone(), source: std.bytes.of_str(lines[checked.ops[k].source_at]) })
+        bytes += source_len
+        total += 1
+    }
+    let out: Vec<(u64, Vec<Todo>)> = []
+    for idx in 0..v.indices.len() {
+        if !groups[idx].is_empty() {
+            out.push((idx, std.mem.replace(mut groups[idx], [])))
+        }
+    }
+    out
+}
+
+/// Runs off-lock preparation for each target index with enough collected documents.
+priv fn dispatch_ahead(v: View, move groups: Vec<(u64, Vec<Todo>)>, mut slots: Vec<Option<Ready>>) needs { std.tasks.Tasks } {
+    for group in move groups {
+        let (idx, todo) = group
+        if todo.len() < 4 {
+            continue
+        }
+        std.sync.Shared.with(v.indices[idx], { x =>
+            if x.capture is .Some(c) {
+                std.sync.Shared.with(c, { cap =>
+                    std.sync.Shared.with(x.published, { p =>
+                        if p.schema == x.schema {
+                            std.sync.Shared.with(p.analyzer, { a =>
+                                let taken: Vec<Todo> = std.mem.replace(mut todo, [])
+                                prepare_all(cap.shards, a, x.uuid, x.schema, v.alias_gen, move taken, mut slots)
+                            })
+                        }
+                    })
+                })
+            }
+        })
+    }
+}
+
 /// Prepares a bulk body's documents before the engine is taken, so other writers and this
 /// request's own analysis do not wait on each other. Indexed by action; empty slots are
 /// prepared by the engine. The checked actions are the same ones execution will use.
@@ -849,53 +952,8 @@ fn prepare_ahead(view: std.sync.Shared<View>, checked: CheckedBulk) -> Vec<Optio
     }
     let lines = bulk_line_views(checked.text, checked.lines)
     std.sync.Shared.with(view, { v =>
-        let budget = PREPARE_BATCH
-        for i in 0..v.indices.len() {
-            if budget < 4 {
-                break
-            }
-            std.sync.Shared.with(v.indices[i], { x =>
-                if x.plain {
-                    let todo: Vec<Todo> = []
-                    let shards = view_shard_count(x)
-                    for k in 0..checked.ops.len() {
-                        if todo.len() >= budget {
-                            break
-                        }
-                        let a = checked.ops[k].args.clone()
-                        if !is_document(checked.ops[k]) || (!a.pipeline.is_empty() && a.pipeline != "_none") || a.id.len() > 512 {
-                            continue
-                        }
-                        // With several shards the mapping depends on an id not yet generated.
-                        if a.id.is_empty() && shards > 1 {
-                            continue
-                        }
-                        let resolved: Option<str> = try seeker_ingest.resolve_write_target(v.cluster, a.index)
-                        let .Some(target) = resolved else { continue }
-                        if target != x.name {
-                            continue
-                        }
-                        let eff_r: Option<str> = try seeker_ingest.resolve_alias_index_routing(v.cluster, a.index, target, a.routing)
-                        let .Some(eff_routing) = eff_r else { continue }
-                        let shard = if shards > 1 { shard_at(shards, a.id, eff_routing) } else { 0 }
-                        todo.push(Todo { op: k, shard, id: a.id.clone(), source: std.bytes.of_str(lines[checked.ops[k].source_at]) })
-                    }
-                    if todo.len() >= 4 {
-                        let dispatched = todo.len()
-                        std.sync.Shared.with(x.published, { p =>
-                            if p.schema == x.schema {
-                                if x.capture is .Some(c) {
-                                    std.sync.Shared.with(c, { cap =>
-                                        std.sync.Shared.with(p.analyzer, { a => prepare_all(cap.shards, a, x.uuid, x.schema, v.alias_gen, todo, mut slots) })
-                                    })
-                                    budget -= dispatched
-                                }
-                            }
-                        })
-                    }
-                }
-            })
-        }
+        let groups = collect_ahead(v, checked, lines)
+        dispatch_ahead(v, move groups, mut slots)
     })
     slots
 }

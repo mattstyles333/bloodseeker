@@ -12,22 +12,27 @@ struct WalOp {
     pub source: str,
 }
 
-/// `u32 length | u32 crc32c | payload`.
-fn encode_frame(op: WalOp) -> Vec<u8> {
-    let p = std.bytes.Bytes.new()
-    p.push_byte(if op.delete { 2 } else { 1 })
-    put_n(mut p, op.doc_id.to_u64())
-    seeker_core.put_str(mut p, op.id)
-    seeker_core.put_str(mut p, op.routing)
-    put_n(mut p, op.version)
-    put_n(mut p, op.seq_no)
-    put_n(mut p, op.primary_term)
-    seeker_core.put_str(mut p, op.source)
-    let out = std.bytes.Bytes.new()
-    out.push_u32_le(p.len().to_u32())
-    out.push_u32_le(seeker_core.crc32c(p.view_of()))
-    out.push_bytes(p.view_of())
-    std.bytes.Bytes.into_vec(move out)
+/// Appends one WAL frame (`u32 length | u32 crc32c | payload`) directly into `dst`,
+/// returning the frame's total byte length (`8 + payload_len`).
+fn encode_frame_into(op: WalOp, mut dst: std.bytes.Bytes) -> u64 {
+    let head = dst.len()
+    dst.reserve(8 + 1 + 40 + op.id.len() + op.routing.len() + op.source.len())
+    dst.push_u32_le(0)
+    dst.push_u32_le(0)
+    let start = dst.len()
+    dst.push_byte(if op.delete { 2 } else { 1 })
+    put_n(mut dst, op.doc_id.to_u64())
+    seeker_core.put_str(mut dst, op.id)
+    seeker_core.put_str(mut dst, op.routing)
+    put_n(mut dst, op.version)
+    put_n(mut dst, op.seq_no)
+    put_n(mut dst, op.primary_term)
+    seeker_core.put_str(mut dst, op.source)
+    let plen = dst.len() - start
+    let crc = seeker_core.crc32c(dst.view_range(start, dst.len()))
+    dst.put_u32_le(head, plen.to_u32())
+    dst.put_u32_le(head + 4, crc)
+    8 + plen
 }
 
 fn decode_payload(src: [u8]) -> WalOp fails { seeker_core.SeekerError } {

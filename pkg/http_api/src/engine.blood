@@ -1150,14 +1150,16 @@ fn BloodseekerEngine.delete_document_mode(mut e: BloodseekerEngine, a: WriteArgs
     let i = e.write_index(target)?
     let s = shard_of(e, i, a.id, eff_routing)
     e.touch(i, s)
-    let missing_tombstone = allow_missing_tombstone && e.cm.raft.peers.is_empty() && e.is_plain_concrete_target(a.index, target) && a.if_seq_no.is_none() && a.if_primary_term.is_none() && a.version.is_none() && !a.version_type_given && a.version_type == "internal" && !e.indices[i].shards[s].shard.exists_doc(a.id)
-    if missing_tombstone {
+    let can_missing_tombstone = allow_missing_tombstone && e.cm.raft.peers.is_empty() && e.is_plain_concrete_target(a.index, target) && a.if_seq_no.is_none() && a.if_primary_term.is_none() && a.version.is_none() && !a.version_type_given && a.version_type == "internal"
+    if can_missing_tombstone {
         e.indices[i].shards[s].restamp()
         e.indices[i].shards[s].shard.set_bulk_mode(e.batching)
-        let outcome = e.indices[i].shards[s].shard.delete_missing_tombstone(a.id)?
-        e.indices[i].shards[s].dirty = true
-        e.indices[i].gen += 1
-        return (write_json(target, outcome), 404)
+        let tombstone = e.indices[i].shards[s].shard.try_delete_missing_tombstone(a.id)?
+        if tombstone is .Some(outcome) {
+            e.indices[i].shards[s].dirty = true
+            e.indices[i].gen += 1
+            return (write_json(target, outcome), 404)
+        }
     }
     let old: Option<u32> = .None
     if !e.indices[i].shards[s].graphs.is_empty() {
