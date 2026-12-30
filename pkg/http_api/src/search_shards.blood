@@ -1,0 +1,871 @@
+namespace seeker_http
+
+// Implements `GET`/`POST /_search_shards`, `/{index}/_search_shards`, and `/_all/_search_shards`
+// with OpenSearch 2.19.2 discovery semantics.
+
+@derive(Copy)
+struct SearchShardsSlice {
+    pub id: u64,
+    pub max: u64,
+}
+
+enum CopyPref {
+    All,
+    Primary,
+    Replica,
+    SearchReplica,
+    OnlyLocal,
+    PrimaryFirst,
+    ReplicaFirst,
+    Local,
+    PreferNodes { ids: Vec<str> },
+    OnlyNodes { spec: str, allowed: Vec<str> },
+}
+
+priv fn short_hash_22(s: str) -> str {
+    seeker_core.sha256_hex(std.bytes.of_str(s))[0..22].clone()
+}
+
+priv fn find_char_byte(text: str, needle: u8, from: u64) -> Option<u64> {
+    let at = from
+    while at < text.len() {
+        if text.byte(at) == needle {
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn ss_json_token_name(v: seeker_core.JsonVal) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "VALUE_BOOLEAN",
+        .Int { .. } | .Float { .. } => "VALUE_NUMBER",
+        .Str { .. } => "VALUE_STRING",
+        .Array { .. } => "START_ARRAY",
+        .Object { .. } => "START_OBJECT",
+    }
+}
+
+priv fn slice_parse_err(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "x_content_parse_exception", reason)
+}
+
+priv fn parse_strict_i64_str(s: str) -> Option<i64> {
+    if s.is_empty() {
+        return .None
+    }
+    let negative = s.byte(0) == '-'
+    let at: u64 = if negative { 1 } else { 0 }
+    if at == s.len() {
+        return .None
+    }
+    let limit: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 }
+    let value: u64 = 0
+    while at < s.len() {
+        let b = s.byte(at)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let digit = (b - '0').to_u64()
+        if value > limit / 10 || (value == limit / 10 && digit > limit % 10) {
+            return .None
+        }
+        value = value * 10 + digit
+        at += 1
+    }
+    if negative {
+        return .Some(-value.to_i64())
+    }
+    .Some(value.to_i64())
+}
+
+priv fn parse_slice_int(field: str, v: seeker_core.JsonVal) -> i64 fails { seeker_core.SeekerError } {
+    match v {
+        .Int { val } => val,
+        .Str { val } => {
+            let .Some(n) = parse_strict_i64_str(val) else {
+                fail slice_parse_err("[slice] failed to parse field [$field] with value [$val]")
+            }
+            n
+        },
+        _ => fail slice_parse_err("[slice] $field doesn't support values of type: ${ss_json_token_name(v)}"),
+    }
+}
+
+priv fn parse_search_shards_slice(v: seeker_core.JsonVal) -> SearchShardsSlice fails { seeker_core.SeekerError } {
+    let .Object { fields } = v else {
+        fail slice_parse_err("[slice] expected START_OBJECT but found [${ss_json_token_name(v)}]")
+    }
+    let id_val: Option<i64> = .None
+    let max_val: Option<i64> = .None
+    for f in fields {
+        match f.0 {
+            "id" => id_val = .Some(parse_slice_int("id", f.1)?),
+            "max" => max_val = .Some(parse_slice_int("max", f.1)?),
+            "field" => match f.1 {
+                .Str { val } => {
+                    if val.is_empty() {
+                        fail slice_parse_err("[slice] field cannot be empty")
+                    }
+                },
+                _ => fail slice_parse_err("[slice] field doesn't support values of type: ${ss_json_token_name(f.1)}"),
+            },
+            _ => fail slice_parse_err("[slice] unknown field [${f.0}]"),
+        }
+    }
+    let .Some(id) = id_val else {
+        fail slice_parse_err("[slice] failed to parse: missing required field [id]")
+    }
+    let .Some(max) = max_val else {
+        fail slice_parse_err("[slice] failed to parse: missing required field [max]")
+    }
+    if max < 2 || max > 2147483647 {
+        fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "[max] must be >= 2 and <= 2147483647, got [$max]")
+    }
+    if id < 0 {
+        fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "[id] must be >= 0, got [$id]")
+    }
+    if id >= max {
+        fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "[id] must be less than [max], got [$id] >= [$max]")
+    }
+    SearchShardsSlice { id: id.to_u64(), max: max.to_u64() }
+}
+
+priv fn parse_search_shards_payload(body: [u8], q: Vec<(str, str)>) -> Option<SearchShardsSlice> fails { seeker_core.SeekerError } {
+    let has_payload = false
+    let raw_bytes: Vec<u8> = []
+    if !body.is_empty() {
+        has_payload = true
+        let buf = std.bytes.Bytes.new()
+        buf.push_bytes(body)
+        raw_bytes = std.bytes.Bytes.into_vec(move buf)
+    } else if last_param(q, "source") is .Some(src) {
+        let .Some(ct) = last_param(q, "source_content_type") else {
+            fail seeker_core.SeekerError.new(500, "illegal_state_exception", "source and source_content_type parameters are required")
+        }
+        let parsed_res: Result<MediaHeader, seeker_core.SeekerError> = try parse_media_header(ct)
+        let .Ok(parsed_ct) = move parsed_res else {
+            fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "invalid Content-Type header [$ct]")
+        }
+        if !mget_media_valid(parsed_ct.media) {
+            fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "invalid Content-Type header [$ct]")
+        }
+        if parsed_ct.media != "application/json" && parsed_ct.media != "application/vnd.opensearch+json" {
+            fail seeker_core.SeekerError.new(500, "illegal_state_exception", "Unknown value for source_content_type [$ct]")
+        }
+        has_payload = true
+        raw_bytes = std.bytes.of_str(src)
+    }
+    if !has_payload {
+        return .None
+    }
+    if mget_blank(raw_bytes.view_of()) {
+        fail seeker_core.SeekerError.new(400, "parsing_exception", "Expected [START_OBJECT] but found [null]")
+    }
+    let parsed = seeker_core.JsonVal.parse_bytes(raw_bytes.view_of())?
+    let .Object { fields } = parsed else {
+        fail seeker_core.SeekerError.new(400, "parsing_exception", "Expected [START_OBJECT] but found [${ss_json_token_name(parsed)}]")
+    }
+    let slice: Option<SearchShardsSlice> = .None
+    for f in fields {
+        if f.0 == "slice" {
+            slice = .Some(parse_search_shards_slice(f.1)?)
+        }
+    }
+    slice
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, val: str) -> () {
+    if !xs.contains(val) {
+        xs.push(val.clone())
+    }
+}
+
+priv fn sort_unique_strs(move xs: Vec<str>) -> Vec<str> {
+    xs.sort_by({ a, b => a.cmp(b) })
+    let out: Vec<str> = []
+    for x in xs {
+        if out.is_empty() || out[out.len() - 1] != x {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+priv fn drop_matching_strs(xs: Vec<str>, drop_set: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs {
+        if !drop_set.contains(x) {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+priv fn drop_equal_str(xs: Vec<str>, target: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs {
+        if x != target {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+priv fn any_available_match(e: BloodseekerEngine, pat: str, is_wild: bool) -> bool {
+    for i in 0..e.indices.len() {
+        let name = e.indices[i].name.clone()
+        if if is_wild { star_glob(pat, name) } else { name == pat } {
+            return true
+        }
+    }
+    for a in e.cm.cluster.aliases {
+        if e.find(a.index) is .Some(_) {
+            if if is_wild { star_glob(pat, a.alias) } else { a.alias == pat } {
+                return true
+            }
+        }
+    }
+    for ds in e.cm.cluster.data_streams {
+        if if is_wild { star_glob(pat, ds.name) } else { ds.name == pat } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn visible_concrete_expansion(e: BloodseekerEngine, pat: str, expand: DiscoveryWildcards, sole_all: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..e.indices.len() {
+        let name = e.indices[i].name.clone()
+        let state_ok = if e.indices[i].closed { expand.closed } else { expand.open }
+        let hidden_ok = !is_hidden_index(e, i) || expand.hidden || (!sole_all && pat.starts_with("."))
+        if star_glob(pat, name) && state_ok && hidden_ok {
+            push_unique_str(mut out, name)
+        }
+    }
+    for ds in e.cm.cluster.data_streams {
+        if star_glob(pat, ds.name) {
+            for b in ds.indices {
+                if e.find(b) is .Some(bi) {
+                    let state_ok = if e.indices[bi].closed { expand.closed } else { expand.open }
+                    if state_ok {
+                        push_unique_str(mut out, b)
+                    }
+                }
+            }
+        }
+    }
+    if !sole_all {
+        for a in e.cm.cluster.aliases {
+            if star_glob(pat, a.alias) {
+                if e.find(a.index) is .Some(bi) {
+                    let state_ok = if e.indices[bi].closed { expand.closed } else { expand.open }
+                    if state_ok {
+                        push_unique_str(mut out, a.index)
+                    }
+                }
+            }
+        }
+    }
+    sort_unique_strs(move out)
+}
+
+priv fn expand_entry_to_concrete(e: BloodseekerEngine, entry: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if e.find(entry) is .Some(_) {
+        push_unique_str(mut out, entry)
+    }
+    for a in e.cm.cluster.aliases {
+        if a.alias == entry && e.find(a.index) is .Some(_) {
+            push_unique_str(mut out, a.index)
+        }
+    }
+    for ds in e.cm.cluster.data_streams {
+        if ds.name == entry {
+            for b in ds.indices {
+                if e.find(b) is .Some(_) {
+                    push_unique_str(mut out, b)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn visible_expr_names(e: BloodseekerEngine, pat: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..e.indices.len() {
+        let name = e.indices[i].name.clone()
+        let open_ok = !e.indices[i].closed
+        let hidden_ok = !is_hidden_index(e, i) || pat.starts_with(".")
+        if open_ok && hidden_ok && star_glob(pat, name) {
+            push_unique_str(mut out, name)
+        }
+    }
+    for ds in e.cm.cluster.data_streams {
+        if star_glob(pat, ds.name) {
+            push_unique_str(mut out, ds.name)
+        }
+    }
+    for a in e.cm.cluster.aliases {
+        if e.find(a.index) is .Some(_) && star_glob(pat, a.alias) {
+            push_unique_str(mut out, a.alias)
+        }
+    }
+    out
+}
+
+priv fn extract_copy_pref(pref: Option<str>) -> Option<str> {
+    let .Some(text) = pref else { return .None }
+    if text.is_empty() || text.byte(0) != '_' {
+        return .None
+    }
+    if text.starts_with("_shards:") {
+        let pipe = find_char_byte(text, '|', 8)
+        let .Some(at) = pipe else { return .None }
+        if at + 1 < text.len() {
+            return .Some(text[at + 1..text.len()].clone())
+        }
+        return .None
+    }
+    if text == "_shards" {
+        return .None
+    }
+    .Some(text.clone())
+}
+
+priv fn alive_nodes(e: BloodseekerEngine) -> Vec<seeker_core.NodeInfo> {
+    let out: Vec<seeker_core.NodeInfo> = []
+    for n in e.cm.cluster.nodes {
+        if n.alive {
+            out.push(n.clone())
+        }
+    }
+    if e.cm.cluster.nodes.is_empty() {
+        out.push(seeker_core.NodeInfo {
+            node_id: e.config.node_id.clone(),
+            name: e.config.node_name.clone(),
+            host: e.config.http_host.clone(),
+            http_port: e.config.http_port,
+            transport_port: e.config.transport_port,
+            roles: e.config.roles.clone(),
+            version: "2.19.0",
+            alive: true,
+            last_seen_ms: 0,
+        })
+    }
+    out
+}
+
+priv fn node_has_role(n: seeker_core.NodeInfo, role: str) -> bool {
+    if role == "master" || role == "cluster_manager" {
+        return n.roles.contains("master") || n.roles.contains("cluster_manager")
+    }
+    if role == "coordinating_only" {
+        return n.roles.is_empty()
+    }
+    n.roles.contains(role)
+}
+
+priv fn resolve_only_nodes(e: BloodseekerEngine, spec: str) -> Vec<str> fails { seeker_core.SeekerError } {
+    if spec.is_empty() {
+        return []
+    }
+    let nodes = alive_nodes(e)
+    let master_id = e.cm.cluster.master_node_id.clone()
+    let allowed: Vec<str> = []
+    for raw in spec.split(",") {
+        let tok: str = raw.clone()
+        if tok == "_all" {
+            for n in nodes {
+                push_unique_str(mut allowed, n.node_id)
+            }
+            continue
+        }
+        if tok == "_local" {
+            for n in nodes {
+                if n.node_id == e.config.node_id {
+                    push_unique_str(mut allowed, n.node_id)
+                }
+            }
+            continue
+        }
+        if tok == "_master" || tok == "_cluster_manager" {
+            if !master_id.is_empty() {
+                for n in nodes {
+                    if n.node_id == master_id {
+                        push_unique_str(mut allowed, n.node_id)
+                    }
+                }
+            }
+            continue
+        }
+        let colon = find_char_byte(tok, ':', 0)
+        if colon is .Some(at) {
+            let prefix: str = tok[0..at].clone()
+            if prefix == "master" || prefix == "cluster_manager" || prefix == "data" || prefix == "ingest" || prefix == "coordinating_only" {
+                let val: str = tok[at + 1..tok.len()].clone()
+                if val != "true" && val != "false" {
+                    fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "Failed to parse value [$val] as only [true] or [false] are allowed.")
+                }
+                let want = val == "true"
+                for n in nodes {
+                    if node_has_role(n, prefix) {
+                        if want {
+                            push_unique_str(mut allowed, n.node_id)
+                        } else {
+                            allowed = drop_equal_str(allowed, n.node_id)
+                        }
+                    }
+                }
+                continue
+            }
+        }
+        for n in nodes {
+            let addr = "${n.host}:${n.transport_port}"
+            if star_glob(tok, n.node_id) || star_glob(tok, n.name) || star_glob(tok, n.host) || star_glob(tok, addr) {
+                push_unique_str(mut allowed, n.node_id)
+            }
+        }
+    }
+    allowed
+}
+
+priv fn parse_copy_pref(e: BloodseekerEngine, pref: Option<str>) -> CopyPref fails { seeker_core.SeekerError } {
+    let .Some(text) = extract_copy_pref(pref) else { return .All }
+    let colon = find_char_byte(text, ':', 0)
+    let kind = match colon {
+        .Some(at) => text[0..at].clone(),
+        .None => text.clone(),
+    }
+    match kind {
+        "_primary" => .Primary,
+        "_replica" => .Replica,
+        "_search_replica" => .SearchReplica,
+        "_only_local" | "_onlyLocal" => .OnlyLocal,
+        "_primary_first" | "_primaryFirst" => .PrimaryFirst,
+        "_replica_first" | "_replicaFirst" => .ReplicaFirst,
+        "_local" => .Local,
+        "_prefer_nodes" => {
+            let .Some(at) = colon else {
+                fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "preference [_prefer_nodes] requires a node specification")
+            }
+            let spec: str = text[at + 1..text.len()].clone()
+            let ids: Vec<str> = []
+            for part in spec.split(",") {
+                if !part.is_empty() {
+                    ids.push(part.clone())
+                }
+            }
+            .PreferNodes { ids: move ids }
+        },
+        "_only_nodes" => {
+            let .Some(at) = colon else {
+                fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "preference [_only_nodes] requires a node specification")
+            }
+            let spec: str = text[at + 1..text.len()].clone()
+            let allowed = resolve_only_nodes(e, spec)?
+            .OnlyNodes { spec: move spec, allowed: move allowed }
+        },
+        _ => fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "no Preference for [$kind]"),
+    }
+}
+
+priv fn filter_shard_copies(
+    copies: Vec<seeker_core.ShardRoute>,
+    copy_pref: CopyPref,
+    local_node_id: str,
+    index_name: str,
+    shard_id: u64,
+) -> Vec<seeker_core.ShardRoute> fails { seeker_core.SeekerError } {
+    match copy_pref {
+        .All => copies,
+        .Primary => {
+            let out: Vec<seeker_core.ShardRoute> = []
+            for r in copies {
+                if r.primary {
+                    out.push(r.clone())
+                }
+            }
+            out
+        },
+        .Replica => {
+            let out: Vec<seeker_core.ShardRoute> = []
+            for r in copies {
+                if !r.primary {
+                    out.push(r.clone())
+                }
+            }
+            out
+        },
+        .SearchReplica => [],
+        .OnlyLocal => {
+            let out: Vec<seeker_core.ShardRoute> = []
+            for r in copies {
+                if r.node_id == local_node_id {
+                    out.push(r.clone())
+                }
+            }
+            out
+        },
+        .PrimaryFirst => {
+            let out: Vec<seeker_core.ShardRoute> = []
+            for r in copies {
+                if r.primary {
+                    out.push(r.clone())
+                }
+            }
+            for r in copies {
+                if !r.primary {
+                    out.push(r.clone())
+                }
+            }
+            out
+        },
+        .ReplicaFirst => {
+            let out: Vec<seeker_core.ShardRoute> = []
+            for r in copies {
+                if !r.primary {
+                    out.push(r.clone())
+                }
+            }
+            for r in copies {
+                if r.primary {
+                    out.push(r.clone())
+                }
+            }
+            out
+        },
+        .Local => {
+            let out: Vec<seeker_core.ShardRoute> = []
+            for r in copies {
+                if r.node_id == local_node_id {
+                    out.push(r.clone())
+                }
+            }
+            for r in copies {
+                if r.node_id != local_node_id {
+                    out.push(r.clone())
+                }
+            }
+            out
+        },
+        .PreferNodes { ids } => {
+            let out: Vec<seeker_core.ShardRoute> = []
+            for r in copies {
+                if ids.contains(r.node_id) {
+                    out.push(r.clone())
+                }
+            }
+            for r in copies {
+                if !ids.contains(r.node_id) {
+                    out.push(r.clone())
+                }
+            }
+            out
+        },
+        .OnlyNodes { spec, allowed } => {
+            let out: Vec<seeker_core.ShardRoute> = []
+            for r in copies {
+                if allowed.contains(r.node_id) {
+                    out.push(r.clone())
+                }
+            }
+            if out.is_empty() {
+                fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "no data nodes with criteria [$spec] found for shard: [$index_name][$shard_id]")
+            }
+            out
+        },
+    }
+}
+
+priv fn node_json_entry(e: BloodseekerEngine, node_id: str) -> seeker_core.JsonVal {
+    for n in e.cm.cluster.nodes {
+        if n.node_id == node_id {
+            let addr = "${n.host}:${n.transport_port}"
+            return jo([
+                ("name", js(n.name)),
+                ("ephemeral_id", js(short_hash_22("${n.node_id}/$addr"))),
+                ("transport_address", js(addr)),
+                ("attributes", jobj0()),
+            ])
+        }
+    }
+    let addr = "${e.config.http_host}:${e.config.transport_port}"
+    jo([
+        ("name", js(e.config.node_name)),
+        ("ephemeral_id", js(short_hash_22("${e.config.node_id}/$addr"))),
+        ("transport_address", js(addr)),
+        ("attributes", jobj0()),
+    ])
+}
+
+/// Implements `GET`/`POST /_search_shards`, `/{index}/_search_shards`, and `/_all/_search_shards`.
+pub fn BloodseekerEngine.search_shards_json(e: BloodseekerEngine, expr: str, body: [u8], q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    // 1. Effective index expression.
+    let eff_expr: str = if !expr.is_empty() {
+        expr.clone()
+    } else if last_param(q, "index") is .Some(v) && !v.is_empty() {
+        v.clone()
+    } else {
+        ""
+    }
+
+    // 2. Options & strict booleans.
+    let ignore_unavailable = parse_strict_bool(q, "ignore_unavailable", true)?
+    let allow_no_indices = parse_strict_bool(q, "allow_no_indices", true)?
+    let _ = parse_strict_bool(q, "local", false)?
+    let _ = parse_strict_bool(q, "ignore_throttled", true)?
+    let expand = parse_discovery_wildcards(q)?
+    let url_routing = routing_tokens(last_param(q, "routing"))
+    let pref = last_param(q, "preference")
+
+    // 3. Body / `?source=` + `?source_content_type=` precedence and `slice`.
+    let slice = parse_search_shards_payload(body, q)?
+
+    // 4. Two-pass index resolution.
+    let terms: Vec<str> = []
+    for raw in eff_expr.split(",") {
+        if !raw.is_empty() {
+            terms.push(raw.clone())
+        }
+    }
+    if terms.is_empty() {
+        terms.push("*")
+    }
+    let wildcard_enabled = expand.open || expand.closed
+    let trivial_all = terms.len() == 1 && (terms[0] == "*" || terms[0] == "_all")
+
+    // Pass 1: concrete target indices.
+    let raw_surviving: Vec<str> = []
+    if !wildcard_enabled {
+        // Case A: disabled wildcard expansion.
+        let fail_no_indices = if terms.len() == 1 { !allow_no_indices } else { !ignore_unavailable }
+        for part in terms {
+            let expanded = expand_entry_to_concrete(e, part)
+            if expanded.is_empty() {
+                if !any_available_match(e, part, false) && fail_no_indices {
+                    fail seeker_core.SeekerError.index_not_found(part)
+                }
+            } else {
+                for nm in expanded {
+                    raw_surviving.push(nm.clone())
+                }
+            }
+        }
+    } else if trivial_all {
+        // Case B: trivial single-term wildcard.
+        if !any_available_match(e, "*", true) && !allow_no_indices {
+            fail seeker_core.SeekerError.index_not_found(terms[0])
+        }
+        raw_surviving = visible_concrete_expansion(e, "*", expand, true)
+    } else {
+        // Case C: general multi-term or non-trivial expression.
+        let concrete_exprs: Vec<str> = []
+        let has_wildcard = false
+        for part in terms {
+            let is_excl = has_wildcard && part.starts_with("-")
+            if is_excl {
+                let excl: str = part[1..part.len()].clone()
+                if excl.starts_with("_") {
+                    fail seeker_core.SeekerError.new(400, "invalid_index_name_exception", "Invalid index name [$excl], must not start with '_'")
+                }
+                if excl.contains("*") {
+                    if !any_available_match(e, excl, true) && !allow_no_indices {
+                        fail seeker_core.SeekerError.index_not_found(excl)
+                    }
+                    let removed = visible_concrete_expansion(e, excl, expand, false)
+                    concrete_exprs = drop_matching_strs(concrete_exprs, removed)
+                } else {
+                    if !any_available_match(e, excl, false) && !ignore_unavailable {
+                        fail seeker_core.SeekerError.index_not_found(excl)
+                    }
+                    concrete_exprs = drop_equal_str(concrete_exprs, excl)
+                }
+            } else {
+                if part.starts_with("_") {
+                    fail seeker_core.SeekerError.new(400, "invalid_index_name_exception", "Invalid index name [$part], must not start with '_'")
+                }
+                if part.contains("*") {
+                    has_wildcard = true
+                    if !any_available_match(e, part, true) && !allow_no_indices {
+                        fail seeker_core.SeekerError.index_not_found(part)
+                    }
+                    let added = visible_concrete_expansion(e, part, expand, false)
+                    for nm in added {
+                        concrete_exprs.push(nm.clone())
+                    }
+                } else if !any_available_match(e, part, false) {
+                    if !ignore_unavailable {
+                        fail seeker_core.SeekerError.index_not_found(part)
+                    }
+                } else {
+                    concrete_exprs.push(part.clone())
+                }
+            }
+        }
+        for entry in concrete_exprs {
+            for nm in expand_entry_to_concrete(e, entry) {
+                raw_surviving.push(nm.clone())
+            }
+        }
+    }
+
+    let surviving = sort_unique_strs(move raw_surviving)
+    if surviving.is_empty() && !allow_no_indices {
+        let missing = if trivial_all { terms[0].clone() } else { eff_expr.clone() }
+        fail seeker_core.SeekerError.index_not_found(missing)
+    }
+
+    // Pass 2: resolveExpressions set pass with lenient_open and preserve_aliases.
+    let resolved_exprs: Vec<str> = []
+    if trivial_all {
+        for nm in surviving {
+            resolved_exprs.push(nm.clone())
+        }
+    } else {
+        let expr_set: Vec<str> = []
+        let has_wildcard = false
+        for part in terms {
+            let is_excl = has_wildcard && part.starts_with("-")
+            if is_excl {
+                let excl: str = part[1..part.len()].clone()
+                if excl.contains("*") {
+                    let removed = visible_expr_names(e, excl)
+                    expr_set = drop_matching_strs(expr_set, removed)
+                } else {
+                    expr_set = drop_equal_str(expr_set, excl)
+                }
+            } else if part.contains("*") {
+                has_wildcard = true
+                let added = visible_expr_names(e, part)
+                for nm in added {
+                    push_unique_str(mut expr_set, nm)
+                }
+            } else {
+                push_unique_str(mut expr_set, part)
+            }
+        }
+        for nm in expr_set {
+            push_unique_str(mut resolved_exprs, nm)
+        }
+        for ds in e.cm.cluster.data_streams {
+            if expr_set.contains(ds.name) {
+                for b in ds.indices {
+                    if e.find(b) is .Some(_) {
+                        push_unique_str(mut resolved_exprs, b)
+                    }
+                }
+            }
+        }
+    }
+
+    // Parse copy-level preference once (validated per open shard before slicing).
+    let copy_pref = parse_copy_pref(e, pref)?
+
+    let indices_json: Vec<(str, seeker_core.JsonVal)> = []
+    let shards_json: Vec<seeker_core.JsonVal> = []
+    let referenced_nodes: Vec<str> = []
+
+    for name in surviving {
+        let i = e.need(name)?
+        let idx_obj = jo([])
+        let alias_names: Vec<str> = []
+        let filters: Vec<seeker_core.JsonVal> = []
+        let all_have_filter = true
+        for a in e.cm.cluster.aliases {
+            if a.index == name && resolved_exprs.contains(a.alias) {
+                if !alias_names.contains(a.alias) {
+                    alias_names.push(a.alias.clone())
+                    match a.filter {
+                        .Some(flt) => filters.push(flt.clone()),
+                        .None => all_have_filter = false,
+                    }
+                }
+            }
+        }
+        alias_names.sort_by({ a, b => a.cmp(b) })
+        if !alias_names.is_empty() {
+            idx_obj.set_field("aliases", str_list_json(alias_names))
+            if !resolved_exprs.contains(name) && all_have_filter && !filters.is_empty() {
+                if filters.len() == 1 {
+                    idx_obj.set_field("filter", filters[0].clone())
+                } else {
+                    idx_obj.set_field("filter", jo([("bool", jo([("should", ja(move filters))]))]))
+                }
+            }
+        }
+        indices_json.push((name.clone(), move idx_obj))
+
+        // Routing & `_shards:` selection.
+        let selected = selected_shards(
+            ShardSelection { opt_in: true, preference: pref.clone(), routing: url_routing.clone() },
+            e.indices[i].shards.len(),
+        )?
+
+        // Copy-level preference validation BEFORE slicing.
+        let shard_copies: Vec<Vec<seeker_core.ShardRoute>> = []
+        for s in selected {
+            if e.indices[i].closed {
+                shard_copies.push([])
+            } else {
+                let active: Vec<seeker_core.ShardRoute> = []
+                for r in e.cm.cluster.routing {
+                    if r.index == name
+                        && r.shard_id == s.to_u32()
+                        && !r.node_id.is_empty()
+                        && (r.state == "STARTED" || r.state == "RELOCATING" || r.state == "INITIALIZING")
+                    {
+                        active.push(r.clone())
+                    }
+                }
+                let kept = filter_shard_copies(active, copy_pref, e.config.node_id, name, s)?
+                shard_copies.push(move kept)
+            }
+        }
+
+        // Unconditional selected-ordinal slice AFTER copy validation.
+        let n_sel = selected.len()
+        for pos in 0..n_sel {
+            if slice is .Some(sl) && n_sel > 0 {
+                let keep = if sl.max <= n_sel {
+                    pos % sl.max == sl.id
+                } else {
+                    pos == (sl.id % n_sel)
+                }
+                if !keep {
+                    continue
+                }
+            }
+            let copy_arr: Vec<seeker_core.JsonVal> = []
+            for r in shard_copies[pos] {
+                push_unique_str(mut referenced_nodes, r.node_id)
+                let alloc_id = short_hash_22("${e.indices[i].uuid}/${r.shard_id}/${r.primary}/${r.node_id}")
+                copy_arr.push(jo([
+                    ("state", js(r.state)),
+                    ("primary", jb(r.primary)),
+                    ("node", js(r.node_id)),
+                    ("relocating_node", seeker_core.json_null()),
+                    ("shard", ju(r.shard_id.to_u64())),
+                    ("index", js(r.index)),
+                    ("allocation_id", jo([("id", js(alloc_id))])),
+                ]))
+            }
+            shards_json.push(ja(move copy_arr))
+        }
+    }
+
+    let nodes_json: Vec<(str, seeker_core.JsonVal)> = []
+    for nid in referenced_nodes {
+        nodes_json.push((nid.clone(), node_json_entry(e, nid)))
+    }
+
+    jo([
+        ("nodes", jo(move nodes_json)),
+        ("indices", jo(move indices_json)),
+        ("shards", ja(move shards_json)),
+    ])
+}
