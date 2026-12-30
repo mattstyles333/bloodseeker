@@ -591,28 +591,60 @@ struct Todo {
 }
 
 /// Maximum number of bulk documents prepared in a single parallel wave.
-const PREPARE_BATCH: u64 = 256
+const PREPARE_BATCH: u64 = 1024
+
+/// Maximum raw JSON bytes prepared in a single parallel wave.
+const PREPARE_MAX_BYTES: u64 = 16 * 1024 * 1024
+
+/// Maximum number of parallel preparation chunks per wave.
+const PREPARE_MAX_CHUNKS: u64 = 8
 
 /// Parses, analyzes and compresses the documents on every core. A rejected one gets no slot, so
 /// that it takes the one-by-one path for its exact error.
-fn prepare_all<A: seeker_core.TextAnalyzer>(mappings: Vec<seeker_core.IndexMapping>, analyzer: A, uuid: str, schema: u64, alias_gen: u64, todo: Vec<Todo>, mut slots: Vec<Option<Ready>>) needs { std.tasks.Tasks } {
+fn prepare_all<A: seeker_core.TextAnalyzer>(mappings: Vec<seeker_core.IndexMapping>, analyzer: A, uuid: str, schema: u64, alias_gen: u64, move todo: Vec<Todo>, mut slots: Vec<Option<Ready>>) needs { std.tasks.Tasks } {
+    if todo.is_empty() {
+        return
+    }
     let tables: Vec<seeker_index.PreparedFieldTable> = []
     for m in mappings {
         tables.push(seeker_index.build_field_table(m))
     }
-    let done = std.tasks.par_map(todo.view_of(), { t =>
-        let one: Result<(seeker_core.JsonVal, seeker_index.PreparedBulkDoc), seeker_core.SeekerError> = try seeker_index.prepare_bulk_doc(mappings[t.shard], tables[t.shard], analyzer, t.source.view_of())
-        let slot: Option<Result<(seeker_core.JsonVal, seeker_index.PreparedBulkDoc), seeker_core.SeekerError>> = .Some(move one)
-        move slot
+    let chunks = std.num.min(PREPARE_MAX_CHUNKS, todo.len())
+    let total = todo.len()
+    let chunk_inputs: Vec<Vec<seeker_index.BulkPrepInput>> = []
+    let chunk_meta: Vec<Vec<(u64, u64, str)>> = []
+    for c in 0..chunks {
+        let start = c * total / chunks
+        let end = (c + 1) * total / chunks
+        let inputs: Vec<seeker_index.BulkPrepInput> = []
+        let meta: Vec<(u64, u64, str)> = []
+        for k in start..end {
+            let shard = todo[k].shard
+            let op = todo[k].op
+            let source: Vec<u8> = std.mem.take(mut todo[k].source)
+            let id: str = std.mem.take(mut todo[k].id)
+            inputs.push(seeker_index.BulkPrepInput { shard, raw: move source })
+            meta.push((op, shard, move id))
+        }
+        chunk_inputs.push(move inputs)
+        chunk_meta.push(move meta)
+    }
+    let done = std.tasks.par_map(chunk_inputs.view_of(), { chunk =>
+        seeker_index.prepare_bulk_chunk(mappings.view_of(), tables.view_of(), analyzer, chunk.view_of())
     })
-    for n in 0..done.len() {
-        let .Some(one) = std.mem.replace(mut done[n], .None) else { continue }
-        match move one {
-            .Ok(pair) => {
-                let (doc, prepared) = move pair
-                slots[todo[n].op] = .Some(Ready { uuid: uuid.clone(), schema, alias_gen, shard: todo[n].shard, id: todo[n].id.clone(), doc: move doc, prepared: move prepared })
-            },
-            .Err(_) => {},
+    for c in 0..done.len() {
+        for m in 0..done[c].len() {
+            let .Some(one) = std.mem.replace(mut done[c][m], .None) else { continue }
+            match move one {
+                .Ok(pair) => {
+                    let (doc, prepared) = move pair
+                    let op = chunk_meta[c][m].0
+                    let shard = chunk_meta[c][m].1
+                    let id = chunk_meta[c][m].2.clone()
+                    slots[op] = .Some(Ready { uuid: uuid.clone(), schema, alias_gen, shard, id, doc: move doc, prepared: move prepared })
+                },
+                .Err(_) => {},
+            }
         }
     }
 }
@@ -627,25 +659,68 @@ priv fn BloodseekerEngine.usable(e: BloodseekerEngine, i: u64, slot: Option<Read
     !r.prepared.needs_dynamic && r.uuid == e.indices[i].uuid && r.schema == e.indices[i].schema && r.alias_gen == e.alias_gen
 }
 
+/// The concrete target of `target_name` when it is index `i` and may take prepared writes.
+priv fn BloodseekerEngine.wave_target(e: BloodseekerEngine, i: u64, target_name: str) -> Option<str> {
+    let resolved: Option<str> = try seeker_ingest.resolve_write_target(e.cm.cluster, target_name)
+    let .Some(target) = resolved else { return .None }
+    let .Some(at) = e.find(target) else { return .None }
+    if at != i {
+        return .None
+    }
+    if e.indices[i].closed || e.indices[i].settings.write_blocked || e.indices[i].settings.read_only || e.indices[i].settings.read_only_allow_delete || !e.indices[i].vec_fields.is_empty() {
+        return .None
+    }
+    .Some(target)
+}
+
+/// Whether `name` is an alias in the cluster state.
+priv fn BloodseekerEngine.target_is_alias(e: BloodseekerEngine, name: str) -> bool {
+    for d in e.cm.cluster.aliases {
+        if d.alias == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves one wave routing string, caching the result for the wave.
+priv fn wave_routing(e: BloodseekerEngine, target_name: str, target: str, routing: str, mut cache: Map<str, Option<str>>) -> Option<str> {
+    if cache.lookup(routing) is .Some(cached) {
+        return cached
+    }
+    let resolved: Option<str> = try seeker_ingest.resolve_alias_index_routing(e.cm.cluster, target_name, target, routing)
+    cache.insert(routing.clone(), resolved.clone())
+    resolved
+}
+
 /// Prepares the next bounded wave of documents targeting `target_name`, starting at `from`.
 /// Returns the exclusive op index covered by this wave.
 priv fn BloodseekerEngine.prepare_wave(mut e: BloodseekerEngine, i: u64, ops: Vec<BulkOp>, from: u64, target_name: str, lines: Vec<view str>, mut slots: Vec<Option<Ready>>) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
+    let .Some(target) = e.wave_target(i, target_name) else { return ops.len() }
+    let fallback = sget(e.indices[i].settings.extra, "default_pipeline")
+    let has_default_pipeline = !fallback.is_empty() && fallback != "_none"
+    let is_alias = e.target_is_alias(target_name)
     let todo: Vec<Todo> = []
+    let routing_cache: Map<str, Option<str>> = Map.new()
+    let bytes: u64 = 0
     let next_from = ops.len()
     for j in from..ops.len() {
         if !is_document(ops[j]) || ops[j].args.index != target_name || e.usable(i, slots[j]) {
             continue
         }
-        let .Some(t) = e.bulk_target(ops[j]) else { continue }
-        if t != i {
+        if (!ops[j].args.pipeline.is_empty() && ops[j].args.pipeline != "_none") || (ops[j].args.pipeline.is_empty() && has_default_pipeline) {
             continue
         }
-        let eff_r: Option<str> = try seeker_ingest.resolve_alias_index_routing(e.cm.cluster, ops[j].args.index, e.indices[i].name, ops[j].args.routing)
-        let .Some(eff_routing) = eff_r else { continue }
+        if ops[j].args.require_alias && !is_alias {
+            continue
+        }
+        let .Some(eff_routing) = wave_routing(e, target_name, target, ops[j].args.routing, mut routing_cache) else { continue }
         slots[j] = .None
         let id = if ops[j].args.id.is_empty() { e.new_id() } else { ops[j].args.id.clone() }
+        let source_len = lines[ops[j].source_at].len()
         todo.push(Todo { op: j, shard: shard_of(e, i, id, eff_routing), id: move id, source: std.bytes.of_str(lines[ops[j].source_at]) })
-        if todo.len() >= PREPARE_BATCH {
+        bytes += source_len
+        if todo.len() >= PREPARE_BATCH || (todo.len() >= 1 && bytes >= PREPARE_MAX_BYTES) {
             next_from = j + 1
             break
         }
@@ -656,19 +731,62 @@ priv fn BloodseekerEngine.prepare_wave(mut e: BloodseekerEngine, i: u64, ops: Ve
             mappings.push(e.indices[i].shards[s].shard.current_mapping())
         }
         let analyzer = e.indices[i].analyzer.clone()
-        prepare_all(mappings, analyzer, e.indices[i].uuid, e.indices[i].schema, e.alias_gen, todo, mut slots)
+        prepare_all(mappings, analyzer, e.indices[i].uuid, e.indices[i].schema, e.alias_gen, move todo, mut slots)
     }
     next_from
 }
 
+/// Per-bulk resolution caches, cleared whenever index or alias state changes.
+struct BulkResolveCache {
+    pub alias_gen: u64,
+    pub routing: Map<(str, str), Result<str, seeker_core.SeekerError>>,
+    pub targets: Map<(str, str, str, bool), Option<u64>>,
+}
+
+/// Clears cached resolutions after an index or alias mutation.
+priv fn BulkResolveCache.sync(mut c: BulkResolveCache, e: BloodseekerEngine) {
+    if c.alias_gen != e.alias_gen {
+        c.alias_gen = e.alias_gen
+        c.routing = Map.new()
+        c.targets = Map.new()
+    }
+}
+
+/// Effective routing for an index/routing pair, errors cached too.
+priv fn BulkResolveCache.resolve_routing(mut c: BulkResolveCache, e: BloodseekerEngine, raw_index: str, raw_routing: str) -> Result<str, seeker_core.SeekerError> {
+    c.sync(e)
+    let key = (raw_index.clone(), raw_routing.clone())
+    if c.routing.lookup(key) is .Some(cached) {
+        return cached
+    }
+    let resolved: Result<str, seeker_core.SeekerError> = try {
+        let target = seeker_ingest.resolve_write_target(e.cm.cluster, raw_index)?
+        seeker_ingest.resolve_alias_index_routing(e.cm.cluster, raw_index, target, raw_routing)?
+    }
+    c.routing.insert(move key, resolved.clone())
+    resolved
+}
+
+/// The writable target index for one bulk op, cached by its routing inputs.
+priv fn BulkResolveCache.resolve_target(mut c: BulkResolveCache, e: BloodseekerEngine, op: BulkOp) -> Option<u64> {
+    c.sync(e)
+    if !is_document(op) || op.args.index.is_empty() {
+        return .None
+    }
+    let key = (op.args.index.clone(), op.args.routing.clone(), op.args.pipeline.clone(), op.args.require_alias)
+    if c.targets.lookup(key) is .Some(cached) {
+        return cached
+    }
+    let found = e.bulk_target(op)
+    c.targets.insert(move key, found)
+    found
+}
+
 /// Writes a prepared document; one that brings new fields is indexed the ordinary way.
-priv fn BloodseekerEngine.apply_ready(mut e: BloodseekerEngine, i: u64, op: BulkOp, move ready: Ready, source: str, mut out: BulkReply) needs { std.sys.Fs, std.sys.Clock } {
+priv fn BloodseekerEngine.apply_ready(mut e: BloodseekerEngine, i: u64, op: BulkOp, move ready: Ready, source: str, mut out: BulkReply, mut cache: BulkResolveCache) needs { std.sys.Fs, std.sys.Clock } {
     let Ready { uuid: _, schema: _, alias_gen: _, shard: ready_shard, id: chosen, doc, prepared } = move ready
     let eff_args = op.args.clone()
-    let routed: Result<str, seeker_core.SeekerError> = try {
-        let target = seeker_ingest.resolve_write_target(e.cm.cluster, op.args.index)?
-        seeker_ingest.resolve_alias_index_routing(e.cm.cluster, op.args.index, target, op.args.routing)?
-    }
+    let routed = cache.resolve_routing(e, op.args.index, op.args.routing)
     match move routed {
         .Ok(r) => eff_args.routing = move r,
         .Err(err) => {
@@ -725,6 +843,7 @@ priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, checked: CheckedB
     while slots.len() < checked.ops.len() {
         slots.push(.None)
     }
+    let cache = BulkResolveCache { alias_gen: e.alias_gen, routing: Map.new(), targets: Map.new() }
     let documents: Map<str, u64> = Map.new()
     for k in 0..checked.ops.len() {
         if is_document(checked.ops[k]) {
@@ -745,7 +864,7 @@ priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, checked: CheckedB
         let many = is_document(checked.ops[k]) && (documents.lookup(idx_key) ?? 0) >= 4
         let done = false
         if many {
-            if e.bulk_target(checked.ops[k]) is .Some(i) {
+            if cache.resolve_target(e, checked.ops[k]) is .Some(i) {
                 if e.usable(i, slots[k]) {
                     let _ = warmed.insert(idx_key.clone())
                 }
@@ -756,7 +875,8 @@ priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, checked: CheckedB
                 if e.usable(i, slots[k]) || warmed.contains(idx_key) {
                     if std.mem.replace(mut slots[k], .None) is .Some(r) {
                         if r.uuid == e.indices[i].uuid && r.schema == e.indices[i].schema && r.alias_gen == e.alias_gen && r.id.len() <= 512 && checked.ops[k].args.id.len() <= 512 {
-                            e.apply_ready(i, checked.ops[k], move r, lines[checked.ops[k].source_at], mut out)
+                            e.apply_ready(i, checked.ops[k], move r, lines[checked.ops[k].source_at], mut out, mut cache)
+                            cache.sync(e)
                             done = true
                         }
                     }
@@ -765,9 +885,10 @@ priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, checked: CheckedB
         }
         if !done {
             e.bulk_one(checked.ops[k], lines, mut out, allow_missing_tombstone)
+            cache.sync(e)
         }
         if many && !warmed.contains(idx_key) {
-            if e.bulk_target(checked.ops[k]) is .Some(i) {
+            if cache.resolve_target(e, checked.ops[k]) is .Some(i) {
                 let _ = warmed.insert(idx_key.clone())
                 let next_from = e.prepare_wave(i, checked.ops, k + 1, idx_key, lines, mut slots)
                 prepared_until.insert(idx_key.clone(), next_from)

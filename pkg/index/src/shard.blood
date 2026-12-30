@@ -61,21 +61,38 @@ pub struct PreparedBulkDoc {
     pub source_lz4: Vec<u8>,
 }
 
-/// Parses, analyzes and compresses a document without touching a shard. Also returns the
-/// parsed source, for `index_doc` when `needs_dynamic` is set.
-pub fn prepare_bulk_doc<A: seeker_core.TextAnalyzer>(mapping: seeker_core.IndexMapping, table: PreparedFieldTable, analyzer: A, raw_json: [u8]) -> (seeker_core.JsonVal, PreparedBulkDoc) fails { seeker_core.SeekerError } {
+/// One raw bulk document queued for chunked parallel preparation.
+pub struct BulkPrepInput {
+    pub shard: u64,
+    pub raw: Vec<u8>,
+}
+
+/// Parses, analyzes and compresses a document without touching a shard, reusing compression state.
+fn prepare_bulk_doc_with_scratch<A: seeker_core.TextAnalyzer>(mapping: seeker_core.IndexMapping, table: PreparedFieldTable, analyzer: A, raw_json: [u8], mut sc: lz4.CompressScratch) -> (seeker_core.JsonVal, PreparedBulkDoc) fails { seeker_core.SeekerError } {
     let source = seeker_core.JsonVal.parse_bytes(raw_json)?
-    if source.as_object() is .None {
+    if !(source is .Object { .. }) {
         fail seeker_core.SeekerError.mapper_error("document must be a JSON object")
     }
     let added: Vec<seeker_core.IndexMapping> = []
     let parsed = parse_document(mapping, table.table, mut added, analyzer, source)?
     // `parse_bytes` validated the UTF-8, so nothing is lost here.
     let source_json = std.text.from_utf8_lossy(raw_json)
-    let source_lz4 = lz4.compress_frame(raw_json)
+    let source_lz4: Vec<u8> = []
+    let _ = lz4.compress_frame_with_scratch_into(raw_json, block_frame_opts(), mut sc, mut source_lz4)
     let needs_dynamic = !added.is_empty()
     let kept = if needs_dynamic { move source } else { seeker_core.json_null() }
     (move kept, PreparedBulkDoc { parsed, needs_dynamic, source_json, source_lz4 })
+}
+
+/// Prepares every document in `inputs`, reusing one LZ4 compression scratch buffer.
+pub fn prepare_bulk_chunk<A: seeker_core.TextAnalyzer>(mappings: [seeker_core.IndexMapping], tables: [PreparedFieldTable], analyzer: A, inputs: [BulkPrepInput]) -> Vec<Option<Result<(seeker_core.JsonVal, PreparedBulkDoc), seeker_core.SeekerError>>> {
+    let sc = lz4.CompressScratch.new()
+    let out: Vec<Option<Result<(seeker_core.JsonVal, PreparedBulkDoc), seeker_core.SeekerError>>> = Vec.with_capacity(inputs.len())
+    for item in inputs {
+        let one: Result<(seeker_core.JsonVal, PreparedBulkDoc), seeker_core.SeekerError> = try prepare_bulk_doc_with_scratch(mappings[item.shard], tables[item.shard], analyzer, item.raw.view_of(), mut sc)
+        out.push(.Some(move one))
+    }
+    out
 }
 
 /// One shard: immutable segments, an in-memory write buffer and its translog.
@@ -304,12 +321,14 @@ fn Shard.clear_live(mut s: Shard, id: str) {
 /// Applies an already durable record to memory.
 fn Shard.apply(mut s: Shard, op: WalOp, move parsed: Option<ParsedDoc>) {
     let source: Vec<u8> = if op.delete { [] } else { lz4.compress_frame(std.bytes.of_str(op.source).view_of()) }
-    s.apply_compressed(op, move source, move parsed)
+    s.apply_compressed_hint(op, move source, move parsed, true)
 }
 
-/// `apply` with `op.source` already compressed.
-fn Shard.apply_compressed(mut s: Shard, op: WalOp, move source: Vec<u8>, move parsed: Option<ParsedDoc>) {
-    s.clear_live(op.id)
+/// `apply` with `op.source` already compressed; `clear` says whether an older live copy may exist.
+fn Shard.apply_compressed_hint(mut s: Shard, op: WalOp, move source: Vec<u8>, move parsed: Option<ParsedDoc>, clear: bool) {
+    if clear {
+        s.clear_live(op.id)
+    }
     if op.seq_no >= s.next_seq_no {
         s.next_seq_no = op.seq_no + 1
     }
@@ -343,6 +362,9 @@ fn Shard.current(s: Shard, id: str) -> Option<Current> {
     if s.buffer_at.lookup(id) is .Some(i) {
         return .Some(stored_current(s.buffer[i].doc))
     }
+    if s.tombstones.lookup(id) is .Some(t) {
+        return .Some(Current { live: false, doc_id: 0, version: t.version, seq_no: t.seq_no, primary_term: t.primary_term })
+    }
     for i in 0..s.pending_segments.len_linear() {
         let found = std.sync.Shared.with(s.pending_segments[i], { g =>
             if g.find_live(s.pending_live[i], id) is .Some(at) { Option.Some(g.current(at)) } else { Option.None }
@@ -359,8 +381,7 @@ fn Shard.current(s: Shard, id: str) -> Option<Current> {
             return .Some(c)
         }
     }
-    let .Some(t) = s.tombstones.lookup(id) else { return .None }
-    .Some(Current { live: false, doc_id: 0, version: t.version, seq_no: t.seq_no, primary_term: t.primary_term })
+    .None
 }
 
 /// Fails once a WAL or commit fault has stopped the shard, dirty or not.
@@ -408,16 +429,18 @@ fn Shard.append_wal(mut s: Shard, data: [u8]) needs { std.sys.Fs } fails { seeke
 
 /// Appends and syncs one record, or buffers it in bulk mode.
 fn Shard.log(mut s: Shard, op: WalOp) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
-    let frame = encode_frame(op)
+    let written: u64 = 0
     if s.bulk_mode {
-        s.wal_pending.push_bytes(frame.view_of())
+        written = encode_frame_into(op, mut s.wal_pending)
         s.wal_pending_ops += 1
     } else {
         // Records buffered before bulk mode was left go first.
         s.flush_wal()?
+        let frame = std.bytes.Bytes.new()
+        written = encode_frame_into(op, mut frame)
         s.append_wal(frame.view_of())?
     }
-    s.wal_bytes += frame.len()
+    s.wal_bytes += written
     s.wal_ops += 1
 }
 
@@ -466,7 +489,7 @@ pub fn Shard.index_doc_prepared(mut s: Shard, id: str, routing: str, move prepar
     let next = s.next_write(id, op_type, if_seq_no, if_primary_term, ext_version, version_type)?
     let op = WalOp { delete: false, doc_id: s.next_doc_id, id: id.clone(), routing: routing.clone(), version: next.0, seq_no: s.next_seq_no, primary_term: s.primary_term, source: std.mem.take(mut doc.source_json) }
     s.log(op)?
-    s.apply_compressed(op, std.mem.take(mut doc.source_lz4), .Some(std.mem.replace(mut doc.parsed, ParsedDoc.new())))
+    s.apply_compressed_hint(op, std.mem.take(mut doc.source_lz4), .Some(std.mem.replace(mut doc.parsed, ParsedDoc.new())), next.1)
     s.seal_if_full()
     let result = if next.1 { "updated" } else { "created" }
     WriteOutcome { created: !next.1, result: result.clone(), id: id.clone(), version: next.0, seq_no: op.seq_no, primary_term: op.primary_term, doc_id: op.doc_id }
@@ -562,7 +585,8 @@ fn Shard.write_parsed(mut s: Shard, id: str, routing: str, source: seeker_core.J
     let op = WalOp { delete: false, doc_id: s.next_doc_id, id: id.clone(), routing: routing.clone(), version, seq_no: s.next_seq_no, primary_term: s.primary_term, source: source.to_json() }
     s.log(op)?
     s.adopt(move added)
-    s.apply(op, .Some(parsed))
+    let source_lz4: Vec<u8> = lz4.compress_frame(std.bytes.of_str(op.source).view_of())
+    s.apply_compressed_hint(op, move source_lz4, .Some(parsed), live)
     s.seal_if_full()
     let result = if live { "updated" } else { "created" }
     WriteOutcome { created: !live, result: result.clone(), id: id.clone(), version, seq_no: op.seq_no, primary_term: op.primary_term, doc_id: op.doc_id }
@@ -594,7 +618,7 @@ pub fn Shard.delete_versioned(mut s: Shard, id: str, if_seq_no: Option<u64>, if_
     let doc_id: u32 = if current is .Some(c) { if c.live { c.doc_id } else { 0 } } else { 0 }
     let op = WalOp { delete: true, doc_id, id: id.clone(), routing: "", version, seq_no: s.next_seq_no, primary_term: s.primary_term, source: "" }
     s.log(op)?
-    s.apply(op, .None)
+    s.apply_compressed_hint(op, [], .None, live)
     let result = if live { "deleted" } else { "not_found" }
     WriteOutcome { created: false, result: result.clone(), id: id.clone(), version: op.version, seq_no: op.seq_no, primary_term: op.primary_term, doc_id }
 }
@@ -606,6 +630,16 @@ pub fn Shard.delete_versioned(mut s: Shard, id: str, if_seq_no: Option<u64>, if_
 /// The signed sequence bound and its increment are checked before anything is logged, and
 /// no document id is allocated.
 pub fn Shard.delete_missing_tombstone(mut s: Shard, id: str) -> WriteOutcome needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    match s.try_delete_missing_tombstone(id)? {
+        .Some(out) => out,
+        .None => fail s.conflict(id, "document exists; missing-delete requires a missing document"),
+    }
+}
+
+/// Like `delete_missing_tombstone`, but returns `.None` when `id` is currently live
+/// (without modifying the shard) so callers can check liveness and record a missing
+/// tombstone in one `current(id)` lookup.
+pub fn Shard.try_delete_missing_tombstone(mut s: Shard, id: str) -> Option<WriteOutcome> needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     s.check_writable()?
     s.check_write_block()?
     if id.is_empty() {
@@ -613,7 +647,7 @@ pub fn Shard.delete_missing_tombstone(mut s: Shard, id: str) -> WriteOutcome nee
     }
     let current = s.current(id)
     if current is .Some(c) && c.live {
-        fail s.conflict(id, "document exists; missing-delete requires a missing document")
+        return .None
     }
     let version = s.next_version(id, current, .None, "internal")?
     let seq_no = s.next_seq_no
@@ -622,8 +656,8 @@ pub fn Shard.delete_missing_tombstone(mut s: Shard, id: str) -> WriteOutcome nee
     }
     let op = WalOp { delete: true, doc_id: 0, id: id.clone(), routing: "", version, seq_no, primary_term: s.primary_term, source: "" }
     s.log(op)?
-    s.apply(op, .None)
-    WriteOutcome { created: false, result: "not_found", id: id.clone(), version, seq_no, primary_term: op.primary_term, doc_id: 0 }
+    s.apply_compressed_hint(op, [], .None, false)
+    .Some(WriteOutcome { created: false, result: "not_found", id: id.clone(), version, seq_no, primary_term: op.primary_term, doc_id: 0 })
 }
 
 /// The JSON of a stored document.
