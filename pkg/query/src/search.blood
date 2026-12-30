@@ -25,8 +25,19 @@ pub fn collect_matches<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, no
     scored(hits, ctx.names)
 }
 
+/// Exact match count from a cached pure filter bitset, `.None` when the query is not one.
+priv fn count_fast_query<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Option<u64> fails { seeker_core.SeekerError } {
+    if cacheable(q) && !deep_named(q) {
+        return .Some(bitset_popcount(filter_bits(r, q, mut ctx)?))
+    }
+    .None
+}
+
 pub fn count_matches<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, now_ms: i64) -> u64 fails { seeker_core.SeekerError } {
     let ctx = new_ctx(r, now_ms)
+    if count_fast_query(r, q, mut ctx)? is .Some(total) {
+        return total
+    }
     eval(r, q, mut ctx)?.len()
 }
 
@@ -758,7 +769,10 @@ priv fn rows_of_in_index<R: ?Discard + seeker_core.ShardReader>(r: R, keys: Vec<
             continue
         }
         let batched = batch_keys(r, k, ids, mut ctx)?
-        let col = if batched is .Some(found) { found.clone() } else { each_value(r, k, docs, mut ctx)? }
+        let col = match move batched {
+            .Some(found) => move found,
+            .None => each_value(r, k, docs, mut ctx)?,
+        }
         slots.push(.Some(ranked.len()))
         ranked.push(rank(k, move col, docs.len()))
     }
@@ -1312,11 +1326,11 @@ priv fn collapse_inner<R: ?Discard + seeker_core.ShardReader>(r: R, spec: seeker
 }
 
 /// Adds the request's `knn` clauses to the query result, summing scores.
-priv fn add_knn<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, main: Vec<Hit>, only_knn: bool, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
-    let .Some(knn) = req.knn else { return main.clone() }
+priv fn add_knn<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, move main: Vec<Hit>, only_knn: bool, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let .Some(knn) = req.knn else { return move main }
     let groups: Vec<Vec<Hit>> = []
     if !only_knn {
-        groups.push(main.clone())
+        groups.push(move main)
     }
     let clauses = list_of(.Some(knn.clone()))
     for c in clauses {
@@ -1500,7 +1514,7 @@ priv fn select_docs<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_cor
     let query = request_query(req)?
     let only_knn = req.knn is .Some(_) && req.hybrid is .None && query is .MatchAll { .. }
     let found: Vec<Hit> = if only_knn || req.suggest_only { [] } else { eval(r, query, mut ctx)? }
-    let hits = add_knn(r, req, found, only_knn, mut ctx)?
+    let hits = add_knn(r, req, move found, only_knn, mut ctx)?
     if req.min_score is .Some(floor) {
         let kept: Vec<Hit> = []
         for h in hits {
@@ -1670,11 +1684,65 @@ pub fn describe_query(req: seeker_core.SearchRequest) -> (str, str) {
     }
 }
 
+/// The reported total and its relation under `track_total_hits`.
+priv fn capped_total(raw_total: u64, track_total_hits: i64) -> (u64, str) {
+    if track_total_hits >= 0 && raw_total > track_total_hits.to_u64() {
+        return (track_total_hits.to_u64(), "gte")
+    }
+    (raw_total, "eq")
+}
+
+/// Whether a request can answer its count without materialising, ordering or projecting hits.
+priv fn can_fast_count(req: seeker_core.SearchRequest) -> bool {
+    if req.size != 0 {
+        return false
+    }
+    if !(req.aggs.as_object() ?? []).is_empty() {
+        return false
+    }
+    if req.post_filter is .Some(_) || req.knn is .Some(_) || req.hybrid is .Some(_) {
+        return false
+    }
+    if req.min_score is .Some(_) || req.slice is .Some(_) || req.suggest_only {
+        return false
+    }
+    if !req.rescore.is_empty() || req.collapse is .Some(_) || req.suggest is .Some(_) {
+        return false
+    }
+    if req.profile || req.track_scores {
+        return false
+    }
+    if !req.sort.is_empty() || !req.search_after.is_empty() || req.highlight is .Some(_) {
+        return false
+    }
+    if !(req.script_fields.as_object() ?? []).is_empty() {
+        return false
+    }
+    if !req.fields.is_empty() || !req.docvalue_fields.is_empty() {
+        return false
+    }
+    true
+}
+
+/// Zero-materialization `size: 0` count for pure cacheable filters, `.None` to run fully.
+priv fn try_fast_count<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, mut ctx: Ctx) -> Option<ShardSearchOutput> fails { seeker_core.SeekerError } {
+    if !can_fast_count(req) {
+        return .None
+    }
+    let query = parse_query(req.query)?
+    let .Some(raw_total) = count_fast_query(r, query, mut ctx)? else { return .None }
+    let (total, relation) = capped_total(raw_total, req.track_total_hits)
+    .Some(ShardSearchOutput { total_hits: total, total_relation: relation, max_score: .None, hits: [], collapse_keys: [], matched_docs: [], matched_count: raw_total, suggest: .None })
+}
+
 priv fn run_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core.SearchRequest, now_ms: i64, mapping: seeker_core.IndexMapping, fields: SearchFields) -> ShardSearchOutput fails { seeker_core.SeekerError } {
     let ctx = new_ctx(r, now_ms)
     ctx.nested_count_read = req.nested_count_read
     ctx.shard_ordinal = req.shard_ordinal
     check_docvalue_formats(r, req, mut ctx)?
+    if try_fast_count(r, req, mut ctx)? is .Some(fast) {
+        return move fast
+    }
     let (query, hits, allowed) = select_docs(r, req, mut ctx)?
     let matched_count: u64 = hits.len()
     // Aggregations run over the matches before `post_filter`; nothing else reads them.
@@ -1689,12 +1757,7 @@ priv fn run_search<R: ?Discard + seeker_core.ShardReader>(r: R, req: seeker_core
         }
         selected.push(ScoredDoc { doc_id: h.doc, score: h.score, matched_queries: matched_names(ctx.names, h.doc) })
     }
-    let total = selected.len()
-    let relation: str = "eq"
-    if req.track_total_hits >= 0 && total > req.track_total_hits.to_u64() {
-        total = req.track_total_hits.to_u64()
-        relation = "gte"
-    }
+    let (total, relation) = capped_total(selected.len(), req.track_total_hits)
     let keys = request_sort_keys(r, req, mapping, fields, mut ctx)?
     let after = after_values(r, keys, req, mapping, fields, mut ctx)?
     let (scoring, by_relevance) = score_style(keys, req)

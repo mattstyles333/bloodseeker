@@ -314,6 +314,42 @@ priv fn by_doc(mut hits: Vec<Hit>) {
     hits.sort_by { a, b => a.doc.cmp(b.doc) }
 }
 
+/// Keeps the live hits ordered by doc id; no allocation or sort when `out` is already so.
+priv fn finish_hits<R: ?Discard + seeker_core.ShardReader>(r: R, move out: Vec<Hit>) -> Vec<Hit> {
+    let all_live = true
+    let sorted = true
+    let prev: u32 = 0
+    let seen = false
+    for i in 0..out.len() {
+        let doc = out[i].doc
+        if !r.is_live(doc) {
+            all_live = false
+        }
+        if seen && doc < prev {
+            sorted = false
+        }
+        prev = doc
+        seen = true
+    }
+    if all_live && sorted {
+        return move out
+    }
+    let live: Vec<Hit> = []
+    if !all_live {
+        for h in out {
+            if r.is_live(h.doc) {
+                live.push(h)
+            }
+        }
+    } else {
+        live = move out
+    }
+    if !sorted {
+        by_doc(mut live)
+    }
+    live
+}
+
 priv fn idf(total: u64, df: u64) -> f64 {
     let d = std.num.min(df, total)
     std.f64.ln(1.0 + ((total - d).to_f64() + 0.5) / (d.to_f64() + 0.5))
@@ -496,6 +532,204 @@ priv fn scan_values<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, field
     out
 }
 
+/// The field holds the same parsed value in its index and doc values.
+priv fn index_and_values(f: seeker_core.FieldMapping) -> bool {
+    f.index && f.doc_values
+}
+
+/// Live documents of `field` matching one `term` value from the index, `.None` to scan.
+priv fn indexed_term_docs<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, f: seeker_core.FieldMapping, wanted: seeker_core.JsonVal, now_ms: i64) -> Option<Vec<u32>> {
+    if !index_and_values(f) {
+        return .None
+    }
+    let kind = f.field_type
+    if kind == .Boolean {
+        let text = scalar_text(wanted)
+        if text == "true" || text == "false" {
+            return .Some(r.postings_docs(field, text))
+        }
+        return .Some([])
+    }
+    if kind == .Long || kind == .Integer || kind == .Short || kind == .Byte {
+        let .Some(n) = index_number(wanted) else { return .None }
+        let whole = n.to_i64()
+        if whole.to_f64() != n {
+            return .Some([])
+        }
+        return .Some(r.range_i64(field, .Some(whole), true, .Some(whole), true))
+    }
+    if kind == .Double || kind == .Float || kind == .RankFeature {
+        let .Some(n) = finite_num(wanted) else { return .None }
+        return .Some(r.range_f64(field, .Some(n), true, .Some(n), true))
+    }
+    if kind == .Date {
+        let .Some(ms) = date_ms(wanted, now_ms, false) else { return .None }
+        return .Some(r.range_i64(field, .Some(ms), true, .Some(ms), true))
+    }
+    .None
+}
+
+/// Live documents of `field` matching any of `values`, `.None` to scan when any is unknown.
+priv fn indexed_terms_docs<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, f: seeker_core.FieldMapping, values: [seeker_core.JsonVal], now_ms: i64) -> Option<Vec<u32>> {
+    if !index_and_values(f) {
+        return .None
+    }
+    let seen: Set<u32> = Set.new()
+    let out: Vec<u32> = []
+    for v in values {
+        let .Some(docs) = indexed_term_docs(r, field, f, v, now_ms) else { return .None }
+        for d in docs {
+            if seen.insert(d) {
+                out.push(d)
+            }
+        }
+    }
+    out.sort()
+    .Some(move out)
+}
+
+/// A finite number, or `.None`.
+priv fn finite_num(v: seeker_core.JsonVal) -> Option<f64> {
+    let .Some(n) = num_of(v) else { return .None }
+    if std.f64.is_finite(n) { .Some(n) } else { .None }
+}
+
+/// Real-number range bounds converted to exact stored-integer bounds.
+priv fn int_index_range(gt: Option<seeker_core.JsonVal>, gte: Option<seeker_core.JsonVal>, lt: Option<seeker_core.JsonVal>, lte: Option<seeker_core.JsonVal>) -> Option<(Option<i64>, bool, Option<i64>, bool)> {
+    let low: Option<i64> = .None
+    let lo_inc = true
+    if gte is .Some(b) {
+        let .Some(n) = index_number(b) else { return .None }
+        low = .Some(std.f64.ceil(n).to_i64())
+    }
+    if gt is .Some(b) {
+        let .Some(n) = index_number(b) else { return .None }
+        low = .Some(std.f64.floor(n).to_i64())
+        lo_inc = false
+    }
+    let high: Option<i64> = .None
+    let hi_inc = true
+    if lte is .Some(b) {
+        let .Some(n) = index_number(b) else { return .None }
+        high = .Some(std.f64.floor(n).to_i64())
+    }
+    if lt is .Some(b) {
+        let .Some(n) = index_number(b) else { return .None }
+        high = .Some(std.f64.ceil(n).to_i64())
+        hi_inc = false
+    }
+    .Some((low, lo_inc, high, hi_inc))
+}
+
+/// Floating-point range bounds; `.None` when a bound is not finite.
+priv fn float_index_range(gt: Option<seeker_core.JsonVal>, gte: Option<seeker_core.JsonVal>, lt: Option<seeker_core.JsonVal>, lte: Option<seeker_core.JsonVal>) -> Option<(Option<f64>, bool, Option<f64>, bool)> {
+    let low: Option<f64> = .None
+    let lo_inc = true
+    if gte is .Some(b) {
+        let .Some(n) = finite_num(b) else { return .None }
+        low = .Some(n)
+    }
+    if gt is .Some(b) {
+        let .Some(n) = finite_num(b) else { return .None }
+        low = .Some(n)
+        lo_inc = false
+    }
+    let high: Option<f64> = .None
+    let hi_inc = true
+    if lte is .Some(b) {
+        let .Some(n) = finite_num(b) else { return .None }
+        high = .Some(n)
+    }
+    if lt is .Some(b) {
+        let .Some(n) = finite_num(b) else { return .None }
+        high = .Some(n)
+        hi_inc = false
+    }
+    .Some((low, lo_inc, high, hi_inc))
+}
+
+/// Date-math range bounds converted to epoch-millisecond bounds.
+priv fn date_index_range(gt: Option<seeker_core.JsonVal>, gte: Option<seeker_core.JsonVal>, lt: Option<seeker_core.JsonVal>, lte: Option<seeker_core.JsonVal>, now_ms: i64) -> Option<(Option<i64>, bool, Option<i64>, bool)> {
+    let low: Option<i64> = .None
+    let lo_inc = true
+    if gte is .Some(b) {
+        let .Some(ms) = date_ms(b, now_ms, false) else { return .None }
+        low = .Some(ms)
+    }
+    if gt is .Some(b) {
+        let .Some(ms) = date_ms(b, now_ms, true) else { return .None }
+        low = .Some(ms)
+        lo_inc = false
+    }
+    let high: Option<i64> = .None
+    let hi_inc = true
+    if lte is .Some(b) {
+        let .Some(ms) = date_ms(b, now_ms, true) else { return .None }
+        high = .Some(ms)
+    }
+    if lt is .Some(b) {
+        let .Some(ms) = date_ms(b, now_ms, false) else { return .None }
+        high = .Some(ms)
+        hi_inc = false
+    }
+    .Some((low, lo_inc, high, hi_inc))
+}
+
+/// Live documents of `field` inside a `range`, `.None` to scan when the bounds do not decide.
+priv fn indexed_range_docs<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, f: seeker_core.FieldMapping, gt: Option<seeker_core.JsonVal>, gte: Option<seeker_core.JsonVal>, lt: Option<seeker_core.JsonVal>, lte: Option<seeker_core.JsonVal>, now_ms: i64) -> Option<Vec<u32>> {
+    if !index_and_values(f) {
+        return .None
+    }
+    let no_bounds = gt is .None && gte is .None && lt is .None && lte is .None
+    let both_low = gt is .Some(_) && gte is .Some(_)
+    let both_high = lt is .Some(_) && lte is .Some(_)
+    if no_bounds || both_low || both_high {
+        return .None
+    }
+    let kind = f.field_type
+    if kind == .Long || kind == .Integer || kind == .Short || kind == .Byte {
+        let .Some((low, lo_inc, high, hi_inc)) = int_index_range(gt, gte, lt, lte) else { return .None }
+        return .Some(r.range_i64(field, low, lo_inc, high, hi_inc))
+    }
+    if kind == .Double || kind == .Float || kind == .RankFeature {
+        let .Some((low, lo_inc, high, hi_inc)) = float_index_range(gt, gte, lt, lte) else { return .None }
+        return .Some(r.range_f64(field, low, lo_inc, high, hi_inc))
+    }
+    if kind == .Date {
+        let .Some((low, lo_inc, high, hi_inc)) = date_index_range(gt, gte, lt, lte, now_ms) else { return .None }
+        return .Some(r.range_i64(field, low, lo_inc, high, hi_inc))
+    }
+    .None
+}
+
+/// A `range` over `field`: exact index hits when the mapping allows, else the value scan.
+priv fn range_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, field: str, boost: f64, mut ctx: Ctx) -> Vec<Hit> {
+    let .Range { gt, gte, lt, lte, .. } = q else { return scan_values(r, q, field, mut ctx, boost) }
+    if field_of(r, field, mut ctx) is .Some(f) {
+        if indexed_range_docs(r, field, f, gt, gte, lt, lte, ctx.now_ms) is .Some(docs) {
+            return constant_hits(docs, boost)
+        }
+    }
+    scan_values(r, q, field, mut ctx, boost)
+}
+
+/// A `terms` over `field`: exact index hits when the mapping allows, else scan or postings.
+priv fn terms_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, field: str, values: Vec<seeker_core.JsonVal>, boost: f64, mut ctx: Ctx) -> Vec<Hit> {
+    if field_of(r, field, mut ctx) is .Some(f) {
+        if indexed_terms_docs(r, field, f, values.view_of(), ctx.now_ms) is .Some(docs) {
+            return constant_hits(docs, boost)
+        }
+    }
+    if field_type(r, field, mut ctx) is .Some(t) && is_value_type(t) {
+        return scan_values(r, q, field, mut ctx, boost)
+    }
+    let terms: Vec<str> = []
+    for v in values {
+        terms.push(keyword_term(r, field, scalar_text(v), mut ctx))
+    }
+    any_term(r, field, terms, boost)
+}
+
 /// Whether one value satisfies a value leaf.
 priv fn leaf_test<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, field: str, ftype: Option<seeker_core.FieldType>, value: seeker_core.JsonVal, now_ms: i64) -> bool {
     match q {
@@ -551,6 +785,11 @@ priv fn exact_term<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, field:
         return out
     }
     if field_type(r, field, mut ctx) is .Some(t) && is_value_type(t) {
+        if !ci && field_of(r, field, mut ctx) is .Some(f) {
+            if indexed_term_docs(r, field, f, value, ctx.now_ms) is .Some(docs) {
+                return constant_hits(docs, boost)
+            }
+        }
         return scan_values(r, q, field, mut ctx, boost)
     }
     let text = scalar_text(value)
@@ -569,11 +808,23 @@ priv fn exact_term<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, field:
 }
 
 /// A clause whose scores the caller throws away; cacheable ones come from the filter cache.
+/// Unscored propagation stops at scripts and function scores, which read inner scores.
 priv fn eval_unscored<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     if cacheable(q) {
         return constant_hits(bitset_to_docs(filter_bits(r, q, mut ctx)?), 0.0)
     }
-    eval_leaf(r, q, mut ctx)?
+    match q {
+        .Nested { .. } => nested_hits_unscored(r, q, .None, mut ctx)?,
+        .ConstantScore { filter, boost } => rescored(eval_unscored(r, filter[0], mut ctx)?, boost),
+        .Named { name, inner } => {
+            let hits = eval_unscored(r, inner[0], mut ctx)?
+            ctx.names.push((name.clone(), bitset_from_docs(docs_of(hits), r.max_doc_id())))
+            hits
+        },
+        .Wrapper { inner } => eval_unscored(r, inner[0], mut ctx)?,
+        .Bool { .. } => bool_hits(r, q, .None, true, mut ctx)?,
+        _ => eval_leaf(r, q, mut ctx)?,
+    }
 }
 
 /// The uncached form: a `term` or `fuzzy` on an indexed string needs only the documents, not BM25.
@@ -1343,7 +1594,27 @@ priv fn eval_bool_filters<R: ?Discard + seeker_core.ShardReader>(r: R, filter: V
     mask
 }
 
-priv fn bool_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+/// Evaluates one late `bool` clause, unscored where its scores are discarded.
+priv fn eval_bool_clause<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, scoped: bool, narrow: Option<Set<u32>>, scored_need: bool, unscored: bool, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    if scoped {
+        if unscored {
+            return eval_within_unscored(r, q, narrow ?? Set.new(), mut ctx)?
+        }
+        return eval_within(r, q, narrow ?? Set.new(), mut ctx)?
+    }
+    if !unscored {
+        if scored_need || is_deferred(q) {
+            return eval_clause(r, q, narrow, mut ctx)?
+        }
+        return eval_unscored(r, q, mut ctx)?
+    }
+    if narrow is .Some(w) && is_deferred(q) {
+        return eval_within_unscored(r, q, w, mut ctx)?
+    }
+    eval_unscored(r, q, mut ctx)?
+}
+
+priv fn bool_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, unscored: bool, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let .Bool { must, filter, should, must_not, msm, boost } = q else { return [] }
     // Cached filters run first, then cheap clauses; `nested` and scripts see only what is left.
     let clauses: Vec<(Query, bool)> = []
@@ -1380,13 +1651,8 @@ priv fn bool_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within:
             if defer_i != late {
                 continue
             }
-            let hits = if scoped {
-                eval_within(r, clauses[i].0, narrow ?? Set.new(), mut ctx)?
-            } else if clauses[i].1 || is_deferred(clauses[i].0) {
-                eval_clause(r, clauses[i].0, narrow, mut ctx)?
-            } else {
-                eval_unscored(r, clauses[i].0, mut ctx)?
-            }
+            let clause_unscored = unscored || !clauses[i].1
+            let hits = eval_bool_clause(r, clauses[i].0, scoped, narrow, clauses[i].1, clause_unscored, mut ctx)?
             if narrows {
                 narrow = .Some(narrowed(narrow, docs_of(hits)))
             }
@@ -1399,11 +1665,7 @@ priv fn bool_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within:
     }
     let optional: Vec<Vec<Hit>> = []
     for c in should {
-        let hits = if scoped {
-            eval_within(r, c, narrow ?? Set.new(), mut ctx)?
-        } else {
-            eval_clause(r, c, narrow, mut ctx)?
-        }
+        let hits = eval_bool_clause(r, c, scoped, narrow, true, unscored, mut ctx)?
         optional.push(hits)
     }
     let excluded: Set<u32> = Set.new()
@@ -1413,13 +1675,7 @@ priv fn bool_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within:
         if cacheable(c) {
             bitset_or(mut barred, filter_bits(r, c, mut ctx)?)
         } else {
-            let hits = if scoped {
-                eval_within(r, c, narrow ?? Set.new(), mut ctx)?
-            } else if is_deferred(c) {
-                eval_clause(r, c, narrow, mut ctx)?
-            } else {
-                eval_unscored(r, c, mut ctx)?
-            }
+            let hits = eval_bool_clause(r, c, scoped, narrow, false, true, mut ctx)?
             for h in hits {
                 let _ = excluded.insert(h.doc)
             }
@@ -1690,7 +1946,6 @@ priv fn eval<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx
         .Term { field, value, boost, ci } => exact_term(r, q, real_field(r, field, mut ctx), value, boost, ci, mut ctx),
         .Terms { field, values, boost } => {
             let name = real_field(r, field, mut ctx)
-            let ftype = field_type(r, name, mut ctx)
             if name == "_id" {
                 let found: Vec<Hit> = []
                 let seen: Set<u32> = Set.new()
@@ -1700,14 +1955,8 @@ priv fn eval<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx
                     }
                 }
                 found
-            } else if ftype is .Some(t) && is_value_type(t) {
-                scan_values(r, q, name, mut ctx, boost)
             } else {
-                let terms: Vec<str> = []
-                for v in values {
-                    terms.push(keyword_term(r, name, scalar_text(v), mut ctx))
-                }
-                any_term(r, name, terms, boost)
+                terms_hits(r, q, name, values, boost, mut ctx)
             }
         },
         .TermsSet { field, values, msm_field, msm_script, boost } => {
@@ -1782,7 +2031,7 @@ priv fn eval<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx
             any_term(r, name, expand_terms(r, q, name)?, boost)
         },
         .Fuzzy { field, value, fuzziness, prefix_length, max_expansions, boost } => fuzzy_hits(r, real_field(r, field, mut ctx), value, fuzziness, prefix_length, max_expansions, boost, mut ctx),
-        .Range { field, boost, .. } => scan_values(r, q, real_field(r, field, mut ctx), mut ctx, boost),
+        .Range { field, boost, .. } => range_hits(r, q, real_field(r, field, mut ctx), boost, mut ctx),
         .Match { .. } => match_hits(r, q, mut ctx)?,
         .MatchPhrase { field, text, slop, analyzer, boost } => match_phrase_hits(r, real_field(r, field, mut ctx), text, slop, analyzer, boost, mut ctx)?,
         .MatchPhrasePrefix { field, text, slop, max_expansions, analyzer, boost } => {
@@ -1807,7 +2056,7 @@ priv fn eval<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx
             let spans = interval_spans(r, name, rule, 0)?
             span_scores(r, name, 1.0, spans, boost, mut ctx)
         },
-        .Bool { .. } => bool_hits(r, q, .None, mut ctx)?,
+        .Bool { .. } => bool_hits(r, q, .None, false, mut ctx)?,
         .Boosting { positive, negative, negative_boost, boost } => {
             let base = eval(r, positive[0], mut ctx)?
             if base.is_empty() {
@@ -1944,12 +2193,5 @@ priv fn eval<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx
             found
         },
     }
-    let live: Vec<Hit> = []
-    for h in out {
-        if r.is_live(h.doc) {
-            live.push(h)
-        }
-    }
-    by_doc(mut live)
-    live
+    finish_hits(r, out)
 }
