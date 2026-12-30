@@ -52,31 +52,44 @@ priv fn strip_source_params(q: Vec<(str, str)>) -> Vec<(str, str)> {
     move out
 }
 
+/// Resolves `?source=` on search-like endpoints only when the HTTP body is empty, so callers
+/// can pass their own body and query untouched when no override applies.
+fn resolve_source_override(body: [u8], q: Vec<(str, str)>, allow_ndjson: bool) -> Option<(Vec<u8>, Vec<(str, str)>)> fails { seeker_core.SeekerError } {
+    if !body.is_empty() {
+        return .None
+    }
+    let .Some(source) = last_param(q, "source") else {
+        return .None
+    }
+    let .Some(source_type) = last_param(q, "source_content_type") else {
+        fail seeker_core.SeekerError.new(500, "illegal_state_exception", "source and source_content_type parameters are required")
+    }
+    let parsed: Result<MediaHeader, seeker_core.SeekerError> = try parse_media_header(source_type)
+    let .Ok(ct) = move parsed else {
+        fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "invalid Content-Type header [$source_type]")
+    }
+    if !mget_media_valid(ct.media) {
+        fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "invalid Content-Type header [$source_type]")
+    }
+    if !template_source_media_allowed(ct.media, allow_ndjson) {
+        fail seeker_core.SeekerError.new(500, "illegal_state_exception", "Unknown value for source_content_type [$source_type]")
+    }
+    .Some((std.bytes.of_str(source), strip_source_params(q)))
+}
+
 /// Resolves the optional URL `?source=` payload on search-like endpoints: a non-empty HTTP
 /// body wins, while an empty body with `?source=` is replaced and both source parameters
 /// are stripped from `q`.
 fn resolve_optional_source_payload(body: [u8], q: Vec<(str, str)>, allow_ndjson: bool) -> (Vec<u8>, Vec<(str, str)>, bool) fails { seeker_core.SeekerError } {
-    if body.is_empty() {
-        if last_param(q, "source") is .Some(source) {
-            let .Some(source_type) = last_param(q, "source_content_type") else {
-                fail seeker_core.SeekerError.new(500, "illegal_state_exception", "source and source_content_type parameters are required")
-            }
-            let parsed: Result<MediaHeader, seeker_core.SeekerError> = try parse_media_header(source_type)
-            let .Ok(ct) = move parsed else {
-                fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "invalid Content-Type header [$source_type]")
-            }
-            if !mget_media_valid(ct.media) {
-                fail seeker_core.SeekerError.new(400, "illegal_argument_exception", "invalid Content-Type header [$source_type]")
-            }
-            if !template_source_media_allowed(ct.media, allow_ndjson) {
-                fail seeker_core.SeekerError.new(500, "illegal_state_exception", "Unknown value for source_content_type [$source_type]")
-            }
-            return (std.bytes.of_str(source), strip_source_params(q), true)
-        }
+    let override = resolve_source_override(body, q, allow_ndjson)?
+    match move override {
+        .Some((source, cleaned)) => (move source, move cleaned, true),
+        .None => {
+            let buf = std.bytes.Bytes.new()
+            buf.push_bytes(body)
+            (std.bytes.Bytes.into_vec(move buf), q.clone(), false)
+        },
     }
-    let buf = std.bytes.Bytes.new()
-    buf.push_bytes(body)
-    (std.bytes.Bytes.into_vec(move buf), q.clone(), false)
 }
 
 /// Refuses `source` and `source_content_type` URL parameters that were not consumed because

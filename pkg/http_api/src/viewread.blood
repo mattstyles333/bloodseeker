@@ -918,20 +918,27 @@ priv fn view_cache_key(v: View, endpoint: str, expr: str, body: [u8], q: Vec<(st
 }
 
 priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Vec<(str, str)>, req_now: i64) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let override = resolve_source_override(body, q, false)?
+    match move override {
+        .Some((src_body, src_q)) => view_search_reply_with(v, ctx, expr, src_body.view_of(), src_q, req_now)?,
+        .None => view_search_reply_with(v, ctx, expr, body, q, req_now)?,
+    }
+}
+
+priv fn view_search_reply_with(v: View, ctx: ReadContext, expr: str, body: [u8], q: Vec<(str, str)>, req_now: i64) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
-    let (eff_body, eff_q, _) = resolve_optional_source_payload(body, q, false)?
-    let raw = parse_body(eff_body.view_of())?
+    let raw = parse_body(body)?
     check_stored_fields(raw)?
     check_include_unmapped(raw)?
-    check_search_url(expr, eff_q)?
-    let deferred = param(eff_q, "scroll") is .Some(_) || raw.get("pit") is .Some(_)
-    let (targets, bool_err) = literal_targets_view_direct(v, expr, eff_q, deferred)
+    check_search_url(expr, q)?
+    let deferred = param(q, "scroll") is .Some(_) || raw.get("pit") is .Some(_)
+    let (targets, bool_err) = literal_targets_view_direct(v, expr, q, deferred)
     if bool_err is .Some(_) || targets is .Empty || targets is .Missing(_) || targets is .Closed(_) || targets is .NoIndices {
         let err = match move bool_err { .Some(e) => Option.Some(e), .None => literal_error(move targets) }
         let parsed = drop_empty_inner_hits(raw)
-        check_window(parsed, eff_q)?
-        check_search_flags(parsed, eff_q)?
-        let req = single_search_request(parsed, eff_q)?
+        check_window(parsed, q)?
+        check_search_flags(parsed, q)?
+        let req = single_search_request(parsed, q)?
         check_search_dsl(req)?
         let .Some(err) = err else {
             let .Some(req) = view_resolve_search_request_terms_lookups(v, move req, req_now)? else { return .None }
@@ -952,7 +959,7 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
         fail err
     }
     let target_expr = literal_expr(move targets, expr)
-    let cached_key: Option<(str, Vec<str>)> = if is_profile_true(raw) || body_has_stored_script(raw) || body_has_terms_lookup(raw) { .None } else { view_cache_key(v, "search", target_expr, eff_body.view_of(), eff_q) }
+    let cached_key: Option<(str, Vec<str>)> = if is_profile_true(raw) || body_has_stored_script(raw) || body_has_terms_lookup(raw) { .None } else { view_cache_key(v, "search", target_expr, body, q) }
     let (key, cached_names): (Option<str>, Vec<str>) = match move cached_key {
         .Some((k, ns)) => (.Some(move k), move ns),
         .None => (.None, []),
@@ -970,9 +977,9 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
         return .Some(json_reply(with_took(move found, ns / 1_000_000)))
     }
     let parsed = drop_empty_inner_hits(raw)
-    check_window(parsed, eff_q)?
-    check_search_flags(parsed, eff_q)?
-    let req = arm_nested_count_read(move single_search_request(parsed, eff_q)?, parsed, eff_q)
+    check_window(parsed, q)?
+    check_search_flags(parsed, q)?
+    let req = arm_nested_count_read(move single_search_request(parsed, q)?, parsed, q)
     let .Some(resp) = view_run(v, ctx, target_expr, parsed, req, true, req_now)? else { return .None }
     let complete = resp.failures.is_empty()
     let out = json_reply(seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0))
@@ -983,13 +990,20 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
 }
 
 priv fn view_count_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Vec<(str, str)>, req_now: i64) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
-    let (eff_body, eff_q, _) = resolve_optional_source_payload(body, q, false)?
-    let raw = parse_body(eff_body.view_of())?
-    check_unconsumed_source_params(count_url_path(expr), eff_q)?
-    let (targets, bool_err) = literal_targets_view_direct(v, expr, eff_q, false)
+    let override = resolve_source_override(body, q, false)?
+    match move override {
+        .Some((src_body, src_q)) => view_count_reply_with(v, ctx, expr, src_body.view_of(), src_q, req_now)?,
+        .None => view_count_reply_with(v, ctx, expr, body, q, req_now)?,
+    }
+}
+
+priv fn view_count_reply_with(v: View, ctx: ReadContext, expr: str, body: [u8], q: Vec<(str, str)>, req_now: i64) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let raw = parse_body(body)?
+    check_unconsumed_source_params(count_url_path(expr), q)?
+    let (targets, bool_err) = literal_targets_view_direct(v, expr, q, false)
     if bool_err is .Some(_) || targets is .Empty || targets is .Missing(_) || targets is .Closed(_) || targets is .NoIndices {
         let err = match move bool_err { .Some(e) => Option.Some(e), .None => literal_error(move targets) }
-        let req = count_request(raw, eff_q)?
+        let req = count_request(raw, q)?
         check_search_dsl(req)?
         let .Some(err) = err else {
             let resolved = view_resolve_search_request_terms_lookups(v, move req, req_now)?
@@ -1001,7 +1015,7 @@ priv fn view_count_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Ve
         fail err
     }
     let target_expr = literal_expr(move targets, expr)
-    let cached_key: Option<(str, Vec<str>)> = if body_has_stored_script(raw) || body_has_terms_lookup(raw) { .None } else { view_cache_key(v, "count", target_expr, eff_body.view_of(), eff_q) }
+    let cached_key: Option<(str, Vec<str>)> = if body_has_stored_script(raw) || body_has_terms_lookup(raw) { .None } else { view_cache_key(v, "count", target_expr, body, q) }
     let (key, cached_names): (Option<str>, Vec<str>) = match move cached_key {
         .Some((k, ns)) => (.Some(move k), move ns),
         .None => (.None, []),
@@ -1012,7 +1026,7 @@ priv fn view_count_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Ve
         }
         return .Some(json_reply(move found))
     }
-    let req = count_request(raw, eff_q)?
+    let req = count_request(raw, q)?
     let .Some(resp) = view_search(v, ctx, target_expr, req, false, req_now)? else { return .None }
     let out = count_json(resp.total_hits, resp.shards.total)
     remember_read(ctx.aux, key, out.body, true)
@@ -1051,19 +1065,26 @@ priv fn view_one_search(v: View, ctx: ReadContext, target: MsearchTarget, text: 
 }
 
 priv fn view_msearch(v: View, ctx: ReadContext, default_index: str, body: [u8], q: Vec<(str, str)>, req_now: i64) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
-    let (eff_body, eff_q, _) = resolve_optional_source_payload(body, q, true)?
-    let body_text = std.text.from_utf8_lossy(eff_body.view_of())
+    let override = resolve_source_override(body, q, true)?
+    match move override {
+        .Some((src_body, src_q)) => view_msearch_with(v, ctx, default_index, src_body.view_of(), src_q, req_now)?,
+        .None => view_msearch_with(v, ctx, default_index, body, q, req_now)?,
+    }
+}
+
+priv fn view_msearch_with(v: View, ctx: ReadContext, default_index: str, body: [u8], q: Vec<(str, str)>, req_now: i64) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+    let body_text = std.text.from_utf8_lossy(body)
     let lines = lines_of(body_text)
-    let (params, url_options) = msearch_request_params(default_index, eff_body.view_of(), lines, eff_q)?
+    let (params, url_options) = msearch_request_params(default_index, body, lines, q)?
     let responses: Vec<seeker_core.JsonVal> = []
     let at: u64 = 0
     while at + 1 < lines.len() {
         let header = seeker_core.JsonVal.parse_bytes(lines[at])?
         let item_options = msearch_item_options(header, url_options)
-        let deferred_base = param(eff_q, "scroll") is .Some(_) || param(eff_q, "expand_wildcards") is .Some(_) || header_has_expand_wildcards(header)
+        let deferred_base = param(q, "scroll") is .Some(_) || param(q, "expand_wildcards") is .Some(_) || header_has_expand_wildcards(header)
         let text = lines[at + 1]
         at += 2
-        let allow_nested = param(eff_q, "scroll") is .None && param(eff_q, "scroll_id") is .None && param(eff_q, "pit") is .None
+        let allow_nested = param(q, "scroll") is .None && param(q, "scroll_id") is .None && param(q, "pit") is .None
         let (line_params, header_nested) = msearch_line_params(header, params)
         let result: Result<Option<seeker_core.JsonVal>, seeker_core.SeekerError> = try {
             let target = expand_msearch_target(msearch_target(header, default_index), req_now)?

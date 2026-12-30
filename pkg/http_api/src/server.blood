@@ -250,6 +250,25 @@ priv fn reason_of(status: u16) -> str {
     }
 }
 
+/// Sends `a` then `b` with vectored writes and no body copy; false on a failed write.
+priv fn send_all_two(conn: std.os.Fd, a: [u8], b: [u8]) -> bool needs { std.sys.Net } {
+    let off: u64 = 0
+    while off < a.len() {
+        let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_vectored2(conn, a[off..a.len()], b)
+        let .Ok(n) = sent else { return false }
+        if n == 0 {
+            return false
+        }
+        off += n
+    }
+    if off < a.len() + b.len() {
+        let rest = b[off - a.len()..b.len()]
+        let tail: Result<(), std.sys.IoError> = try std.sys.Net.send(conn, rest)
+        return tail.is_ok()
+    }
+    true
+}
+
 priv fn send_reply(conn: std.os.Fd, out: HttpResponseData, keep: bool, head: bool) -> bool needs { std.sys.Net } {
     let text = "HTTP/1.1 ${out.status} ${reason_of(out.status)}\r\nContent-Type: ${out.content_type}\r\n"
     for h in out.headers {
@@ -266,6 +285,9 @@ priv fn send_reply(conn: std.os.Fd, out: HttpResponseData, keep: bool, head: boo
     }
     text.push("\r\n")
     let bytes = std.bytes.of_str(text)
+    if out.body.len() > 4096 {
+        return send_all_two(conn, bytes.view_of(), out.body.view_of())
+    }
     bytes.reserve(out.body.len())
     bytes.append_copy(out.body)
     let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(conn, bytes.view_of())
@@ -463,9 +485,9 @@ priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.S
         let found = answer_from_view(view, ctx, request, body)
         let ReadContext { busy: _, aux: held } = move ctx
         std.sync.Shared.release_mutex(move held)
-        if found is .Some(out) {
+        if move found is .Some(out) {
             release_view(move view)
-            return out.clone()
+            return move out
         }
         if is_view_read(request.call) {
             release_view(move view)
@@ -481,8 +503,9 @@ priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.S
         // Released before a writer is waited for, so that old snapshots are not pinned.
         release_view(move view)
         if move cell is .Some(mine) {
-            if fast_write(move mine, aux, hub, request, body, mut ahead, checked) is .Some(out) {
-                return out.clone()
+            let written = fast_write(move mine, aux, hub, request, body, mut ahead, checked)
+            if move written is .Some(out) {
+                return move out
             }
         }
         break
@@ -492,8 +515,8 @@ priv fn answer(gate: std.sync.Shared<std.sync.Mutex<GateState>>, aux: std.sync.S
         let snap = gate_acquire_read(gate)
         std.sync.Shared.with(snap, { e => found = e.execute_read(aux, hub, request, body) })
         gate_release_read(gate, move snap)
-        if found is .Some(out) {
-            return out.clone()
+        if move found is .Some(out) {
+            return move out
         }
     }
     let engine = gate_acquire_write(gate)

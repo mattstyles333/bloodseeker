@@ -61,6 +61,30 @@ priv fn open_key(mut t: Tally, params: Option<seeker_core.JsonVal>, key: seeker_
     at
 }
 
+/// The bucket of a new plain string key, without building a temporary `DocValue`.
+priv fn open_str_key(mut t: Tally, filter: Option<seeker_core.JsonVal>, val: str) -> u64 fails { seeker_core.SeekerError } {
+    let allowed = if filter is .Some(p) { term_allowed(p, seeker_core.json_str(val))? } else { true }
+    let at = if allowed { t.keys.len() } else { REJECTED }
+    if allowed {
+        if at >= MAX_BUCKETS {
+            fail seeker_core.SeekerError.new(400, "too_many_buckets_exception", "too many buckets, must be at most $MAX_BUCKETS")
+        }
+        t.keys.push(seeker_core.json_str(val))
+        t.counts.push(0)
+        t.last.push(0)
+    }
+    t.strs.insert(val.clone(), at)
+    at
+}
+
+/// The aggregation parameters only when `include` or `exclude` filters keys.
+priv fn filter_of(params: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> {
+    if has_field(params, "include") || has_field(params, "exclude") {
+        return .Some(params.clone())
+    }
+    .None
+}
+
 priv fn slot_of(mut t: Tally, params: Option<seeker_core.JsonVal>, key: seeker_core.JsonVal) -> u64 fails { seeker_core.SeekerError } {
     if find_key(t, key) is .Some(at) {
         return at
@@ -144,9 +168,43 @@ priv fn count_item(mut t: Tally, at: u64, n: u64, item: u32, grouped: bool, mut 
     }
 }
 
+/// `tally_ords` for plain string ordinals: keys are dictionary text directly.
+priv fn tally_ords_plain(mut t: Tally, filter: Option<seeker_core.JsonVal>, f: Field, off: [u32], ords: [u32], dict: [str], items: [u32], grouped: bool, mut members: Vec<Vec<u32>>) fails { seeker_core.SeekerError } {
+    let bucket_of: Vec<u32> = Vec.filled(dict.len(), UNSEEN_U32)
+    for n in 0..items.len() {
+        let i = items[n].to_u64()
+        let found = false
+        for j in off[i].to_u64()..off[i + 1].to_u64() {
+            let o = ords[j].to_u64()
+            if bucket_of[o] == UNSEEN_U32 {
+                let at = if t.strs.lookup(dict[o]) is .Some(slot) {
+                    slot
+                } else {
+                    open_str_key(mut t, filter, dict[o])?
+                }
+                bucket_of[o] = if at == REJECTED { REJECTED_U32 } else { at.to_u32() }
+            }
+            if bucket_of[o] != DROPPED_U32 {
+                found = true
+                if bucket_of[o] != REJECTED_U32 {
+                    count_item(mut t, bucket_of[o].to_u64(), n, items[n], grouped, mut members)
+                }
+            }
+        }
+        if !found && f.missing is .Some(m) {
+            let at = slot_of(mut t, filter, key_of(f, m))?
+            count_item(mut t, at, n, items[n], grouped, mut members)
+        }
+    }
+}
+
 /// `tally_col` over a dictionary: each ordinal finds its bucket once, then counting is by index.
 priv fn tally_ords(mut t: Tally, params: seeker_core.JsonVal, f: Field, off: [u32], ords: [u32], dict: [str], coerce: bool, items: [u32], grouped: bool, mut members: Vec<Vec<u32>>) fails { seeker_core.SeekerError } {
-    let filter: Option<seeker_core.JsonVal> = if params.get("include") is .Some(_) || params.get("exclude") is .Some(_) { .Some(params.clone()) } else { .None }
+    let filter = filter_of(params)
+    if !coerce && !is_date(f) {
+        tally_ords_plain(mut t, filter, f, off, ords, dict, items, grouped, mut members)?
+        return
+    }
     let bucket_of: Vec<u32> = Vec.filled(dict.len(), UNSEEN_U32)
     let buf: Vec<seeker_core.DocValue> = []
     for n in 0..items.len() {
@@ -240,7 +298,7 @@ priv fn tally_col(mut t: Tally, params: seeker_core.JsonVal, f: Field, col: seek
             return
         }
     }
-    let filter: Option<seeker_core.JsonVal> = .Some(params.clone())
+    let filter = filter_of(params)
     let buf: Vec<seeker_core.DocValue> = []
     let plain_strings = !is_date(f)
     for n in 0..items.len() {
@@ -289,7 +347,7 @@ priv fn dense_range(off: [u32], vals: [i64], items: [u32]) -> Option<(i64, u64)>
 
 /// `tally_col` over integers in a narrow range: each value finds its bucket once, then counting is by index.
 priv fn tally_ints(mut t: Tally, params: seeker_core.JsonVal, f: Field, off: [u32], vals: [i64], lo: i64, width: u64, items: [u32], grouped: bool, mut members: Vec<Vec<u32>>) fails { seeker_core.SeekerError } {
-    let filter: Option<seeker_core.JsonVal> = .Some(params.clone())
+    let filter = filter_of(params)
     let bucket_of: Vec<u64> = Vec.filled(width, UNSEEN)
     for n in 0..items.len() {
         let i = items[n].to_u64()
@@ -312,7 +370,7 @@ priv fn tally_ints(mut t: Tally, params: seeker_core.JsonVal, f: Field, off: [u3
 /// `min_doc_count: 0` adds every indexed term as a bucket.
 priv fn add_zero_terms<R: ?Discard + seeker_core.ShardReader>(r: R, mut t: Tally, spec: AggSpec, f: Field) fails { seeker_core.SeekerError } {
     if spec.kind == "terms" && p_u64(spec.params, "min_doc_count", 1) == 0 && !is_date(f) {
-        let filter: Option<seeker_core.JsonVal> = .Some(spec.params.clone())
+        let filter = filter_of(spec.params)
         for term in r.all_terms(f.name) {
             let _ = slot_of(mut t, filter, seeker_core.json_str(term))?
         }
@@ -395,25 +453,27 @@ priv fn want_field(path: str, name: str, mut fields: Vec<str>, mut field_map: Ma
 }
 
 priv fn single_field(body: seeker_core.JsonVal) -> Option<(str, seeker_core.JsonVal)> {
-    let found: Vec<(str, seeker_core.JsonVal)> = []
-    for e in p_obj(body) {
-        if e.0 != "boost" && e.0 != "_name" {
-            found.push((e.0.clone(), e.1.clone()))
+    let .Object { fields } = body else { return .None }
+    let at: Option<u64> = .None
+    for i in 0..fields.len() {
+        if fields[i].0 != "boost" && fields[i].0 != "_name" {
+            if at is .Some(_) {
+                return .None
+            }
+            at = .Some(i)
         }
     }
-    if found.len() != 1 {
-        return .None
-    }
-    .Some((found[0].0.clone(), found[0].1.clone()))
+    let .Some(i) = at else { return .None }
+    .Some((fields[i].0.clone(), fields[i].1.clone()))
 }
 
 priv fn plan_filter<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, query: seeker_core.JsonVal, mut fields: Vec<str>, mut field_map: Map<str, u64>) -> bool {
-    let entries = p_obj(query)
-    if entries.len() != 1 {
+    let .Object { fields: members } = query else { return false }
+    if members.len() != 1 {
         return false
     }
-    let kind = entries[0].0.clone()
-    let body = entries[0].1.clone()
+    let kind = members[0].0
+    let body = members[0].1
     match kind {
         "match_all" | "match_none" => true,
         "constant_score" => plan_filter(r, path, get_or_null(body, "filter"), mut fields, mut field_map),
@@ -589,9 +649,9 @@ priv fn elem_flags(nest: Nest) -> Vec<u64> {
 
 /// The elements matching a filter that `plan_filter` accepted, as `filter_docs` would.
 priv fn elem_filter<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, nest: Nest, query: seeker_core.JsonVal, items: [u32], now_ms: i64) -> Vec<u32> fails { seeker_core.SeekerError } {
-    let entries = p_obj(query)
-    let kind = entries[0].0.clone()
-    let body = entries[0].1.clone()
+    let .Object { fields } = query else { return [] }
+    let kind = fields[0].0
+    let body = fields[0].1
     match kind {
         "match_all" => copy_items(items),
         "match_none" => [],
