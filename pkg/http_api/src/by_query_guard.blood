@@ -172,7 +172,7 @@ priv fn validate_sort_spec(v: seeker_core.JsonVal) -> Vec<seeker_core.JsonVal> f
     [validate_sort_item(v)?]
 }
 
-priv fn validate_script_field(body: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+priv fn validate_script_field(body: seeker_core.JsonVal, is_reindex: bool) fails { seeker_core.SeekerError } {
     let .Some(sv) = body.get("script") else { return }
     if sv.as_str() is .Some(code) {
         if code.trim().is_empty() {
@@ -182,30 +182,71 @@ priv fn validate_script_field(body: seeker_core.JsonVal) fails { seeker_core.See
         return
     }
     let .Some(fields) = sv.as_object() else { fail by_query_parse_err("[script] must be a string or object") }
-    check_allowed_keys(fields, ["source", "inline", "lang", "params"], "script")?
-    if sv.get("lang") is .Some(lv) && !lv.is_null() {
-        let .Some(lang) = lv.as_str() else { fail by_query_parse_err("[script.lang] must be a string") }
-        if lang != "painless" {
-            fail bad("script_lang not supported [$lang]")
+    check_allowed_keys(fields, ["source", "inline", "id", "lang", "params", "options"], "script")?
+    let code_count: u64 = 0
+    let has_id = false
+    let inline_code = ""
+    if sv.get("source") is .Some(cv) {
+        let .Some(s) = cv.as_str() else { fail by_query_parse_err("[script] source must be a string") }
+        code_count += 1
+        inline_code = s.clone()
+    }
+    if sv.get("inline") is .Some(cv) {
+        let .Some(s) = cv.as_str() else { fail by_query_parse_err("[script] inline must be a string") }
+        code_count += 1
+        inline_code = s.clone()
+    }
+    if sv.get("id") is .Some(cv) {
+        if cv.as_str() is .None {
+            fail by_query_parse_err("[script] id must be a string")
         }
+        code_count += 1
+        has_id = true
     }
-    let has_source = sv.get("source") is .Some(x) && !x.is_null()
-    let has_inline = sv.get("inline") is .Some(x) && !x.is_null()
-    if has_source && has_inline {
-        fail bad("[script] cannot specify both [source] and [inline]")
+    if code_count == 0 {
+        fail bad("[script] requires [source], [inline], or [id]")
     }
-    let code_val: Option<seeker_core.JsonVal> = if has_source { sv.get("source") } else if has_inline { sv.get("inline") } else { .None }
-    let .Some(cv) = code_val else { fail bad("[script] requires [source] or [inline]") }
-    let .Some(code) = cv.as_str() else { fail by_query_parse_err("[script] source must be a string") }
-    if code.trim().is_empty() {
-        fail bad("[script] source cannot be empty")
+    if code_count > 1 {
+        fail bad("[script] cannot specify more than one of [source], [inline], and [id]")
+    }
+    if sv.get("options") is .Some(ov) {
+        let .Some(opt_fields) = ov.as_object() else { fail by_query_parse_err("[script.options] must be an object") }
+        if is_reindex && !opt_fields.is_empty() {
+            fail by_query_parse_err("[reindex] failed to parse field [script]")
+        }
     }
     if sv.get("params") is .Some(pv) && !pv.is_null() {
         if pv.as_object() is .None {
             fail by_query_parse_err("[script.params] must be an object")
         }
     }
-    seeker_query.check_update_painless(code)?
+    if has_id {
+        if sv.get("lang") is .Some(lv) {
+            if !lv.is_null() {
+                fail bad("[lang] cannot be specified for stored scripts")
+            }
+            if is_reindex {
+                fail by_query_parse_err("[script] lang doesn't support values of type: VALUE_NULL")
+            }
+        }
+        return
+    }
+    if sv.get("lang") is .Some(lv) {
+        if lv.is_null() {
+            if is_reindex {
+                fail by_query_parse_err("[script] lang doesn't support values of type: VALUE_NULL")
+            }
+        } else {
+            let .Some(lang) = lv.as_str() else { fail by_query_parse_err("[script.lang] must be a string") }
+            if lang != "painless" {
+                fail bad("script_lang not supported [$lang]")
+            }
+        }
+    }
+    if inline_code.trim().is_empty() {
+        fail bad("[script] source cannot be empty")
+    }
+    seeker_query.check_update_painless(inline_code)?
 }
 
 struct ByQuerySpec {
@@ -269,7 +310,7 @@ priv fn validate_by_query_request(body: seeker_core.JsonVal, q: Vec<(str, str)>,
         sort = validate_sort_spec(sv)?
     }
     if !delete {
-        validate_script_field(body)?
+        validate_script_field(body, false)?
     }
     ByQuerySpec { query: move query, sort: move sort, routing: param(q, "routing"), max_docs, conflicts: move conflicts }
 }

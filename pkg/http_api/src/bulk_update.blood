@@ -100,7 +100,7 @@ fn check_bulk_update_source(text: str, spans: [(u64, u64)], source_at: u64) -> U
     }
     let facts = UpdateBodyFacts { body_seq: .None, body_term: .None, dau_true: false, upsert_obj: false, has_doc: false, has_script: false }
     let type_err: Option<seeker_core.SeekerError> = .None
-    scan_update_object(mut cur, 0, false, mut facts, mut type_err)?
+    let _ = scan_update_object(mut cur, 0, false, mut facts, mut type_err)?
     if type_err is .Some(err) {
         fail err.clone()
     }
@@ -191,7 +191,7 @@ fn check_direct_update_body(body: [u8]) -> UpdateBodyFacts fails { seeker_core.S
     }
     let facts = UpdateBodyFacts { body_seq: .None, body_term: .None, dau_true: false, upsert_obj: false, has_doc: false, has_script: false }
     let type_err: Option<seeker_core.SeekerError> = .None
-    scan_update_object(mut cur, 0, false, mut facts, mut type_err)?
+    let _ = scan_update_object(mut cur, 0, false, mut facts, mut type_err)?
     if !cur.at_end() {
         fail seeker_core.SeekerError.parse_error("invalid JSON: trailing content after value")
     }
@@ -206,7 +206,7 @@ fn check_direct_update_body(body: [u8]) -> UpdateBodyFacts fails { seeker_core.S
 priv fn scan_update_value(mut cur: std.json.Pull, depth: u64, mut facts: UpdateBodyFacts, mut type_err: Option<seeker_core.SeekerError>) -> () fails { seeker_core.SeekerError } {
     try {
         match cur.peek_kind()? {
-            .Object => scan_update_object(mut cur, depth, false, mut facts, mut type_err)?,
+            .Object => { let _ = scan_update_object(mut cur, depth, false, mut facts, mut type_err)? },
             .Array => scan_update_array(mut cur, depth, mut facts, mut type_err)?,
             _ => cur.skip_value()?,
         }
@@ -222,17 +222,22 @@ priv fn scan_update_value(mut cur: std.json.Pull, depth: u64, mut facts: UpdateB
 /// true only at depth 1 of a top-level `script` object so its direct `params` field is
 /// validated without inspecting nested objects. Other nested keys are document content,
 /// never guards, upserts, or update metadata.
-priv fn scan_update_object(mut cur: std.json.Pull, depth: u64, in_script: bool, mut facts: UpdateBodyFacts, mut type_err: Option<seeker_core.SeekerError>) -> () fails { seeker_core.SeekerError } {
+priv fn scan_update_object(mut cur: std.json.Pull, depth: u64, in_script: bool, mut facts: UpdateBodyFacts, mut type_err: Option<seeker_core.SeekerError>) -> u64 fails { seeker_core.SeekerError } {
     try {
         cur.enter_object()?
         let keys: Set<str> = Set.new()
+        let count: u64 = 0
         let script_code_fields: u64 = 0
+        let script_has_id = false
+        let script_has_lang = false
+        let script_has_nonempty_options = false
         while cur.next_field_key()? is .Some(raw) {
             let name = std.json.key_str(raw)?
             if !keys.insert(name.clone()) {
                 let kind: str = if depth == 0 { "json_parse_exception" } else { "x_content_parse_exception" }
                 fail seeker_core.SeekerError.new(400, kind, "Duplicate field '$name'")
             }
+            count += 1
             let handled = false
             if depth == 0 {
                 if name == "if_seq_no" || name == "if_primary_term" {
@@ -333,7 +338,7 @@ priv fn scan_update_object(mut cur: std.json.Pull, depth: u64, in_script: bool, 
                         handled = true
                     } else if kind is .Object {
                         facts.has_script = true
-                        scan_update_object(mut cur, depth + 1, true, mut facts, mut type_err)?
+                        let _ = scan_update_object(mut cur, depth + 1, true, mut facts, mut type_err)?
                         handled = true
                     } else {
                         let token = json_token_name(kind)
@@ -360,6 +365,9 @@ priv fn scan_update_object(mut cur: std.json.Pull, depth: u64, in_script: bool, 
             } else if in_script {
                 if name == "source" || name == "inline" || name == "id" {
                     script_code_fields += 1
+                    if name == "id" {
+                        script_has_id = true
+                    }
                     let kind = cur.peek_kind()?
                     if !(kind is .Str) {
                         record_type_err(mut type_err, "[UpdateRequest] failed to parse field [script]")
@@ -368,13 +376,20 @@ priv fn scan_update_object(mut cur: std.json.Pull, depth: u64, in_script: bool, 
                         record_type_err(mut type_err, "[UpdateRequest] failed to parse field [script]")
                     }
                 } else if name == "lang" {
+                    script_has_lang = true
                     let kind = cur.peek_kind()?
                     if !(kind is .Str) {
                         record_type_err(mut type_err, "[UpdateRequest] failed to parse field [script]")
                     }
                 } else if name == "options" {
                     let kind = cur.peek_kind()?
-                    if !(kind is .Object) {
+                    if kind is .Object {
+                        let opt_count = scan_update_object(mut cur, depth + 1, false, mut facts, mut type_err)?
+                        if opt_count > 0 {
+                            script_has_nonempty_options = true
+                        }
+                        handled = true
+                    } else {
                         record_type_err(mut type_err, "[UpdateRequest] failed to parse field [script]")
                     }
                 } else if name == "params" {
@@ -394,6 +409,13 @@ priv fn scan_update_object(mut cur: std.json.Pull, depth: u64, in_script: bool, 
         if in_script && script_code_fields == 0 {
             record_type_err(mut type_err, "[UpdateRequest] failed to parse field [script]")
         }
+        if in_script && script_has_id && script_has_lang {
+            record_type_err(mut type_err, "[UpdateRequest] failed to parse field [script]: illegally specified <lang> for a stored script")
+        }
+        if in_script && script_has_nonempty_options {
+            record_type_err(mut type_err, "[UpdateRequest] failed to parse field [script]")
+        }
+        count
     } catch {
         std.json.Bad { at, expected, found } => fail update_source_bad(depth + 1, at, expected, found),
         _ => ?,

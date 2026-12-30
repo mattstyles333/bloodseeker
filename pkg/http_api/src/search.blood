@@ -1174,13 +1174,19 @@ pub fn BloodseekerEngine.by_query(mut e: BloodseekerEngine, expr: str, body: see
             }
         }
     }
+    let resolved_script: Option<(str, seeker_core.JsonVal)> = .None
+    if !delete && !hits.is_empty() {
+        if body.get("script") is .Some(script) {
+            resolved_script = .Some(e.resolve_by_query_script(script)?)
+        }
+    }
     e.batching = true
-    let applied: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.apply_by_query(hits, body, q, delete, spec.conflicts)
+    let applied: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.apply_by_query(hits, resolved_script, q, delete, spec.conflicts)
     e.end_batch()?
     applied?
 }
 
-priv fn BloodseekerEngine.apply_by_query(mut e: BloodseekerEngine, hits: Vec<seeker_core.SearchHit>, body: seeker_core.JsonVal, q: Vec<(str, str)>, delete: bool, conflicts: str) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.apply_by_query(mut e: BloodseekerEngine, hits: Vec<seeker_core.SearchHit>, resolved_script: Option<(str, seeker_core.JsonVal)>, q: Vec<(str, str)>, delete: bool, conflicts: str) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let deleted: u64 = 0
     let updated: u64 = 0
     let noops: u64 = 0
@@ -1210,8 +1216,7 @@ priv fn BloodseekerEngine.apply_by_query(mut e: BloodseekerEngine, hits: Vec<see
         a.if_primary_term = h.primary_term
         let result: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = if delete {
             try e.delete_document(a)
-        } else if body.get("script") is .Some(script) {
-            let (code, params) = script_parts(script)
+        } else if resolved_script is .Some((code, params)) {
             let (op, after) = seeker_query.eval_update_painless(code, current.source, params, "index")?
             if op == "noop" || op == "none" {
                 noops += 1
@@ -1365,7 +1370,7 @@ priv fn BloodseekerEngine.validate_reindex_plan(e: BloodseekerEngine, body: seek
         },
         _ => .None,
     }
-    validate_script_field(body)?
+    validate_script_field(body, true)?
     let conflicts = validate_conflicts(body, q)?
     let url_max = parse_url_max_docs(q)?
     let limit: u64 = 1000000
@@ -1421,13 +1426,19 @@ pub fn BloodseekerEngine.reindex(mut e: BloodseekerEngine, body: seeker_core.Jso
             fail seeker_core.SeekerError.new(400, "document_source_missing_exception", "[${h.id}]: document source missing").with_index(h.index)
         }
     }
+    let resolved_script: Option<(str, seeker_core.JsonVal)> = .None
+    if !hits.is_empty() {
+        if body.get("script") is .Some(script) {
+            resolved_script = .Some(e.resolve_by_query_script(script)?)
+        }
+    }
     e.batching = true
-    let copied: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.copy_hits(hits, plan.target, plan.dest, body, plan.require_alias, plan.conflicts)
+    let copied: Result<(seeker_core.JsonVal, u16), seeker_core.SeekerError> = try e.copy_hits(hits, plan.target, plan.dest, resolved_script, plan.require_alias, plan.conflicts)
     e.end_batch()?
     copied?
 }
 
-priv fn BloodseekerEngine.copy_hits(mut e: BloodseekerEngine, hits: Vec<seeker_core.SearchHit>, target: str, dest: seeker_core.JsonVal, body: seeker_core.JsonVal, require_alias: bool, conflicts: str) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.copy_hits(mut e: BloodseekerEngine, hits: Vec<seeker_core.SearchHit>, target: str, dest: seeker_core.JsonVal, resolved_script: Option<(str, seeker_core.JsonVal)>, require_alias: bool, conflicts: str) -> (seeker_core.JsonVal, u16) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let created: u64 = 0
     let updated: u64 = 0
     let deleted: u64 = 0
@@ -1442,8 +1453,7 @@ priv fn BloodseekerEngine.copy_hits(mut e: BloodseekerEngine, hits: Vec<seeker_c
         a.pipeline = sget(dest, "pipeline")
         a.op_type = op_type.clone()
         a.require_alias = require_alias
-        if body.get("script") is .Some(script) {
-            let (code, params) = script_parts(script)
+        if resolved_script is .Some((code, params)) {
             let (op, after) = seeker_query.eval_update_painless(code, doc, params, "index")?
             if op == "noop" || op == "none" {
                 noops += 1
