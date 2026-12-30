@@ -1,23 +1,60 @@
 namespace seeker_agg
 
+/// The index of the first member named `key`, like `JsonVal.get` but without cloning.
+priv fn field_idx(fields: [(str, seeker_core.JsonVal)], key: str) -> Option<u64> {
+    for i in 0..fields.len() {
+        if fields[i].0 == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Whether an object has a member named `key`, without cloning it.
+priv fn has_field(p: seeker_core.JsonVal, key: str) -> bool {
+    match p {
+        .Object { fields } => field_idx(fields, key) is .Some(_),
+        _ => false,
+    }
+}
+
 priv fn p_str(p: seeker_core.JsonVal, key: str, fallback: str) -> str {
-    let .Some(v) = p.get(key) else { return fallback.clone() }
-    v.as_str() ?? fallback.clone()
+    match p {
+        .Object { fields } => {
+            if field_idx(fields, key) is .Some(i) {
+                if fields[i].1 is .Str { val } {
+                    return val.clone()
+                }
+            }
+        },
+        _ => {},
+    }
+    fallback.clone()
 }
 
 /// A number, also accepted as a numeric string.
 priv fn num_of(v: seeker_core.JsonVal) -> Option<f64> {
-    if v.as_f64() is .Some(x) {
-        return .Some(x)
+    match v {
+        .Int { val } => .Some(val.to_f64()),
+        .Float { val } => .Some(val),
+        .Str { val } => {
+            let parsed: Option<f64> = try std.num.parse_f64(val)
+            parsed
+        },
+        _ => .None,
     }
-    let .Some(s) = v.as_str() else { return .None }
-    let parsed: Option<f64> = try std.num.parse_f64(s)
-    parsed
 }
 
 priv fn p_opt_f64(p: seeker_core.JsonVal, key: str) -> Option<f64> {
-    let .Some(v) = p.get(key) else { return .None }
-    num_of(v)
+    match p {
+        .Object { fields } => {
+            if field_idx(fields, key) is .Some(i) {
+                return num_of(fields[i].1)
+            }
+        },
+        _ => {},
+    }
+    .None
 }
 
 priv fn p_f64(p: seeker_core.JsonVal, key: str, fallback: f64) -> f64 {
@@ -30,14 +67,31 @@ priv fn p_u64(p: seeker_core.JsonVal, key: str, fallback: u64) -> u64 {
 }
 
 priv fn p_bool(p: seeker_core.JsonVal, key: str, fallback: bool) -> bool {
-    let .Some(v) = p.get(key) else { return fallback }
-    v.as_bool() ?? fallback
+    match p {
+        .Object { fields } => {
+            if field_idx(fields, key) is .Some(i) {
+                if fields[i].1 is .Bool { val } {
+                    return val
+                }
+            }
+        },
+        _ => {},
+    }
+    fallback
 }
 
 priv fn p_arr(p: seeker_core.JsonVal, key: str) -> Vec<seeker_core.JsonVal> {
-    let empty: Vec<seeker_core.JsonVal> = []
-    let .Some(v) = p.get(key) else { return empty }
-    v.as_array() ?? empty
+    match p {
+        .Object { fields } => {
+            if field_idx(fields, key) is .Some(i) {
+                if fields[i].1 is .Array { items } {
+                    return items.clone()
+                }
+            }
+        },
+        _ => {},
+    }
+    []
 }
 
 priv fn p_obj(v: seeker_core.JsonVal) -> Vec<(str, seeker_core.JsonVal)> {
@@ -58,9 +112,16 @@ priv fn jf(x: f64) -> seeker_core.JsonVal {
 }
 
 priv fn u_of(v: seeker_core.JsonVal, key: str) -> u64 {
-    let .Some(x) = v.get(key) else { return 0 }
-    let n = x.as_i64() ?? 0
-    if n < 0 { 0 } else { n.to_u64() }
+    match v {
+        .Object { fields } => {
+            if field_idx(fields, key) is .Some(i) {
+                let n = fields[i].1.as_i64() ?? 0
+                return if n < 0 { 0 } else { n.to_u64() }
+            }
+        },
+        _ => {},
+    }
+    0
 }
 
 /// An integral number renders and compares as an integer.
@@ -107,14 +168,17 @@ priv fn cmp_json(a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> Ordering {
     if ra != rb {
         return cmp_u(ra, rb)
     }
-    if a.as_f64() is .Some(x) {
-        return cmp_f(x, b.as_f64() ?? 0.0)
+    if ra == 2 {
+        return cmp_f(a.as_f64() ?? 0.0, b.as_f64() ?? 0.0)
     }
-    if a.as_str() is .Some(s) {
-        return std.text.cmp(s, b.as_str() ?? "")
+    if ra == 3 {
+        let .Str { val: sa } = a else { return .Equal }
+        let .Str { val: sb } = b else { return .Equal }
+        return std.text.cmp(sa, sb)
     }
-    if a.as_array() is .Some(xs) {
-        let ys = b.as_array() ?? []
+    if ra == 4 {
+        let .Array { items: xs } = a else { return .Equal }
+        let .Array { items: ys } = b else { return .Equal }
         for i in 0..std.num.min(xs.len(), ys.len()) {
             let o = cmp_json(xs[i], ys[i])
             if !(o is .Equal) {
@@ -122,6 +186,35 @@ priv fn cmp_json(a: seeker_core.JsonVal, b: seeker_core.JsonVal) -> Ordering {
             }
         }
         return cmp_u(xs.len(), ys.len())
+    }
+    .Equal
+}
+
+/// Compares member `key` of two objects, absent members sorting as null, without cloning.
+priv fn cmp_obj_field(a: seeker_core.JsonVal, b: seeker_core.JsonVal, key: str) -> Ordering {
+    let .Object { fields: fa } = a else {
+        let .Object { fields: fb } = b else { return .Equal }
+        if field_idx(fb, key) is .Some(j) {
+            return cmp_json(seeker_core.json_null(), fb[j].1)
+        }
+        return .Equal
+    }
+    let .Object { fields: fb } = b else {
+        if field_idx(fa, key) is .Some(i) {
+            return cmp_json(fa[i].1, seeker_core.json_null())
+        }
+        return .Equal
+    }
+    let ia = field_idx(fa, key)
+    let ib = field_idx(fb, key)
+    if ia is .Some(i) && ib is .Some(j) {
+        return cmp_json(fa[i].1, fb[j].1)
+    }
+    if ia is .Some(i) {
+        return cmp_json(fa[i].1, seeker_core.json_null())
+    }
+    if ib is .Some(j) {
+        return cmp_json(seeker_core.json_null(), fb[j].1)
     }
     .Equal
 }

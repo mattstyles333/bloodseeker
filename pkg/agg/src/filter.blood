@@ -42,12 +42,12 @@ priv fn root_flags<R: ?Discard + seeker_core.ShardReader>(r: R, f: Field, docs: 
 
 /// Whether a filter's matches depend only on the shard's contents, so they can be cached.
 priv fn cacheable(query: seeker_core.JsonVal) -> bool {
-    let entries = p_obj(query)
-    if entries.len() != 1 {
+    let .Object { fields } = query else { return false }
+    if fields.len() != 1 {
         return false
     }
-    let body = entries[0].1.clone()
-    match entries[0].0 {
+    let body = fields[0].1
+    match fields[0].0 {
         "match_all" | "match_none" | "exists" => true,
         // Date math from `now` moves between requests.
         "term" | "terms" | "range" => !clock_bound(body),
@@ -71,12 +71,12 @@ priv fn is_deferred_filter_at(query: seeker_core.JsonVal, depth: u64) -> bool {
     if depth > 64 {
         return true
     }
-    let entries = p_obj(query)
-    if entries.len() != 1 {
+    let .Object { fields } = query else { return false }
+    if fields.len() != 1 {
         return false
     }
-    let body = entries[0].1.clone()
-    match entries[0].0 {
+    let body = fields[0].1
+    match fields[0].0 {
         "script" | "script_score" | "function_score" | "terms_set" | "nested" | "has_child" | "has_parent" | "percolate" | "knn" => true,
         "constant_score" => is_deferred_filter_at(get_or_null(body, "filter"), depth + 1),
         "bool" => {
@@ -183,12 +183,12 @@ priv fn field_needs_query_dsl<R: ?Discard + seeker_core.ShardReader>(r: R, field
 
 /// Whether every leaf of a filter is answered from one column.
 priv fn columnar_filter(query: seeker_core.JsonVal) -> bool {
-    let entries = p_obj(query)
-    if entries.len() != 1 {
+    let .Object { fields } = query else { return false }
+    if fields.len() != 1 {
         return false
     }
-    let kind = entries[0].0.clone()
-    let body = entries[0].1.clone()
+    let kind = fields[0].0
+    let body = fields[0].1
     match kind {
         "exists" => {
             let name = p_str(body, "field", "")
@@ -255,9 +255,10 @@ priv fn keep_bits(docs: [Doc], bits: [u64]) -> Vec<Doc> {
 
 /// `filter_docs` without the cache lookup `filter_docs` itself does for a `nested` clause.
 priv fn eval_filter<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, query: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
-    let entries = p_obj(query)
-    if entries.len() == 1 && entries[0].0 == "nested" {
-        return filter_nested(r, mut cache, entries[0].1, docs, now_ms)?
+    if query is .Object { fields } {
+        if fields.len() == 1 && fields[0].0 == "nested" {
+            return filter_nested(r, mut cache, fields[0].1, docs, now_ms)?
+        }
     }
     filter_docs(r, mut cache, query, docs, now_ms)?
 }
@@ -268,9 +269,42 @@ priv fn key_part(mut out: str, text: str) {
     out.push(text)
 }
 
+priv fn has_now_ci(s: str) -> bool {
+    if s.len() < 3 {
+        return false
+    }
+    let bytes: [u8] = s
+    for i in 0..bytes.len() - 2 {
+        let b0 = bytes[i] | 32
+        if b0 == 'n' && (bytes[i + 1] | 32) == 'o' && (bytes[i + 2] | 32) == 'w' {
+            return true
+        }
+    }
+    false
+}
+
 /// Whether a wanted value depends on the request clock.
 priv fn clock_bound(v: seeker_core.JsonVal) -> bool {
-    std.text.lower(v.to_json()).contains("now")
+    match v {
+        .Str { val } => has_now_ci(val),
+        .Array { items } => {
+            for item in items {
+                if clock_bound(item) {
+                    return true
+                }
+            }
+            false
+        },
+        .Object { fields } => {
+            for e in fields {
+                if has_now_ci(e.0) || clock_bound(e.1) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
 }
 
 /// Whether any strict dot-prefix of `path` is mapped as `nested`.
@@ -369,16 +403,41 @@ priv fn write_shared_clauses<R: ?Discard + seeker_core.ShardReader>(r: R, mut ou
     true
 }
 
+priv fn write_shared_nested<R: ?Discard + seeker_core.ShardReader>(r: R, mut out: str, body: seeker_core.JsonVal, in_nested: str, depth: u64) -> bool {
+    if !in_nested.is_empty() {
+        return false
+    }
+    let .Object { fields } = body else { return false }
+    for e in fields {
+        if e.0 != "path" && e.0 != "query" && e.0 != "score_mode" && e.0 != "boost" && e.0 != "_name" {
+            return false
+        }
+    }
+    let .Some(pv) = body.get("path") else { return false }
+    let .Some(path) = pv.as_str() else { return false }
+    if path.is_empty() {
+        return false
+    }
+    let .Some(inner) = body.get("query") else { return false }
+    let .Some(pm) = r.field_mapping(path) else { return false }
+    if pm.field_type != .Nested || has_nested_ancestor(r, path) || !r.has_nested_columns(path) {
+        return false
+    }
+    out.push("N")
+    key_part(mut out, path)
+    write_shared_key(r, mut out, inner, path, depth + 1)
+}
+
 priv fn write_shared_key<R: ?Discard + seeker_core.ShardReader>(r: R, mut out: str, query: seeker_core.JsonVal, in_nested: str, depth: u64) -> bool {
     if depth > 64 {
         return false
     }
-    let entries = p_obj(query)
-    if entries.len() != 1 {
+    let .Object { fields } = query else { return false }
+    if fields.len() != 1 {
         return false
     }
-    let kind = entries[0].0.clone()
-    let body = entries[0].1.clone()
+    let kind = fields[0].0
+    let body = fields[0].1
     match kind {
         "match_all" => {
             if !(body is .Object { .. }) {
@@ -401,30 +460,7 @@ priv fn write_shared_key<R: ?Discard + seeker_core.ShardReader>(r: R, mut out: s
             let .Some(inner) = body.get("filter") else { return false }
             write_shared_key(r, mut out, inner, in_nested, depth + 1)
         },
-        "nested" => {
-            if !in_nested.is_empty() {
-                return false
-            }
-            let .Object { fields } = body else { return false }
-            for e in fields {
-                if e.0 != "path" && e.0 != "query" && e.0 != "score_mode" && e.0 != "boost" && e.0 != "_name" {
-                    return false
-                }
-            }
-            let .Some(pv) = body.get("path") else { return false }
-            let .Some(path) = pv.as_str() else { return false }
-            if path.is_empty() {
-                return false
-            }
-            let .Some(inner) = body.get("query") else { return false }
-            let .Some(pm) = r.field_mapping(path) else { return false }
-            if pm.field_type != .Nested || has_nested_ancestor(r, path) || !r.has_nested_columns(path) {
-                return false
-            }
-            out.push("N")
-            key_part(mut out, path)
-            write_shared_key(r, mut out, inner, path, depth + 1)
-        },
+        "nested" => write_shared_nested(r, mut out, body, in_nested, depth),
         "bool" => {
             let .Object { fields } = body else { return false }
             for e in fields {
@@ -569,6 +605,19 @@ priv fn make_doc_bits<R: ?Discard + seeker_core.ShardReader>(r: R, matched: [Doc
     bits
 }
 
+/// A cached filter result from the shard cache or the request-local cache.
+priv fn filter_cache_hit<R: ?Discard + seeker_core.ShardReader>(r: R, cache: Cache, shard_key: str, req_key: str, docs: [Doc]) -> Option<Vec<Doc>> {
+    if r.filter_cache_get(shard_key) is .Some(bits) {
+        return .Some(keep_bits(docs, bits.view_of()))
+    }
+    if !cache.in_global {
+        if cache.req_filters.get_view(req_key) is .Some(bits) {
+            return .Some(keep_bits(docs, bits.view_of()))
+        }
+    }
+    .None
+}
+
 /// `filter_docs` for a `filter` / `filters` / `adjacency_matrix` aggregation or a `nested` clause,
 /// sharing bitsets with the query filter cache when strictly equivalent and memoizing root filters
 /// within a single request.
@@ -581,20 +630,10 @@ priv fn cached_filter<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Ca
         return out?
     }
     let shared = shared_query_filter_key(r, query)
-    if shared is .Some(sk) {
-        if r.filter_cache_get(sk) is .Some(bits) {
-            return keep_bits(docs, bits.view_of())
-        }
-    }
-    let canon = canonical(query).to_json()
-    let agg_key = "agg_f:$canon"
-    if r.filter_cache_get(agg_key) is .Some(bits) {
-        return keep_bits(docs, bits.view_of())
-    }
-    if !cache.in_global {
-        if cache.req_filters.lookup(canon) is .Some(bits) {
-            return keep_bits(docs, bits.view_of())
-        }
+    let req_key = if shared is .Some(sk) { sk.clone() } else { canonical(query).to_json() }
+    let shard_key = if shared is .Some(sk) { sk.clone() } else { "agg_f:$req_key" }
+    if filter_cache_hit(r, cache, shard_key, req_key, docs) is .Some(hit) {
+        return hit
     }
     // A shard-wide pass is only worth it when this query already covers a fair share of the shard.
     let total = r.doc_count()
@@ -605,7 +644,7 @@ priv fn cached_filter<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Ca
         let found = matched?
         if prev_root && !cache.in_global {
             let bits = make_doc_bits(r, found)
-            cache.req_filters.insert(move canon, move bits)
+            cache.req_filters.insert(move req_key, move bits)
         }
         return found
     }
@@ -617,8 +656,7 @@ priv fn cached_filter<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Ca
     cache.at_root = prev_root
     cache.in_global = prev_global
     let bits = make_doc_bits(r, found?)
-    let put_key = shared ?? agg_key
-    r.filter_cache_put(put_key, bits)
+    r.filter_cache_put(shard_key, bits)
     keep_bits(docs, bits.view_of())
 }
 
@@ -656,12 +694,12 @@ priv fn filter_query_dsl<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache:
 
 /// The contexts matching a filter query: fast paths for common filters, delegating the rest to `seeker_query`.
 priv fn filter_docs<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, query: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
-    let entries = p_obj(query)
-    if entries.len() != 1 {
+    let .Object { fields } = query else { fail parse_fail("a filter must have exactly one query type") }
+    if fields.len() != 1 {
         fail parse_fail("a filter must have exactly one query type")
     }
-    let kind = entries[0].0.clone()
-    let body = entries[0].1.clone()
+    let kind = fields[0].0
+    let body = fields[0].1
     match kind {
         "match_all" => all_docs(docs),
         "match_none" => [],
