@@ -53,18 +53,16 @@ priv fn source_is_filter(v: seeker_core.JsonVal) -> bool {
 /// `_source` override: an empty array hides an implicit source, an explicit source
 /// stays beside stored selectors, and a stored `_source` selector forces the source
 /// even when `_source` is false. Invalid and `_none_` selectors are left untouched.
-priv fn source_fetch_body(body: seeker_core.JsonVal) -> seeker_core.JsonVal {
-    let out = body.clone()
-    if !(out is .Object { .. }) {
-        return out
-    }
-    let .Some(stored) = out.get("stored_fields") else { return out }
-    let .Some(items) = stored_field_items(stored) else { return out }
+priv fn source_fetch_body(body: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> {
+    let .Some(stored) = body.get("stored_fields") else { return .None }
+    let .Some(items) = stored_field_items(stored) else { return .None }
     if items.is_empty() {
-        if out.get("_source") is .None {
+        if body.get("_source") is .None {
+            let out = body.clone()
             out.set_field("_source", jb(false))
+            return .Some(move out)
         }
-        return out
+        return .None
     }
     let names: Vec<str> = []
     for item in items {
@@ -73,20 +71,24 @@ priv fn source_fetch_body(body: seeker_core.JsonVal) -> seeker_core.JsonVal {
         }
     }
     if names.contains("_none_") {
-        return out
+        return .None
     }
-    let source = out.get("_source")
+    let source = body.get("_source")
     if names.contains("_source") {
         if source is .Some(v) && source_is_off(v) {
+            let out = body.clone()
             out.set_field("_source", jb(true))
+            return .Some(move out)
         }
-        return out
+        return .None
     }
     if source is .Some(v) && !source_is_off(v) && source_is_filter(v) {
+        let out = body.clone()
         items.push(js("_source"))
         out.set_field("stored_fields", ja(move items))
+        return .Some(move out)
     }
-    out
+    .None
 }
 
 /// Whether a body's own `stored_fields` is invalid or combines `_none_` with another
@@ -135,22 +137,19 @@ priv fn url_stored_fields(q: Vec<(str, str)>, body: seeker_core.JsonVal) -> Opti
     .Some(move items)
 }
 
-priv fn source_overridden_body(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    let selected = body.clone()
-    if url_source(q)? is .Some(spec) {
-        selected = if body is .Object { .. } { body.clone() } else { jobj0() }
-        selected.set_field("_source", spec.clone())
-    }
-    selected
+priv fn source_overridden_body(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let spec = url_source(q)?
+    let .Some(val) = spec else { return .None }
+    let out = if body is .Object { .. } { body.clone() } else { jobj0() }
+    out.set_field("_source", move val)
+    .Some(move out)
 }
 
-priv fn apply_url_stored_fields(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.JsonVal {
-    let selected = body.clone()
-    if url_stored_fields(q, selected) is .Some(items) {
-        selected = if selected is .Object { .. } { selected.clone() } else { jobj0() }
-        selected.set_field("stored_fields", ja(move items))
-    }
-    selected
+priv fn apply_url_stored_fields(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> Option<seeker_core.JsonVal> {
+    let .Some(items) = url_stored_fields(q, body) else { return .None }
+    let out = if body is .Object { .. } { body.clone() } else { jobj0() }
+    out.set_field("stored_fields", ja(move items))
+    .Some(move out)
 }
 
 /// Parses every `_shard_doc` sort option, then refuses `_shard_doc` where it is not allowed.
@@ -178,7 +177,11 @@ priv fn check_shard_doc_request(req: seeker_core.SearchRequest, has_scroll: bool
 priv fn finish_search_request(selected: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
     let _ = resolve_search_body_scripts(selected, [], false)?
     let _ = validate_terms_lookups_body(selected)?
-    let req = uri_request(source_fetch_body(selected), q)?
+    let rewritten = source_fetch_body(selected)
+    let req = match move rewritten {
+        .Some(body) => uri_request(body, q)?,
+        .None => uri_request(selected, q)?,
+    }
     check_shard_doc_request(req, param(q, "scroll") is .Some(_))?
     req.read_view = true
     if last_param(q, "allow_partial_search_results") is .Some(v) {
@@ -204,7 +207,11 @@ priv fn finish_search_request(selected: seeker_core.JsonVal, q: Vec<(str, str)>)
 /// selector replaces the body's `_source`. The request is a display read
 /// (`read_view`): its hits are never written back.
 pub fn search_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
-    finish_search_request(source_overridden_body(body, q)?, q)?
+    let overridden = source_overridden_body(body, q)?
+    match move overridden {
+        .Some(selected) => finish_search_request(selected, q)?,
+        .None => finish_search_request(body, q)?,
+    }
 }
 
 /// `search_request` for a single GET/POST `_search`, also applying a valid URL
@@ -212,13 +219,21 @@ pub fn search_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_c
 /// URL parameters (`_msearch`) keep `search_request`.
 pub fn single_search_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
     let selected = source_overridden_body(body, q)?
-    let req = finish_search_request(apply_url_stored_fields(selected, q), q)?
+    let stored: Option<seeker_core.JsonVal> = match move selected {
+        .Some(sel) => match apply_url_stored_fields(sel, q) {
+            .Some(changed) => .Some(move changed),
+            .None => .Some(move sel),
+        },
+        .None => apply_url_stored_fields(body, q),
+    }
+    let req = match move stored {
+        .Some(sel) => finish_search_request(sel, q)?,
+        .None => finish_search_request(body, q)?,
+    }
     select_shards_from_query(move req, q)
 }
 
-/// `search_request` without the source selector, for callers that never return hits.
-priv fn uri_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
-    let merged = if body is .Object { .. } { body.clone() } else { jobj0() }
+priv fn apply_url_overrides(mut merged: seeker_core.JsonVal, q: Vec<(str, str)>) {
     if param(q, "q") is .Some(text) {
         let qs = jo([("query", js(text)), ("default_operator", js(param(q, "default_operator") ?? "OR"))])
         if param(q, "df") is .Some(df) {
@@ -247,10 +262,31 @@ priv fn uri_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_cor
         }
         merged.set_field("sort", ja(move sorts))
     }
-    let req = seeker_core.SearchRequest.from_json([], merged)?
+}
+
+priv fn parse_uri_request(body: seeker_core.JsonVal) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
+    let req = seeker_core.SearchRequest.from_json([], body)?
     // A `pit` without a usable id must not turn into a search of the live indices.
-    if merged.get("pit") is .Some(_) && req.pit_id is .None {
+    if body.get("pit") is .Some(_) && req.pit_id is .None {
         fail bad("[pit] requires an [id]")
+    }
+    req
+}
+
+/// `search_request` without the source selector, for callers that never return hits.
+priv fn uri_request(body: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
+    let overridden = param(q, "q") is .Some(_) || num_param(q, "from") is .Some(_) || num_param(q, "size") is .Some(_) || param(q, "sort") is .Some(_)
+    let req = if !overridden {
+        if body is .Object { .. } {
+            parse_uri_request(body)?
+        } else {
+            let empty = jobj0()
+            parse_uri_request(empty)?
+        }
+    } else {
+        let merged = if body is .Object { .. } { body.clone() } else { jobj0() }
+        apply_url_overrides(mut merged, q)
+        parse_uri_request(merged)?
     }
     req.routing = param(q, "routing")
     req

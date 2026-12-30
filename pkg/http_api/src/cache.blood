@@ -114,12 +114,12 @@ fn cache_prefix(endpoint: str, expr: str, body: [u8], q: Vec<(str, str)>) -> Opt
     for p in params {
         cache_part(mut key, p)
     }
-    .Some((move key, raw.clone()))
+    .Some((move key, move raw))
 }
 
 /// The cache key of a request, or `None` when its reply must not be cached or reused.
 fn BloodseekerEngine.cache_key(e: BloodseekerEngine, endpoint: str, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<str> {
-    let .Some(base) = cache_prefix(endpoint, expr, body, q) else { return .None }
+    let .Some((key, base_body)) = cache_prefix(endpoint, expr, body, q) else { return .None }
     let parsed_expand: Option<DiscoveryWildcards> = try parse_discovery_wildcards(q)
     let .Some(expand) = parsed_expand else { return .None }
     let parsed_opts: Option<LiteralTargetOptions> = try literal_options(q)
@@ -127,7 +127,6 @@ fn BloodseekerEngine.cache_key(e: BloodseekerEngine, endpoint: str, expr: str, b
     let infos = engine_vis_infos(e)
     let resolved: Option<Vec<str>> = try resolve_search_indices(e.cm.cluster, infos.view_of(), expr, expand, opts)
     let .Some(names) = resolved else { return .None }
-    let key = base.0.clone()
     key.push("#${e.alias_gen}")
     for name in names {
         let .Some(i) = e.find(name) else { return .None }
@@ -168,7 +167,7 @@ fn BloodseekerEngine.cache_key(e: BloodseekerEngine, endpoint: str, expr: str, b
             cache_part(mut key, std.text.join(tokens, ","))
         }
     }
-    cache_part(mut key, base.1)
+    cache_part(mut key, base_body)
     .Some(move key)
 }
 
@@ -193,6 +192,19 @@ fn json_reply(move body: Vec<u8>) -> HttpResponseData {
     HttpResponseData { status: 200, content_type: "application/json", headers: [], body: move body }
 }
 
+fn decimal_width(n: u64) -> u64 {
+    if n == 0 {
+        return 1
+    }
+    let value = n
+    let width: u64 = 0
+    while value > 0 {
+        width += 1
+        value /= 10
+    }
+    width
+}
+
 /// A stored search reply with `took` replaced by this request's time.
 fn with_took(move reply: Vec<u8>, ms: u64) -> Vec<u8> {
     let head = "{\"took\":"
@@ -204,9 +216,24 @@ fn with_took(move reply: Vec<u8>, ms: u64) -> Vec<u8> {
             return move reply
         }
     }
-    let end = head.len()
+    let start = head.len()
+    let end = start
     while end < reply.len() && reply[end] >= '0' && reply[end] <= '9' {
         end += 1
+    }
+    if end > start && end - start == decimal_width(ms) {
+        if ms == 0 {
+            reply[start] = '0'
+        } else {
+            let n = ms
+            let pos = end
+            while pos > start {
+                pos -= 1
+                reply[pos] = '0' + (n % 10).to_u8()
+                n /= 10
+            }
+        }
+        return move reply
     }
     let out = std.bytes.Bytes.with_capacity(reply.len() + 20)
     out.push_str(head)

@@ -197,20 +197,46 @@ fn CheckedBulk.none() -> CheckedBulk {
     CheckedBulk { present: false, text: "", lines: [], ops: [] }
 }
 
-/// Byte spans of the non-blank trimmed lines, exactly as `lines_of` gives them.
-fn bulk_line_spans(text: str) -> Vec<(u64, u64)> {
-    let out: Vec<(u64, u64)> = []
-    let base: u64 = 0
-    for raw in text.split_views("\n") {
-        let trimmed = std.text.trim_view(raw)
-        if !trimmed.is_empty() {
-            let left = raw.len() - std.text.trim_start_view(raw).len()
-            let end = base + std.text.trim_end_view(raw).len()
-            out.push((base + left, end))
+/// One trimmed physical line and, when non-blank, its byte span in `text`.
+priv fn push_bulk_line(text: str, start: u64, end: u64, mut spans: Vec<(u64, u64)>, mut physical: Vec<view str>) {
+    let .Some(raw) = std.text.get_view(text, start, end) else { return }
+    if raw.len() > 0 {
+        let first = raw.byte(0)
+        let last = raw.byte(raw.len() - 1)
+        if first >= '!' && first <= '~' && last >= '!' && last <= '~' {
+            physical.push(raw)
+            spans.push((start, end))
+            return
         }
-        base += raw.len() + 1
     }
-    out
+    let trimmed = std.text.trim_view(raw)
+    physical.push(trimmed)
+    if !trimmed.is_empty() {
+        let lo = start + (raw.len() - std.text.trim_start_view(raw).len())
+        let hi = start + std.text.trim_end_view(raw).len()
+        spans.push((lo, hi))
+    }
+}
+
+/// The non-blank trimmed byte spans and every trimmed physical line in one pass over `text`.
+/// A physical line is the segment ending at an LF, plus a final unterminated segment when
+/// one is present, so a blank line just before the final LF is a line of its own.
+priv fn split_bulk_lines(text: str) -> (Vec<(u64, u64)>, Vec<view str>) {
+    let spans: Vec<(u64, u64)> = []
+    let physical: Vec<view str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '\n' {
+            push_bulk_line(text, start, at, mut spans, mut physical)
+            start = at + 1
+        }
+        at += 1
+    }
+    if start < text.len() {
+        push_bulk_line(text, start, text.len(), mut spans, mut physical)
+    }
+    (move spans, move physical)
 }
 
 fn bulk_line_views(text: str, spans: Vec<(u64, u64)>) -> Vec<view str> {
@@ -219,36 +245,6 @@ fn bulk_line_views(text: str, spans: Vec<(u64, u64)>) -> Vec<view str> {
         if std.text.get_view(text, span.0, span.1) is .Some(line) {
             out.push(line.clone())
         }
-    }
-    out
-}
-
-/// The trimmed physical lines of `text`, blank lines kept. A line is the segment
-/// ending at an LF, plus a final unterminated segment when one is present, so a
-/// blank line just before the final LF is a line of its own. Blank lines are
-/// retained here so an update's immediate source line survives splitting; callers
-/// skip them where a blank is merely between operations.
-fn bulk_physical_lines(text: str) -> Vec<view str> {
-    let out: Vec<view str> = []
-    let start: u64 = 0
-    let at: u64 = 0
-    while at < text.len() {
-        if text.byte(at) == '\n' {
-            let .Some(raw) = std.text.get_view(text, start, at) else {
-                let .Some(empty) = std.text.get_view(text, at, at) else { return out }
-                out.push(std.text.trim_view(empty))
-                start = at + 1
-                at += 1
-                continue
-            }
-            out.push(std.text.trim_view(raw))
-            start = at + 1
-        }
-        at += 1
-    }
-    if start < text.len() {
-        let .Some(raw) = std.text.get_view(text, start, text.len()) else { return out }
-        out.push(std.text.trim_view(raw))
     }
     out
 }
@@ -344,120 +340,463 @@ priv fn action_index(meta: seeker_core.JsonVal, default_index: str, now: i64) ->
     }
 }
 
+/// The plain metadata of one fast-path bulk action line.
+struct FastBulkAction {
+    pub index_text: str,
+    pub id_text: str,
+    pub routing: Option<str>,
+    pub alt_routing: Option<str>,
+    pub pipeline: Option<str>,
+    pub op_type: Option<str>,
+    pub require_alias: Option<bool>,
+    pub retry_value: i64,
+}
+
+/// A JSON number that is an integer fitting `i64`; no allocation.
+priv fn pull_small_int(raw: [u8]) -> Option<i64> {
+    let parsed: Option<i64> = try std.num.parse_i64_bytes(raw)
+    parsed
+}
+
+/// A routing or pipeline metadata value as its text: string, small integer, or boolean.
+priv fn pull_bulk_value_text(mut cur: std.json.Pull) -> Option<str> fails { std.json.Bad } {
+    match cur.peek_kind()? {
+        .Str => .Some(cur.read_str()?),
+        .Bool => .Some(if cur.read_bool()? { "true" } else { "false" }),
+        .Number => match pull_small_int(cur.read_raw()?) {
+            .Some(n) => .Some("$n"),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn pull_bulk_id(mut cur: std.json.Pull) -> Option<str> fails { std.json.Bad } {
+    match cur.peek_kind()? {
+        .Str => {
+            let text = cur.read_str()?
+            if text.is_empty() || text.len() > 512 {
+                return .None
+            }
+            .Some(move text)
+        },
+        .Number => {
+            let .Some(n) = pull_small_int(cur.read_raw()?) else { return .None }
+            let text = "$n"
+            if text.len() > 512 {
+                return .None
+            }
+            .Some(move text)
+        },
+        _ => .None,
+    }
+}
+
+priv fn pull_bulk_require_alias(mut cur: std.json.Pull) -> Option<Option<bool>> fails { std.json.Bad } {
+    match cur.peek_kind()? {
+        .Null => {
+            cur.read_null()?
+            .Some(.None)
+        },
+        .Bool => .Some(.Some(cur.read_bool()?)),
+        .Str => {
+            let text = cur.read_str()?
+            if text == "true" {
+                .Some(.Some(true))
+            } else if text == "false" {
+                .Some(.Some(false))
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn pull_bulk_retry(mut cur: std.json.Pull) -> Option<i64> fails { std.json.Bad } {
+    match cur.peek_kind()? {
+        .Number => pull_small_int(cur.read_raw()?),
+        .Str => {
+            let text = cur.read_str()?
+            let parsed: Option<i64> = try std.num.parse_i64(text)
+            parsed
+        },
+        _ => .None,
+    }
+}
+
+/// Reads one accepted plain metadata field into `meta`; false on any unsupported key or value.
+priv fn pull_bulk_key(mut cur: std.json.Pull, key: str, mut meta: FastBulkAction) -> bool fails { std.json.Bad } {
+    match key {
+        "_index" => {
+            if !(cur.peek_kind()? is .Str) {
+                return false
+            }
+            let text = cur.read_str()?
+            if text.is_empty() {
+                return false
+            }
+            meta.index_text = move text
+            true
+        },
+        "_id" => {
+            let .Some(text) = pull_bulk_id(mut cur)? else { return false }
+            meta.id_text = move text
+            true
+        },
+        "routing" | "_routing" => {
+            let .Some(text) = pull_bulk_value_text(mut cur)? else { return false }
+            if key == "routing" {
+                meta.routing = .Some(move text)
+            } else {
+                meta.alt_routing = .Some(move text)
+            }
+            true
+        },
+        "pipeline" => {
+            let .Some(text) = pull_bulk_value_text(mut cur)? else { return false }
+            meta.pipeline = .Some(move text)
+            true
+        },
+        "op_type" => {
+            if !(cur.peek_kind()? is .Str) {
+                return false
+            }
+            let text = cur.read_str()?
+            meta.op_type = .Some(move text)
+            true
+        },
+        "require_alias" => {
+            let .Some(value) = pull_bulk_require_alias(mut cur)? else { return false }
+            meta.require_alias = value
+            true
+        },
+        "retry_on_conflict" => {
+            let .Some(n) = pull_bulk_retry(mut cur)? else { return false }
+            meta.retry_value = n
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Single-pass happy-path action scanner: one verb, plain unique metadata keys, no guards.
+priv fn scan_bulk_action_pull(line: [u8], has_q_guard: bool) -> Option<(str, FastBulkAction)> fails { std.json.Bad } {
+    if has_q_guard {
+        return .None
+    }
+    let cur = std.json.Pull.new(line)
+    if !(cur.peek_kind()? is .Object) {
+        return .None
+    }
+    cur.enter_object()?
+    let .Some(outer_raw) = cur.next_field_key()? else { return .None }
+    let verb = std.json.key_str(outer_raw)?
+    if verb != "index" && verb != "create" && verb != "update" && verb != "delete" {
+        return .None
+    }
+    if !(cur.peek_kind()? is .Object) {
+        return .None
+    }
+    cur.enter_object()?
+    let meta = FastBulkAction { index_text: "", id_text: "", routing: .None, alt_routing: .None, pipeline: .None, op_type: .None, require_alias: .None, retry_value: 0 }
+    let seen: Vec<str> = []
+    while cur.next_field_key()? is .Some(raw_key) {
+        let key = std.json.key_str(raw_key)?
+        if seen.contains(key) || is_guard(key) || key == "_source" {
+            return .None
+        }
+        seen.push(key.clone())
+        if !pull_bulk_key(mut cur, key, mut meta)? {
+            return .None
+        }
+    }
+    if cur.next_field_key()? is .Some(_) {
+        return .None
+    }
+    if !cur.at_end() {
+        return .None
+    }
+    .Some((move verb, move meta))
+}
+
+/// Builds the write arguments of an accepted fast action; `None` falls back to the full path.
+priv fn finish_fast_action(move verb: str, meta: FastBulkAction, default_index: str, q: Vec<(str, str)>, require_alias: bool, now: i64) -> Option<(str, WriteArgs, bool)> {
+    if meta.routing is .Some(_) && meta.alt_routing is .Some(_) {
+        return .None
+    }
+    if meta.op_type is .Some(op) {
+        let ok = (verb == "index" && (op == "index" || op == "create")) || (verb == "create" && op == "create")
+        if !ok {
+            return .None
+        }
+    }
+    if (verb == "update" || verb == "delete") && meta.id_text.is_empty() {
+        return .None
+    }
+    let index = if meta.index_text.is_empty() {
+        default_index.clone()
+    } else if meta.index_text.contains("<") {
+        let resolved: Option<str> = try seeker_core.resolve_date_math_index(meta.index_text, now)
+        let .Some(name) = resolved else { return .None }
+        name
+    } else {
+        meta.index_text.clone()
+    }
+    if index.is_empty() {
+        return .None
+    }
+    let base_routing: str = if meta.routing is .Some(r) && !r.is_empty() {
+        r.clone()
+    } else if meta.alt_routing is .Some(r) {
+        r.clone()
+    } else {
+        ""
+    }
+    let routing = if base_routing.is_empty() { param(q, "routing") ?? "" } else { base_routing }
+    let pipeline = if meta.pipeline is .Some(p) && !p.is_empty() { p.clone() } else { param(q, "pipeline") ?? "" }
+    let flagged = meta.require_alias ?? require_alias
+    let a = WriteArgs.new(index, meta.id_text)
+    a.routing = routing
+    a.pipeline = pipeline
+    a.require_alias = verb != "delete" && flagged
+    a.op_type = if verb == "create" {
+        "create"
+    } else if meta.op_type is .Some(op) {
+        op.clone()
+    } else {
+        "index"
+    }
+    let retry_positive = verb == "update" && meta.retry_value > 0
+    .Some((move verb, move a, retry_positive))
+}
+
+priv fn scan_bulk_action_checked(line: [u8], default_index: str, q: Vec<(str, str)>, require_alias: bool, has_q_guard: bool, now: i64) -> Option<(str, WriteArgs, bool)> fails { std.json.Bad } {
+    let .Some((verb, meta)) = scan_bulk_action_pull(line, has_q_guard)? else { return .None }
+    finish_fast_action(move verb, meta, default_index, q, require_alias, now)
+}
+
+/// The happy-path action scanner; any anomaly returns `None` so the full path runs.
+priv fn scan_bulk_action_fast(line: [u8], default_index: str, q: Vec<(str, str)>, require_alias: bool, has_q_guard: bool, now: i64) -> Option<(str, WriteArgs, bool)> {
+    let done: Result<Option<(str, WriteArgs, bool)>, std.json.Bad> = try scan_bulk_action_checked(line, default_index, q, require_alias, has_q_guard, now)
+    match done {
+        .Ok(found) => found,
+        .Err(_) => .None,
+    }
+}
+
+/// Whether the required source line for `verb` exists after the action line at `at`.
+priv fn fast_source_exists(physical: Vec<view str>, at: u64, verb: str) -> bool {
+    if verb == "delete" {
+        return true
+    }
+    if verb == "update" {
+        return at + 1 < physical.len()
+    }
+    let probe = at + 1
+    while probe < physical.len() && physical[probe].is_empty() {
+        probe += 1
+    }
+    probe < physical.len()
+}
+
+/// Accepts one action line through the fast scanner when its source line exists too.
+priv fn fast_action_step(default_index: str, physical: Vec<view str>, at: u64, counted: u64, q: Vec<(str, str)>, require_alias: bool, has_q_guard: bool, now: i64, mut ops: Vec<BulkOp>) -> Option<(u64, u64)> {
+    let .Some((verb, a, retry_positive)) = scan_bulk_action_fast(physical[at], default_index, q, require_alias, has_q_guard, now) else { return .None }
+    if !fast_source_exists(physical, at, verb) {
+        return .None
+    }
+    let next_at = at + 1
+    let next_counted = counted + 1
+    let source_at = next_counted
+    if verb == "update" {
+        next_at += 1
+        if !physical[next_at - 1].is_empty() {
+            next_counted += 1
+        }
+    } else if verb != "delete" {
+        while next_at < physical.len() && physical[next_at].is_empty() {
+            next_at += 1
+        }
+        next_at += 1
+        next_counted += 1
+    }
+    ops.push(BulkOp { verb: move verb, args: move a, source_at, retry_positive, broken: .None })
+    .Some((next_at, next_counted))
+}
+
+priv fn has_url_guard(q: Vec<(str, str)>) -> bool {
+    for p in q {
+        if is_guard(p.0) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn skip_blank_lines(physical: Vec<view str>, at: u64) -> Option<u64> {
+    let probe = at
+    while probe < physical.len() && physical[probe].is_empty() {
+        probe += 1
+    }
+    if probe < physical.len() { .Some(probe) } else { .None }
+}
+
+priv fn check_bulk_verb(verb: str, mark: u64) fails { seeker_core.SeekerError } {
+    if verb != "index" && verb != "create" && verb != "update" && verb != "delete" {
+        fail bad("Unknown action [$verb] on line [$mark]")
+    }
+}
+
+priv fn check_action_source_exists(physical: Vec<view str>, verb: str, at_after: u64, mark: u64) fails { seeker_core.SeekerError } {
+    if verb == "delete" {
+        return
+    }
+    if verb == "update" {
+        if at_after >= physical.len() {
+            fail bad("missing source line for [$verb] on line [$mark]")
+        }
+        return
+    }
+    let probe = at_after
+    while probe < physical.len() && physical[probe].is_empty() {
+        probe += 1
+    }
+    if probe >= physical.len() {
+        fail bad("missing source line for [$verb] on line [$mark]")
+    }
+}
+
+priv fn consume_action_source(physical: Vec<view str>, verb: str, at_after: u64, counted_after: u64) -> (u64, u64) {
+    if verb == "delete" {
+        return (at_after, counted_after)
+    }
+    if verb == "update" {
+        let bumped = if !physical[at_after].is_empty() { 1 } else { 0 }
+        return (at_after + 1, counted_after + bumped)
+    }
+    let next_at = at_after
+    while next_at < physical.len() && physical[next_at].is_empty() {
+        next_at += 1
+    }
+    (next_at + 1, counted_after + 1)
+}
+
+priv fn collect_bulk_guards(meta: seeker_core.JsonVal) -> Vec<(str, seeker_core.JsonVal)> {
+    let guards: Vec<(str, seeker_core.JsonVal)> = []
+    for field in fields_of(meta) {
+        if is_guard(field.0) {
+            guards.push((field.0.clone(), field.1.clone()))
+        }
+    }
+    guards
+}
+
+priv fn apply_url_guard_error(mut a: WriteArgs, q: Vec<(str, str)>) {
+    for p in q {
+        if is_guard(p.0) {
+            a.error = .Some(invalid_guard("[_bulk] does not accept the [${p.0}] parameter"))
+        }
+    }
+}
+
+priv fn set_bulk_id_error(mut a: WriteArgs, verb: str) {
+    if a.id.len() <= 512 {
+        return
+    }
+    if verb == "index" || verb == "create" || (verb == "update" && a.error.is_none()) {
+        a.error = .Some(invalid_guard("_id is too long, must be no longer than 512 bytes"))
+    }
+}
+
+priv fn update_retry_positive(verb: str, meta: seeker_core.JsonVal) -> bool {
+    if verb != "update" {
+        return false
+    }
+    let retry = meta.get("retry_on_conflict")
+    (retry_count(retry ?? seeker_core.json_null()) ?? 0) > 0
+}
+
+priv fn build_bulk_args(verb: str, meta: seeker_core.JsonVal, default_index: str, q: Vec<(str, str)>, now: i64, source_at: u64, require_alias: bool) -> (WriteArgs, bool) fails { seeker_core.SeekerError } {
+    let index = action_index(meta, default_index, now)?
+    if index.is_empty() {
+        fail bad("Action/metadata line [${source_at}] is missing [_index]")
+    }
+    let a = WriteArgs.new(index, sget(meta, "_id"))
+    a.routing = meta_text(meta, "routing", sget(meta, "_routing"))
+    if a.routing.is_empty() {
+        a.routing = param(q, "routing") ?? ""
+    }
+    a.pipeline = meta_text(meta, "pipeline", param(q, "pipeline") ?? "")
+    // The item's flag overrides the URL's, including with `false`; deletes have none.
+    // A null flag is unset, so the URL's applies; the metadata was type-checked above.
+    let flagged = if meta.get("require_alias") is .Some(v) { require_alias_value(v) ?? require_alias } else { require_alias }
+    a.require_alias = verb != "delete" && flagged
+    a.op_type = if verb == "create" { "create" } else { meta_text(meta, "op_type", "index") }
+    let guards = collect_bulk_guards(meta)
+    let kind: str = if verb == "index" { a.op_type.clone() } else { verb.clone() }
+    if verb == "update" {
+        a.set_update_meta_guards(guards)
+    } else {
+        a.set_guards(kind, guards)
+    }
+    apply_url_guard_error(mut a, q)
+    // Refused with the whole request, before an earlier item writes or creates an index.
+    set_bulk_id_error(mut a, verb)
+    let retry_positive = update_retry_positive(verb, meta)
+    (move a, retry_positive)
+}
+
+/// Parses and appends one action line on the full validation path; returns the line cursor.
+priv fn parse_action_fallback(default_index: str, physical: Vec<view str>, at: u64, counted: u64, q: Vec<(str, str)>, now: i64, require_alias: bool, mut ops: Vec<BulkOp>) -> (u64, u64) fails { seeker_core.SeekerError } {
+    let mark = counted + 1
+    let action: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse_bytes(physical[at])
+    let line = match action {
+        .Ok(v) => v,
+        .Err(err) => {
+            ops.push(BulkOp { verb: "index", args: WriteArgs.new("", ""), source_at: 0, retry_positive: false, broken: .Some(err.clone()) })
+            return (at + 1, mark)
+        },
+    }
+    // The parsed tree has already merged repeated keys, so the text is scanned for them.
+    check_action_shape(std.bytes.of_str(physical[at]), mark)?
+    let entry = fields_of(line)
+    let verb = entry[0].0.clone()
+    let meta = entry[0].1.clone()
+    check_bulk_verb(verb, mark)?
+    check_action_source_exists(physical, verb, at + 1, mark)?
+    check_metadata(verb, meta, mark)?
+    // A delete has no source line. An update's source is the physical line right
+    // after its action, blank included: a blank is consumed here so the following
+    // action stays aligned, and `source_at` keeps the non-blank index that line
+    // would have had, which the source check resolves back to the physical line.
+    // Index and create keep taking the next non-blank line, blanks skipped.
+    let step = consume_action_source(physical, verb, at + 1, mark)
+    let (a, retry_positive) = build_bulk_args(verb, meta, default_index, q, now, mark, require_alias)?
+    ops.push(BulkOp { verb, args: move a, source_at: mark, retry_positive, broken: .None })
+    step
+}
+
 /// Appends the action lines to `ops`; a malformed one fails, unusable versioning is recorded.
 /// `physical` keeps every physical line, blanks included, while `counted` tracks the
 /// non-blank numbering `source_at` and the messages use. Blank lines between operations
 /// are skipped; an update's immediate physical line, blank or not, is its source.
 priv fn parse_actions(default_index: str, physical: Vec<view str>, q: Vec<(str, str)>, now: i64, mut ops: Vec<BulkOp>) fails { seeker_core.SeekerError } {
     let require_alias = require_alias_param(q)?
+    let has_q_guard = has_url_guard(q)
     let at: u64 = 0
     let counted: u64 = 0
     while at < physical.len() {
-        while at < physical.len() && physical[at].is_empty() {
-            at += 1
+        let .Some(next_at) = skip_blank_lines(physical, at) else { break }
+        at = next_at
+        if fast_action_step(default_index, physical, at, counted, q, require_alias, has_q_guard, now, mut ops) is .Some(step) {
+            at = step.0
+            counted = step.1
+            continue
         }
-        if at >= physical.len() {
-            break
-        }
-        let action: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse_bytes(physical[at])
-        at += 1
-        counted += 1
-        let mark: u64 = counted
-        let line: seeker_core.JsonVal = jobj0()
-        match action {
-            .Ok(v) => line = move v,
-            .Err(err) => {
-                ops.push(BulkOp { verb: "index", args: WriteArgs.new("", ""), source_at: 0, retry_positive: false, broken: .Some(err.clone()) })
-                continue
-            },
-        }
-        // The parsed tree has already merged repeated keys, so the text is scanned for them.
-        check_action_shape(std.bytes.of_str(physical[at - 1]), mark)?
-        let entry = fields_of(line)
-        let verb = entry[0].0.clone()
-        let meta = entry[0].1.clone()
-        if verb != "index" && verb != "create" && verb != "update" && verb != "delete" {
-            fail bad("Unknown action [$verb] on line [$mark]")
-        }
-        if verb != "delete" {
-            if verb == "update" {
-                if at >= physical.len() {
-                    fail bad("missing source line for [$verb] on line [$mark]")
-                }
-            } else {
-                let probe: u64 = at
-                while probe < physical.len() && physical[probe].is_empty() {
-                    probe += 1
-                }
-                if probe >= physical.len() {
-                    fail bad("missing source line for [$verb] on line [$mark]")
-                }
-            }
-        }
-        check_metadata(verb, meta, mark)?
-        // A delete has no source line. An update's source is the physical line right
-        // after its action, blank included: a blank is consumed here so the following
-        // action stays aligned, and `source_at` keeps the non-blank index that line
-        // would have had, which the source check resolves back to the physical line.
-        // Index and create keep taking the next non-blank line, blanks skipped.
-        let source_at = counted
-        if verb == "update" {
-            at += 1
-            if !physical[at - 1].is_empty() {
-                counted += 1
-            }
-        } else if verb != "delete" {
-            while at < physical.len() && physical[at].is_empty() {
-                at += 1
-            }
-            at += 1
-            counted += 1
-        }
-        let index = action_index(meta, default_index, now)?
-        if index.is_empty() {
-            fail bad("Action/metadata line [${source_at}] is missing [_index]")
-        }
-        let a = WriteArgs.new(index, sget(meta, "_id"))
-        a.routing = meta_text(meta, "routing", sget(meta, "_routing"))
-        if a.routing.is_empty() {
-            a.routing = param(q, "routing") ?? ""
-        }
-        a.pipeline = meta_text(meta, "pipeline", param(q, "pipeline") ?? "")
-        // The item's flag overrides the URL's, including with `false`; deletes have none.
-        // A null flag is unset, so the URL's applies; the metadata was type-checked above.
-        let flagged = if meta.get("require_alias") is .Some(v) { require_alias_value(v) ?? require_alias } else { require_alias }
-        a.require_alias = verb != "delete" && flagged
-        a.op_type = if verb == "create" { "create" } else { meta_text(meta, "op_type", "index") }
-        let guards: Vec<(str, seeker_core.JsonVal)> = []
-        for field in fields_of(meta) {
-            if is_guard(field.0) {
-                guards.push((field.0.clone(), field.1.clone()))
-            }
-        }
-        let kind: str = if verb == "index" { a.op_type.clone() } else { verb.clone() }
-        if verb == "update" {
-            a.set_update_meta_guards(guards)
-        } else {
-            a.set_guards(kind, guards)
-        }
-        for p in q {
-            if is_guard(p.0) {
-                a.error = .Some(invalid_guard("[_bulk] does not accept the [${p.0}] parameter"))
-            }
-        }
-        // Refused with the whole request, before an earlier item writes or creates an index.
-        if (verb == "index" || verb == "create") && a.id.len() > 512 {
-            a.error = .Some(invalid_guard("_id is too long, must be no longer than 512 bytes"))
-        }
-        let retry_positive = false
-        if verb == "update" {
-            if a.error.is_none() && a.id.len() > 512 {
-                a.error = .Some(invalid_guard("_id is too long, must be no longer than 512 bytes"))
-            }
-            let retry = meta.get("retry_on_conflict")
-            retry_positive = (retry_count(retry ?? seeker_core.json_null()) ?? 0) > 0
-        }
-        ops.push(BulkOp { verb: verb.clone(), args: move a, source_at, retry_positive, broken: .None })
+        let step = parse_action_fallback(default_index, physical, at, counted, q, now, require_alias, mut ops)?
+        at = step.0
+        counted = step.1
     }
 }
 
@@ -470,7 +809,7 @@ fn check_bulk(default_index: str, body: [u8], q: Vec<(str, str)>, now: i64) -> C
     } catch {
         std.Malformed { .. } => fail BulkPreflightRefusal { error: bad("request body is not valid UTF-8") },
     }
-    let spans = bulk_line_spans(text)
+    let (spans, physical) = split_bulk_lines(text)
     if spans.is_empty() {
         fail BulkPreflightRefusal { error: bad("request body is required") }
     }
@@ -487,7 +826,7 @@ fn check_bulk(default_index: str, body: [u8], q: Vec<(str, str)>, now: i64) -> C
         .Err(err) => fail BulkPreflightRefusal { error: err.clone() },
     }
     let ops: Vec<BulkOp> = []
-    let parsed: Result<(), seeker_core.SeekerError> = try parse_actions(default_index_eff, bulk_physical_lines(text), q, now, mut ops)
+    let parsed: Result<(), seeker_core.SeekerError> = try parse_actions(default_index_eff, physical, q, now, mut ops)
     match parsed {
         .Ok(_) => {},
         .Err(err) => fail BulkPreflightRefusal { error: err.clone() },
@@ -523,8 +862,17 @@ priv fn add_item(mut out: BulkReply, op: BulkOp, move result: Result<(seeker_cor
     match move result {
         .Ok(pair) => {
             let (item, status) = move pair
-            item.set_field("status", ju(status.to_u64()))
-            out.items.push(jo([(op.verb.clone(), move item)]))
+            let with_status: seeker_core.JsonVal = match move item {
+                .Object { fields } => {
+                    fields.push(("status", ju(status.to_u64())))
+                    .Object { fields: move fields }
+                },
+                other => {
+                    other.set_field("status", ju(status.to_u64()))
+                    other
+                },
+            }
+            out.items.push(jo([(op.verb.clone(), move with_status)]))
         },
         .Err(err) => {
             out.errors = true
@@ -599,6 +947,59 @@ const PREPARE_MAX_BYTES: u64 = 16 * 1024 * 1024
 /// Maximum number of parallel preparation chunks per wave.
 const PREPARE_MAX_CHUNKS: u64 = 8
 
+/// Parsed mappings and field tables for one index during a bulk request.
+struct IndexPrepEntry {
+    pub uuid: str,
+    pub schema: u64,
+    pub mapping_ids: Vec<u64>,
+    pub mappings: Vec<seeker_core.IndexMapping>,
+    pub tables: Vec<seeker_index.PreparedFieldTable>,
+}
+
+/// Per-index prepared mapping/table cache retained across bulk preparation waves.
+struct WavePrepCache {
+    pub by_index: Map<str, IndexPrepEntry>,
+}
+
+priv fn fresh_prep_entry(e: BloodseekerEngine, i: u64, uuid: str) -> IndexPrepEntry {
+    let entry = IndexPrepEntry { uuid: uuid.clone(), schema: e.indices[i].schema, mapping_ids: [], mappings: [], tables: [] }
+    for s in 0..e.indices[i].shards.len() {
+        let mapping = e.indices[i].shards[s].shard.current_mapping()
+        let table = seeker_index.build_field_table(mapping)
+        entry.mapping_ids.push(e.indices[i].shards[s].shard.mapping_id())
+        entry.mappings.push(mapping)
+        entry.tables.push(table)
+    }
+    entry
+}
+
+/// Refreshes the cache entry of index `i`, rebuilding only shards whose mapping identity changed.
+priv fn WavePrepCache.sync_index(mut cache: WavePrepCache, e: BloodseekerEngine, i: u64) {
+    let uuid = e.indices[i].uuid.clone()
+    let .Some(entry) = cache.by_index.shift_remove(uuid) else {
+        let fresh = fresh_prep_entry(e, i, uuid)
+        cache.by_index.insert(move uuid, move fresh)
+        return
+    }
+    let shards = e.indices[i].shards.len()
+    if entry.schema != e.indices[i].schema || entry.mapping_ids.len() != shards {
+        let fresh = fresh_prep_entry(e, i, uuid)
+        cache.by_index.insert(move uuid, move fresh)
+        return
+    }
+    for s in 0..shards {
+        let mid = e.indices[i].shards[s].shard.mapping_id()
+        if entry.mapping_ids[s] != mid {
+            let mapping = e.indices[i].shards[s].shard.current_mapping()
+            let table = seeker_index.build_field_table(mapping)
+            entry.mappings[s] = mapping
+            entry.tables[s] = table
+            entry.mapping_ids[s] = mid
+        }
+    }
+    cache.by_index.insert(move uuid, move entry)
+}
+
 /// Parses, analyzes and compresses the documents on every core. A rejected one gets no slot, so
 /// that it takes the one-by-one path for its exact error.
 fn prepare_all<A: seeker_core.TextAnalyzer>(mappings: Vec<seeker_core.IndexMapping>, analyzer: A, uuid: str, schema: u64, alias_gen: u64, move todo: Vec<Todo>, mut slots: Vec<Option<Ready>>) needs { std.tasks.Tasks } {
@@ -608,6 +1009,14 @@ fn prepare_all<A: seeker_core.TextAnalyzer>(mappings: Vec<seeker_core.IndexMappi
     let tables: Vec<seeker_index.PreparedFieldTable> = []
     for m in mappings {
         tables.push(seeker_index.build_field_table(m))
+    }
+    prepare_all_with_tables(mappings.view_of(), tables.view_of(), analyzer, uuid, schema, alias_gen, move todo, mut slots)
+}
+
+/// Prepares documents with already built mapping field tables.
+priv fn prepare_all_with_tables<A: seeker_core.TextAnalyzer>(mappings: [seeker_core.IndexMapping], tables: [seeker_index.PreparedFieldTable], analyzer: A, uuid: str, schema: u64, alias_gen: u64, move todo: Vec<Todo>, mut slots: Vec<Option<Ready>>) needs { std.tasks.Tasks } {
+    if todo.is_empty() {
+        return
     }
     let chunks = std.num.min(PREPARE_MAX_CHUNKS, todo.len())
     let total = todo.len()
@@ -630,7 +1039,7 @@ fn prepare_all<A: seeker_core.TextAnalyzer>(mappings: Vec<seeker_core.IndexMappi
         chunk_meta.push(move meta)
     }
     let done = std.tasks.par_map(chunk_inputs.view_of(), { chunk =>
-        seeker_index.prepare_bulk_chunk(mappings.view_of(), tables.view_of(), analyzer, chunk.view_of())
+        seeker_index.prepare_bulk_chunk(mappings, tables, analyzer, chunk.view_of())
     })
     for c in 0..done.len() {
         for m in 0..done[c].len() {
@@ -695,7 +1104,7 @@ priv fn wave_routing(e: BloodseekerEngine, target_name: str, target: str, routin
 
 /// Prepares the next bounded wave of documents targeting `target_name`, starting at `from`.
 /// Returns the exclusive op index covered by this wave.
-priv fn BloodseekerEngine.prepare_wave(mut e: BloodseekerEngine, i: u64, ops: Vec<BulkOp>, from: u64, target_name: str, lines: Vec<view str>, mut slots: Vec<Option<Ready>>) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
+priv fn BloodseekerEngine.prepare_wave(mut e: BloodseekerEngine, i: u64, ops: Vec<BulkOp>, from: u64, target_name: str, lines: Vec<view str>, mut prep_cache: WavePrepCache, mut slots: Vec<Option<Ready>>) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
     let .Some(target) = e.wave_target(i, target_name) else { return ops.len() }
     let fallback = sget(e.indices[i].settings.extra, "default_pipeline")
     let has_default_pipeline = !fallback.is_empty() && fallback != "_none"
@@ -726,12 +1135,12 @@ priv fn BloodseekerEngine.prepare_wave(mut e: BloodseekerEngine, i: u64, ops: Ve
         }
     }
     if todo.len() >= 4 {
-        let mappings: Vec<seeker_core.IndexMapping> = []
-        for s in 0..e.indices[i].shards.len() {
-            mappings.push(e.indices[i].shards[s].shard.current_mapping())
-        }
+        prep_cache.sync_index(e, i)
+        let uuid = e.indices[i].uuid.clone()
+        let .Some(entry) = prep_cache.by_index.shift_remove(uuid) else { return next_from }
         let analyzer = e.indices[i].analyzer.clone()
-        prepare_all(mappings, analyzer, e.indices[i].uuid, e.indices[i].schema, e.alias_gen, move todo, mut slots)
+        prepare_all_with_tables(entry.mappings.view_of(), entry.tables.view_of(), analyzer, uuid, e.indices[i].schema, e.alias_gen, move todo, mut slots)
+        prep_cache.by_index.insert(move uuid, move entry)
     }
     next_from
 }
@@ -851,6 +1260,7 @@ priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, checked: CheckedB
             documents.insert(checked.ops[k].args.index.clone(), seen + 1)
         }
     }
+    let prep_cache = WavePrepCache { by_index: Map.new() }
     let warmed: Set<str> = Set.new()
     let prepared_until: Map<str, u64> = Map.new()
     for k in 0..checked.ops.len() {
@@ -869,7 +1279,7 @@ priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, checked: CheckedB
                     let _ = warmed.insert(idx_key.clone())
                 }
                 if slots[k] is .None && warmed.contains(idx_key) && k >= (prepared_until.lookup(idx_key) ?? 0) {
-                    let next_from = e.prepare_wave(i, checked.ops, k, idx_key, lines, mut slots)
+                    let next_from = e.prepare_wave(i, checked.ops, k, idx_key, lines, mut prep_cache, mut slots)
                     prepared_until.insert(idx_key.clone(), next_from)
                 }
                 if e.usable(i, slots[k]) || warmed.contains(idx_key) {
@@ -890,7 +1300,7 @@ priv fn BloodseekerEngine.bulk_lines(mut e: BloodseekerEngine, checked: CheckedB
         if many && !warmed.contains(idx_key) {
             if cache.resolve_target(e, checked.ops[k]) is .Some(i) {
                 let _ = warmed.insert(idx_key.clone())
-                let next_from = e.prepare_wave(i, checked.ops, k + 1, idx_key, lines, mut slots)
+                let next_from = e.prepare_wave(i, checked.ops, k + 1, idx_key, lines, mut prep_cache, mut slots)
                 prepared_until.insert(idx_key.clone(), next_from)
             }
         }
