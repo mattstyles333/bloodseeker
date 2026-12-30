@@ -23,6 +23,30 @@ priv fn merge_level(specs: [AggSpec], states: [seeker_core.JsonVal]) -> seeker_c
     seeker_core.json_obj(move out)
 }
 
+/// `merge_level` over shard states, reading each shard's state without copying it whole first.
+priv fn merge_level_shards(specs: [AggSpec], states: [ShardAggState]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let out: Vec<(str, seeker_core.JsonVal)> = []
+    for spec in specs {
+        let .Some(family) = family_of(spec.kind) else { continue }
+        if family is .Pipeline {
+            continue
+        }
+        let parts: Vec<seeker_core.JsonVal> = []
+        for s in states {
+            if s.state_json.get(spec.name) is .Some(part) {
+                parts.push(part)
+            }
+        }
+        let merged = match family {
+            .Single => merge_bucket(spec, parts)?,
+            .Multi => merge_multi(spec, parts)?,
+            _ => merge_metric(spec, family, parts)?,
+        }
+        out.push((spec.name.clone(), merged))
+    }
+    seeker_core.json_obj(move out)
+}
+
 /// Sums the counts of one bucket across shards and merges its sub-aggregations.
 priv fn merge_bucket(spec: AggSpec, parts: [seeker_core.JsonVal]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
     let subs: Vec<seeker_core.JsonVal> = []

@@ -416,12 +416,25 @@ priv fn accumulate_checked<R: ?Discard + seeker_core.ShardReader>(r: R, specs: [
     }
 }
 
+/// Whether a single shard's state can be finalized without merging: every bucket producer
+/// emits unique keys within one shard except `filters` and `adjacency_matrix`.
+priv fn can_skip_single_merge(specs: [AggSpec]) -> bool {
+    for spec in specs {
+        if spec.kind == "filters" || spec.kind == "adjacency_matrix" {
+            return false
+        }
+        if !can_skip_single_merge(spec.subs) {
+            return false
+        }
+    }
+    true
+}
+
 /// Merges shard states and renders the `aggregations` response object, then applies pipelines.
 pub fn reduce_aggs(specs: [AggSpec], states: [ShardAggState]) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    let jsons: Vec<seeker_core.JsonVal> = []
-    for s in states {
-        jsons.push(s.state_json.clone())
+    if states.len() == 1 && can_skip_single_merge(specs) {
+        return seeker_core.json_obj(finalize_level(specs, states[0].state_json, 0, 0)?)
     }
-    let merged = merge_level(specs, jsons)?
+    let merged = merge_level_shards(specs, states)?
     seeker_core.json_obj(finalize_level(specs, merged, 0, 0)?)
 }

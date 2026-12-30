@@ -181,10 +181,27 @@ fn int_above(x: i64, hi: Option<i64>, inclusive: bool) -> bool {
 }
 
 priv fn Shard.ints_in(s: Shard, field: str, lo: Option<i64>, lo_inc: bool, hi: Option<i64>, hi_inc: bool) -> Vec<u32> {
+    if s.segments.len_linear() == 0 || s.next_doc_id == 0 {
+        return []
+    }
+    let range = RangeI64 { lo, lo_inc, hi, hi_inc }
+    if s.next_doc_id.to_u64() <= RANGE_BITSET_MAX_DOCS {
+        let seen = RangeBits.new(s.next_doc_id.to_u64())
+        for i in 0..s.segments.len_linear() {
+            let untouched = s.untouched(i)
+            std.sync.Shared.with(s.segments[i], { seg =>
+                if seg.field_at.lookup(field) is .Some(k) {
+                    seg.reading({ m => seg.fields[k].ints_within_bits(m.view_of(), s.seg_live[i], untouched, range, mut seen) })
+                }
+            })
+        }
+        return seen.into_ids()
+    }
     let out: Vec<u32> = []
     for i in 0..s.segments.len_linear() {
+        let untouched = s.untouched(i)
         let .Some(part) = std.sync.Shared.with(s.segments[i], { seg =>
-            if seg.field_at.lookup(field) is .Some(k) { Option.Some(seg.reading({ m => seg.fields[k].ints_within(m.view_of(), s.seg_live[i], RangeI64 { lo, lo_inc, hi, hi_inc }) })) } else { Option.None }
+            if seg.field_at.lookup(field) is .Some(k) { Option.Some(seg.reading({ m => seg.fields[k].ints_within(m.view_of(), s.seg_live[i], untouched, range) })) } else { Option.None }
         }) else { continue }
         for id in part {
             out.push(id)
@@ -194,10 +211,27 @@ priv fn Shard.ints_in(s: Shard, field: str, lo: Option<i64>, lo_inc: bool, hi: O
 }
 
 priv fn Shard.floats_in(s: Shard, field: str, lo: Option<f64>, lo_inc: bool, hi: Option<f64>, hi_inc: bool) -> Vec<u32> {
+    if s.segments.len_linear() == 0 || s.next_doc_id == 0 {
+        return []
+    }
+    let range = RangeF64 { lo, lo_inc, hi, hi_inc }
+    if s.next_doc_id.to_u64() <= RANGE_BITSET_MAX_DOCS {
+        let seen = RangeBits.new(s.next_doc_id.to_u64())
+        for i in 0..s.segments.len_linear() {
+            let untouched = s.untouched(i)
+            std.sync.Shared.with(s.segments[i], { seg =>
+                if seg.field_at.lookup(field) is .Some(k) {
+                    seg.reading({ m => seg.fields[k].floats_within_bits(m.view_of(), s.seg_live[i], untouched, range, mut seen) })
+                }
+            })
+        }
+        return seen.into_ids()
+    }
     let out: Vec<u32> = []
     for i in 0..s.segments.len_linear() {
+        let untouched = s.untouched(i)
         let .Some(part) = std.sync.Shared.with(s.segments[i], { seg =>
-            if seg.field_at.lookup(field) is .Some(k) { Option.Some(seg.reading({ m => seg.fields[k].floats_within(m.view_of(), s.seg_live[i], RangeF64 { lo, lo_inc, hi, hi_inc }) })) } else { Option.None }
+            if seg.field_at.lookup(field) is .Some(k) { Option.Some(seg.reading({ m => seg.fields[k].floats_within(m.view_of(), s.seg_live[i], untouched, range) })) } else { Option.None }
         }) else { continue }
         for id in part {
             out.push(id)
@@ -288,7 +322,15 @@ pub fn Shard.r_doc_count(s: Shard) -> u64 {
 /// Exclusive upper bound of the shard's `doc_id`s.
 pub fn Shard.r_max_doc_id(s: Shard) -> u32 { s.next_doc_id }
 
-pub fn Shard.r_is_live(s: Shard, doc_id: u32) -> bool { s.locate(doc_id) is .Some(_) }
+pub fn Shard.r_is_live(s: Shard, doc_id: u32) -> bool {
+    let id = doc_id.to_u64()
+    for i in 0..s.seg_live.len() {
+        if s.seg_live[i].get(id) {
+            return true
+        }
+    }
+    false
+}
 
 pub fn Shard.r_live_doc_ids(s: Shard) -> Vec<u32> {
     let out: Vec<u32> = []

@@ -5,9 +5,12 @@ namespace seeker_agg
 
 /// Marks a key that `include` / `exclude` rejected.
 priv const REJECTED: u64 = 18446744073709551615
-/// An ordinal no item has shown yet, and one whose value coercion drops.
+/// An ordinal no item has shown yet.
 priv const UNSEEN: u64 = 18446744073709551614
-priv const DROPPED: u64 = 18446744073709551613
+/// Unseen, dropped and rejected marks for dictionary ordinals, which are below `MAX_BUCKETS`.
+priv const UNSEEN_U32: u32 = 4294967295
+priv const DROPPED_U32: u32 = 4294967294
+priv const REJECTED_U32: u32 = 4294967293
 
 /// Bucket keys by type, so finding one never renders it as JSON.
 priv struct Tally {
@@ -143,22 +146,29 @@ priv fn count_item(mut t: Tally, at: u64, n: u64, item: u32, grouped: bool, mut 
 
 /// `tally_col` over a dictionary: each ordinal finds its bucket once, then counting is by index.
 priv fn tally_ords(mut t: Tally, params: seeker_core.JsonVal, f: Field, off: [u32], ords: [u32], dict: [str], coerce: bool, items: [u32], grouped: bool, mut members: Vec<Vec<u32>>) fails { seeker_core.SeekerError } {
-    let filter: Option<seeker_core.JsonVal> = .Some(params.clone())
-    let bucket_of: Vec<u64> = Vec.filled(dict.len(), UNSEEN)
+    let filter: Option<seeker_core.JsonVal> = if params.get("include") is .Some(_) || params.get("exclude") is .Some(_) { .Some(params.clone()) } else { .None }
+    let bucket_of: Vec<u32> = Vec.filled(dict.len(), UNSEEN_U32)
     let buf: Vec<seeker_core.DocValue> = []
     for n in 0..items.len() {
         let i = items[n].to_u64()
         let found = false
         for j in off[i].to_u64()..off[i + 1].to_u64() {
             let o = ords[j].to_u64()
-            if bucket_of[o] == UNSEEN {
+            if bucket_of[o] == UNSEEN_U32 {
                 buf.clear()
                 push_str_value(f, coerce, dict[o], mut buf)?
-                bucket_of[o] = if buf.is_empty() { DROPPED } else { slot_of(mut t, filter, key_of(f, buf[0]))? }
+                if buf.is_empty() {
+                    bucket_of[o] = DROPPED_U32
+                } else {
+                    let at = slot_of(mut t, filter, key_of(f, buf[0]))?
+                    bucket_of[o] = if at == REJECTED { REJECTED_U32 } else { at.to_u32() }
+                }
             }
-            if bucket_of[o] != DROPPED {
+            if bucket_of[o] != DROPPED_U32 {
                 found = true
-                count_item(mut t, bucket_of[o], n, items[n], grouped, mut members)
+                if bucket_of[o] != REJECTED_U32 {
+                    count_item(mut t, bucket_of[o].to_u64(), n, items[n], grouped, mut members)
+                }
             }
         }
         if !found && f.missing is .Some(m) {
@@ -309,9 +319,8 @@ priv fn add_zero_terms<R: ?Discard + seeker_core.ShardReader>(r: R, mut t: Tally
     }
 }
 
-priv fn leaf_bucket(key: seeker_core.JsonVal, n: u64) -> seeker_core.JsonVal {
-    let none: Vec<(str, seeker_core.JsonVal)> = []
-    seeker_core.json_obj([("k", key.clone()), ("n", jint(n)), ("s", seeker_core.json_obj(move none))])
+priv fn leaf_bucket(move key: seeker_core.JsonVal, n: u64) -> seeker_core.JsonVal {
+    seeker_core.json_obj([("k", move key), ("n", jint(n))])
 }
 
 priv fn root_ids(docs: [Doc]) -> Vec<u32> {
@@ -344,10 +353,10 @@ priv fn root_terms<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache
     let members: Vec<Vec<u32>> = []
     tally_col(mut t, spec.params, f, col, false, items.view_of(), grouped, mut members)?
     add_zero_terms(r, mut t, spec, f)?
-    let buckets: Vec<seeker_core.JsonVal> = []
+    let buckets: Vec<seeker_core.JsonVal> = Vec.with_capacity(t.keys.len())
     for i in 0..t.keys.len() {
         if !grouped {
-            buckets.push(leaf_bucket(t.keys[i], t.counts[i]))
+            buckets.push(leaf_bucket(std.mem.replace(mut t.keys[i], seeker_core.json_null()), t.counts[i]))
             continue
         }
         let group: Vec<Doc> = []
@@ -548,11 +557,11 @@ priv fn elem_terms<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache
     let members: Vec<Vec<u32>> = []
     tally_col(mut t, spec.params, f, nest.batch.cols[c], coerces(f), items, grouped, mut members)?
     add_zero_terms(r, mut t, spec, f)?
-    let buckets: Vec<seeker_core.JsonVal> = []
+    let buckets: Vec<seeker_core.JsonVal> = Vec.with_capacity(t.keys.len())
     let none: Vec<u32> = []
     for i in 0..t.keys.len() {
         if !grouped {
-            buckets.push(leaf_bucket(t.keys[i], t.counts[i]))
+            buckets.push(leaf_bucket(std.mem.replace(mut t.keys[i], seeker_core.json_null()), t.counts[i]))
         } else if i < members.len() {
             buckets.push(elem_bucket(r, mut cache, nest, spec, t.keys[i], docs, members[i].view_of(), now_ms)?)
         } else {

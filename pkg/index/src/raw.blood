@@ -415,7 +415,139 @@ fn point_at(src: [u8], s: Span, j: u64) -> (u64, u32) {
     (le64(src, at), le32(src, at + 8))
 }
 
-fn FieldRef.ints_within(f: FieldRef, src: [u8], live: std.BitSet, range: RangeI64) -> Vec<u32> {
+/// Largest shard document-id bound whose range scans use the lazily allocated bitset.
+const RANGE_BITSET_MAX_DOCS: u64 = 1048576
+
+/// A document-id bitset for one range scan. Words are allocated only on the first live match,
+/// so a range with no hits does no allocation and no scan.
+struct RangeBits {
+    words: Vec<u64>,
+    n_words: u64,
+    min_word: u64,
+    max_word: u64,
+    any: bool,
+}
+
+fn RangeBits.new(max_doc_id: u64) -> RangeBits {
+    let n_words = (max_doc_id + 63) / 64
+    RangeBits { words: [], n_words, min_word: n_words, max_word: 0, any: false }
+}
+
+fn RangeBits.mark(mut b: RangeBits, doc_id: u32) {
+    if b.words.is_empty() {
+        b.words = Vec.filled(b.n_words, 0)
+    }
+    let id = doc_id.to_u64()
+    let w = id / 64
+    if w < b.words.len() {
+        b.words[w] = b.words[w] | (1u64 << (id & 63))
+        if !b.any || w < b.min_word {
+            b.min_word = w
+        }
+        if !b.any || w > b.max_word {
+            b.max_word = w
+        }
+        b.any = true
+    }
+}
+
+/// Strictly ascending unique document ids, scanning only the marked word span.
+fn RangeBits.into_ids(move b: RangeBits) -> Vec<u32> {
+    if !b.any {
+        return []
+    }
+    let total: u64 = 0
+    for w in b.min_word..=b.max_word {
+        total += std.u64.popcount(b.words[w])
+    }
+    let out: Vec<u32> = Vec.with_capacity(total)
+    for w in b.min_word..=b.max_word {
+        let x = b.words[w]
+        while x != 0 {
+            out.push((w * 64 + std.u64.trailing_zeros(x)).to_u32())
+            x = std.u64.clear_lowest(x)
+        }
+    }
+    out
+}
+
+fn FieldRef.ints_within_bits(f: FieldRef, src: [u8], live: std.BitSet, untouched: bool, range: RangeI64, mut seen: RangeBits) {
+    let points = src[f.ints.off..f.ints.off + f.ints.len]
+    let all = Span { off: 0, len: f.ints.len }
+    let count = f.ints.len / 12
+    // Binary search for the first point inside the lower bound.
+    let a: u64 = 0
+    let b: u64 = count
+    while a < b {
+        let mid = a + (b - a) / 2
+        if int_below(std.u64.cast_signed(point_at(points, all, mid).0), range.lo, range.lo_inc) {
+            a = mid + 1
+        } else {
+            b = mid
+        }
+    }
+    for j in a..count {
+        let point = point_at(points, all, j)
+        if int_above(std.u64.cast_signed(point.0), range.hi, range.hi_inc) {
+            break
+        }
+        if untouched || live.get(point.1.to_u64()) {
+            seen.mark(point.1)
+        }
+    }
+}
+
+fn FieldRef.floats_within_bits(f: FieldRef, src: [u8], live: std.BitSet, untouched: bool, range: RangeF64, mut seen: RangeBits) {
+    let points = src[f.floats.off..f.floats.off + f.floats.len]
+    let all = Span { off: 0, len: f.floats.len }
+    let count = f.floats.len / 12
+    let a: u64 = 0
+    let b: u64 = count
+    while a < b {
+        let mid = a + (b - a) / 2
+        if below(std.f64.from_bits(point_at(points, all, mid).0), range.lo, range.lo_inc) {
+            a = mid + 1
+        } else {
+            b = mid
+        }
+    }
+    for j in a..count {
+        let point = point_at(points, all, j)
+        if above(std.f64.from_bits(point.0), range.hi, range.hi_inc) {
+            break
+        }
+        if untouched || live.get(point.1.to_u64()) {
+            seen.mark(point.1)
+        }
+    }
+    // Integer fields answer fractional bounds too.
+    let ints = src[f.ints.off..f.ints.off + f.ints.len]
+    let whole = Span { off: 0, len: f.ints.len }
+    let int_count = f.ints.len / 12
+    let ia: u64 = 0
+    let ib: u64 = int_count
+    while ia < ib {
+        let mid = ia + (ib - ia) / 2
+        let x = std.u64.cast_signed(point_at(ints, whole, mid).0).to_f64()
+        if below(x, range.lo, range.lo_inc) {
+            ia = mid + 1
+        } else {
+            ib = mid
+        }
+    }
+    for j in ia..int_count {
+        let point = point_at(ints, whole, j)
+        let x = std.u64.cast_signed(point.0).to_f64()
+        if above(x, range.hi, range.hi_inc) {
+            break
+        }
+        if untouched || live.get(point.1.to_u64()) {
+            seen.mark(point.1)
+        }
+    }
+}
+
+fn FieldRef.ints_within(f: FieldRef, src: [u8], live: std.BitSet, untouched: bool, range: RangeI64) -> Vec<u32> {
     let out: Vec<u32> = []
     let points = src[f.ints.off..f.ints.off + f.ints.len]
     let all = Span { off: 0, len: f.ints.len }
@@ -436,19 +568,17 @@ fn FieldRef.ints_within(f: FieldRef, src: [u8], live: std.BitSet, range: RangeI6
         if int_above(std.u64.cast_signed(point.0), range.hi, range.hi_inc) {
             break
         }
-        if live.get(point.1.to_u64()) {
+        if untouched || live.get(point.1.to_u64()) {
             out.push(point.1)
         }
     }
     out
 }
 
-fn FieldRef.floats_within(f: FieldRef, src: [u8], live: std.BitSet, range: RangeF64) -> Vec<u32> {
+fn FieldRef.floats_within(f: FieldRef, src: [u8], live: std.BitSet, untouched: bool, range: RangeF64) -> Vec<u32> {
     let out: Vec<u32> = []
     let points = src[f.floats.off..f.floats.off + f.floats.len]
     let all = Span { off: 0, len: f.floats.len }
-    let ints = src[f.ints.off..f.ints.off + f.ints.len]
-    let whole = Span { off: 0, len: f.ints.len }
     let count = f.floats.len / 12
     let a: u64 = 0
     let b: u64 = count
@@ -465,15 +595,32 @@ fn FieldRef.floats_within(f: FieldRef, src: [u8], live: std.BitSet, range: Range
         if above(std.f64.from_bits(point.0), range.hi, range.hi_inc) {
             break
         }
-        if live.get(point.1.to_u64()) {
+        if untouched || live.get(point.1.to_u64()) {
             out.push(point.1)
         }
     }
     // Integer fields answer fractional bounds too.
-    for j in 0..f.ints.len / 12 {
+    let ints = src[f.ints.off..f.ints.off + f.ints.len]
+    let whole = Span { off: 0, len: f.ints.len }
+    let int_count = f.ints.len / 12
+    let ia: u64 = 0
+    let ib: u64 = int_count
+    while ia < ib {
+        let mid = ia + (ib - ia) / 2
+        let x = std.u64.cast_signed(point_at(ints, whole, mid).0).to_f64()
+        if below(x, range.lo, range.lo_inc) {
+            ia = mid + 1
+        } else {
+            ib = mid
+        }
+    }
+    for j in ia..int_count {
         let point = point_at(ints, whole, j)
         let x = std.u64.cast_signed(point.0).to_f64()
-        if !below(x, range.lo, range.lo_inc) && !above(x, range.hi, range.hi_inc) && live.get(point.1.to_u64()) {
+        if above(x, range.hi, range.hi_inc) {
+            break
+        }
+        if untouched || live.get(point.1.to_u64()) {
             out.push(point.1)
         }
     }
