@@ -1089,6 +1089,231 @@ priv fn merge_table(sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet
     .Some(move out)
 }
 
+priv fn term_less(fields: [FieldIndex], next: [u64], a: u64, b: u64) -> bool {
+    let ia = next[a]
+    let ib = next[b]
+    let a_from = fields[a].term_off[ia].to_u64()
+    let a_to = fields[a].term_off[ia + 1].to_u64()
+    let b_from = fields[b].term_off[ib].to_u64()
+    let b_to = fields[b].term_off[ib + 1].to_u64()
+    let cmp = compare_bytes(fields[a].term_bytes[a_from..a_to], fields[b].term_bytes[b_from..b_to])
+    cmp < 0 || (cmp == 0 && a < b)
+}
+
+priv fn term_eq(fields: [FieldIndex], next: [u64], a: u64, b: u64) -> bool {
+    let ia = next[a]
+    let ib = next[b]
+    let a_from = fields[a].term_off[ia].to_u64()
+    let a_to = fields[a].term_off[ia + 1].to_u64()
+    let b_from = fields[b].term_off[ib].to_u64()
+    let b_to = fields[b].term_off[ib + 1].to_u64()
+    compare_bytes(fields[a].term_bytes[a_from..a_to], fields[b].term_bytes[b_from..b_to]) == 0
+}
+
+priv fn term_heap_up(fields: [FieldIndex], next: [u64], mut heap: Vec<u64>, at: u64) {
+    let pos = at
+    while pos > 0 {
+        let parent = (pos - 1) / 2
+        if term_less(fields, next, heap[pos], heap[parent]) {
+            heap.swap(pos, parent)
+            pos = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn term_heap_down(fields: [FieldIndex], next: [u64], mut heap: Vec<u64>, at: u64) {
+    let pos = at
+    while true {
+        let left = pos * 2 + 1
+        if left >= heap.len() {
+            break
+        }
+        let right = left + 1
+        let smallest = left
+        if right < heap.len() && term_less(fields, next, heap[right], heap[left]) {
+            smallest = right
+        }
+        if term_less(fields, next, heap[smallest], heap[pos]) {
+            heap.swap(smallest, pos)
+            pos = smallest
+        } else {
+            break
+        }
+    }
+}
+
+priv fn term_heap_pop(fields: [FieldIndex], next: [u64], mut heap: Vec<u64>) -> u64 {
+    let top = heap[0]
+    let last = heap.len() - 1
+    if last > 0 {
+        heap.swap(0, last)
+    }
+    heap.truncate(last)
+    if last > 0 {
+        term_heap_down(fields, next, mut heap, 0)
+    }
+    top
+}
+
+/// Whether source field ranges are strictly ascending, allowing the disjoint merge fast path.
+priv fn fields_disjoint_rising(fields: [FieldIndex]) -> bool {
+    let have_range = false
+    let prev_max: u32 = 0
+    for k in 0..fields.len() {
+        if fields[k].term_count() == 0 {
+            continue
+        }
+        if fields[k].exists.is_empty() {
+            return false
+        }
+        let mn = fields[k].exists[0]
+        let mx = fields[k].exists[fields[k].exists.len() - 1]
+        if have_range && prev_max >= mn {
+            return false
+        }
+        prev_max = mx
+        have_range = true
+    }
+    true
+}
+
+/// Copies or filters one segment's term postings, signaling when the caller must sort them.
+priv fn emit_single_term(fields: [FieldIndex], live: [std.BitSet], source_idx: [u64], untouched: [bool], k: u64, idx: u64, term_bytes: [u8], mut data: Vec<u8>, mut out: FieldIndex) -> bool {
+    let raw_df = fields[k].term_df[idx]
+    let p_from = fields[k].term_start[idx].to_u64()
+    let p_to = fields[k].term_end(idx)
+    if untouched[k] {
+        if raw_df > 0 && p_from < p_to && p_to <= fields[k].posts.len() {
+            out.add_term(term_bytes, raw_df, fields[k].posts[p_from..p_to])
+        }
+        return true
+    }
+    let src = fields[k].posts.view_of()
+    let pos = p_from
+    let doc: u32 = 0
+    let df: u64 = 0
+    let last: u32 = 0
+    data.clear()
+    while pos < p_to {
+        doc += read_n(src, mut pos).to_u32()
+        let pay_start = pos
+        let _ = skip_payload(src, mut pos)
+        if live[source_idx[k]].get(doc.to_u64()) {
+            if df > 0 && doc < last {
+                return false
+            }
+            push_n(mut data, if df == 0 { doc.to_u64() } else { (doc - last).to_u64() })
+            data.push_bytes(src[pay_start..pos])
+            last = doc
+            df += 1
+        }
+    }
+    if df > 0 {
+        out.add_term(term_bytes, df.to_u32(), data.view_of())
+    }
+    true
+}
+
+/// Appends one disjoint segment's postings, copying a single-doc payload without decoding it.
+priv fn append_disjoint_seg_postings(field: FieldIndex, live_bits: std.BitSet, all_live: bool, t: u64, mut data: Vec<u8>, mut df: u64, mut last: u32) -> bool {
+    let src = field.posts.view_of()
+    let pos = field.term_start[t].to_u64()
+    let end = field.term_end(t)
+    if all_live && field.term_df[t] == 1 && pos < end && end <= src.len() {
+        let p = pos
+        let first_doc = read_n(src, mut p).to_u32()
+        if p < end {
+            if df > 0 && first_doc < last {
+                return false
+            }
+            push_n(mut data, if df == 0 { first_doc.to_u64() } else { (first_doc - last).to_u64() })
+            data.push_bytes(src[p..end])
+            last = first_doc
+            df += 1
+            return true
+        }
+    }
+    let doc: u32 = 0
+    while pos < end {
+        let delta = read_n(src, mut pos)
+        doc += delta.to_u32()
+        let pay_start = pos
+        let _ = skip_payload(src, mut pos)
+        if all_live || live_bits.get(doc.to_u64()) {
+            if df > 0 && doc < last {
+                return false
+            }
+            push_n(mut data, if df == 0 { doc.to_u64() } else { (doc - last).to_u64() })
+            data.push_bytes(src[pay_start..pos])
+            last = doc
+            df += 1
+        }
+    }
+    true
+}
+
+/// Merges tied terms from disjoint sources in ascending segment order.
+priv fn try_merge_disjoint_terms(fields: [FieldIndex], live: [std.BitSet], source_idx: [u64], untouched: [bool], matched: [u64], next: [u64], term_bytes: [u8], mut data: Vec<u8>, mut out: FieldIndex) -> bool {
+    data.clear()
+    let df: u64 = 0
+    let last: u32 = 0
+    for k in matched {
+        let t = next[k]
+        if !append_disjoint_seg_postings(fields[k], live[source_idx[k]], untouched[k], t, mut data, mut df, mut last) {
+            return false
+        }
+    }
+    if df > 0 {
+        out.add_term(term_bytes, df.to_u32(), data.view_of())
+    }
+    true
+}
+
+/// Collects, orders and delta-encodes live hits when disjoint fast paths cannot apply.
+priv fn merge_terms_fallback(fields: [FieldIndex], live: [std.BitSet], source_idx: [u64], untouched: [bool], matched: [u64], next: [u64], term_bytes: [u8], mut hits: Vec<(u32, u64, u64, u64)>, mut data: Vec<u8>, mut out: FieldIndex) {
+    hits.clear()
+    data.clear()
+    let ordered = true
+    let prev_doc: u32 = 0
+    let have_prev = false
+    for k in matched {
+        let t = next[k]
+        let src = fields[k].posts.view_of()
+        let pos = fields[k].term_start[t].to_u64()
+        let end = fields[k].term_end(t)
+        let doc: u32 = 0
+        let all_live = untouched[k]
+        while pos < end {
+            doc += read_n(src, mut pos).to_u32()
+            let pay_start = pos
+            let _ = skip_payload(src, mut pos)
+            if all_live || live[source_idx[k]].get(doc.to_u64()) {
+                if have_prev && doc <= prev_doc {
+                    ordered = false
+                }
+                prev_doc = doc
+                have_prev = true
+                hits.push((doc, k, pay_start, pos))
+            }
+        }
+    }
+    if hits.is_empty() {
+        return
+    }
+    if !ordered {
+        hits.sort()
+    }
+    let last: u32 = 0
+    for h in hits {
+        push_n(mut data, (h.0 - last).to_u64())
+        data.push_bytes(fields[h.1].posts[h.2..h.3])
+        last = h.0
+    }
+    out.add_term(term_bytes, hits.len().to_u32(), data.view_of())
+}
+
 /// Walks the sorted dictionaries together and copies live postings without decoding them.
 priv fn merge_terms(fields: [FieldIndex], live: [std.BitSet], source_idx: [u64], untouched: [bool], mut out: FieldIndex) {
     let total_terms: u64 = 0
@@ -1105,196 +1330,56 @@ priv fn merge_terms(fields: [FieldIndex], live: [std.BitSet], source_idx: [u64],
     out.term_df = Vec.with_capacity(total_terms)
     out.term_start = Vec.with_capacity(total_terms)
     out.posts = Vec.with_capacity(total_posts)
-    let disjoint_ascending = true
-    let have_range = false
-    let prev_max: u32 = 0
-    for k in 0..fields.len() {
-        if fields[k].term_count() == 0 {
-            continue
-        }
-        if fields[k].exists.is_empty() {
-            disjoint_ascending = false
-            break
-        }
-        let mn = fields[k].exists[0]
-        let mx = fields[k].exists[fields[k].exists.len() - 1]
-        if have_range && prev_max >= mn {
-            disjoint_ascending = false
-            break
-        }
-        prev_max = mx
-        have_range = true
-    }
+    let disjoint_ascending = fields_disjoint_rising(fields)
     let next: Vec<u64> = []
     for _ in fields {
         next.push(0)
+    }
+    let heap: Vec<u64> = Vec.with_capacity(fields.len())
+    for k in 0..fields.len() {
+        if fields[k].term_count() > 0 {
+            heap.push(k)
+            term_heap_up(fields, next.view_of(), mut heap, heap.len() - 1)
+        }
     }
     let matched: Vec<u64> = []
     // (doc, part, payload start, payload end)
     let hits: Vec<(u32, u64, u64, u64)> = []
     let data: Vec<u8> = []
-    loop {
-        matched.clear()
-        let win_k: u64 = 0
-        let win_idx: u64 = 0
-        let win_from: u64 = 0
-        let win_to: u64 = 0
-        for k in 0..fields.len() {
-            if next[k] >= fields[k].term_count() {
-                continue
-            }
-            let idx = next[k]
-            let from = fields[k].term_off[idx].to_u64()
-            let to = fields[k].term_off[idx + 1].to_u64()
-            if matched.is_empty() {
-                win_k = k
-                win_idx = idx
-                win_from = from
-                win_to = to
-                matched.push(k)
-            } else {
-                let cmp = compare_bytes(fields[k].term_bytes[from..to], fields[win_k].term_bytes[win_from..win_to])
-                if cmp < 0 {
-                    win_k = k
-                    win_idx = idx
-                    win_from = from
-                    win_to = to
-                    matched.clear()
-                    matched.push(k)
-                } else if cmp == 0 {
-                    matched.push(k)
-                }
-            }
-        }
-        if matched.is_empty() {
-            break
-        }
-        if matched.len() == 1 && untouched[win_k] {
-            let df = fields[win_k].term_df[win_idx]
-            let p_from = fields[win_k].term_start[win_idx].to_u64()
-            let p_to = fields[win_k].term_end(win_idx)
-            if df > 0 && p_from < p_to && p_to <= fields[win_k].posts.len() {
-                out.add_term(fields[win_k].term_bytes[win_from..win_to], df, fields[win_k].posts[p_from..p_to])
+    while !heap.is_empty() {
+        let win_k = heap[0]
+        let win_idx = next[win_k]
+        let win_from = fields[win_k].term_off[win_idx].to_u64()
+        let win_to = fields[win_k].term_off[win_idx + 1].to_u64()
+        let win_bytes = fields[win_k].term_bytes[win_from..win_to]
+        let has_tie = (heap.len() > 1 && term_eq(fields, next.view_of(), heap[1], win_k)) || (heap.len() > 2 && term_eq(fields, next.view_of(), heap[2], win_k))
+        if !has_tie {
+            if !emit_single_term(fields, live, source_idx, untouched, win_k, win_idx, win_bytes, mut data, mut out) {
+                matched.clear()
+                matched.push(win_k)
+                merge_terms_fallback(fields, live, source_idx, untouched, matched.view_of(), next.view_of(), win_bytes, mut hits, mut data, mut out)
             }
             next[win_k] += 1
-            continue
-        }
-        if matched.len() == 1 {
-            let k = win_k
-            let t = next[k]
-            let src = fields[k].posts.view_of()
-            let pos = fields[k].term_start[t].to_u64()
-            let end = fields[k].term_end(t)
-            let doc: u32 = 0
-            let df: u64 = 0
-            let last: u32 = 0
-            data.clear()
-            let ordered = true
-            while pos < end {
-                let delta = read_n(src, mut pos)
-                doc += delta.to_u32()
-                let pay_start = pos
-                let _ = skip_payload(src, mut pos)
-                if live[source_idx[k]].get(doc.to_u64()) {
-                    if df > 0 && doc < last {
-                        ordered = false
-                        break
-                    }
-                    push_n(mut data, if df == 0 { doc.to_u64() } else { (doc - last).to_u64() })
-                    data.push_bytes(src[pay_start..pos])
-                    last = doc
-                    df += 1
-                }
+            if next[win_k] < fields[win_k].term_count() {
+                term_heap_down(fields, next.view_of(), mut heap, 0)
+            } else {
+                let _ = term_heap_pop(fields, next.view_of(), mut heap)
             }
-            if ordered {
-                if df > 0 {
-                    out.add_term(fields[k].term_bytes[win_from..win_to], df.to_u32(), data.view_of())
-                }
-                next[k] += 1
-                continue
+        } else {
+            matched.clear()
+            while !heap.is_empty() && term_eq(fields, next.view_of(), heap[0], win_k) {
+                matched.push(term_heap_pop(fields, next.view_of(), mut heap))
             }
-        }
-        if matched.len() > 1 && disjoint_ascending {
-            data.clear()
-            let df: u64 = 0
-            let last: u32 = 0
-            let ordered = true
+            if !(disjoint_ascending && try_merge_disjoint_terms(fields, live, source_idx, untouched, matched.view_of(), next.view_of(), win_bytes, mut data, mut out)) {
+                merge_terms_fallback(fields, live, source_idx, untouched, matched.view_of(), next.view_of(), win_bytes, mut hits, mut data, mut out)
+            }
             for k in matched {
-                let t = next[k]
-                let src = fields[k].posts.view_of()
-                let pos = fields[k].term_start[t].to_u64()
-                let end = fields[k].term_end(t)
-                let doc: u32 = 0
-                let all_live = untouched[k]
-                while pos < end {
-                    let delta = read_n(src, mut pos)
-                    doc += delta.to_u32()
-                    let pay_start = pos
-                    let _ = skip_payload(src, mut pos)
-                    if all_live || live[source_idx[k]].get(doc.to_u64()) {
-                        if df > 0 && doc < last {
-                            ordered = false
-                            break
-                        }
-                        push_n(mut data, if df == 0 { doc.to_u64() } else { (doc - last).to_u64() })
-                        data.push_bytes(src[pay_start..pos])
-                        last = doc
-                        df += 1
-                    }
-                }
-                if !ordered {
-                    break
+                next[k] += 1
+                if next[k] < fields[k].term_count() {
+                    heap.push(k)
+                    term_heap_up(fields, next.view_of(), mut heap, heap.len() - 1)
                 }
             }
-            if ordered {
-                if df > 0 {
-                    out.add_term(fields[win_k].term_bytes[win_from..win_to], df.to_u32(), data.view_of())
-                }
-                for k in matched {
-                    next[k] += 1
-                }
-                continue
-            }
         }
-        hits.clear()
-        let ordered = true
-        let prev_doc: u32 = 0
-        let have_prev = false
-        for k in matched {
-            let t = next[k]
-            let src = fields[k].posts.view_of()
-            let pos = fields[k].term_start[t].to_u64()
-            let end = fields[k].term_end(t)
-            let doc: u32 = 0
-            let all_live = untouched[k]
-            while pos < end {
-                doc += read_n(src, mut pos).to_u32()
-                let pay_start = pos
-                let _ = skip_payload(src, mut pos)
-                if all_live || live[source_idx[k]].get(doc.to_u64()) {
-                    if have_prev && doc <= prev_doc {
-                        ordered = false
-                    }
-                    prev_doc = doc
-                    have_prev = true
-                    hits.push((doc, k, pay_start, pos))
-                }
-            }
-            next[k] += 1
-        }
-        if hits.is_empty() {
-            continue
-        }
-        if !ordered {
-            hits.sort()
-        }
-        data.clear()
-        let last: u32 = 0
-        for h in hits {
-            push_n(mut data, (h.0 - last).to_u64())
-            data.push_bytes(fields[h.1].posts[h.2..h.3])
-            last = h.0
-        }
-        out.add_term(fields[win_k].term_bytes[win_from..win_to], hits.len().to_u32(), data.view_of())
     }
 }

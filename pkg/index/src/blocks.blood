@@ -298,6 +298,56 @@ fn FieldRef.live_prefixed(f: FieldRef, src: [u8], live: std.BitSet, untouched: b
     out
 }
 
+/// Whether a block's offsets are a valid non-decreasing layout inside `terms` and `buf`.
+fn block_offsets_valid(terms: Terms, buf: [u8]) -> bool {
+    if terms.off.len < (terms.count + 1) * 4 {
+        return false
+    }
+    if u32_at(buf, terms.off, 0) != 0 {
+        return false
+    }
+    let prev: u32 = 0
+    for i in 0..terms.count {
+        let cur = u32_at(buf, terms.off, i + 1)
+        if cur < prev {
+            return false
+        }
+        prev = cur
+    }
+    let last_off = prev.to_u64()
+    if last_off > terms.bytes.len || terms.bytes.off > buf.len() {
+        return false
+    }
+    last_off <= buf.len() - terms.bytes.off
+}
+
+/// Appends one decoded dictionary run to `out`, copying its term bytes in one span when valid.
+fn append_decoded_block(terms: Terms, buf: [u8], mut out: FieldIndex) {
+    if terms.count == 0 {
+        return
+    }
+    let base_off = out.term_bytes.len()
+    if block_offsets_valid(terms, buf) {
+        let last_off = u32_at(buf, terms.off, terms.count).to_u64()
+        if base_off <= 0xFFFFFFFF && last_off <= 0xFFFFFFFF - base_off {
+            out.term_bytes.push_bytes(buf[terms.bytes.off..terms.bytes.off + last_off])
+            for i in 0..terms.count {
+                out.term_off.push((base_off + u32_at(buf, terms.off, i + 1).to_u64()).to_u32())
+                out.term_df.push(u32_at(buf, terms.df, i))
+                out.term_start.push(u32_at(buf, terms.start, i))
+            }
+            return
+        }
+    }
+    for i in 0..terms.count {
+        let s = terms.term(buf, i)
+        out.term_bytes.push_bytes(buf[s.off..s.off + s.len])
+        out.term_off.push(out.term_bytes.len().to_u32())
+        out.term_df.push(u32_at(buf, terms.df, i))
+        out.term_start.push(u32_at(buf, terms.start, i))
+    }
+}
+
 /// The whole dictionary and posting lists in memory, for a merge.
 fn FieldRef.decode_terms(f: FieldRef, src: [u8], mut out: FieldIndex) {
     out.term_off = Vec.with_capacity(f.term_count + 1)
@@ -305,21 +355,40 @@ fn FieldRef.decode_terms(f: FieldRef, src: [u8], mut out: FieldIndex) {
     out.term_bytes = Vec.with_capacity(if f.terms_blocked { f.term_count * 8 } else { f.term_bytes.len })
     out.term_df = Vec.with_capacity(f.term_count)
     out.term_start = Vec.with_capacity(f.term_count)
-    for b in 0..f.dict_blocks() {
-        let d = f.dict(src, b)
-        let buf = if f.terms_blocked { d.body.view_of() } else { src }
-        for i in 0..d.terms.count {
-            let s = d.terms.term(buf, i)
-            out.term_bytes.push_bytes(buf[s.off..s.off + s.len])
-            out.term_off.push(out.term_bytes.len().to_u32())
-            out.term_df.push(u32_at(buf, d.terms.df, i))
-            out.term_start.push(u32_at(buf, d.terms.start, i))
+    let dscratch = lz4.DecompressScratch.new()
+    if f.terms_blocked {
+        let body: Vec<u8> = Vec.with_capacity(4096)
+        for b in 0..f.dict_blocks() {
+            let s = slice_at(src, f.block_off, f.blocks, b)
+            body.clear()
+            let res: Result<u64, lz4.Error> = try lz4.decompress_frame_with_scratch_into(src[s.off..s.off + s.len], s.len * 255 + 64, mut dscratch, mut body)
+            if res is .Ok(_) {
+                append_decoded_block(block_terms(body.view_of()), body.view_of(), mut out)
+            }
         }
+    } else if f.term_count > 0 {
+        let terms = Terms { count: f.term_count, off: f.term_off, bytes: f.term_bytes, df: f.term_df, start: f.term_start, end: f.posts_raw_len }
+        append_decoded_block(terms, src, mut out)
     }
     if f.posts_blocked {
-        let cache = PostCache.new()
-        f.fill_posts(src, 0, f.posts_raw_len, mut cache)
-        out.posts = std.mem.take(mut cache.data)
+        if f.posts_raw_len == 0 {
+            out.posts = []
+        } else {
+            let n_chunks = (f.posts_raw_len + POST_BLOCK - 1) / POST_BLOCK
+            if u32_count(f.post_block_off) >= n_chunks + 1 {
+                out.posts = Vec.with_capacity(f.posts_raw_len)
+                for k in 0..n_chunks {
+                    let expected = std.num.min((k + 1) * POST_BLOCK, f.posts_raw_len) - k * POST_BLOCK
+                    let s = slice_at(src, f.post_block_off, f.posts, k)
+                    let before = out.posts.len()
+                    let res: Result<u64, lz4.Error> = try lz4.decompress_frame_with_scratch_into(src[s.off..s.off + s.len], expected, mut dscratch, mut out.posts)
+                    if res is .Err(_) || out.posts.len() - before != expected {
+                        out.posts.clear()
+                        break
+                    }
+                }
+            }
+        }
     } else {
         out.posts = owned(src[f.posts.off..f.posts.off + f.posts.len])
     }
@@ -333,17 +402,22 @@ fn owned(src: [u8]) -> Vec<u8> {
     out
 }
 
+priv fn block_frame_opts() -> lz4.FrameOptions {
+    lz4.FrameOptions { block_size: .M4, content_size: true, content_checksum: false, block_checksum: false, acceleration: 1u32 }
+}
+
 /// Appends the dictionary as LZ4 blocks of `TERM_BLOCK` terms, plus each block's first term.
-fn put_term_blocks(mut b: std.bytes.Bytes, base: u64, f: FieldIndex, mut out: FieldRef) {
-    let data = std.bytes.Bytes.new()
+fn put_term_blocks(mut b: std.bytes.Bytes, base: u64, f: FieldIndex, mut out: FieldRef, mut sc: lz4.CompressScratch) {
     let count = f.term_count()
     let blocks = (count + TERM_BLOCK - 1) / TERM_BLOCK
+    let data: Vec<u8> = Vec.with_capacity(f.term_bytes.len() / 2 + blocks * 32)
+    let opts = block_frame_opts()
     let offs: Vec<u32> = Vec.with_capacity(blocks + 1)
     offs.push(0)
-    let firsts = std.bytes.Bytes.new()
+    let firsts = std.bytes.Bytes.with_capacity(blocks * 16)
     let first_off: Vec<u32> = Vec.with_capacity(blocks + 1)
     first_off.push(0)
-    let body = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.with_capacity(4096)
     loop (at: u64 = 0) {
         if at >= count {
             break
@@ -364,7 +438,7 @@ fn put_term_blocks(mut b: std.bytes.Bytes, base: u64, f: FieldIndex, mut out: Fi
         }
         body.push_u32_le(f.term_end(at + n - 1).to_u32())
         body.push_bytes(f.term_bytes[from.to_u64()..to.to_u64()])
-        data.push_bytes(lz4.compress_frame(body.view_of()).view_of())
+        let _ = lz4.compress_frame_with_scratch_into(body.view_of(), opts, mut sc, mut data)
         offs.push(data.len().to_u32())
         firsts.push_bytes(f.term_bytes[from.to_u64()..f.term_off[at + 1].to_u64()])
         first_off.push(firsts.len().to_u32())
@@ -377,8 +451,9 @@ fn put_term_blocks(mut b: std.bytes.Bytes, base: u64, f: FieldIndex, mut out: Fi
 }
 
 /// Appends the posting bytes as LZ4 chunks of `POST_BLOCK` bytes.
-fn put_post_blocks(mut b: std.bytes.Bytes, base: u64, posts: [u8], mut out: FieldRef) {
-    let data = std.bytes.Bytes.with_capacity(posts.len() / 2)
+fn put_post_blocks(mut b: std.bytes.Bytes, base: u64, posts: [u8], mut out: FieldRef, mut sc: lz4.CompressScratch) {
+    let data: Vec<u8> = Vec.with_capacity(posts.len() / 2 + 64)
+    let opts = block_frame_opts()
     let offs: Vec<u32> = Vec.with_capacity(posts.len() / POST_BLOCK + 2)
     offs.push(0)
     loop (at: u64 = 0) {
@@ -386,7 +461,7 @@ fn put_post_blocks(mut b: std.bytes.Bytes, base: u64, posts: [u8], mut out: Fiel
             break
         }
         let end = std.num.min(at + POST_BLOCK, posts.len())
-        data.push_bytes(lz4.compress_frame(posts[at..end]).view_of())
+        let _ = lz4.compress_frame_with_scratch_into(posts[at..end], opts, mut sc, mut data)
         offs.push(data.len().to_u32())
         continue(end)
     }
