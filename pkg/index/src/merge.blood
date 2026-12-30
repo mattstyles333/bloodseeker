@@ -52,10 +52,14 @@ fn merge_segments_to_disk(dir: str, sources: Vec<std.sync.Shared<Segment>>, live
 fn fill_merged(mut w: SegWriter, sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, order: Vec<(u32, u64, u64)>, names: Vec<str>, paths: Vec<str>, seg_id: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let bloom = MemSegment.empty(seg_id, order.len())?
     let table = DocTable.new()
+    table.records = std.bytes.Bytes.with_capacity(order.len() * RECORD)
+    table.ids = Vec.with_capacity(order.len())
+    table.order = Vec.with_capacity(order.len())
+    let hdr = std.bytes.Bytes.with_capacity(RECORD)
     for o in order {
         let d = std.sync.Shared.with(sources[o.1], { g => g.doc(o.2) })
         bloom.bloom.insert_bytes(std.bytes.of_str(d.id).view_of())
-        w.doc(mut table, d)?
+        w.doc_with_buf(mut table, move d, mut hdr)?
     }
     let at = w.doc_index(mut table)?
     let fields: Vec<FieldRef> = []
@@ -85,8 +89,8 @@ fn Segment.load_field(g: Segment, name: str) -> Option<FieldIndex> fails { seeke
         let src = m.view_of()
         if check_blob(src, g.fields[i].blob, g.fields[i].crc) { Option.Some(g.fields[i].decode(src)) } else { Option.None }
     })
-    let .Some(f) = found else { fail corrupt("segment field $name") }
-    .Some(f.clone())
+    let .Some(f) = move found else { fail corrupt("segment field $name") }
+    .Some(move f)
 }
 
 fn Segment.load_table(g: Segment, path: str) -> Option<NestedTable> fails { seeker_core.SeekerError } {
@@ -95,125 +99,926 @@ fn Segment.load_table(g: Segment, path: str) -> Option<NestedTable> fails { seek
         let src = m.view_of()
         if check_blob(src, g.tables[i].blob, g.tables[i].crc) { Option.Some(g.tables[i].decode(src)) } else { Option.None }
     })
-    let .Some(t) = found else { fail corrupt("segment nested table $path") }
-    .Some(t.clone())
+    let .Some(t) = move found else { fail corrupt("segment nested table $path") }
+    .Some(move t)
+}
+
+/// K-way merges the dictionaries of the contributing ordinal doc-value columns.
+/// `remaps` is indexed 1:1 with `fields` (empty where a field does not contribute).
+priv fn merge_field_ord_dicts(fields: [FieldIndex], contributed: [bool]) -> Option<(Vec<str>, Vec<Vec<u32>>)> {
+    let remaps: Vec<Vec<u32>> = Vec.with_capacity(fields.len())
+    for p in 0..fields.len() {
+        if contributed[p] && fields[p].dv.kind == COL_ORDS {
+            remaps.push(Vec.filled(fields[p].dv.dict.len(), 0))
+        } else {
+            remaps.push([])
+        }
+    }
+    let pos: Vec<u64> = Vec.filled(fields.len(), 0)
+    let merged: Vec<str> = []
+    loop {
+        let best: u64 = std.u64.MAX
+        for p in 0..fields.len() {
+            if pos[p] >= remaps[p].len() {
+                continue
+            }
+            if best == std.u64.MAX {
+                best = p
+            } else if std.text.cmp(fields[p].dv.dict[pos[p]], fields[best].dv.dict[pos[best]]) is .Less {
+                best = p
+            }
+        }
+        if best == std.u64.MAX {
+            break
+        }
+        if merged.len() == MAX_ORDS {
+            return .None
+        }
+        let new_ord = merged.len().to_u32()
+        let word = fields[best].dv.dict[pos[best]]
+        merged.push(word.clone())
+        for p in 0..fields.len() {
+            if pos[p] >= remaps[p].len() {
+                continue
+            }
+            if std.text.cmp(merged[new_ord.to_u64()], fields[p].dv.dict[pos[p]]) is .Equal {
+                remaps[p][pos[p]] = new_ord
+                pos[p] += 1
+            }
+        }
+    }
+    .Some((merged, remaps))
+}
+
+/// K-way merges the dictionaries of the ordinal nested columns `src_col` names.
+/// `remaps` is indexed 1:1 with `tables` (empty where a table's column is absent or empty).
+priv fn merge_table_ord_dicts(tables: [NestedTable], src_col: [Option<u64>]) -> Option<(Vec<str>, Vec<Vec<u32>>)> {
+    let remaps: Vec<Vec<u32>> = Vec.with_capacity(tables.len())
+    let cols: Vec<u64> = Vec.with_capacity(tables.len())
+    for t in 0..tables.len() {
+        let col: u64 = std.u64.MAX
+        if src_col[t] is .Some(c) {
+            let d = tables[t].cols[c].data
+            if d.kind == COL_ORDS && d.len() > 0 {
+                col = c
+                remaps.push(Vec.filled(d.dict.len(), 0))
+            } else {
+                remaps.push([])
+            }
+        } else {
+            remaps.push([])
+        }
+        cols.push(col)
+    }
+    let pos: Vec<u64> = Vec.filled(tables.len(), 0)
+    let merged: Vec<str> = []
+    loop {
+        let best: u64 = std.u64.MAX
+        for t in 0..tables.len() {
+            let c = cols[t]
+            if c == std.u64.MAX || pos[t] >= remaps[t].len() {
+                continue
+            }
+            if best == std.u64.MAX {
+                best = t
+            } else if std.text.cmp(tables[t].cols[c].data.dict[pos[t]], tables[best].cols[cols[best]].data.dict[pos[best]]) is .Less {
+                best = t
+            }
+        }
+        if best == std.u64.MAX {
+            break
+        }
+        if merged.len() == MAX_ORDS {
+            return .None
+        }
+        let new_ord = merged.len().to_u32()
+        let word = tables[best].cols[cols[best]].data.dict[pos[best]]
+        merged.push(word.clone())
+        for t in 0..tables.len() {
+            let c = cols[t]
+            if c == std.u64.MAX || pos[t] >= remaps[t].len() {
+                continue
+            }
+            if std.text.cmp(merged[new_ord.to_u64()], tables[t].cols[c].data.dict[pos[t]]) is .Equal {
+                remaps[t][pos[t]] = new_ord
+                pos[t] += 1
+            }
+        }
+    }
+    .Some((merged, remaps))
+}
+
+/// Copies the doc values of `docs` in order into `out` by kind-preserving append.
+priv fn copy_field_dv_append(fields: [FieldIndex], docs: Vec<(u32, u64)>, mut out: ColData) {
+    let curs: Vec<u64> = Vec.filled(fields.len(), 0)
+    for d in docs {
+        let doc_id = d.0
+        let p = d.1
+        let pos = curs[p]
+        while pos < fields[p].dv_doc_id.len() && fields[p].dv_doc_id[pos] < doc_id {
+            pos += 1
+        }
+        curs[p] = pos
+        if pos < fields[p].dv_doc_id.len() && fields[p].dv_doc_id[pos] == doc_id {
+            let len = fields[p].dv_len[pos]
+            if len > 0 {
+                let start = fields[p].dv_start[pos].to_u64()
+                out.append(fields[p].dv, start, start + len.to_u64())
+            }
+        }
+    }
+}
+
+/// Copies the doc values of `docs` in order into an ordinal `out` under `remaps`.
+priv fn copy_field_dv_mapped(fields: [FieldIndex], docs: Vec<(u32, u64)>, remaps: [Vec<u32>], mut out: ColData) {
+    let curs: Vec<u64> = Vec.filled(fields.len(), 0)
+    for d in docs {
+        let doc_id = d.0
+        let p = d.1
+        let pos = curs[p]
+        while pos < fields[p].dv_doc_id.len() && fields[p].dv_doc_id[pos] < doc_id {
+            pos += 1
+        }
+        curs[p] = pos
+        if pos < fields[p].dv_doc_id.len() && fields[p].dv_doc_id[pos] == doc_id {
+            let len = fields[p].dv_len[pos]
+            if len > 0 {
+                let start = fields[p].dv_start[pos].to_u64()
+                out.append_mapped_ords(fields[p].dv, start, start + len.to_u64(), remaps[p].view_of())
+            }
+        }
+    }
+}
+
+priv fn int_less(a: (i64, u32, u64, u64), b: (i64, u32, u64, u64)) -> bool {
+    a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+priv fn int_heap_up(mut heap: Vec<(i64, u32, u64, u64)>, at: u64) {
+    let pos = at
+    while pos > 0 {
+        let parent = (pos - 1) / 2
+        if int_less(heap[pos], heap[parent]) {
+            heap.swap(pos, parent)
+            pos = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn int_heap_down(mut heap: Vec<(i64, u32, u64, u64)>, at: u64) {
+    let pos = at
+    while true {
+        let left = pos * 2 + 1
+        if left >= heap.len() {
+            break
+        }
+        let right = left + 1
+        let smallest = left
+        if right < heap.len() && int_less(heap[right], heap[left]) {
+            smallest = right
+        }
+        if int_less(heap[smallest], heap[pos]) {
+            heap.swap(smallest, pos)
+            pos = smallest
+        } else {
+            break
+        }
+    }
+}
+
+priv fn float_less(a: (f64, u32, u64, u64), b: (f64, u32, u64, u64)) -> bool {
+    a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+priv fn float_heap_up(mut heap: Vec<(f64, u32, u64, u64)>, at: u64) {
+    let pos = at
+    while pos > 0 {
+        let parent = (pos - 1) / 2
+        if float_less(heap[pos], heap[parent]) {
+            heap.swap(pos, parent)
+            pos = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn float_heap_down(mut heap: Vec<(f64, u32, u64, u64)>, at: u64) {
+    let pos = at
+    while true {
+        let left = pos * 2 + 1
+        if left >= heap.len() {
+            break
+        }
+        let right = left + 1
+        let smallest = left
+        if right < heap.len() && float_less(heap[right], heap[left]) {
+            smallest = right
+        }
+        if float_less(heap[smallest], heap[pos]) {
+            heap.swap(smallest, pos)
+            pos = smallest
+        } else {
+            break
+        }
+    }
+}
+
+priv fn vector_less(a: (u32, u64, u64), b: (u32, u64, u64)) -> bool {
+    a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+priv fn vector_heap_up(mut heap: Vec<(u32, u64, u64)>, at: u64) {
+    let pos = at
+    while pos > 0 {
+        let parent = (pos - 1) / 2
+        if vector_less(heap[pos], heap[parent]) {
+            heap.swap(pos, parent)
+            pos = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn vector_heap_down(mut heap: Vec<(u32, u64, u64)>, at: u64) {
+    let pos = at
+    while true {
+        let left = pos * 2 + 1
+        if left >= heap.len() {
+            break
+        }
+        let right = left + 1
+        let smallest = left
+        if right < heap.len() && vector_less(heap[right], heap[left]) {
+            smallest = right
+        }
+        if vector_less(heap[smallest], heap[pos]) {
+            heap.swap(smallest, pos)
+            pos = smallest
+        } else {
+            break
+        }
+    }
+}
+
+/// Merges the live integer points of the source fields, ascending by `(value, doc_id)`.
+priv fn merge_field_ints(mut fields: Vec<FieldIndex>, live: [std.BitSet], source_idx: [u64], untouched: [bool], mut out: FieldIndex) {
+    let runs: Vec<u64> = []
+    for p in 0..fields.len() {
+        if !fields[p].ints.is_empty() {
+            runs.push(p)
+        }
+    }
+    if runs.is_empty() {
+        return
+    }
+    if runs.len() == 1 {
+        let p = runs[0]
+        if untouched[p] {
+            out.ints = std.mem.take(mut fields[p].ints)
+        } else {
+            for v in fields[p].ints {
+                if live[source_idx[p]].get(v.1.to_u64()) {
+                    out.ints.push(v)
+                }
+            }
+        }
+        return
+    }
+    let heap: Vec<(i64, u32, u64, u64)> = Vec.with_capacity(runs.len())
+    for p in runs {
+        let pts = fields[p].ints
+        let j = 0
+        while j < pts.len() && !(untouched[p] || live[source_idx[p]].get(pts[j].1.to_u64())) {
+            j += 1
+        }
+        if j < pts.len() {
+            heap.push((pts[j].0, pts[j].1, p, j))
+            int_heap_up(mut heap, heap.len() - 1)
+        }
+    }
+    while !heap.is_empty() {
+        let top_val = heap[0].0
+        let top_doc = heap[0].1
+        let p = heap[0].2
+        let idx = heap[0].3
+        out.ints.push((top_val, top_doc))
+        let j = idx + 1
+        let pts = fields[p].ints
+        while j < pts.len() && !(untouched[p] || live[source_idx[p]].get(pts[j].1.to_u64())) {
+            j += 1
+        }
+        if j < pts.len() {
+            heap[0] = (pts[j].0, pts[j].1, p, j)
+            int_heap_down(mut heap, 0)
+        } else {
+            let last = heap.len() - 1
+            heap.swap(0, last)
+            heap.truncate(last)
+            if !heap.is_empty() {
+                int_heap_down(mut heap, 0)
+            }
+        }
+    }
+}
+
+/// Merges the live float points of the source fields, ascending by `(value, doc_id)`.
+priv fn merge_field_floats(mut fields: Vec<FieldIndex>, live: [std.BitSet], source_idx: [u64], untouched: [bool], mut out: FieldIndex) {
+    let runs: Vec<u64> = []
+    for p in 0..fields.len() {
+        if !fields[p].floats.is_empty() {
+            runs.push(p)
+        }
+    }
+    if runs.is_empty() {
+        return
+    }
+    if runs.len() == 1 {
+        let p = runs[0]
+        if untouched[p] {
+            out.floats = std.mem.take(mut fields[p].floats)
+        } else {
+            for v in fields[p].floats {
+                if live[source_idx[p]].get(v.1.to_u64()) {
+                    out.floats.push(v)
+                }
+            }
+        }
+        return
+    }
+    let heap: Vec<(f64, u32, u64, u64)> = Vec.with_capacity(runs.len())
+    for p in runs {
+        let pts = fields[p].floats
+        let j = 0
+        while j < pts.len() && !(untouched[p] || live[source_idx[p]].get(pts[j].1.to_u64())) {
+            j += 1
+        }
+        if j < pts.len() {
+            heap.push((pts[j].0, pts[j].1, p, j))
+            float_heap_up(mut heap, heap.len() - 1)
+        }
+    }
+    while !heap.is_empty() {
+        let top_val = heap[0].0
+        let top_doc = heap[0].1
+        let p = heap[0].2
+        let idx = heap[0].3
+        out.floats.push((top_val, top_doc))
+        let j = idx + 1
+        let pts = fields[p].floats
+        while j < pts.len() && !(untouched[p] || live[source_idx[p]].get(pts[j].1.to_u64())) {
+            j += 1
+        }
+        if j < pts.len() {
+            heap[0] = (pts[j].0, pts[j].1, p, j)
+            float_heap_down(mut heap, 0)
+        } else {
+            let last = heap.len() - 1
+            heap.swap(0, last)
+            heap.truncate(last)
+            if !heap.is_empty() {
+                float_heap_down(mut heap, 0)
+            }
+        }
+    }
+}
+
+/// Merges the live vectors of the source fields, ascending by `doc_id`.
+priv fn merge_field_vectors(mut fields: Vec<FieldIndex>, live: [std.BitSet], source_idx: [u64], untouched: [bool], mut out: FieldIndex) {
+    let heap: Vec<(u32, u64, u64)> = Vec.with_capacity(fields.len())
+    for p in 0..fields.len() {
+        let docs = fields[p].vector_docs
+        if docs.is_empty() {
+            continue
+        }
+        let j = 0
+        while j < docs.len() && !(untouched[p] || live[source_idx[p]].get(docs[j].to_u64())) {
+            j += 1
+        }
+        if j < docs.len() {
+            heap.push((docs[j], p, j))
+            vector_heap_up(mut heap, heap.len() - 1)
+        }
+    }
+    while !heap.is_empty() {
+        let doc = heap[0].0
+        let p = heap[0].1
+        let idx = heap[0].2
+        out.vector_docs.push(doc)
+        out.vectors.push(std.mem.take(mut fields[p].vectors[idx]))
+        let j = idx + 1
+        let docs = fields[p].vector_docs
+        while j < docs.len() && !(untouched[p] || live[source_idx[p]].get(docs[j].to_u64())) {
+            j += 1
+        }
+        if j < docs.len() {
+            heap[0] = (docs[j], p, j)
+            vector_heap_down(mut heap, 0)
+        } else {
+            let last = heap.len() - 1
+            heap.swap(0, last)
+            heap.truncate(last)
+            if !heap.is_empty() {
+                vector_heap_down(mut heap, 0)
+            }
+        }
+    }
 }
 
 /// A field with no live document left is dropped.
-fn merge_field(sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, name: str) -> Option<FieldIndex> fails { seeker_core.SeekerError } {
+priv fn merge_field(sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, name: str) -> Option<FieldIndex> fails { seeker_core.SeekerError } {
     let fields: Vec<FieldIndex> = []
-    let lives: Vec<std.BitSet> = []
+    let source_idx: Vec<u64> = []
     let untouched: Vec<bool> = []
-    let docs: Vec<(u32, u64)> = []
     for i in 0..sources.len() {
         let read: Result<(u64, Option<FieldIndex>), seeker_core.SeekerError> = std.sync.Shared.with(sources[i], { g => try { (g.doc_ids.len(), g.load_field(name)?) } })
-        let (seg_total, found) = match read {
-            .Ok(x) => x.clone(),
+        let (seg_total, found) = match move read {
+            .Ok(x) => move x,
             .Err(e) => fail e.clone(),
         }
-        let .Some(field) = found else { continue }
+        let .Some(field) = move found else { continue }
+        let live_in_exists: u64 = 0
         for doc_id in field.exists {
             if live[i].get(doc_id.to_u64()) {
-                docs.push((doc_id, fields.len()))
+                live_in_exists += 1
             }
         }
-        fields.push(field.clone())
-        lives.push(live[i].clone())
+        let active = live_in_exists > 0 || (!live[i].is_empty() && (!field.ints.is_empty() || !field.floats.is_empty() || !field.vector_docs.is_empty() || field.term_count() > 0))
+        if !active {
+            continue
+        }
+        fields.push(move field)
+        source_idx.push(i)
         untouched.push(live[i].len() == seg_total)
+    }
+    if fields.is_empty() {
+        return .None
+    }
+    let exists_cap: u64 = 0
+    for p in 0..fields.len() {
+        exists_cap += fields[p].exists.len()
+    }
+    let docs: Vec<(u32, u64)> = Vec.with_capacity(exists_cap)
+    let sorted = true
+    let have_prev = false
+    let prev_doc: u32 = 0
+    for p in 0..fields.len() {
+        let s = source_idx[p]
+        for doc_id in fields[p].exists {
+            if live[s].get(doc_id.to_u64()) {
+                if have_prev && doc_id <= prev_doc {
+                    sorted = false
+                }
+                prev_doc = doc_id
+                have_prev = true
+                docs.push((doc_id, p))
+            }
+        }
     }
     if docs.is_empty() {
         return .None
     }
-    docs.sort()
+    if !sorted {
+        docs.sort()
+    }
     let out = FieldIndex.new(name)
+    out.exists = Vec.with_capacity(docs.len())
+    out.len_doc_id = Vec.with_capacity(docs.len())
+    out.len_val = Vec.with_capacity(docs.len())
+    out.dv_doc_id = Vec.with_capacity(docs.len())
+    out.dv_start = Vec.with_capacity(docs.len())
+    out.dv_len = Vec.with_capacity(docs.len())
+    let len_pos: Vec<u64> = Vec.filled(fields.len(), 0)
+    let dv_pos: Vec<u64> = Vec.filled(fields.len(), 0)
+    let dv_contributed: Vec<bool> = Vec.filled(fields.len(), false)
+    let total_dv_vals: u64 = 0
+    let total_str_bytes: u64 = 0
     for d in docs {
-        out.exists.push(d.0)
-        out.add_length(d.0, fields[d.1].length_of(d.0))
-        if find_u32(fields[d.1].dv_doc_id, d.0) is .Some(v) {
-            let start = fields[d.1].dv_start[v].to_u64()
-            let len = fields[d.1].dv_len[v]
-            out.dv_doc_id.push(d.0)
-            let end = out.dv.len().to_u32()
-            out.dv_start.push(end)
-            out.dv_len.push(len)
-            out.dv.append(fields[d.1].dv, start, start + len.to_u64())
+        let doc_id = d.0
+        let p = d.1
+        out.exists.push(doc_id)
+        let lpos = len_pos[p]
+        while lpos < fields[p].len_doc_id.len() && fields[p].len_doc_id[lpos] < doc_id {
+            lpos += 1
+        }
+        len_pos[p] = lpos
+        if lpos < fields[p].len_doc_id.len() && fields[p].len_doc_id[lpos] == doc_id {
+            let length = fields[p].len_val[lpos]
+            if length > 0 {
+                out.len_doc_id.push(doc_id)
+                out.len_val.push(length)
+            }
+        }
+        let vpos = dv_pos[p]
+        while vpos < fields[p].dv_doc_id.len() && fields[p].dv_doc_id[vpos] < doc_id {
+            vpos += 1
+        }
+        dv_pos[p] = vpos
+        if vpos < fields[p].dv_doc_id.len() && fields[p].dv_doc_id[vpos] == doc_id {
+            let len = fields[p].dv_len[vpos]
+            if len > 0 {
+                let start = fields[p].dv_start[vpos].to_u64()
+                out.dv_doc_id.push(doc_id)
+                out.dv_start.push(total_dv_vals.to_u32())
+                out.dv_len.push(len)
+                dv_contributed[p] = true
+                if fields[p].dv.kind == COL_STRS {
+                    let count = fields[p].dv.str_count()
+                    let a = std.num.min(start, count)
+                    let b = std.num.min(start + len.to_u64(), count)
+                    total_str_bytes += fields[p].dv.str_off[b].to_u64() - fields[p].dv.str_off[a].to_u64()
+                }
+                total_dv_vals += len.to_u64()
+            }
         }
     }
+    let have_contrib = false
+    let all_ords = true
+    let homogeneous = true
+    let hom_kind: u8 = 0
     for p in 0..fields.len() {
-        for v in fields[p].ints {
-            if lives[p].get(v.1.to_u64()) {
-                out.ints.push(v)
-            }
+        if !dv_contributed[p] {
+            continue
         }
-        for v in fields[p].floats {
-            if lives[p].get(v.1.to_u64()) {
-                out.floats.push(v)
-            }
+        let k = fields[p].dv.kind
+        if !have_contrib {
+            hom_kind = k
+            have_contrib = true
+        } else if k != hom_kind {
+            homogeneous = false
         }
-        for i in 0..fields[p].vector_docs.len() {
-            if lives[p].get(fields[p].vector_docs[i].to_u64()) {
-                out.vector_docs.push(fields[p].vector_docs[i])
-                out.vectors.push(fields[p].vectors[i].clone())
+        if k != COL_ORDS {
+            all_ords = false
+        }
+    }
+    if !have_contrib || (hom_kind != COL_INTS && hom_kind != COL_FLOATS && hom_kind != COL_STRS && hom_kind != COL_BOOLS) {
+        homogeneous = false
+    }
+    let all_dv_untouched = true
+    for p in 0..fields.len() {
+        if dv_contributed[p] && !untouched[p] {
+            all_dv_untouched = false
+        }
+    }
+    if have_contrib {
+        if all_ords {
+            match move merge_field_ord_dicts(fields.view_of(), dv_contributed.view_of()) {
+                .Some(pair) => {
+                    let (merged_dict, remaps) = move pair
+                    let too_dense = all_dv_untouched && merged_dict.len() * 2 > total_dv_vals && merged_dict.len() > 256
+                    if too_dense {
+                        out.dv = ColData.with_kind_capacity(COL_STRS, total_dv_vals, total_str_bytes)
+                        copy_field_dv_append(fields.view_of(), docs, mut out.dv)
+                    } else {
+                        out.dv = ColData.new_ords(move merged_dict, total_dv_vals)
+                        copy_field_dv_mapped(fields.view_of(), docs, remaps.view_of(), mut out.dv)
+                        if !all_dv_untouched {
+                            out.dv.prune_ords()
+                        }
+                        if out.dv.ords_over_density() {
+                            out.dv.expand_ords_to_strs()
+                        }
+                    }
+                },
+                .None => {
+                    out.dv = ColData.with_kind_capacity(COL_STRS, total_dv_vals, total_str_bytes)
+                    copy_field_dv_append(fields.view_of(), docs, mut out.dv)
+                    if !all_dv_untouched {
+                        out.dv.compact_to_ords()
+                    }
+                },
+            }
+        } else if homogeneous {
+            out.dv = ColData.with_kind_capacity(hom_kind, total_dv_vals, total_str_bytes)
+            copy_field_dv_append(fields.view_of(), docs, mut out.dv)
+            if out.dv.kind == COL_STRS {
+                out.dv.compact_to_ords()
+            }
+        } else {
+            copy_field_dv_append(fields.view_of(), docs, mut out.dv)
+            if out.dv.kind == COL_STRS {
+                out.dv.compact_to_ords()
             }
         }
     }
-    merge_terms(mut out, fields, lives, untouched)
-    out.order()
-    out.dv.compact_to_ords()
+    merge_terms(fields.view_of(), live.view_of(), source_idx.view_of(), untouched.view_of(), mut out)
+    merge_field_ints(mut fields, live.view_of(), source_idx.view_of(), untouched.view_of(), mut out)
+    merge_field_floats(mut fields, live.view_of(), source_idx.view_of(), untouched.view_of(), mut out)
+    merge_field_vectors(mut fields, live.view_of(), source_idx.view_of(), untouched.view_of(), mut out)
     .Some(move out)
 }
 
 /// Copies the nested elements of the live documents, ascending by document.
-fn merge_table(sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, path: str) -> Option<NestedTable> fails { seeker_core.SeekerError } {
+priv fn merge_table(sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, path: str) -> Option<NestedTable> fails { seeker_core.SeekerError } {
     let tables: Vec<NestedTable> = []
     let order: Vec<(u32, u64, u64)> = []
+    let t_untouched: Vec<bool> = []
+    let sorted = true
+    let have_prev = false
+    let prev_doc: u32 = 0
     for i in 0..sources.len() {
-        let read: Result<Option<NestedTable>, seeker_core.SeekerError> = std.sync.Shared.with(sources[i], { g => try { g.load_table(path)? } })
-        let found: Option<NestedTable> = match read {
-            .Ok(x) => x.clone(),
+        let read: Result<(u64, Option<NestedTable>), seeker_core.SeekerError> = std.sync.Shared.with(sources[i], { g => try { (g.doc_ids.len(), g.load_table(path)?) } })
+        let (seg_total, found) = match move read {
+            .Ok(x) => move x,
             .Err(e) => fail e.clone(),
         }
-        let .Some(table) = found else { continue }
+        let .Some(table) = move found else { continue }
+        let t_idx = tables.len()
+        let live_slots: u64 = 0
         for slot in 0..table.doc_ids.len() {
-            if live[i].get(table.doc_ids[slot].to_u64()) {
-                order.push((table.doc_ids[slot], tables.len(), slot))
+            let doc = table.doc_ids[slot]
+            if live[i].get(doc.to_u64()) {
+                if have_prev && doc <= prev_doc {
+                    sorted = false
+                }
+                prev_doc = doc
+                have_prev = true
+                order.push((doc, t_idx, slot))
+                live_slots += 1
             }
         }
-        tables.push(table.clone())
+        if live_slots == 0 {
+            continue
+        }
+        tables.push(move table)
+        t_untouched.push(live[i].len() == seg_total)
     }
     if order.is_empty() {
         return .None
     }
-    order.sort()
+    if !sorted {
+        order.sort()
+    }
     let out = NestedTable.new(path)
+    out.doc_ids = Vec.with_capacity(order.len())
+    out.elem_start = Vec.with_capacity(order.len())
+    out.elem_count = Vec.with_capacity(order.len())
+    let total_elems: u64 = 0
     for o in order {
         let count = tables[o.1].elem_count[o.2]
-        let from = tables[o.1].elem_start[o.2]
-        let to = out.add_doc(o.0, count)
-        for e in 0..count {
-            let elem = (from + e).to_u64()
-            for c in 0..tables[o.1].cols.len() {
-                if elem >= tables[o.1].cols[c].val_len.len() {
-                    continue
-                }
-                let len = tables[o.1].cols[c].val_len[elem].to_u64()
-                if len == 0 {
-                    continue
-                }
-                let start = tables[o.1].cols[c].val_start[elem].to_u64()
-                let col = out.open(to + e, tables[o.1].cols[c].field, len.to_u32())
-                out.cols[col].data.append(tables[o.1].cols[c].data, start, start + len)
+        out.doc_ids.push(o.0)
+        out.elem_start.push(total_elems.to_u32())
+        out.elem_count.push(count)
+        total_elems += count.to_u64()
+    }
+    let col_names: Vec<str> = []
+    let col_index: Map<str, u64> = Map.new()
+    for t in 0..tables.len() {
+        for c in 0..tables[t].cols.len() {
+            let name = tables[t].cols[c].field
+            if col_index.lookup(name) is .None {
+                col_index.insert(name.clone(), col_names.len())
+                col_names.push(name.clone())
             }
         }
     }
-    for c in 0..out.cols.len() {
-        out.cols[c].data.compact_to_ords()
+    let src_col_of: Vec<Vec<Option<u64>>> = Vec.with_capacity(col_names.len())
+    for out_col in 0..col_names.len() {
+        let name = col_names[out_col]
+        let row: Vec<Option<u64>> = Vec.filled(tables.len(), .None)
+        for t in 0..tables.len() {
+            if tables[t].col_at.lookup(name) is .Some(c) {
+                row[t] = .Some(c)
+            }
+        }
+        src_col_of.push(row)
+    }
+    for out_col in 0..col_names.len() {
+        let name = col_names[out_col]
+        let src_col = src_col_of[out_col]
+        let all_dense_one = total_elems > 0
+        if all_dense_one {
+            for o in order {
+                if src_col[o.1] is .Some(c) {
+                    let tc = tables[o.1].cols[c]
+                    if !tc.dense_one {
+                        all_dense_one = false
+                        break
+                    }
+                    let from = tables[o.1].elem_start[o.2].to_u64()
+                    let count = tables[o.1].elem_count[o.2].to_u64()
+                    if from + count > tc.data.len() {
+                        all_dense_one = false
+                        break
+                    }
+                } else {
+                    all_dense_one = false
+                    break
+                }
+            }
+        }
+        let have_src = false
+        let all_ords = true
+        let homogeneous = true
+        let hom_kind: u8 = 0
+        let all_untouched = true
+        let str_cap: u64 = 0
+        for t in 0..tables.len() {
+            if src_col[t] is .Some(c) {
+                let data = tables[t].cols[c].data
+                if data.len() == 0 {
+                    continue
+                }
+                if !have_src {
+                    hom_kind = data.kind
+                    have_src = true
+                } else if data.kind != hom_kind {
+                    homogeneous = false
+                }
+                if data.kind != COL_ORDS {
+                    all_ords = false
+                }
+                if data.kind == COL_STRS {
+                    str_cap += data.str_bytes.len()
+                }
+                if !t_untouched[t] {
+                    all_untouched = false
+                }
+            }
+        }
+        if !have_src || (hom_kind != COL_INTS && hom_kind != COL_FLOATS && hom_kind != COL_STRS && hom_kind != COL_BOOLS) {
+            homogeneous = false
+        }
+        let col_data = ColData.new()
+        let using_remaps = false
+        let remaps: Vec<Vec<u32>> = []
+        let skip_compact = false
+        if have_src && all_ords {
+            match move merge_table_ord_dicts(tables.view_of(), src_col_of[out_col].view_of()) {
+                .Some(pair) => {
+                    let (merged_dict, found_remaps) = move pair
+                    let too_dense = all_untouched && merged_dict.len() * 2 > total_elems && merged_dict.len() > 256
+                    if too_dense {
+                        col_data = ColData.with_kind_capacity(COL_STRS, total_elems, str_cap)
+                        skip_compact = true
+                    } else {
+                        col_data = ColData.new_ords(move merged_dict, total_elems)
+                        remaps = found_remaps
+                        using_remaps = true
+                    }
+                },
+                .None => {
+                    col_data = ColData.with_kind_capacity(COL_STRS, total_elems, str_cap)
+                    if all_untouched {
+                        skip_compact = true
+                    }
+                },
+            }
+        } else if have_src && homogeneous {
+            col_data = ColData.with_kind_capacity(hom_kind, total_elems, str_cap)
+        }
+        let val_start: Vec<u32> = if all_dense_one { [] } else { Vec.with_capacity(total_elems) }
+        let val_len: Vec<u32> = if all_dense_one { [] } else { Vec.with_capacity(total_elems) }
+        if all_dense_one {
+            for o in order {
+                if src_col[o.1] is .Some(c) {
+                    let from = tables[o.1].elem_start[o.2].to_u64()
+                    let count = tables[o.1].elem_count[o.2].to_u64()
+                    if using_remaps {
+                        col_data.append_mapped_ords(tables[o.1].cols[c].data, from, from + count, remaps[o.1].view_of())
+                    } else {
+                        col_data.append(tables[o.1].cols[c].data, from, from + count)
+                    }
+                }
+            }
+        } else {
+            let out_elem: u64 = 0
+            for o in order {
+                let from = tables[o.1].elem_start[o.2].to_u64()
+                let count = tables[o.1].elem_count[o.2].to_u64()
+                if src_col[o.1] is .Some(c) {
+                    let data_len = tables[o.1].cols[c].data.len()
+                    if tables[o.1].cols[c].dense_one {
+                        if from < data_len {
+                            let take = std.num.min(count, data_len - from)
+                            if take > 0 {
+                                let base = col_data.len()
+                                while val_start.len() < out_elem {
+                                    val_start.push(base.to_u32())
+                                    val_len.push(0)
+                                }
+                                for e in 0..take {
+                                    val_start.push((base + e).to_u32())
+                                    val_len.push(1)
+                                }
+                                if using_remaps {
+                                    col_data.append_mapped_ords(tables[o.1].cols[c].data, from, from + take, remaps[o.1].view_of())
+                                } else {
+                                    col_data.append(tables[o.1].cols[c].data, from, from + take)
+                                }
+                            }
+                        }
+                    } else {
+                        let cur_out_len = col_data.len()
+                        let have_batch = false
+                        let batch_start: u64 = 0
+                        let batch_end: u64 = 0
+                        for e in 0..count {
+                            let elem = from + e
+                            if elem >= tables[o.1].cols[c].val_len.len() || elem >= tables[o.1].cols[c].val_start.len() {
+                                continue
+                            }
+                            let raw_len = tables[o.1].cols[c].val_len[elem].to_u64()
+                            if raw_len == 0 {
+                                continue
+                            }
+                            let s = std.num.min(tables[o.1].cols[c].val_start[elem].to_u64(), data_len)
+                            let end = std.num.min(s + raw_len, data_len)
+                            let take = end - s
+                            if take == 0 {
+                                continue
+                            }
+                            while val_start.len() < out_elem + e {
+                                val_start.push(cur_out_len.to_u32())
+                                val_len.push(0)
+                            }
+                            val_start.push(cur_out_len.to_u32())
+                            val_len.push(take.to_u32())
+                            cur_out_len += take
+                            if have_batch && s == batch_end {
+                                batch_end = end
+                            } else {
+                                if have_batch {
+                                    if using_remaps {
+                                        col_data.append_mapped_ords(tables[o.1].cols[c].data, batch_start, batch_end, remaps[o.1].view_of())
+                                    } else {
+                                        col_data.append(tables[o.1].cols[c].data, batch_start, batch_end)
+                                    }
+                                }
+                                batch_start = s
+                                batch_end = end
+                                have_batch = true
+                            }
+                        }
+                        if have_batch {
+                            if using_remaps {
+                                col_data.append_mapped_ords(tables[o.1].cols[c].data, batch_start, batch_end, remaps[o.1].view_of())
+                            } else {
+                                col_data.append(tables[o.1].cols[c].data, batch_start, batch_end)
+                            }
+                        }
+                    }
+                }
+                out_elem += count
+            }
+        }
+        if using_remaps {
+            if !all_untouched {
+                col_data.prune_ords()
+            }
+            if col_data.ords_over_density() {
+                col_data.expand_ords_to_strs()
+            }
+        } else if !skip_compact {
+            col_data.compact_to_ords()
+        }
+        if col_data.len() > 0 {
+            out.col_at.insert(name.clone(), out.cols.len())
+            out.cols.push(NestedCol { field: name.clone(), val_start, val_len, dense_one: all_dense_one, data: col_data })
+        }
     }
     .Some(move out)
 }
 
 /// Walks the sorted dictionaries together and copies live postings without decoding them.
-fn merge_terms(mut out: FieldIndex, fields: Vec<FieldIndex>, lives: Vec<std.BitSet>, untouched: Vec<bool>) {
+priv fn merge_terms(fields: [FieldIndex], live: [std.BitSet], source_idx: [u64], untouched: [bool], mut out: FieldIndex) {
+    let total_terms: u64 = 0
+    let total_term_bytes: u64 = 0
+    let total_posts: u64 = 0
+    for f in fields {
+        total_terms += f.term_df.len()
+        total_term_bytes += f.term_bytes.len()
+        total_posts += f.posts.len()
+    }
+    out.term_bytes = Vec.with_capacity(total_term_bytes)
+    out.term_off = Vec.with_capacity(total_terms + 1)
+    out.term_off.push(0)
+    out.term_df = Vec.with_capacity(total_terms)
+    out.term_start = Vec.with_capacity(total_terms)
+    out.posts = Vec.with_capacity(total_posts)
+    let disjoint_ascending = true
+    let have_range = false
+    let prev_max: u32 = 0
+    for k in 0..fields.len() {
+        if fields[k].term_count() == 0 {
+            continue
+        }
+        if fields[k].exists.is_empty() {
+            disjoint_ascending = false
+            break
+        }
+        let mn = fields[k].exists[0]
+        let mx = fields[k].exists[fields[k].exists.len() - 1]
+        if have_range && prev_max >= mn {
+            disjoint_ascending = false
+            break
+        }
+        prev_max = mx
+        have_range = true
+    }
     let next: Vec<u64> = []
     for _ in fields {
         next.push(0)
@@ -268,6 +1073,83 @@ fn merge_terms(mut out: FieldIndex, fields: Vec<FieldIndex>, lives: Vec<std.BitS
             next[win_k] += 1
             continue
         }
+        if matched.len() == 1 {
+            let k = win_k
+            let t = next[k]
+            let src = fields[k].posts.view_of()
+            let pos = fields[k].term_start[t].to_u64()
+            let end = fields[k].term_end(t)
+            let doc: u32 = 0
+            let df: u64 = 0
+            let last: u32 = 0
+            data.clear()
+            let ordered = true
+            while pos < end {
+                let delta = read_n(src, mut pos)
+                doc += delta.to_u32()
+                let pay_start = pos
+                let _ = skip_payload(src, mut pos)
+                if live[source_idx[k]].get(doc.to_u64()) {
+                    if df > 0 && doc < last {
+                        ordered = false
+                        break
+                    }
+                    push_n(mut data, if df == 0 { doc.to_u64() } else { (doc - last).to_u64() })
+                    data.push_bytes(src[pay_start..pos])
+                    last = doc
+                    df += 1
+                }
+            }
+            if ordered {
+                if df > 0 {
+                    out.add_term(fields[k].term_bytes[win_from..win_to], df.to_u32(), data.view_of())
+                }
+                next[k] += 1
+                continue
+            }
+        }
+        if matched.len() > 1 && disjoint_ascending {
+            data.clear()
+            let df: u64 = 0
+            let last: u32 = 0
+            let ordered = true
+            for k in matched {
+                let t = next[k]
+                let src = fields[k].posts.view_of()
+                let pos = fields[k].term_start[t].to_u64()
+                let end = fields[k].term_end(t)
+                let doc: u32 = 0
+                let all_live = untouched[k]
+                while pos < end {
+                    let delta = read_n(src, mut pos)
+                    doc += delta.to_u32()
+                    let pay_start = pos
+                    let _ = skip_payload(src, mut pos)
+                    if all_live || live[source_idx[k]].get(doc.to_u64()) {
+                        if df > 0 && doc < last {
+                            ordered = false
+                            break
+                        }
+                        push_n(mut data, if df == 0 { doc.to_u64() } else { (doc - last).to_u64() })
+                        data.push_bytes(src[pay_start..pos])
+                        last = doc
+                        df += 1
+                    }
+                }
+                if !ordered {
+                    break
+                }
+            }
+            if ordered {
+                if df > 0 {
+                    out.add_term(fields[win_k].term_bytes[win_from..win_to], df.to_u32(), data.view_of())
+                }
+                for k in matched {
+                    next[k] += 1
+                }
+                continue
+            }
+        }
         hits.clear()
         let ordered = true
         let prev_doc: u32 = 0
@@ -283,7 +1165,7 @@ fn merge_terms(mut out: FieldIndex, fields: Vec<FieldIndex>, lives: Vec<std.BitS
                 doc += read_n(src, mut pos).to_u32()
                 let pay_start = pos
                 let _ = skip_payload(src, mut pos)
-                if all_live || lives[k].get(doc.to_u64()) {
+                if all_live || live[source_idx[k]].get(doc.to_u64()) {
                     if have_prev && doc <= prev_doc {
                         ordered = false
                     }
