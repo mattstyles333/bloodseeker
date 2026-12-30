@@ -51,7 +51,7 @@ All timings are `p50 / p95` in milliseconds unless noted otherwise.
 
 ### Result & BM25 score parity (`09ac117` vs OpenSearch `2.19.2`)
 
-The separate BM25 score-parity run indexed the same `12,338` root catalogue documents (`333,527` indexed documents including nested objects, vs `333,521` in the three-engine timing run above).
+The separate BM25 score-parity run indexed `12,338` root catalogue documents (`333,527` indexed documents including nested objects, vs `333,521` in the three-engine timing run above).
 
 - **Direct raw comparisons:** all `14` checks (hit counts, requested aggregation buckets, and hit order) matched exactly across Bloodseeker, OpenSearch, and Elasticsearch; `_mtermvectors` term details matched identically across all three engines.
 - **Full-text BM25 scoring:** across `12` full-text catalogue queries spanning `13` scored fields (`156` per-field queries, `0` errors):
