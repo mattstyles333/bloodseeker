@@ -166,7 +166,7 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
             fail err.clone()
         },
     }
-    if !first.starts_with("_") || is_all_settings(c) || (first == "_all" && seg(c, 1) == "_search_shards") || (first == "_all" && (seg(c, 1) == "_search" || seg(c, 1) == "_msearch") && seg(c, 2) == "template") {
+    if !first.starts_with("_") || (first == "_all" && seg(c, 1) == "_settings") || (first == "_all" && seg(c, 1) == "_search_shards") || (first == "_all" && (seg(c, 1) == "_search" || seg(c, 1) == "_msearch") && seg(c, 2) == "template") {
         return e.index_route_planned(c, body, checked, false, external_http, true)?
     }
     match first {
@@ -244,7 +244,15 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
         },
         "_alias" => e.alias_reply(c, "", seg(c, 1))?,
         "_mapping" => ok(e.mapping_json("")?),
-        "_settings" => ok(e.settings_json("", seg(c, 1), c.q)?),
+        "_settings" => {
+            if c.method == "PUT" {
+                let request = parse_body(body)?
+                e.put_settings("", request)?
+                e.replicate_op(("PUT", "/_settings", ""), request.to_json())
+                return ok(ack())
+            }
+            ok(e.settings_json("", seg(c, 1), c.q)?)
+        },
         "_stats" => ok(e.stats_json("")?),
         "_refresh" | "_flush" | "_forcemerge" | "_cache" => ok(e.maintain("", first, c.q)?),
         "_field_caps" => ok(e.field_caps("", c.q, parse_body(body)?)?),
@@ -804,6 +812,22 @@ pub fn BloodseekerEngine.index_or_cluster(mut e: BloodseekerEngine, c: Call, bod
 priv fn BloodseekerEngine.index_or_cluster_planned(mut e: BloodseekerEngine, c: Call, body: [u8], checked: CheckedBulk, replay_doc: bool) -> HttpResponseData needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let first = seg(c, 0)
     if !first.starts_with("_") {
+        return e.index_route_planned(c, body, checked, replay_doc, false, false)?
+    }
+    if first == "_settings" {
+        check_shape(c)?
+        if c.method != "PUT" {
+            fail not_allowed()
+        }
+        let request = parse_body(body)?
+        e.put_settings("", request)?
+        return ok(ack())
+    }
+    if first == "_all" && seg(c, 1) == "_settings" {
+        check_shape(c)?
+        if c.method != "PUT" {
+            fail not_allowed()
+        }
         return e.index_route_planned(c, body, checked, replay_doc, false, false)?
     }
     if first == "_aliases" {

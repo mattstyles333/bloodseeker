@@ -5,9 +5,6 @@ namespace seeker_http
 
 /// Refuses an unlisted path with 400, and a listed path with the wrong method with 405.
 fn check_shape(c: Call) -> () fails { seeker_core.SeekerError } {
-    if is_all_settings(c) {
-        return
-    }
     let methods = shape_methods(c.segs.view_of())
     if methods.is_empty() {
         fail unsupported(c)
@@ -34,6 +31,9 @@ priv fn shape_methods(segs: [str]) -> str {
         return "GET HEAD"
     }
     let first = segs[0].clone()
+    if first == "_all" && segs.len() >= 2 && segs[1] == "_settings" {
+        return if segs.len() == 2 { "GET PUT" } else if segs.len() == 3 { "GET" } else { "" }
+    }
     // `_all` names indices only for the by-query actions, `_search_shards`, and search templates.
     let by_query = first == "_all" && ((segs.len() == 2 && (segs[1] == "_delete_by_query" || segs[1] == "_update_by_query" || segs[1] == "_search_shards")) || (segs.len() == 3 && (segs[1] == "_search" || segs[1] == "_msearch") && segs[2] == "template"))
     if first.starts_with("_") && !by_query {
@@ -91,7 +91,8 @@ priv fn cluster_shape(segs: [str]) -> str {
         "_aliases" => if n == 1 { "GET HEAD PUT POST" } else { "" },
         "_alias" => if n <= 2 { "GET HEAD" } else { "" },
         "_mapping" => if n == 1 || (n == 3 && second == "field") { "GET" } else { "" },
-        "_settings" | "_stats" => if n <= 2 { "GET" } else { "" },
+        "_settings" => if n == 1 { "GET PUT" } else if n == 2 { "GET" } else { "" },
+        "_stats" => if n <= 2 { "GET" } else { "" },
         "_cluster" => match second {
             "health" => if n <= 3 { "GET" } else { "" },
             "state" => if n <= 4 { "GET" } else { "" },

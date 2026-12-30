@@ -162,6 +162,153 @@ pub fn ClusterManager.allocate_shards(mut cm: ClusterManager, index: str, num_sh
     cm.allocate_index_shards(index, num_shards, num_replicas)
 }
 
+/// Resizes an index's replica routes in place, preserving primaries and assigned replicas.
+/// Returns `true` if `cm.cluster` was modified (missing routes, mismatched counts, or missing
+/// index entry), or `false` when routes already match `(num_shards, num_replicas)`.
+pub fn ClusterManager.update_index_replicas(mut cm: ClusterManager, index: str, num_shards: u32, num_replicas: u32) -> bool {
+    let has_any = false
+    let valid_shards = true
+    let prim_counts: Vec<u64> = []
+    let rep_counts: Vec<u64> = []
+    for _ in 0..num_shards {
+        prim_counts.push(0)
+        rep_counts.push(0)
+    }
+    for r in cm.cluster.routing {
+        if r.index != index {
+            continue
+        }
+        has_any = true
+        if r.shard_id >= num_shards {
+            valid_shards = false
+        } else if r.primary {
+            prim_counts[r.shard_id.to_u64()] += 1
+        } else {
+            rep_counts[r.shard_id.to_u64()] += 1
+        }
+    }
+    if !has_any {
+        cm.allocate_index_shards(index, num_shards, num_replicas)
+        return true
+    }
+    let want_reps = num_replicas.to_u64()
+    if valid_shards && cm.cluster.indices.contains(index.clone()) {
+        let exact = for shard_id in 0..num_shards {
+            let sid = shard_id.to_u64()
+            if prim_counts[sid] != 1 || rep_counts[sid] != want_reps {
+                break false
+            }
+        } else {
+            true
+        }
+        if exact {
+            return false
+        }
+    }
+    let other_routes: Vec<seeker_core.ShardRoute> = []
+    let idx_routes: Vec<seeker_core.ShardRoute> = []
+    for r in cm.cluster.routing {
+        if r.index == index {
+            idx_routes.push(r.clone())
+        } else {
+            other_routes.push(r.clone())
+        }
+    }
+    let kept_idx: Vec<seeker_core.ShardRoute> = []
+    let missing_primary: Vec<bool> = []
+    let needed_replicas: Vec<u64> = []
+    for shard_id in 0..num_shards {
+        let kept_primary = false
+        let assigned: Vec<seeker_core.ShardRoute> = []
+        let unassigned: Vec<seeker_core.ShardRoute> = []
+        for r in idx_routes {
+            if r.shard_id != shard_id {
+                continue
+            }
+            if r.primary {
+                if !kept_primary {
+                    kept_idx.push(r.clone())
+                    kept_primary = true
+                }
+            } else if r.state != "UNASSIGNED" {
+                assigned.push(r.clone())
+            } else {
+                unassigned.push(r.clone())
+            }
+        }
+        missing_primary.push(!kept_primary)
+        let kept_reps: u64 = 0
+        for r in assigned {
+            if kept_reps >= want_reps {
+                break
+            }
+            kept_idx.push(r.clone())
+            kept_reps += 1
+        }
+        for r in unassigned {
+            if kept_reps >= want_reps {
+                break
+            }
+            kept_idx.push(r.clone())
+            kept_reps += 1
+        }
+        needed_replicas.push(want_reps - kept_reps)
+    }
+    let base_routes: Vec<seeker_core.ShardRoute> = []
+    for r in other_routes {
+        base_routes.push(r.clone())
+    }
+    for r in kept_idx {
+        base_routes.push(r.clone())
+    }
+    cm.cluster.routing = base_routes
+    for shard_id in 0..num_shards {
+        let sid = shard_id.to_u64()
+        if missing_primary[sid] {
+            let node_id = pick_node(cm.cluster, index, shard_id)
+            cm.cluster.routing.push(seeker_core.ShardRoute { index: index.clone(), shard_id, primary: true, node_id: node_id.clone(), state: started(node_id) })
+        }
+        for _ in 0..needed_replicas[sid] {
+            let node_id = pick_node(cm.cluster, index, shard_id)
+            cm.cluster.routing.push(seeker_core.ShardRoute { index: index.clone(), shard_id, primary: false, node_id: node_id.clone(), state: started(node_id) })
+        }
+    }
+    // Deterministically regroup routes: other indices first, then each shard's primary, assigned
+    // replicas, and UNASSIGNED replicas in order.
+    let regrouped: Vec<seeker_core.ShardRoute> = []
+    let final_idx: Vec<seeker_core.ShardRoute> = []
+    for r in cm.cluster.routing {
+        if r.index == index {
+            final_idx.push(r.clone())
+        } else {
+            regrouped.push(r.clone())
+        }
+    }
+    for shard_id in 0..num_shards {
+        for r in final_idx {
+            if r.shard_id == shard_id && r.primary {
+                regrouped.push(r.clone())
+            }
+        }
+        for r in final_idx {
+            if r.shard_id == shard_id && !r.primary && r.state != "UNASSIGNED" {
+                regrouped.push(r.clone())
+            }
+        }
+        for r in final_idx {
+            if r.shard_id == shard_id && !r.primary && r.state == "UNASSIGNED" {
+                regrouped.push(r.clone())
+            }
+        }
+    }
+    cm.cluster.routing = regrouped
+    if !cm.cluster.indices.contains(index.clone()) {
+        cm.cluster.indices.push(index.clone())
+    }
+    cm.cluster.version += 1
+    true
+}
+
 pub fn ClusterManager.remove_index_routes(mut cm: ClusterManager, index: str) {
     let routes: Vec<seeker_core.ShardRoute> = []
     for r in cm.cluster.routing {
