@@ -4,9 +4,6 @@ namespace seeker_http
 // and never changes request validation order: a later caller runs it only after the existing
 // search and scroll validation has passed, and a false result keeps the ordinary path.
 
-priv fn eligible_numeric_type(t: seeker_core.FieldType) -> bool {
-    t == .Long || t == .Integer || t == .Short || t == .Byte || t == .Double || t == .Float
-}
 
 priv fn eligible_number(v: seeker_core.JsonVal) -> bool {
     match v {
@@ -70,7 +67,7 @@ priv fn eligible_numeric_field(e: BloodseekerEngine, i: u64, field: str) -> bool
     for s in 0..e.indices[i].shards.len() {
         let mapping = e.indices[i].shards[s].shard.current_mapping()
         let .Some(found) = mapping.lookup_field(field) else { return false }
-        if !eligible_numeric_type(found.field_type) || !found.doc_values {
+        if !seeker_core.FieldType.is_numeric(found.field_type) || !found.doc_values {
             return false
         }
         if expected is .Some(previous) {
@@ -195,13 +192,6 @@ priv fn zero_raw_int(v: seeker_core.JsonVal) -> bool {
     }
 }
 
-priv fn eligible_raw_track(v: seeker_core.JsonVal) -> bool {
-    match v {
-        .Bool { val } => val,
-        .Str { val } => val == "true",
-        _ => false,
-    }
-}
 
 /// Raw body: only the simple query/sort/size/source/total fields, no duplicates or unknowns.
 /// In particular scripts, scoring wrappers, aggregations, post filters, PIT, names, partial
@@ -234,7 +224,7 @@ priv fn eligible_body(body: seeker_core.JsonVal, e: BloodseekerEngine, i: u64) -
                 return false
             }
         } else if entry.0 == "track_total_hits" {
-            if !eligible_raw_track(entry.1) {
+            if !keeps_whole(entry.1) {
                 return false
             }
         } else if entry.0 == "from" {

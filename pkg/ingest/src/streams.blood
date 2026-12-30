@@ -188,47 +188,4 @@ priv fn move_write_alias(mut state: seeker_core.ClusterState, alias: str, old: s
     }
 }
 
-/// The rollover action of an ILM (`phases.hot.actions`) or ISM (`states[].actions[]`) policy.
-priv fn rollover_action(body: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> {
-    let policy = body.get("policy") ?? body.clone()
-    if policy.get("states") is .Some(states) {
-        let list: Vec<seeker_core.JsonVal> = states.as_array() ?? []
-        for s in list {
-            let listed = s.get("actions") ?? seeker_core.json_null()
-            let actions: Vec<seeker_core.JsonVal> = listed.as_array() ?? []
-            for a in actions {
-                if a.get("rollover") is .Some(r) {
-                    return .Some(r.clone())
-                }
-            }
-        }
-        return .None
-    }
-    let phases = policy.get("phases") ?? policy.clone()
-    phases.get_path("hot.actions.rollover")
-}
 
-/// Whether the policy's rollover is due. ILM needs any `max_*` and every `min_*`;
-/// ISM `min_*` conditions are alternatives, any one of which triggers.
-pub fn evaluate_ilm_rollover(policy: seeker_core.IlmPolicyDef, doc_count: u64, size_bytes: u64, age_ms: i64) -> bool {
-    let .Some(action) = rollover_action(policy.phases) else { return false }
-    let ism = policy.phases.get("states").is_some() || policy.phases.get_path("policy.states").is_some()
-    let entries: Vec<(str, seeker_core.JsonVal)> = action.as_object() ?? []
-    let any = false
-    let has_trigger = false
-    let all_min = true
-    for e in entries {
-        let outcome: Result<bool, seeker_core.SeekerError> = try reached(e.0, e.1, doc_count, size_bytes, age_ms)
-        let met = match outcome {
-            .Ok(m) => m,
-            .Err(_) => return false,
-        }
-        if e.0.starts_with("min_") && !ism {
-            all_min = all_min && met
-        } else {
-            has_trigger = true
-            any = any || met
-        }
-    }
-    all_min && (any || (ism && !has_trigger))
-}

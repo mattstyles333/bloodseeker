@@ -1,6 +1,5 @@
 namespace seeker_cluster
 
-const MAX_CONTEXTS: u64 = 500
 const MAX_KEEP_ALIVE_MS: i64 = 86400000
 
 priv struct ScrollContext {
@@ -20,10 +19,6 @@ pub fn ScrollStore.new() -> ScrollStore { ScrollStore { contexts: Map.new(), cou
 
 pub fn ScrollStore.context_count(s: ScrollStore) -> u64 { s.contexts.len() }
 
-priv fn context_id(kind: str, counter: u64, now_ms: i64) -> str {
-    let seed = "$kind:$counter:$now_ms"
-    seeker_core.sha256_hex(std.bytes.of_str(seed))
-}
 
 priv fn check_keep_alive(ms: i64) fails { seeker_core.SeekerError } {
     if ms <= 0 || ms > MAX_KEEP_ALIVE_MS {
@@ -49,22 +44,6 @@ priv fn page(mut ctx: ScrollContext, id: str) -> seeker_core.SearchResponse {
     out
 }
 
-/// `full` holds every hit; the first page comes back with the `scroll_id`.
-pub fn ScrollStore.open(mut s: ScrollStore, move full: seeker_core.SearchResponse, page_size: u64, keep_alive_ms: i64, now_ms: i64) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
-    check_keep_alive(keep_alive_ms)?
-    let _ = s.sweep_expired(now_ms)
-    if s.contexts.len() >= MAX_CONTEXTS {
-        fail seeker_core.SeekerError.new(429, "too_many_scroll_contexts_exception", "too many open scroll contexts")
-    }
-    s.counter += 1
-    let id = context_id("scroll", s.counter, now_ms)
-    full.hits.reverse()
-    let ctx = ScrollContext { page_size, expires_ms: now_ms + keep_alive_ms, keep_alive_ms, result: full }
-    let first = page(mut ctx, id)
-    ctx.result.aggregations = .None
-    s.contexts.insert(id.clone(), move ctx)
-    first
-}
 
 pub fn ScrollStore.next(mut s: ScrollStore, id: str, keep_alive_ms: Option<i64>, now_ms: i64) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
     let .Some(ctx) = s.contexts.remove(id.clone()) else { fail missing_context(id) }
@@ -104,11 +83,6 @@ priv fn clear_context(mut s: ScrollStore, id: str) -> (bool, u64) {
     (false, 0)
 }
 
-/// `_all` drops every context.
-pub fn ScrollStore.clear(mut s: ScrollStore, id: str) -> bool {
-    let (removed, _) = clear_context(mut s, id)
-    removed
-}
 
 /// Frees shard contexts for `id`: 0 when no context was removed, or one for `_all`.
 pub fn ScrollStore.clear_count(mut s: ScrollStore, id: str) -> u64 {

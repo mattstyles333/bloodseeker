@@ -48,89 +48,8 @@ pub struct LiteralTargetOptions {
     pub allow_no_indices: bool,
 }
 
-/// Classifies `expr` against the engine's exact index, alias and stream state. Any part
-/// naming an alias or a data stream defers the whole expression, even when a concrete
-/// index shares the name; a data stream's backing indices are concrete names of their
-/// own and stay classified as indices.
-pub fn literal_targets_engine(e: BloodseekerEngine, expr: str, options: LiteralTargetOptions) -> LiteralTargets {
-    let concrete: Vec<(str, bool)> = []
-    for i in 0..e.indices.len() {
-        concrete.push((e.indices[i].name.clone(), e.indices[i].closed))
-    }
-    let nonconcrete: Vec<str> = []
-    for a in e.cm.cluster.aliases {
-        nonconcrete.push(a.alias.clone())
-    }
-    for d in e.cm.cluster.data_streams {
-        nonconcrete.push(d.name.clone())
-    }
-    classify_literal_targets(expr, options, concrete, nonconcrete)
-}
 
-/// Classifies `expr` against the published view's exact index, alias and stream state,
-/// for the split-server read paths that resolve through the view instead of the engine.
-pub fn literal_targets_view(v: View, expr: str, options: LiteralTargetOptions) -> LiteralTargets {
-    let concrete: Vec<(str, bool)> = []
-    for i in 0..v.indices.len() {
-        let name = ""
-        let closed = false
-        std.sync.Shared.with(v.indices[i], { x =>
-            name = x.name.clone()
-            closed = x.closed
-        })
-        concrete.push((name.clone(), closed))
-    }
-    let nonconcrete: Vec<str> = []
-    for a in v.cluster.aliases {
-        nonconcrete.push(a.alias.clone())
-    }
-    for d in v.cluster.data_streams {
-        nonconcrete.push(d.name.clone())
-    }
-    classify_literal_targets(expr, options, concrete, nonconcrete)
-}
 
-/// The core classification over a snapshot: `concrete` holds each index name and whether
-/// it is closed, `nonconcrete` the alias and data-stream names. Any part that is not a
-/// plain literal, or that names an alias or a data stream, defers the entire expression
-/// before any error below is produced.
-priv fn classify_literal_targets(expr: str, options: LiteralTargetOptions, concrete: Vec<(str, bool)>, nonconcrete: Vec<str>) -> LiteralTargets {
-    let open: Vec<str> = []
-    let first_missing: Option<str> = .None
-    let first_closed: Option<str> = .None
-    for raw in expr.split(",") {
-        let part = raw.trim().clone()
-        if !plain_literal(part, raw) {
-            return .Defer
-        }
-        if nonconcrete.contains(part.clone()) {
-            return .Defer
-        }
-        let found: Option<u64> = .None
-        for i in 0..concrete.len() {
-            if concrete[i].0 == part {
-                found = .Some(i)
-            }
-        }
-        match found {
-            .Some(i) => {
-                if concrete[i].1 {
-                    if first_closed is .None {
-                        first_closed = .Some(part.clone())
-                    }
-                } else if !open.contains(part.clone()) {
-                    open.push(part.clone())
-                }
-            },
-            .None => {
-                if first_missing is .None {
-                    first_missing = .Some(part.clone())
-                }
-            },
-        }
-    }
-    literal_decision(options, move open, first_missing, first_closed)
-}
 
 /// The measured outcome for one plain literal list: missing outranks closed in either
 /// order, and `ignore_unavailable` filters both away.
@@ -252,7 +171,7 @@ pub fn literal_targets_engine_direct(e: BloodseekerEngine, expr: str, q: Vec<(st
                     if first_closed is .None {
                         first_closed = .Some(part.clone())
                     }
-                } else if !open.contains(part.clone()) {
+                } else if !open.contains(part) {
                     open.push(part.clone())
                 }
             },
@@ -302,7 +221,7 @@ pub fn literal_targets_view_direct(v: View, expr: str, q: Vec<(str, str)>, defer
                     if first_closed is .None {
                         first_closed = .Some(part.clone())
                     }
-                } else if !open.contains(part.clone()) {
+                } else if !open.contains(part) {
                     open.push(part.clone())
                 }
             },
@@ -539,7 +458,7 @@ fn literal_targets_engine_msearch(e: BloodseekerEngine, target: MsearchTarget, o
                             if first_closed is .None {
                                 first_closed = .Some(part.clone())
                             }
-                        } else if !open.contains(part.clone()) {
+                        } else if !open.contains(part) {
                             open.push(part.clone())
                         }
                     },
@@ -598,7 +517,7 @@ fn literal_targets_engine_msearch(e: BloodseekerEngine, target: MsearchTarget, o
                                     if first_closed is .None {
                                         first_closed = .Some(part.clone())
                                     }
-                                } else if !open.contains(part.clone()) {
+                                } else if !open.contains(part) {
                                     open.push(part.clone())
                                 }
                             },
@@ -654,7 +573,7 @@ fn literal_targets_view_msearch(v: View, target: MsearchTarget, options: Literal
                             if first_closed is .None {
                                 first_closed = .Some(part.clone())
                             }
-                        } else if !open.contains(part.clone()) {
+                        } else if !open.contains(part) {
                             open.push(part.clone())
                         }
                     },
@@ -715,7 +634,7 @@ fn literal_targets_view_msearch(v: View, target: MsearchTarget, options: Literal
                                     if first_closed is .None {
                                         first_closed = .Some(part.clone())
                                     }
-                                } else if !open.contains(part.clone()) {
+                                } else if !open.contains(part) {
                                     open.push(part.clone())
                                 }
                             },

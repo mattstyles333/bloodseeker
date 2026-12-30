@@ -707,9 +707,9 @@ fn build_filter(kind: str, p: seeker_core.JsonVal, tokenizer: Tokenizer, prior: 
     let out: TokenFilter = match kind {
         "lowercase" => .Lowercase,
         "uppercase" => .Uppercase,
-        "asciifolding" => .AsciiFolding { preserve: p_bool(p, "preserve_original", false) },
+        "asciifolding" => .AsciiFolding { preserve: seeker_core.bool_of(p, "preserve_original", false) },
         "stop" => {
-            let fold = p_bool(p, "ignore_case", false)
+            let fold = seeker_core.bool_of(p, "ignore_case", false)
             .Stop { words: word_set(stopword_list(p, "_english_")?, fold), fold }
         },
         "porter_stem" | "english" => .Porter { lucene: true },
@@ -728,39 +728,39 @@ fn build_filter(kind: str, p: seeker_core.JsonVal, tokenizer: Tokenizer, prior: 
             if min < 2 || max < min || max > 32 {
                 fail seeker_core.SeekerError.bad_request("need 2 <= min_shingle_size <= max_shingle_size <= 32")
             }
-            .Shingle { min, max, unigrams: p_bool(p, "output_unigrams", true), separator: p_str(p, "token_separator", " "), filler: p_str(p, "filler_token", "_") }
+            .Shingle { min, max, unigrams: seeker_core.bool_of(p, "output_unigrams", true), separator: p_str(p, "token_separator", " "), filler: p_str(p, "filler_token", "_") }
         },
         "ngram" | "nGram" | "edge_ngram" | "edgeNGram" => {
             let (min, max) = gram_bounds(p, 1, 2)?
-            .NGram { min, max, edge: kind == "edge_ngram" || kind == "edgeNGram", preserve: p_bool(p, "preserve_original", false) }
+            .NGram { min, max, edge: kind == "edge_ngram" || kind == "edgeNGram", preserve: seeker_core.bool_of(p, "preserve_original", false) }
         },
         "length" => .Length { min: p_u64(p, "min", 0)?, max: p_u64(p, "max", 1000000000)? },
         "truncate" => .Truncate { length: p_u64(p, "length", 10)? },
         "trim" => .Trim,
-        "unique" => .Unique { same_position: p_bool(p, "only_on_same_position", false) },
+        "unique" => .Unique { same_position: seeker_core.bool_of(p, "only_on_same_position", false) },
         "reverse" => .Reverse,
         "word_delimiter" | "word_delimiter_graph" => .Delimiter {
             options: WordDelimiter {
-                words: p_bool(p, "generate_word_parts", true),
-                numbers: p_bool(p, "generate_number_parts", true),
-                cat_words: p_bool(p, "catenate_words", false),
-                cat_numbers: p_bool(p, "catenate_numbers", false),
-                cat_all: p_bool(p, "catenate_all", false),
-                on_case: p_bool(p, "split_on_case_change", true),
-                on_numerics: p_bool(p, "split_on_numerics", true),
-                preserve: p_bool(p, "preserve_original", false),
-                possessive: p_bool(p, "stem_english_possessive", true),
+                words: seeker_core.bool_of(p, "generate_word_parts", true),
+                numbers: seeker_core.bool_of(p, "generate_number_parts", true),
+                cat_words: seeker_core.bool_of(p, "catenate_words", false),
+                cat_numbers: seeker_core.bool_of(p, "catenate_numbers", false),
+                cat_all: seeker_core.bool_of(p, "catenate_all", false),
+                on_case: seeker_core.bool_of(p, "split_on_case_change", true),
+                on_numerics: seeker_core.bool_of(p, "split_on_numerics", true),
+                preserve: seeker_core.bool_of(p, "preserve_original", false),
+                possessive: seeker_core.bool_of(p, "stem_english_possessive", true),
                 graph: kind == "word_delimiter_graph",
                 protected: word_set(p_list(p, "protected_words"), false),
             },
         },
         "elision" => {
-            let fold = p_bool(p, "articles_case", false)
+            let fold = seeker_core.bool_of(p, "articles_case", false)
             .Elision { articles: word_set(words_param(p, "articles", "l m t qu n s j d c lorsqu puisqu jusqu quoiqu"), fold), fold }
         },
-        "pattern_replace" => .PatternReplace { pattern: compile_replace(p_str(p, "pattern", ""), p_str(p, "flags", ""))?, replacement: p_str(p, "replacement", ""), all: p_bool(p, "all", true) },
+        "pattern_replace" => .PatternReplace { pattern: compile_replace(p_str(p, "pattern", ""), p_str(p, "flags", ""))?, replacement: p_str(p, "replacement", ""), all: seeker_core.bool_of(p, "all", true) },
         "keep" => {
-            let fold = p_bool(p, "keep_words_case", false)
+            let fold = seeker_core.bool_of(p, "keep_words_case", false)
             .Keep { words: word_set(p_list(p, "keep_words"), fold), fold }
         },
         "keep_types" => .KeepTypes { types: word_set(p_list(p, "types"), false), include: p_str(p, "mode", "include") != "exclude" },
@@ -770,7 +770,7 @@ fn build_filter(kind: str, p: seeker_core.JsonVal, tokenizer: Tokenizer, prior: 
             if encoder != "soundex" && encoder != "metaphone" && encoder != "double_metaphone" && encoder != "beider_morse" {
                 fail seeker_core.SeekerError.bad_request("unsupported phonetic encoder [$encoder]")
             }
-            .Phonetic { encoder, replace: p_bool(p, "replace", true) }
+            .Phonetic { encoder, replace: seeker_core.bool_of(p, "replace", true) }
         },
         "fingerprint" => .Fingerprint { separator: p_str(p, "separator", " "), max_size: p_u64(p, "max_output_size", 255)? },
         "flatten_graph" => .Identity,
@@ -802,8 +802,8 @@ fn build_synonyms(p: seeker_core.JsonVal, tokenizer: Tokenizer, prior: Vec<Token
         fail seeker_core.SeekerError.bad_request("only inline Solr-format synonyms are supported")
     }
     let out = Synonyms { by_first: Map.new() }
-    let expand_all = p_bool(p, "expand", true)
-    let lenient = p_bool(p, "lenient", false)
+    let expand_all = seeker_core.bool_of(p, "expand", true)
+    let lenient = seeker_core.bool_of(p, "lenient", false)
     for rule in p_list(p, "synonyms") {
         if rule.trim().is_empty() || rule.trim().starts_with("#") {
             continue

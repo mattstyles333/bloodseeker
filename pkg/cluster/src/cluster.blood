@@ -18,7 +18,7 @@ priv fn raft_peers(config: seeker_core.NodeConfig) -> Vec<str> {
     let own: Vec<str> = ["${config.http_host}:$port", "${config.node_name}:$port", "${config.node_id}:$port"]
     let out: Vec<str> = []
     for seed in config.seed_hosts {
-        if !own.contains(seed.clone()) {
+        if !own.contains(seed) {
             out.push(seed.clone())
         }
     }
@@ -61,7 +61,6 @@ pub fn ClusterManager.open(config: seeker_core.NodeConfig) -> ClusterManager nee
     cm
 }
 
-pub fn ClusterManager.state(cm: ClusterManager) -> seeker_core.ClusterState { cm.cluster.clone() }
 
 pub fn ClusterManager.save_state(cm: ClusterManager) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     write_json_file(state_dir(cm.config), "cluster.json", cluster_state_to_storage_json(cm.cluster))?
@@ -103,11 +102,6 @@ pub fn ClusterManager.raft_append_reply(mut cm: ClusterManager, from: str, resp:
     out
 }
 
-pub fn ClusterManager.raft_propose(mut cm: ClusterManager, cmd: seeker_core.JsonVal) -> (u64, Vec<(str, AppendReq)>) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
-    let out = cm.raft.propose(cmd)?
-    cm.save_raft()?
-    out
-}
 
 priv fn holds_data(n: seeker_core.NodeInfo) -> bool {
     n.alive && (n.roles.is_empty() || n.roles.contains("data"))
@@ -158,9 +152,6 @@ pub fn ClusterManager.allocate_index_shards(mut cm: ClusterManager, index: str, 
     cm.cluster.version += 1
 }
 
-pub fn ClusterManager.allocate_shards(mut cm: ClusterManager, index: str, num_shards: u32, num_replicas: u32) {
-    cm.allocate_index_shards(index, num_shards, num_replicas)
-}
 
 /// Resizes an index's replica routes in place, preserving primaries and assigned replicas.
 /// Returns `true` if `cm.cluster` was modified (missing routes, mismatched counts, or missing
@@ -356,44 +347,6 @@ pub fn ClusterManager.register_peer(mut cm: ClusterManager, node: seeker_core.No
     cm.cluster.version += 1
 }
 
-/// Marks a node dead, promotes a surviving replica where it held a primary and reallocates.
-pub fn ClusterManager.node_left(mut cm: ClusterManager, node_id: str) {
-    for i in 0..cm.cluster.nodes.len() {
-        if cm.cluster.nodes[i].node_id == node_id {
-            let n = cm.cluster.nodes[i].clone()
-            n.alive = false
-            cm.cluster.nodes[i] = n
-        }
-    }
-    let count = cm.cluster.routing.len()
-    for i in 0..count {
-        let lost = cm.cluster.routing[i].clone()
-        if lost.node_id != node_id {
-            continue
-        }
-        if lost.primary {
-            for j in 0..count {
-                let other = cm.cluster.routing[j].clone()
-                if !other.primary && other.index == lost.index && other.shard_id == lost.shard_id && other.node_id != node_id && other.state == "STARTED" {
-                    other.primary = true
-                    cm.cluster.routing[j] = other
-                    lost.primary = false
-                    break
-                }
-            }
-        }
-        // A primary with no started replica keeps its node: an empty copy would lose its data.
-        if lost.primary {
-            lost.state = "UNASSIGNED"
-        } else {
-            lost.node_id = ""
-            lost.state = "UNASSIGNED"
-        }
-        cm.cluster.routing[i] = lost
-    }
-    assign_unassigned(mut cm)
-    cm.cluster.version += 1
-}
 
 priv fn index_selected(filter: Option<str>, index: str) -> bool {
     let .Some(f) = filter else { return true }
@@ -584,11 +537,6 @@ pub fn ClusterManager.cluster_state_json(cm: ClusterManager, metrics: str) -> se
     seeker_core.json_obj(move out)
 }
 
-pub fn ClusterManager.nodes_info_json(cm: ClusterManager) -> seeker_core.JsonVal {
-    let nodes = alive_nodes_json(cm.cluster)
-    let total = (nodes.as_object() ?? []).len()
-    seeker_core.json_obj([("_nodes", seeker_core.json_obj([("total", num_json(total)), ("successful", num_json(total)), ("failed", num_json(0))])), ("cluster_name", seeker_core.json_str(cm.cluster.cluster_name)), ("nodes", nodes)])
-}
 
 /// Explains `{index, shard, primary}`, or the first unassigned copy when the body is empty.
 pub fn ClusterManager.allocation_explain_json(cm: ClusterManager, body: seeker_core.JsonVal) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
@@ -612,15 +560,11 @@ pub fn ClusterManager.allocation_explain_json(cm: ClusterManager, body: seeker_c
     fail seeker_core.SeekerError.bad_request("unable to find a matching shard to explain")
 }
 
-pub fn ClusterManager.scroll_open(mut cm: ClusterManager, move full: seeker_core.SearchResponse, page_size: u64, keep_alive_ms: i64, now_ms: i64) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
-    cm.scrolls.open(move full, page_size, keep_alive_ms, now_ms)?
-}
 
 pub fn ClusterManager.scroll_next(mut cm: ClusterManager, id: str, keep_alive_ms: Option<i64>, now_ms: i64) -> seeker_core.SearchResponse fails { seeker_core.SeekerError } {
     cm.scrolls.next(id, keep_alive_ms, now_ms)?
 }
 
-pub fn ClusterManager.scroll_clear(mut cm: ClusterManager, id: str) -> bool { cm.scrolls.clear(id) }
 
 pub fn ClusterManager.scroll_clear_count(mut cm: ClusterManager, id: str) -> u64 { cm.scrolls.clear_count(id) }
 

@@ -15,9 +15,6 @@ pub fn BloodseekerEngine.index_json_q(e: BloodseekerEngine, expr: str, q: Vec<(s
     jo(move out)
 }
 
-pub fn BloodseekerEngine.index_json(e: BloodseekerEngine, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    e.index_json_q(expr, [])?
-}
 
 /// Keyed by concrete index name, also when `expr` is an alias.
 pub fn BloodseekerEngine.mapping_json_q(e: BloodseekerEngine, expr: str, q: Vec<(str, str)>) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
@@ -30,10 +27,6 @@ pub fn BloodseekerEngine.mapping_json_q(e: BloodseekerEngine, expr: str, q: Vec<
     jo(move out)
 }
 
-/// Keyed by concrete index name, also when `expr` is an alias.
-pub fn BloodseekerEngine.mapping_json(e: BloodseekerEngine, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    e.mapping_json_q(expr, [])?
-}
 
 pub fn BloodseekerEngine.settings_of(e: BloodseekerEngine, i: u64) -> seeker_core.JsonVal {
     settings_body(e.indices[i].settings, e.indices[i].uuid, e.indices[i].created_ms, e.indices[i].name)
@@ -460,14 +453,6 @@ priv fn shards_ok(n: u64) -> seeker_core.JsonVal {
     jo([("total", ju(n)), ("successful", ju(n)), ("failed", ji(0))])
 }
 
-priv fn BloodseekerEngine.has_unrefreshed(e: BloodseekerEngine, i: u64) -> bool {
-    for s in 0..e.indices[i].shards.len() {
-        if e.indices[i].shards[s].dirty {
-            return true
-        }
-    }
-    false
-}
 
 fn BloodseekerEngine.pin_unavailable(e: BloodseekerEngine, i: u64) -> seeker_core.SeekerError {
     let name = e.indices[i].name.clone()
@@ -528,7 +513,7 @@ pub fn BloodseekerEngine.maintain(mut e: BloodseekerEngine, expr: str, op: str, 
         }
         count += e.indices[i].shards.len()
         // Nothing to make searchable: keeping the generation keeps every cached reply.
-        if op == "_refresh" && !e.has_unrefreshed(i) {
+        if op == "_refresh" && !index_dirty(e, i) {
             publishing.push(i)
             continue
         }
@@ -586,9 +571,6 @@ pub fn BloodseekerEngine.stats_json_q(e: BloodseekerEngine, expr: str, q: Vec<(s
     stats_body(rows)
 }
 
-pub fn BloodseekerEngine.stats_json(e: BloodseekerEngine, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    e.stats_json_q(expr, [])?
-}
 
 /// What `_stats` reports about one index.
 struct IndexFigures {
@@ -651,9 +633,6 @@ pub fn BloodseekerEngine.segments_json_q(e: BloodseekerEngine, expr: str, q: Vec
     jo([("_shards", shards_ok(count)), ("indices", jo(move indices))])
 }
 
-pub fn BloodseekerEngine.segments_json(e: BloodseekerEngine, expr: str) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    e.segments_json_q(expr, [])?
-}
 
 priv fn collect_caps(fields: Vec<seeker_core.FieldMapping>, prefix: str, patterns: str, mut out: seeker_core.JsonVal) {
     for f in fields {

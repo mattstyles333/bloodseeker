@@ -218,14 +218,6 @@ priv fn mget_version_walk_number(mut out: Option<i64>, name: str, v: seeker_core
     }
 }
 
-/// Converts one parsed `version` value from the tree: null and empty traversals are absent,
-/// arrays keep the last scalar, floats truncate, and numeric strings parse exactly (including
-/// decimal and exponent forms) before truncating toward zero.
-pub fn mget_version_number(v: seeker_core.JsonVal) -> Option<i64> fails { seeker_core.SeekerError } {
-    let out: Option<i64> = .None
-    mget_version_walk_number(mut out, "version", v, false)?
-    move out
-}
 
 /// Refuses every `version` scalar the raw selector scan refuses, except a float's range:
 /// the parsed tree has lost the exact numeric token a range error must quote, so the raw
@@ -277,13 +269,6 @@ priv fn mget_version_walk_type(mut out: Option<str>, name: str, v: seeker_core.J
     }
 }
 
-/// Validates one parsed `version_type` value: null and empty traversals are absent, arrays keep
-/// the last scalar, and only the four lowercase reference selectors are accepted.
-pub fn mget_version_type(v: seeker_core.JsonVal) -> Option<str> fails { seeker_core.SeekerError } {
-    let out: Option<str> = .None
-    mget_version_walk_type(mut out, "version_type", v, false)?
-    move out
-}
 
 /// Refuses every `version_type` scalar the raw selector scan refuses, except a float's:
 /// the parsed tree has lost the exact numeric token the error must quote, so the raw scan
@@ -293,119 +278,7 @@ pub fn mget_version_check_type(v: seeker_core.JsonVal) fails { seeker_core.Seeke
     mget_version_walk_type(mut out, "version_type", v, true)?
 }
 
-/// Unified tree walker mirroring `scan_mget_entry_walk` and `mget_entry_walk`/`mget_object_walk`.
-priv fn walk_mget_entry_tree(current: str, v: seeker_core.JsonVal, assign: bool, mut version: Option<i64>, mut version_type: str) -> str fails { seeker_core.SeekerError } {
-    match v {
-        .Null => current.clone(),
-        .Array { items } => {
-            if !assign && (current == "_source" || current == "stored_fields") {
-                return current.clone()
-            }
-            let next = current.clone()
-            for item in items {
-                if assign {
-                    next = walk_mget_entry_tree(next, item, true, mut version, mut version_type)?
-                } else {
-                    let _ = walk_mget_entry_tree(current, item, false, mut version, mut version_type)?
-                }
-            }
-            next
-        },
-        .Object { fields } => {
-            if !assign {
-                if current == "_source" {
-                    return current.clone()
-                }
-                for f in fields {
-                    let _ = walk_mget_entry_tree(f.0, f.1, false, mut version, mut version_type)?
-                }
-                return current.clone()
-            }
-            let next = current.clone()
-            for f in fields {
-                next = walk_mget_entry_tree(f.0, f.1, true, mut version, mut version_type)?
-            }
-            next
-        },
-        .Int { val } => {
-            if current == "version" {
-                if assign {
-                    version = .Some(val)
-                }
-            } else if current == "version_type" {
-                let text: str = v.to_json()
-                fail mget_version_type_error(text)
-            }
-            current.clone()
-        },
-        .Float { val } => {
-            if current == "version" {
-                let parsed = mget_version_float(val)?
-                if assign {
-                    version = .Some(parsed)
-                }
-            } else if current == "version_type" {
-                let text: str = v.to_json()
-                fail mget_version_type_error(text)
-            }
-            current.clone()
-        },
-        .Str { val } => {
-            if current == "version" {
-                let parsed = mget_version_decimal(val, false)?
-                if assign {
-                    version = .Some(parsed)
-                }
-            } else if current == "version_type" {
-                if val != "internal" && val != "external" && val != "external_gt" && val != "external_gte" {
-                    fail mget_version_type_error(val)
-                }
-                if assign {
-                    version_type = val.clone()
-                }
-            }
-            current.clone()
-        },
-        .Bool { val } => {
-            if current == "version" {
-                let token: str = if val { "VALUE_TRUE" } else { "VALUE_FALSE" }
-                fail seeker_core.SeekerError.new(400, "json_parse_exception", "Current token ($token) not numeric, can not use numeric value accessors")
-            } else if current == "version_type" {
-                let text: str = v.to_json()
-                fail mget_version_type_error(text)
-            }
-            current.clone()
-        },
-    }
-}
 
-/// The read-only selector of one parsed `_mget` item. Fields are read in wire order so invalid
-/// `version` and `version_type` keep the entry parser's error priority. Prefer the raw-body
-/// `mget_version_selectors` when the request bytes are available; this tree path refuses
-/// boundary floats whose original numeric token is no longer present.
-pub fn mget_version_selector(item: seeker_core.JsonVal) -> MgetVersion fails { seeker_core.SeekerError } {
-    let version: Option<i64> = .None
-    let version_type = "internal"
-    for field in fields_of(item) {
-        let name: str = field.0.clone()
-        let val = field.1.clone()
-        if val is .Null {
-            continue
-        }
-        if name == "_source" {
-            continue
-        }
-        if val is .Object { .. } {
-            let _ = walk_mget_entry_tree(name, val, false, mut version, mut version_type)?
-            continue
-        }
-        if name == "stored_fields" {
-            continue
-        }
-        let _ = walk_mget_entry_tree(name, val, true, mut version, mut version_type)?
-    }
-    MgetVersion { version, version_type }
-}
 
 /// Unified raw JSON entry walker mirroring `mget_entry_walk` and `mget_object_walk`:
 /// preserves exact numeric tokens, handles cross-field extraction, propagates effective field
@@ -655,14 +528,6 @@ priv fn mget_version_equal(wanted: i64, current: u64) -> bool {
     wanted.to_u64() == current
 }
 
-/// Whether the selector accepts a live hit. A missing selector or no live hit (missing or
-/// deleted document) never conflicts; every accepted version type compares equal only.
-pub fn mget_version_matches(selector: MgetVersion, live_version: Option<u64>) -> bool {
-    let _ = selector.version_type
-    let .Some(wanted) = selector.version else { return true }
-    let .Some(current) = live_version else { return true }
-    mget_version_equal(wanted, current)
-}
 
 /// The ordered item error object when a selector conflicts with a live hit, or `.None` when no
 /// check runs, the document is missing/deleted, or the versions equal. `hit` must carry the

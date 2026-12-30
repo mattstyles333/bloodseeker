@@ -138,17 +138,6 @@ priv fn effective_field(f: SearchFields, field: str) -> Option<(str, seeker_core
     .Some((field.clone(), found.clone()))
 }
 
-/// The name and definition a referenced field stands for, following one field alias.
-priv fn SearchFields.resolve(f: SearchFields, field: str) -> (str, Option<seeker_core.FieldMapping>) fails { seeker_core.SeekerError } {
-    let def = f.found.lookup(field)
-    if def is .Some(alias) && alias.field_type == .Alias {
-        if f.found.lookup(alias.alias_path) is .Some(target) && target.field_type != .Alias {
-            return (alias.alias_path.clone(), .Some(target.clone()))
-        }
-        fail seeker_core.SeekerError.bad_request("field alias [$field] does not resolve to a mapped field")
-    }
-    (field.clone(), def)
-}
 
 /// Fails when a shard maps a preflighted field differently from the index's effective mapping.
 priv fn verify_fields<R: ?Discard + seeker_core.ShardReader>(f: SearchFields, r: R) -> () fails { seeker_core.SeekerError } {
@@ -289,25 +278,4 @@ pub fn SearchFields.check_simple(f: SearchFields, req: seeker_core.SearchRequest
     .Some(move rejection)
 }
 
-/// The index's sort option refusal of `req`, if any: a top-level mapped field key whose
-/// options its effective mapping rejects. Call after `add` and every `observe`. A malformed
-/// sort or unresolved alias fails; every other error is fatal and takes precedence.
-pub fn SearchFields.check(f: SearchFields, req: seeker_core.SearchRequest) -> Option<seeker_core.SeekerError> fails { seeker_core.SeekerError } {
-    if req.knn is .Some(_) || req.hybrid is .Some(_) {
-        return .None
-    }
-    let rejection: Option<seeker_core.SeekerError> = .None
-    for spec in req.sort {
-        let k = sort_key(spec)?
-        if k.kind != "field" || !k.scopes.is_empty() {
-            continue
-        }
-        let (name, def) = f.resolve(k.field)?
-        // A shard checks fielddata before options; leave that refusal to execution.
-        if def is .Some(m) && rejection is .None && fielddata_rejection(m, name) is .None {
-            rejection = option_rejection(.Some(m.field_type), spec)
-        }
-    }
-    rejection
-}
 

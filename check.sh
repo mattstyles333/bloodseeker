@@ -5,6 +5,12 @@ cd "$(dirname "$0")"
 
 ./tools/blood.sh check .
 ./tools/blood.sh lint .
+if command -v bandage >/dev/null 2>&1; then
+  bandage .
+  bandage lint .
+else
+  echo "note: bandage not found on PATH; skipping bandage checks" >&2
+fi
 
 mkdir -p build
 ./tools/blood.sh build --release --opt 3 --lto thin seeker_cli.main -o build/bloodseeker

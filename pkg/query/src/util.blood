@@ -35,14 +35,6 @@ priv fn opt_str(v: seeker_core.JsonVal, key: str, fallback: str) -> str {
     scalar_text(x)
 }
 
-priv fn opt_bool(v: seeker_core.JsonVal, key: str, fallback: bool) -> bool {
-    let .Some(x) = v.get(key) else { return fallback }
-    match x {
-        .Bool { val } => val,
-        .Str { val } => val == "true",
-        _ => fallback,
-    }
-}
 
 /// An array's items, or a single value as a list of one; missing is empty.
 priv fn list_of(v: Option<seeker_core.JsonVal>) -> Vec<seeker_core.JsonVal> {
@@ -63,20 +55,12 @@ priv fn strings_in(v: Option<seeker_core.JsonVal>) -> Vec<str> {
     out
 }
 
-/// Byte offset just past the character starting at `at`.
-priv fn next_boundary(s: str, at: u64) -> u64 {
-    let i = at + 1
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1
-    }
-    i
-}
 
 priv fn chars_of(s: str) -> Vec<u32> {
     let out: Vec<u32> = []
     let at: u64 = 0
     while at < s.len() {
-        let end = next_boundary(s, at)
+        let end = seeker_core.next_char_boundary(s, at)
         let code: u32 = 0
         for i in at..end {
             code = code * 64 + s.byte(i).to_u32()
@@ -93,10 +77,10 @@ pub fn glob_match(pattern: str, text: str) -> bool {
     let wild: Vec<u8> = []
     let at: u64 = 0
     while at < pattern.len() {
-        let end = next_boundary(pattern, at)
+        let end = seeker_core.next_char_boundary(pattern, at)
         let c = pattern.byte(at)
         if c == '\\' && end < pattern.len() {
-            let after = next_boundary(pattern, end)
+            let after = seeker_core.next_char_boundary(pattern, end)
             pat.push(pattern[end..after].clone())
             wild.push(0)
             at = after
@@ -111,7 +95,7 @@ pub fn glob_match(pattern: str, text: str) -> bool {
     let star: u64 = pat.len()
     let resume: u64 = 0
     while t < text.len() {
-        let end = next_boundary(text, t)
+        let end = seeker_core.next_char_boundary(text, t)
         if p < pat.len() && wild[p] == 1 {
             star = p
             resume = t
@@ -121,7 +105,7 @@ pub fn glob_match(pattern: str, text: str) -> bool {
             t = end
         } else if star < pat.len() {
             p = star + 1
-            resume = next_boundary(text, resume)
+            resume = seeker_core.next_char_boundary(text, resume)
             t = resume
         } else {
             return false
@@ -177,7 +161,7 @@ priv fn prefix_bytes(s: str, chars: u64) -> u64 {
     let at: u64 = 0
     let left = chars
     while left > 0 && at < s.len() {
-        at = next_boundary(s, at)
+        at = seeker_core.next_char_boundary(s, at)
         left -= 1
     }
     at

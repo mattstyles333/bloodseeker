@@ -8,17 +8,6 @@ enum MgetPrepared {
     Reply { out: HttpResponseData },
 }
 
-/// Whether every byte is JSON whitespace. Unlike `parse_body`, an empty `_mget` body is not
-/// an empty object and a whitespace-only body reaches the reference parser's null token.
-priv fn mget_blank(bytes: [u8]) -> bool {
-    for i in 0..bytes.len() {
-        let c = bytes[i]
-        if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
-            return false
-        }
-    }
-    true
-}
 
 /// Whether a byte is an RFC 9110 §5.6.2 `tchar` token character.
 priv fn is_media_tchar(c: u8) -> bool {
@@ -85,16 +74,6 @@ fn mget_whitespace_body() -> seeker_core.SeekerError {
     seeker_core.SeekerError.parse_error("unexpected token [null], expected [START_OBJECT]")
 }
 
-/// The last value of a URL key.
-priv fn mget_last_query(q: Vec<(str, str)>, key: str) -> Option<str> {
-    let out: Option<str> = .None
-    for p in q {
-        if p.0 == key {
-            out = .Some(p.1.clone())
-        }
-    }
-    out
-}
 
 /// Parses a `Content-Type` header for `_mget` via `bulk_media.blood`'s quote-aware parser.
 priv fn mget_parse_content_type(raw: str) -> MediaHeader fails { seeker_core.SeekerError } {
@@ -188,7 +167,7 @@ fn mget_prepared(c: Call, body: [u8], external_http: bool) -> MgetPrepared fails
         } else if external_http {
             return .Reply { out: mget_unsupported_media("") }
         }
-        if mget_blank(body) {
+        if is_blank_bytes(body) {
             fail mget_whitespace_body()
         }
         let buf = std.bytes.Bytes.new()
@@ -197,10 +176,10 @@ fn mget_prepared(c: Call, body: [u8], external_http: bool) -> MgetPrepared fails
         let parsed = parse_mget_body(bytes.view_of())?
         return .Ready { body: parsed, from_source: false, raw: move bytes }
     }
-    let .Some(source) = mget_last_query(c.q, "source") else {
+    let .Some(source) = last_param(c.q, "source") else {
         fail mget_body_required()
     }
-    let .Some(source_type) = mget_last_query(c.q, "source_content_type") else {
+    let .Some(source_type) = last_param(c.q, "source_content_type") else {
         fail mget_source_required()
     }
     let src_parsed: Result<MediaHeader, seeker_core.SeekerError> = try parse_media_header(source_type)
@@ -226,7 +205,7 @@ fn mget_prepared(c: Call, body: [u8], external_http: bool) -> MgetPrepared fails
         fail mget_source_unknown(source_type)
     }
     let bytes = std.bytes.of_str(source)
-    if mget_blank(bytes.view_of()) {
+    if is_blank_bytes(bytes.view_of()) {
         fail mget_whitespace_body()
     }
     let parsed = parse_mget_body(bytes.view_of())?

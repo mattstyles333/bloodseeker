@@ -6,7 +6,7 @@ priv const PROCESSOR_TYPES: str = " set remove rename copy append lowercase uppe
 priv fn source_of(doc: seeker_core.JsonVal, field: str, cfg: seeker_core.JsonVal) -> Option<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
     let v = read(doc, field) ?? seeker_core.json_null()
     if v.is_null() {
-        if flag(cfg, "ignore_missing", false) {
+        if seeker_core.bool_of(cfg, "ignore_missing", false) {
             return .None
         }
         fail bad("field [$field] is null or not present in the document")
@@ -37,7 +37,7 @@ priv fn scalar_string(kind: str, s: str, cfg: seeker_core.JsonVal) -> seeker_cor
     } else {
         let parts = split_regex(s, need_str(cfg, "separator")?)?
         let keep = parts.len()
-        if !flag(cfg, "preserve_trailing", false) {
+        if !seeker_core.bool_of(cfg, "preserve_trailing", false) {
             while keep > 0 && parts[keep - 1].is_empty() {
                 keep -= 1
             }
@@ -293,7 +293,7 @@ priv fn fingerprint(cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal) fail
         if read(doc, f) is .Some(v) {
             seen += 1
             joined.push("|$f|${v.to_json()}")
-        } else if !flag(cfg, "ignore_missing", false) {
+        } else if !seeker_core.bool_of(cfg, "ignore_missing", false) {
             fail bad("field [$f] not present as part of path [$f]")
         }
     }
@@ -435,7 +435,7 @@ priv fn apply(kind: str, cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal,
     if kind == "set" {
         let field = render(need_str(cfg, "field")?, doc)
         let existing = read(doc, field) ?? seeker_core.json_null()
-        if !flag(cfg, "override", true) && !existing.is_null() {
+        if !seeker_core.bool_of(cfg, "override", true) && !existing.is_null() {
             return
         }
         let value = seeker_core.json_null()
@@ -445,14 +445,14 @@ priv fn apply(kind: str, cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal,
             let .Some(raw) = cfg.get("value") else { fail bad("[value] required property is missing") }
             value = render_value(raw, doc)?
         }
-        if flag(cfg, "ignore_empty_value", false) && text(value).is_empty() {
+        if seeker_core.bool_of(cfg, "ignore_empty_value", false) && text(value).is_empty() {
             return
         }
         write(mut doc, field, move value)?
     } else if kind == "remove" {
         for raw in need_list(cfg, "field")? {
             let field = render(raw, doc)
-            if !drop_path(mut doc, field) && !flag(cfg, "ignore_missing", false) {
+            if !drop_path(mut doc, field) && !seeker_core.bool_of(cfg, "ignore_missing", false) {
                 fail bad("field [$field] not present as part of path [$field]")
             }
         }
@@ -461,13 +461,13 @@ priv fn apply(kind: str, cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal,
         let field = render(need_str(cfg, source)?, doc)
         let target = render(need_str(cfg, "target_field")?, doc)
         let .Some(v) = read(doc, field) else {
-            if flag(cfg, "ignore_missing", false) {
+            if seeker_core.bool_of(cfg, "ignore_missing", false) {
                 return
             }
             fail bad("field [$field] doesn't exist")
         }
         let value = v.clone()
-        let overwrite = flag(cfg, "override", flag(cfg, "override_target", false))
+        let overwrite = seeker_core.bool_of(cfg, "override", seeker_core.bool_of(cfg, "override_target", false))
         if read(doc, target).is_some() && !overwrite {
             fail bad("field [$target] already exists")
         }
@@ -490,7 +490,7 @@ priv fn apply(kind: str, cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal,
             items.push(current.clone())
         }
         let values: Vec<seeker_core.JsonVal> = added.as_array() ?? [added.clone()]
-        let allow = flag(cfg, "allow_duplicates", true)
+        let allow = seeker_core.bool_of(cfg, "allow_duplicates", true)
         for v in values {
             if allow || !contains_value(items, v) {
                 items.push(v.clone())
@@ -556,7 +556,7 @@ priv fn apply(kind: str, cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal,
         for pair in found.1 {
             write(mut doc, pair.0, pair.1.clone())?
         }
-        if flag(cfg, "trace_match", false) {
+        if seeker_core.bool_of(cfg, "trace_match", false) {
             write(mut doc, "_ingest._grok_match_index", seeker_core.json_str("${found.0}"))?
         }
     } else if kind == "dissect" {
@@ -576,7 +576,7 @@ priv fn apply(kind: str, cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal,
         let field = render(need_str(cfg, "field")?, doc)
         let .Some(v) = source_of(doc, field, cfg)? else { return }
         let parsed = seeker_core.JsonVal.parse(text(v))?
-        if flag(cfg, "add_to_root", false) {
+        if seeker_core.bool_of(cfg, "add_to_root", false) {
             let .Some(members) = parsed.as_object() else { fail bad("cannot add non-object to root of document") }
             let merge = str_or(cfg, "add_to_root_conflict_strategy", "replace") == "merge"
             for m in members {
@@ -596,7 +596,7 @@ priv fn apply(kind: str, cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal,
         let field = render(need_str(cfg, "field")?, doc)
         let targets = need_list(cfg, "target_fields")?
         let .Some(v) = source_of(doc, field, cfg)? else { return }
-        let cells = csv_split(string_of(v, field)?, single_byte(cfg, "separator", ",")?, single_byte(cfg, "quote", "\"")?, flag(cfg, "trim", false))?
+        let cells = csv_split(string_of(v, field)?, single_byte(cfg, "separator", ",")?, single_byte(cfg, "quote", "\"")?, seeker_core.bool_of(cfg, "trim", false))?
         for i in 0..targets.len() {
             if i < cells.len() && !cells[i].is_empty() {
                 write(mut doc, targets[i], seeker_core.json_str(cells[i]))?
@@ -611,7 +611,7 @@ priv fn apply(kind: str, cfg: seeker_core.JsonVal, mut doc: seeker_core.JsonVal,
         if !(obj is .Object { .. }) {
             return
         }
-        expand_dots(mut obj, field, flag(cfg, "override", false))?
+        expand_dots(mut obj, field, seeker_core.bool_of(cfg, "override", false))?
         if path.is_empty() {
             doc = obj
         } else {

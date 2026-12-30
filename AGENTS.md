@@ -23,12 +23,15 @@ Also `config/`, `deploy/`, `docs/`. Toolchain pin: `workspace.blood`, `tools/blo
 
 ```sh
 ./tools/blood.sh check . && ./tools/blood.sh lint .   # fast check
+bandage . && bandage lint .                           # supplementary analysis (config: bandage.toml)
 ./tools/blood.sh pkg fetch
 ./tools/blood.sh build seeker_cli.main -o build/bloodseeker
 ./tools/blood.sh build seeker_tear.main -o build/bloodseeker-tear
 ./check.sh                                            # check, lint, build, proofs
 docker build --target prove .
 ```
+
+Notes: `bandage trace --cut <sym>` shows what a symbol deletion affects, and `bandage lint --fix --dry-run .` previews safe lint autofixes. Workspace rules and package layers live in `bandage.toml`.
 
 ## Hard rules
 
