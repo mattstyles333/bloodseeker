@@ -32,7 +32,7 @@ fn SegWriter.create(path: str) -> SegWriter needs { std.sys.Fs } fails { seeker_
     } catch {
         std.sys.IoError { .. } => fail io_fail("create $temp"),
     }
-    let w = SegWriter { fd, buf: std.bytes.Bytes.new(), len: 0 }
+    let w = SegWriter { fd, buf: std.bytes.Bytes.with_capacity(WRITE_BUFFER), len: 0 }
     let magic: Result<(), seeker_core.SeekerError> = try { w.put_str("BSK6")? }
     if magic is .Err(e) {
         SegWriter.discard(move w)
@@ -47,7 +47,7 @@ fn SegWriter.discard(move w: SegWriter) needs { std.sys.Fs } {
     std.sys.Fs.close_quiet(move fd)
 }
 
-fn SegWriter.write(mut w: SegWriter, data: [u8]) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+fn SegWriter.write(w: SegWriter, data: [u8]) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     try {
         std.sys.Fs.write_all(w.fd, data)?
     } catch {
@@ -56,9 +56,9 @@ fn SegWriter.write(mut w: SegWriter, data: [u8]) needs { std.sys.Fs } fails { se
 }
 
 fn SegWriter.flush(mut w: SegWriter) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
-    let pending = std.mem.replace(mut w.buf, std.bytes.Bytes.new())
-    if !pending.is_empty() {
-        w.write(pending.view_of())?
+    if !w.buf.is_empty() {
+        w.write(w.buf.view_of())?
+        w.buf.clear()
     }
 }
 
@@ -141,10 +141,26 @@ fn SegWriter.doc(mut w: SegWriter, mut table: DocTable, d: StoredDoc) needs { st
     table.order.push((d.id.clone(), slot))
 }
 
-/// Adds a document that the writer takes ownership of, reusing `hdr`.
-fn SegWriter.doc_with_buf(mut w: SegWriter, mut table: DocTable, move d: StoredDoc, mut hdr: std.bytes.Bytes) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
-    let slot = write_doc_body(mut w, mut table, d, mut hdr)?
-    table.order.push((move d.id, slot))
+/// Copies a document's raw record payload unchanged, reusing `hdr`.
+fn SegWriter.doc_raw(mut w: SegWriter, mut table: DocTable, doc_id: u32, version: u64, seq_no: u64, primary_term: u64, id_len: u32, routing_len: u32, src_len: u32, payload: [u8], mut hdr: std.bytes.Bytes) -> u32 needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    assert payload.len() == id_len.to_u64() + routing_len.to_u64() + src_len.to_u64()
+    let data_off = w.len
+    hdr.clear()
+    hdr.push_u32_le(doc_id)
+    hdr.push_u32_le(id_len)
+    hdr.push_u32_le(routing_len)
+    hdr.push_u32_le(src_len)
+    hdr.push_u64_le(version)
+    hdr.push_u64_le(seq_no)
+    hdr.push_u64_le(primary_term)
+    hdr.push_u64_le(data_off)
+    let crc = std.hash.crc32c_from(std.hash.crc32c(hdr.view_of()), payload)
+    hdr.push_u32_le(crc)
+    w.put(payload)?
+    table.records.push_bytes(hdr.view_of())
+    let slot = table.ids.len().to_u32()
+    table.ids.push(doc_id)
+    slot
 }
 
 /// Writes the records and the id order; returns where each starts.
@@ -244,10 +260,16 @@ fn put_column(mut b: std.bytes.Bytes, base: u64, c: ColData) -> ColRef {
 
 /// Writes one sealed field and returns where its parts lie.
 fn SegWriter.field(mut w: SegWriter, f: FieldIndex) -> FieldRef needs { std.sys.Fs } fails { seeker_core.SeekerError } {
-    let base = w.len
     // An upper bound for all but long strings and vectors.
     let cap = f.term_bytes.len() + f.term_off.len() * 16 + f.posts.len() + (f.exists.len() + f.len_val.len() * 2) * 4 + (f.ints.len() + f.floats.len() + f.dv_doc_id.len()) * 12 + f.dv.len() * 8
     let b = std.bytes.Bytes.with_capacity(cap)
+    w.field_with_buf(f, mut b)?
+}
+
+/// `field` into a caller-owned buffer that keeps its capacity between fields.
+fn SegWriter.field_with_buf(mut w: SegWriter, f: FieldIndex, mut b: std.bytes.Bytes) -> FieldRef needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    b.clear()
+    let base = w.len
     let out = FieldRef.empty(f.name)
     out.term_count = f.term_count()
     out.posts_raw_len = f.posts.len()
@@ -335,7 +357,6 @@ fn one_each(c: NestedCol) -> bool {
 }
 
 fn SegWriter.table(mut w: SegWriter, t: NestedTable) -> TableRef needs { std.sys.Fs } fails { seeker_core.SeekerError } {
-    let base = w.len
     let cap = t.doc_ids.len() * 12
     for i in 0..t.cols.len() {
         cap += t.cols[i].data.len() * 8
@@ -344,6 +365,13 @@ fn SegWriter.table(mut w: SegWriter, t: NestedTable) -> TableRef needs { std.sys
         }
     }
     let b = std.bytes.Bytes.with_capacity(cap)
+    w.table_with_buf(t, mut b)?
+}
+
+/// `table` into a caller-owned buffer that keeps its capacity between tables.
+fn SegWriter.table_with_buf(mut w: SegWriter, t: NestedTable, mut b: std.bytes.Bytes) -> TableRef needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    b.clear()
+    let base = w.len
     let doc_ids = put_u32s(mut b, base, t.doc_ids)
     let elem_start = put_u32s(mut b, base, t.elem_start)
     let elem_count = put_u32s(mut b, base, t.elem_count)
@@ -365,6 +393,103 @@ fn SegWriter.table(mut w: SegWriter, t: NestedTable) -> TableRef needs { std.sys
     w.put(b.view_of())?
     let blob = Span { off: base, len: b.len() }
     TableRef { path: t.path.clone(), blob, crc, doc_ids, elem_start, elem_count, cols, col_at }
+}
+
+/// Moves a span to the copy of its blob, refusing any range outside it.
+fn shift_span(s: Span, old_base: u64, blob_len: u64, new_base: u64) -> Span fails { seeker_core.SeekerError } {
+    if s.len == 0 && s.off == 0 {
+        return Span { off: 0, len: 0 }
+    }
+    if s.off < old_base {
+        fail corrupt("segment span")
+    }
+    let rel = s.off - old_base
+    if rel > blob_len || s.len > blob_len - rel {
+        fail corrupt("segment span")
+    }
+    Span { off: new_base + rel, len: s.len }
+}
+
+fn shift_col_ref(c: ColRef, old_base: u64, blob_len: u64, new_base: u64) -> ColRef fails { seeker_core.SeekerError } {
+    ColRef {
+        kind: c.kind,
+        count: c.count,
+        dict_count: c.dict_count,
+        vals: shift_span(c.vals, old_base, blob_len, new_base)?,
+        offs: shift_span(c.offs, old_base, blob_len, new_base)?,
+        bytes: shift_span(c.bytes, old_base, blob_len, new_base)?,
+    }
+}
+
+/// Copies a verified field blob unchanged into the new segment, shifting its spans.
+fn SegWriter.copy_field_blob(mut w: SegWriter, f: FieldRef, src: [u8]) -> FieldRef needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let old_base = f.blob.off
+    let blob_len = f.blob.len
+    if old_base > src.len || blob_len > src.len - old_base {
+        fail corrupt("segment blob")
+    }
+    let new_base = w.len
+    let out = FieldRef.empty(f.name)
+    out.blob = shift_span(f.blob, old_base, blob_len, new_base)?
+    out.crc = f.crc
+    out.total_len = f.total_len
+    out.term_count = f.term_count
+    out.terms_blocked = f.terms_blocked
+    out.posts_blocked = f.posts_blocked
+    out.posts_raw_len = f.posts_raw_len
+    out.term_bytes = shift_span(f.term_bytes, old_base, blob_len, new_base)?
+    out.term_off = shift_span(f.term_off, old_base, blob_len, new_base)?
+    out.term_df = shift_span(f.term_df, old_base, blob_len, new_base)?
+    out.term_start = shift_span(f.term_start, old_base, blob_len, new_base)?
+    out.first_bytes = shift_span(f.first_bytes, old_base, blob_len, new_base)?
+    out.first_off = shift_span(f.first_off, old_base, blob_len, new_base)?
+    out.block_off = shift_span(f.block_off, old_base, blob_len, new_base)?
+    out.blocks = shift_span(f.blocks, old_base, blob_len, new_base)?
+    out.posts = shift_span(f.posts, old_base, blob_len, new_base)?
+    out.post_block_off = shift_span(f.post_block_off, old_base, blob_len, new_base)?
+    out.exists = shift_span(f.exists, old_base, blob_len, new_base)?
+    out.len_doc = shift_span(f.len_doc, old_base, blob_len, new_base)?
+    out.len_val = shift_span(f.len_val, old_base, blob_len, new_base)?
+    out.ints = shift_span(f.ints, old_base, blob_len, new_base)?
+    out.floats = shift_span(f.floats, old_base, blob_len, new_base)?
+    out.dv_doc = shift_span(f.dv_doc, old_base, blob_len, new_base)?
+    out.dv_start = shift_span(f.dv_start, old_base, blob_len, new_base)?
+    out.dv_len = shift_span(f.dv_len, old_base, blob_len, new_base)?
+    out.dv = shift_col_ref(f.dv, old_base, blob_len, new_base)?
+    out.vec_docs = shift_span(f.vec_docs, old_base, blob_len, new_base)?
+    out.vec_data = shift_span(f.vec_data, old_base, blob_len, new_base)?
+    w.put(src[old_base..old_base + blob_len])?
+    out
+}
+
+/// Copies a verified nested table blob unchanged into the new segment, shifting its spans.
+fn SegWriter.copy_table_blob(mut w: SegWriter, t: TableRef, src: [u8]) -> TableRef needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let old_base = t.blob.off
+    let blob_len = t.blob.len
+    if old_base > src.len || blob_len > src.len - old_base {
+        fail corrupt("segment blob")
+    }
+    let new_base = w.len
+    let blob = shift_span(t.blob, old_base, blob_len, new_base)?
+    let doc_ids = shift_span(t.doc_ids, old_base, blob_len, new_base)?
+    let elem_start = shift_span(t.elem_start, old_base, blob_len, new_base)?
+    let elem_count = shift_span(t.elem_count, old_base, blob_len, new_base)?
+    let cols: Vec<NestedColRef> = Vec.with_capacity(t.cols.len())
+    let col_at: Map<str, u64> = Map.new()
+    for i in 0..t.cols.len() {
+        let c = t.cols[i]
+        let col = shift_col_ref(c.col, old_base, blob_len, new_base)?
+        cols.push(NestedColRef {
+            field: c.field.clone(),
+            val_start: shift_span(c.val_start, old_base, blob_len, new_base)?,
+            val_len: shift_span(c.val_len, old_base, blob_len, new_base)?,
+            dense_one: c.dense_one,
+            col,
+        })
+        col_at.insert(c.field.clone(), i)
+    }
+    w.put(src[old_base..old_base + blob_len])?
+    TableRef { path: t.path.clone(), blob, crc: t.crc, doc_ids, elem_start, elem_count, cols, col_at }
 }
 
 /// Appends the table of contents and its footer.
@@ -405,15 +530,16 @@ fn fill_sealed(mut w: SegWriter, move mem: MemSegment) needs { std.sys.Fs } fail
     }
     s.docs = []
     let at = w.doc_index(mut table)?
+    let scratch = std.bytes.Bytes.new()
     let fields: Vec<FieldRef> = []
     for i in 0..s.fields.len() {
         let f = std.mem.replace(mut s.fields[i], FieldIndex.new(""))
-        fields.push(w.field(f)?)
+        fields.push(w.field_with_buf(f, mut scratch)?)
     }
     let tables: Vec<TableRef> = []
     for i in 0..s.nested_tables.len() {
         let t = std.mem.replace(mut s.nested_tables[i], NestedTable.new(""))
-        tables.push(w.table(t)?)
+        tables.push(w.table_with_buf(t, mut scratch)?)
     }
     w.toc(Toc { seg_id: s.seg_id, doc_ids: std.mem.take(mut table.ids), bloom: s.bloom.clone(), records_off: at.0, sorted_off: at.1, fields, tables })?
 }

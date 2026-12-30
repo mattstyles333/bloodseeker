@@ -300,6 +300,11 @@ fn FieldRef.live_prefixed(f: FieldRef, src: [u8], live: std.BitSet, untouched: b
 
 /// The whole dictionary and posting lists in memory, for a merge.
 fn FieldRef.decode_terms(f: FieldRef, src: [u8], mut out: FieldIndex) {
+    out.term_off = Vec.with_capacity(f.term_count + 1)
+    out.term_off.push(0)
+    out.term_bytes = Vec.with_capacity(if f.terms_blocked { f.term_count * 8 } else { f.term_bytes.len })
+    out.term_df = Vec.with_capacity(f.term_count)
+    out.term_start = Vec.with_capacity(f.term_count)
     for b in 0..f.dict_blocks() {
         let d = f.dict(src, b)
         let buf = if f.terms_blocked { d.body.view_of() } else { src }
@@ -331,10 +336,14 @@ fn owned(src: [u8]) -> Vec<u8> {
 /// Appends the dictionary as LZ4 blocks of `TERM_BLOCK` terms, plus each block's first term.
 fn put_term_blocks(mut b: std.bytes.Bytes, base: u64, f: FieldIndex, mut out: FieldRef) {
     let data = std.bytes.Bytes.new()
-    let offs: Vec<u32> = [0]
-    let firsts = std.bytes.Bytes.new()
-    let first_off: Vec<u32> = [0]
     let count = f.term_count()
+    let blocks = (count + TERM_BLOCK - 1) / TERM_BLOCK
+    let offs: Vec<u32> = Vec.with_capacity(blocks + 1)
+    offs.push(0)
+    let firsts = std.bytes.Bytes.new()
+    let first_off: Vec<u32> = Vec.with_capacity(blocks + 1)
+    first_off.push(0)
+    let body = std.bytes.Bytes.new()
     loop (at: u64 = 0) {
         if at >= count {
             break
@@ -342,7 +351,7 @@ fn put_term_blocks(mut b: std.bytes.Bytes, base: u64, f: FieldIndex, mut out: Fi
         let n = std.num.min(TERM_BLOCK, count - at)
         let from = f.term_off[at]
         let to = f.term_off[at + n]
-        let body = std.bytes.Bytes.new()
+        body.clear()
         body.push_u32_le(n.to_u32())
         for i in at..=at + n {
             body.push_u32_le(f.term_off[i] - from)
@@ -369,8 +378,9 @@ fn put_term_blocks(mut b: std.bytes.Bytes, base: u64, f: FieldIndex, mut out: Fi
 
 /// Appends the posting bytes as LZ4 chunks of `POST_BLOCK` bytes.
 fn put_post_blocks(mut b: std.bytes.Bytes, base: u64, posts: [u8], mut out: FieldRef) {
-    let data = std.bytes.Bytes.new()
-    let offs: Vec<u32> = [0]
+    let data = std.bytes.Bytes.with_capacity(posts.len() / 2)
+    let offs: Vec<u32> = Vec.with_capacity(posts.len() / POST_BLOCK + 2)
+    offs.push(0)
     loop (at: u64 = 0) {
         if at >= posts.len() {
             break

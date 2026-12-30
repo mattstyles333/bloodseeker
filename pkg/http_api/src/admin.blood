@@ -518,15 +518,21 @@ pub fn BloodseekerEngine.maintain(mut e: BloodseekerEngine, expr: str, op: str, 
             continue
         }
         if op == "_flush" {
-            e.flush_index(i)?
+            let committed = e.flush_index_checked(i)?
+            if !committed && !index_dirty(e, i) {
+                continue
+            }
         } else if op == "_forcemerge" {
+            e.indices[i].gen += 1
             for s in 0..e.indices[i].shards.len() {
                 let analyzer = e.indices[i].analyzer.clone()
                 e.indices[i].shards[s].restamp()
                 e.indices[i].shards[s].shard.force_merge(analyzer, num_param(q, "max_num_segments") ?? 1)?
-                e.indices[i].shards[s].dirty = true
+                e.indices[i].shards[s].dirty = false
+                e.write_graph_files(i, s)?
             }
-            e.flush_index(i)?
+            e.save_meta(i)?
+            continue
         }
         if op != "_cache" {
             e.indices[i].gen += 1

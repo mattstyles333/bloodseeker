@@ -858,19 +858,41 @@ fn BloodseekerEngine.clear_touched(mut e: BloodseekerEngine) {
     }
 }
 
-pub fn BloodseekerEngine.flush_index(mut e: BloodseekerEngine, i: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
-    e.indices[i].gen += 1
-    for s in 0..e.indices[i].shards.len() {
-        let analyzer = e.indices[i].analyzer.clone()
-        e.indices[i].shards[s].restamp()
-        e.indices[i].shards[s].shard.flush(analyzer)?
-        let dir = std.path.join(index_root(e.config.data_dir, e.indices[i].name), "shard-$s")
-        for g in 0..e.indices[i].shards[s].graphs.len() {
-            let field = e.indices[i].shards[s].graphs[g].0.replace("/", "_")
-            write_file_atomic(std.path.join(dir, "vec-$field.vsk"), e.indices[i].shards[s].graphs[g].1.encode())?
-        }
+/// Saves shard `s`'s vector graphs, if it has any.
+fn BloodseekerEngine.write_graph_files(e: BloodseekerEngine, i: u64, s: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    if e.indices[i].shards[s].graphs.is_empty() {
+        return
     }
-    e.save_meta(i)?
+    let dir = std.path.join(index_root(e.config.data_dir, e.indices[i].name), "shard-$s")
+    for g in 0..e.indices[i].shards[s].graphs.len() {
+        let field = e.indices[i].shards[s].graphs[g].0.replace("/", "_")
+        write_file_atomic(std.path.join(dir, "vec-$field.vsk"), e.indices[i].shards[s].graphs[g].1.encode())?
+    }
+}
+
+pub fn BloodseekerEngine.flush_index(mut e: BloodseekerEngine, i: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let _ = e.flush_index_checked(i)?
+}
+
+/// Flushes each shard that needs it, refusing a failed shard whatever its dirty state.
+/// Returns whether any shard committed.
+pub fn BloodseekerEngine.flush_index_checked(mut e: BloodseekerEngine, i: u64) -> bool needs { std.sys.Fs } fails { seeker_core.SeekerError } {
+    let any_committed = false
+    for s in 0..e.indices[i].shards.len() {
+        e.indices[i].shards[s].shard.check_writable()?
+        if e.indices[i].shards[s].shard.needs_commit() {
+            let analyzer = e.indices[i].analyzer.clone()
+            e.indices[i].shards[s].restamp()
+            e.indices[i].shards[s].shard.flush(analyzer)?
+            any_committed = true
+        }
+        e.write_graph_files(i, s)?
+    }
+    if any_committed {
+        e.indices[i].gen += 1
+        e.save_meta(i)?
+    }
+    any_committed
 }
 
 fn shard_of(e: BloodseekerEngine, i: u64, id: str, routing: str) -> u64 {

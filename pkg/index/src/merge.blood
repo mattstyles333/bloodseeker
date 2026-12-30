@@ -56,22 +56,123 @@ fn fill_merged(mut w: SegWriter, sources: Vec<std.sync.Shared<Segment>>, live: V
     table.ids = Vec.with_capacity(order.len())
     table.order = Vec.with_capacity(order.len())
     let hdr = std.bytes.Bytes.with_capacity(RECORD)
-    for o in order {
-        let d = std.sync.Shared.with(sources[o.1], { g => g.doc(o.2) })
-        bloom.bloom.insert_bytes(std.bytes.of_str(d.id).view_of())
-        w.doc_with_buf(mut table, move d, mut hdr)?
+    let run_start: u64 = 0
+    while run_start < order.len() {
+        let seg_i = order[run_start].1
+        let run_end = run_start + 1
+        while run_end < order.len() && order[run_end].1 == seg_i {
+            run_end += 1
+        }
+        let run_res: Result<(), seeker_core.SeekerError> = std.sync.Shared.with(sources[seg_i], { g =>
+            g.reading({ m =>
+                try {
+                    let src = m.view_of()
+                    for k in run_start..run_end {
+                        let at = g.records_off + order[k].2 * RECORD
+                        let .Some((data, id_len, routing_len, src_len)) = record_bytes(src, at) else {
+                            fail corrupt("segment doc")
+                        }
+                        let total = id_len + routing_len + src_len
+                        let id_slice = src[data..data + id_len]
+                        bloom.bloom.insert_bytes(id_slice)
+                        let slot = w.doc_raw(mut table, le32(src, at), le64(src, at + 16), le64(src, at + 24), le64(src, at + 32), id_len.to_u32(), routing_len.to_u32(), src_len.to_u32(), src[data..data + total], mut hdr)?
+                        table.order.push((std.text.from_utf8_lossy(id_slice), slot))
+                    }
+                }
+            })
+        })
+        run_res?
+        run_start = run_end
     }
     let at = w.doc_index(mut table)?
+    let seg_untouched: Vec<bool> = Vec.with_capacity(sources.len())
+    for i in 0..sources.len() {
+        let seg_doc_count = std.sync.Shared.with(sources[i], { g => g.doc_ids.len() })
+        seg_untouched.push(seg_doc_count > 0 && live[i].len() == seg_doc_count)
+    }
+    let scratch = std.bytes.Bytes.new()
     let fields: Vec<FieldRef> = []
     for name in names {
-        if merge_field(sources, live, name)? is .Some(merged) {
-            fields.push(w.field(merged)?)
+        let count: u64 = 0
+        let sole: u64 = 0
+        for i in 0..sources.len() {
+            if std.sync.Shared.with(sources[i], { g => g.field_at.lookup(name) is .Some(_) }) {
+                count += 1
+                sole = i
+            }
+        }
+        if count == 1 && seg_untouched[sole] {
+            let res: Result<Option<FieldRef>, seeker_core.SeekerError> = std.sync.Shared.with(sources[sole], { g =>
+                g.reading({ m =>
+                    try {
+                        let src = m.view_of()
+                        let .Some(i) = g.field_at.lookup(name) else { fail corrupt("segment field $name") }
+                        let ref = g.fields[i]
+                        if !check_blob(src, ref.blob, ref.crc) {
+                            fail corrupt("segment field $name")
+                        }
+                        if ref.exists.len == 0 {
+                            Option.None
+                        } else {
+                            Option.Some(w.copy_field_blob(ref, src)?)
+                        }
+                    }
+                })
+            })
+            let got = match move res {
+                .Ok(v) => move v,
+                .Err(e) => fail e.clone(),
+            }
+            match move got {
+                .Some(copied) => fields.push(move copied),
+                .None => {},
+            }
+        } else {
+            if merge_field(sources, live, name)? is .Some(merged) {
+                fields.push(w.field_with_buf(merged, mut scratch)?)
+            }
         }
     }
     let tables: Vec<TableRef> = []
     for nested in paths {
-        if merge_table(sources, live, nested)? is .Some(merged) {
-            tables.push(w.table(merged)?)
+        let count: u64 = 0
+        let sole: u64 = 0
+        for i in 0..sources.len() {
+            if std.sync.Shared.with(sources[i], { g => g.table_at.lookup(nested) is .Some(_) }) {
+                count += 1
+                sole = i
+            }
+        }
+        if count == 1 && seg_untouched[sole] {
+            let res: Result<Option<TableRef>, seeker_core.SeekerError> = std.sync.Shared.with(sources[sole], { g =>
+                g.reading({ m =>
+                    try {
+                        let src = m.view_of()
+                        let .Some(i) = g.table_at.lookup(nested) else { fail corrupt("segment nested table $nested") }
+                        let ref = g.tables[i]
+                        if !check_blob(src, ref.blob, ref.crc) {
+                            fail corrupt("segment nested table $nested")
+                        }
+                        if ref.doc_ids.len == 0 {
+                            Option.None
+                        } else {
+                            Option.Some(w.copy_table_blob(ref, src)?)
+                        }
+                    }
+                })
+            })
+            let got = match move res {
+                .Ok(v) => move v,
+                .Err(e) => fail e.clone(),
+            }
+            match move got {
+                .Some(copied) => tables.push(move copied),
+                .None => {},
+            }
+        } else {
+            if merge_table(sources, live, nested)? is .Some(merged) {
+                tables.push(w.table_with_buf(merged, mut scratch)?)
+            }
         }
     }
     w.toc(Toc { seg_id, doc_ids: std.mem.take(mut table.ids), bloom: bloom.bloom.clone(), records_off: at.0, sorted_off: at.1, fields, tables })?
