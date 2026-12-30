@@ -263,7 +263,8 @@ priv fn visible_concrete_expansion(e: BloodseekerEngine, pat: str, expand: Disco
     }
     if !sole_all {
         for a in e.cm.cluster.aliases {
-            if star_glob(pat, a.alias) {
+            let alias_vis = !a.is_hidden || expand.hidden || pat.starts_with(".")
+            if star_glob(pat, a.alias) && alias_vis {
                 if e.find(a.index) is .Some(bi) {
                     let state_ok = if e.indices[bi].closed { expand.closed } else { expand.open }
                     if state_ok {
@@ -298,13 +299,16 @@ priv fn expand_entry_to_concrete(e: BloodseekerEngine, entry: str) -> Vec<str> {
     out
 }
 
-priv fn visible_expr_names(e: BloodseekerEngine, pat: str) -> Vec<str> {
+priv fn visible_expr_names(e: BloodseekerEngine, pat: str, expand: DiscoveryWildcards) -> Vec<str> {
     let out: Vec<str> = []
+    if !(expand.open || expand.closed) {
+        return out
+    }
     for i in 0..e.indices.len() {
         let name = e.indices[i].name.clone()
-        let open_ok = !e.indices[i].closed
-        let hidden_ok = !is_hidden_index(e, i) || pat.starts_with(".")
-        if open_ok && hidden_ok && star_glob(pat, name) {
+        let state_ok = if e.indices[i].closed { expand.closed } else { expand.open }
+        let hidden_ok = !is_hidden_index(e, i) || expand.hidden || pat.starts_with(".")
+        if state_ok && hidden_ok && star_glob(pat, name) {
             push_unique_str(mut out, name)
         }
     }
@@ -314,8 +318,12 @@ priv fn visible_expr_names(e: BloodseekerEngine, pat: str) -> Vec<str> {
         }
     }
     for a in e.cm.cluster.aliases {
-        if e.find(a.index) is .Some(_) && star_glob(pat, a.alias) {
-            push_unique_str(mut out, a.alias)
+        if e.find(a.index) is .Some(bi) {
+            let state_ok = if e.indices[bi].closed { expand.closed } else { expand.open }
+            let alias_vis = !a.is_hidden || expand.hidden || pat.starts_with(".")
+            if state_ok && alias_vis && star_glob(pat, a.alias) {
+                push_unique_str(mut out, a.alias)
+            }
         }
     }
     out
@@ -736,15 +744,15 @@ pub fn BloodseekerEngine.search_shards_json(e: BloodseekerEngine, expr: str, bod
             let is_excl = has_wildcard && part.starts_with("-")
             if is_excl {
                 let excl: str = part[1..part.len()].clone()
-                if excl.contains("*") {
-                    let removed = visible_expr_names(e, excl)
+                if wildcard_enabled && excl.contains("*") {
+                    let removed = visible_expr_names(e, excl, expand)
                     expr_set = drop_matching_strs(expr_set, removed)
                 } else {
                     expr_set = drop_equal_str(expr_set, excl)
                 }
-            } else if part.contains("*") {
+            } else if wildcard_enabled && part.contains("*") {
                 has_wildcard = true
-                let added = visible_expr_names(e, part)
+                let added = visible_expr_names(e, part, expand)
                 for nm in added {
                     push_unique_str(mut expr_set, nm)
                 }
