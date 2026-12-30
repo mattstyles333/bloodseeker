@@ -359,7 +359,7 @@ priv fn simple_count_nested<R: ?Discard + seeker_core.ShardReader>(r: R, path: s
 
 /// Directly answers a columnar `nested` over a small `within` set, `.None` to fall through.
 priv fn try_narrowed_nested<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, q: Query, within: Option<Set<u32>>, score_mode: str, boost: f64, has_marks: bool, has_inner_hits: bool, mut ctx: Ctx) -> Option<Vec<Hit>> {
-    if has_inner_hits || has_marks || !r.has_nested_columns(path) {
+    if has_marks || !r.has_nested_columns(path) || (has_inner_hits && !ctx.source_unfiltered) {
         return .None
     }
     let .Some(w) = within else { return .None }
@@ -381,7 +381,7 @@ priv fn try_narrowed_nested<R: ?Discard + seeker_core.ShardReader>(r: R, path: s
 }
 
 /// Fallback `nested` evaluation for documents the index could not answer alone.
-priv fn nested_fallback_hits<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, q: Query, inner_hits: Option<seeker_core.JsonVal>, score_mode: str, boost: f64, within: Option<Set<u32>>, named: Vec<(str, Query)>, mut marks: Vec<Vec<u64>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+priv fn nested_fallback_hits<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, q: Query, score_mode: str, boost: f64, within: Option<Set<u32>>, named: Vec<(str, Query)>, mut marks: Vec<Vec<u64>>, has_inner_hits: bool, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let candidates = nested_candidates(r, q, path, mut ctx) ?? r.live_doc_ids()
     let docs: Vec<u32> = []
     for d in candidates {
@@ -390,11 +390,10 @@ priv fn nested_fallback_hits<R: ?Discard + seeker_core.ShardReader>(r: R, path: 
         }
         docs.push(d)
     }
-    // `inner_hits` needs the element JSON later, so it keeps the `_source` path.
     if docs.is_empty() {
         return []
     }
-    if inner_hits is .None && r.has_nested_columns(path) && can_eval_columnar(r, path, q, mut ctx) {
+    if !(has_inner_hits && !ctx.source_unfiltered) && r.has_nested_columns(path) && can_eval_columnar(r, path, q, mut ctx) {
         return batch_nested_hits(r, path, q, docs, score_mode, boost, mut ctx, mut marks)?
     }
     let found: Vec<Hit> = []
@@ -419,8 +418,73 @@ priv fn nested_fallback_hits<R: ?Discard + seeker_core.ShardReader>(r: R, path: 
     found
 }
 
+/// Documents with at least one element at `path`, read from stored count rows.
+priv fn simple_count_hits<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, within: Option<Set<u32>>) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let found: Vec<Hit> = []
+    for d in r.live_doc_ids() {
+        let .Some(row) = r.nested_elem_count_row(path, d) else { fail seeker_core.SeekerError.internal("nested count row missing for live document") }
+        if within is .Some(w) && !w.contains(d) {
+            continue
+        }
+        if row > 0 {
+            found.push(Hit { doc: d, score: 1.0 })
+        }
+    }
+    found
+}
+
+/// Index-only hits for a nested query with one `single_leaf`; `.None` when it cannot decide.
+priv fn single_leaf_hits<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, q: Query, score_mode: str, boost: f64, within: Option<Set<u32>>, mut marks: Vec<Vec<u64>>, mut ctx: Ctx) -> Option<Vec<Hit>> {
+    if score_mode != "none" && score_mode != "avg" && score_mode != "max" && score_mode != "min" {
+        return .None
+    }
+    let .Some(single) = single_leaf(q) else { return .None }
+    let .Some(docs) = leaf_docs(r, single.0, path, true, mut ctx) else { return .None }
+    let leaf_score = if score_mode == "none" { 0.0 } else { single.1 }
+    let found: Vec<Hit> = []
+    for d in docs {
+        if within is .Some(w) && !w.contains(d) {
+            continue
+        }
+        found.push(Hit { doc: d, score: leaf_score * boost })
+        // Every `_name` around the only predicate matches with it.
+        for i in 0..marks.len() {
+            bitset_add(mut marks[i], d)
+        }
+    }
+    .Some(move found)
+}
+
+/// Narrowed columnar or fallback nested hits when single-leaf evaluation cannot decide.
+priv fn nested_other_hits<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, q: Query, score_mode: str, boost: f64, within: Option<Set<u32>>, named: Vec<(str, Query)>, mut marks: Vec<Vec<u64>>, has_inner_hits: bool, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let narrowed_hits = try_narrowed_nested(r, path, q, within.clone(), score_mode, boost, !named.is_empty(), has_inner_hits, mut ctx)
+    if narrowed_hits is .Some(hits) {
+        return move hits
+    }
+    nested_fallback_hits(r, path, q, score_mode, boost, within, named, mut marks, has_inner_hits, mut ctx)?
+}
+
+/// Body of one `nested` evaluation: count rows first with the original `score_mode`,
+/// then unscored mode when the caller discards element scores.
+priv fn eval_nested_body<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, query: Vec<Query>, score_mode: str, inner_hits: Option<seeker_core.JsonVal>, boost: f64, within: Option<Set<u32>>, named: Vec<(str, Query)>, mut marks: Vec<Vec<u64>>, unscored: bool, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let found: Vec<Hit> = []
+    if ctx.nested_count_read && simple_count_nested(r, path, query.clone(), score_mode, inner_hits, boost) {
+        found = simple_count_hits(r, path, within)?
+    } else {
+        let eff_mode = if unscored { "none" } else { score_mode }
+        let decided = single_leaf_hits(r, path, query[0], eff_mode, boost, within.clone(), mut marks, mut ctx)
+        if decided is .Some(hits) {
+            found = move hits
+        } else {
+            let has_inner_hits = inner_hits is .Some(_)
+            found = nested_other_hits(r, path, query[0], eff_mode, boost, within, named, mut marks, has_inner_hits, mut ctx)?
+        }
+    }
+    found
+}
+
 /// A `nested` query over the shard, or over `within` only; records one set per inner `_name`.
-priv fn nested_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+priv fn nested_hits_impl<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, unscored: bool, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let .Nested { path, query, score_mode, inner_hits, boost } = q else { return [] }
     let named: Vec<(str, Query)> = []
     inner_names(query[0], mut named)
@@ -429,51 +493,22 @@ priv fn nested_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, withi
         marks.push(bitset_from_docs([], r.max_doc_id()))
     }
     let found: Vec<Hit> = []
-    // Nothing is under a path the mapping lacks.
     if field_of(r, path, mut ctx) is .Some(_) {
-        if ctx.nested_count_read && simple_count_nested(r, path, query.clone(), score_mode, inner_hits, boost) {
-            for d in r.live_doc_ids() {
-                let .Some(row) = r.nested_elem_count_row(path, d) else { fail seeker_core.SeekerError.internal("nested count row missing for live document") }
-                if within is .Some(w) && !w.contains(d) {
-                    continue
-                }
-                if row > 0 {
-                    found.push(Hit { doc: d, score: 1.0 })
-                }
-            }
-        } else {
-        // One predicate cannot be split across elements, so the index alone decides. `sum` counts elements.
-        let decided: Option<Vec<u32>> = .None
-        let leaf_score: f64 = 0.0
-        if (score_mode == "none" || score_mode == "avg" || score_mode == "max" || score_mode == "min") && single_leaf(query[0]) is .Some(single) {
-            decided = leaf_docs(r, single.0, path, true, mut ctx)
-            leaf_score = if score_mode == "none" { 0.0 } else { single.1 }
-        }
-        if decided is .Some(docs) {
-            for d in docs {
-                if within is .Some(w) && !w.contains(d) {
-                    continue
-                }
-                found.push(Hit { doc: d, score: leaf_score * boost })
-                // Every `_name` around the only predicate matches with it.
-                for i in 0..marks.len() {
-                    bitset_add(mut marks[i], d)
-                }
-            }
-        } else {
-            let narrowed_hits = try_narrowed_nested(r, path, query[0], within.clone(), score_mode, boost, !named.is_empty(), inner_hits is .Some(_), mut ctx)
-            if narrowed_hits is .Some(hits) {
-                found = move hits
-            } else {
-                found = nested_fallback_hits(r, path, query[0], inner_hits, score_mode, boost, within, named, mut marks, mut ctx)?
-            }
-        }
-        }
+        found = eval_nested_body(r, path, query, score_mode, inner_hits, boost, within, named.clone(), mut marks, unscored, mut ctx)?
     }
     for i in 0..named.len() {
         ctx.names.push((named[i].0.clone(), marks[i].clone()))
     }
     found
+}
+
+priv fn nested_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    nested_hits_impl(r, q, within, false, mut ctx)?
+}
+
+/// `nested_hits` for a clause whose scores the caller discards.
+priv fn nested_hits_unscored<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    nested_hits_impl(r, q, within, true, mut ctx)?
 }
 
 priv fn script_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
@@ -514,130 +549,8 @@ priv fn is_deferred(q: Query) -> bool {
     (q is .Nested { .. } || q is .Script { .. } || q is .Bool { .. } || q is .ConstantScore { .. }) && reads_source(q) && !deep_named(q)
 }
 
-/// `eval`, keeping only documents in `within` and reading no other `_source` where it can.
-priv fn eval_within<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Set<u32>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
-    let found: Vec<Hit> = match q {
-        .Nested { .. } => nested_hits(r, q, .Some(within.clone()), mut ctx)?,
-        .Script { .. } => script_hits(r, q, .Some(within.clone()), mut ctx)?,
-        .Bool { .. } => bool_hits(r, q, .Some(within.clone()), mut ctx)?,
-        .ConstantScore { filter, boost } => rescored(eval_within(r, filter[0], within, mut ctx)?, boost),
-        .Named { name, inner } => {
-            let hits = eval_within(r, inner[0], within, mut ctx)?
-            ctx.names.push((name.clone(), bitset_from_docs(docs_of(hits), r.max_doc_id())))
-            hits
-        },
-        .Wrapper { inner } => eval_within(r, inner[0], within, mut ctx)?,
-        .FunctionScore { .. } => function_score_within(r, q, .Some(within.clone()), mut ctx)?,
-        .ScriptScore { query, source, params, min_score, boost } => {
-            let base = eval_within(r, query[0], within, mut ctx)?
-            if base.is_empty() {
-                []
-            } else {
-                let program = script_program(source, mut ctx)?
-                let scored: Vec<Hit> = []
-                for h in base {
-                    let (result, _) = run_script(program, source_of(r, h.doc), params, h.score)?
-                    let score = number(result)?
-                    if !(score >= 0.0) {
-                        fail script_error("script_score must produce a non-negative score")
-                    }
-                    if min_score is .Some(floor) && score < floor {
-                        continue
-                    }
-                    scored.push(Hit { doc: h.doc, score: score * boost })
-                }
-                scored
-            }
-        },
-        .TermsSet { field, values, msm_field, msm_script, boost } => {
-            let name = real_field(r, field, mut ctx)
-            let groups: Vec<Vec<Hit>> = []
-            for v in values {
-                let term: Query = .Term { field: name.clone(), value: v.clone(), boost: 1.0, ci: false }
-                groups.push(exact_term(r, term, name, v, 1.0, false, mut ctx))
-            }
-            let combined = combine(groups, 1, false, 0.0, 1.0)
-            let counts: Map<u32, u64> = Map.new()
-            for g in groups {
-                for h in g {
-                    if within.contains(h.doc) {
-                        counts.insert(h.doc, (counts.lookup(h.doc) ?? 0) + 1)
-                    }
-                }
-            }
-            let kept: Vec<Hit> = []
-            let script_prog: Option<Node> = if !msm_script.is_empty() { .Some(script_program(msm_script, mut ctx)?) } else { .None }
-            for h in combined {
-                if !within.contains(h.doc) {
-                    continue
-                }
-                let need: f64 = 1.0
-                if !msm_field.is_empty() {
-                    let wanted = field_values(r, msm_field, h.doc)
-                    if wanted.is_empty() {
-                        continue
-                    }
-                    need = num_of(wanted[0]) ?? 1.0
-                } else if script_prog is .Some(prog) {
-                    let params = seeker_core.json_obj([("num_terms", seeker_core.json_int(values.len().to_i64()))])
-                    let (result, _) = run_script(prog, source_of(r, h.doc), params, 0.0)?
-                    need = result.as_f64() ?? 1.0
-                }
-                if (counts.lookup(h.doc) ?? 0).to_f64() >= need {
-                    kept.push(Hit { doc: h.doc, score: h.score * boost })
-                }
-            }
-            kept
-        },
-        .DisMax { queries, tie_breaker, boost } => {
-            let groups: Vec<Vec<Hit>> = []
-            for c in queries {
-                groups.push(eval_within(r, c, within, mut ctx)?)
-            }
-            combine(groups, 1, true, tie_breaker, boost)
-        },
-        .Boosting { positive, negative, negative_boost, boost } => {
-            let pos = eval_within(r, positive[0], within, mut ctx)?
-            if pos.is_empty() {
-                check_query_shard(r, negative[0])?
-                []
-            } else {
-                let demoted = scores_of(eval_within(r, negative[0], set_of(docs_of(pos)), mut ctx)?)
-                let scored: Vec<Hit> = []
-                for h in pos {
-                    let factor = if demoted.contains(h.doc) { negative_boost } else { 1.0 }
-                    scored.push(Hit { doc: h.doc, score: h.score * factor * boost })
-                }
-                scored
-            }
-        },
-        .Pinned { ids, organic } => {
-            let base = eval_within(r, organic[0], within, mut ctx)?
-            let found: Vec<Hit> = []
-            let pinned: Set<u32> = Set.new()
-            for i in 0..ids.len() {
-                if r.doc_id_for_external_id(ids[i]) is .Some(d) && within.contains(d) && r.is_live(d) && pinned.insert(d) {
-                    found.push(Hit { doc: d, score: 1.0e30 - i.to_f64() * 1.0e20 })
-                }
-            }
-            for h in base {
-                if !pinned.contains(h.doc) {
-                    found.push(h)
-                }
-            }
-            found
-        },
-        .QueryString { inner, boost } => {
-            let groups: Vec<Vec<Hit>> = [eval_within(r, inner[0], within, mut ctx)?]
-            combine(groups, 1, false, 0.0, boost)
-        },
-        .SimpleQueryString { inner, analyzer, boost } => {
-            check_analyzer(r, analyzer)?
-            let groups: Vec<Vec<Hit>> = [eval_within(r, inner[0], within, mut ctx)?]
-            combine(groups, 1, false, 0.0, boost)
-        },
-        _ => eval(r, q, mut ctx)?,
-    }
+/// Keeps the live hits of `found` inside `within`, ordered by doc id.
+priv fn within_hits<R: ?Discard + seeker_core.ShardReader>(r: R, found: Vec<Hit>, within: Set<u32>) -> Vec<Hit> {
     let out: Vec<Hit> = []
     for h in found {
         if within.contains(h.doc) && r.is_live(h.doc) {
@@ -646,6 +559,157 @@ priv fn eval_within<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, withi
     }
     by_doc(mut out)
     out
+}
+
+/// `terms_set` inside `within`.
+priv fn terms_set_within<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, values: Vec<seeker_core.JsonVal>, msm_field: str, msm_script: str, boost: f64, within: Set<u32>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let name = real_field(r, field, mut ctx)
+    let groups: Vec<Vec<Hit>> = []
+    for v in values {
+        let term: Query = .Term { field: name.clone(), value: v.clone(), boost: 1.0, ci: false }
+        groups.push(exact_term(r, term, name, v, 1.0, false, mut ctx))
+    }
+    let combined = combine(groups, 1, false, 0.0, 1.0)
+    let counts: Map<u32, u64> = Map.new()
+    for g in groups {
+        for h in g {
+            if within.contains(h.doc) {
+                counts.insert(h.doc, (counts.lookup(h.doc) ?? 0) + 1)
+            }
+        }
+    }
+    let kept: Vec<Hit> = []
+    let script_prog: Option<Node> = if !msm_script.is_empty() { .Some(script_program(msm_script, mut ctx)?) } else { .None }
+    for h in combined {
+        if !within.contains(h.doc) {
+            continue
+        }
+        let need: f64 = 1.0
+        if !msm_field.is_empty() {
+            let wanted = field_values(r, msm_field, h.doc)
+            if wanted.is_empty() {
+                continue
+            }
+            need = num_of(wanted[0]) ?? 1.0
+        } else if script_prog is .Some(prog) {
+            let params = seeker_core.json_obj([("num_terms", seeker_core.json_int(values.len().to_i64()))])
+            let (result, _) = run_script(prog, source_of(r, h.doc), params, 0.0)?
+            need = result.as_f64() ?? 1.0
+        }
+        if (counts.lookup(h.doc) ?? 0).to_f64() >= need {
+            kept.push(Hit { doc: h.doc, score: h.score * boost })
+        }
+    }
+    kept
+}
+
+/// `script_score` over its base query inside `within`; the base query always stays scored.
+priv fn script_score_within<R: ?Discard + seeker_core.ShardReader>(r: R, query: Vec<Query>, source: str, params: seeker_core.JsonVal, min_score: Option<f64>, boost: f64, within: Set<u32>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let base = eval_within(r, query[0], within, mut ctx)?
+    if base.is_empty() {
+        return []
+    }
+    let program = script_program(source, mut ctx)?
+    let scored: Vec<Hit> = []
+    for h in base {
+        let (result, _) = run_script(program, source_of(r, h.doc), params, h.score)?
+        let score = number(result)?
+        if !(score >= 0.0) {
+            fail script_error("script_score must produce a non-negative score")
+        }
+        if min_score is .Some(floor) && score < floor {
+            continue
+        }
+        scored.push(Hit { doc: h.doc, score: score * boost })
+    }
+    scored
+}
+
+/// `dis_max` inside `within`, keeping its clauses scored.
+priv fn dismax_within<R: ?Discard + seeker_core.ShardReader>(r: R, queries: Vec<Query>, tie_breaker: f64, boost: f64, within: Set<u32>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let groups: Vec<Vec<Hit>> = []
+    for c in queries {
+        groups.push(eval_within(r, c, within, mut ctx)?)
+    }
+    combine(groups, 1, true, tie_breaker, boost)
+}
+
+/// `boosting` inside `within`, keeping its clauses scored.
+priv fn boosting_within<R: ?Discard + seeker_core.ShardReader>(r: R, positive: Vec<Query>, negative: Vec<Query>, negative_boost: f64, boost: f64, within: Set<u32>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let pos = eval_within(r, positive[0], within, mut ctx)?
+    if pos.is_empty() {
+        check_query_shard(r, negative[0])?
+        return []
+    }
+    let demoted = scores_of(eval_within(r, negative[0], set_of(docs_of(pos)), mut ctx)?)
+    let scored: Vec<Hit> = []
+    for h in pos {
+        let factor = if demoted.contains(h.doc) { negative_boost } else { 1.0 }
+        scored.push(Hit { doc: h.doc, score: h.score * factor * boost })
+    }
+    scored
+}
+
+/// `pinned` inside `within`.
+priv fn pinned_within<R: ?Discard + seeker_core.ShardReader>(r: R, ids: Vec<str>, organic: Vec<Query>, within: Set<u32>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let base = eval_within(r, organic[0], within, mut ctx)?
+    let found: Vec<Hit> = []
+    let pinned: Set<u32> = Set.new()
+    for i in 0..ids.len() {
+        if r.doc_id_for_external_id(ids[i]) is .Some(d) && within.contains(d) && r.is_live(d) && pinned.insert(d) {
+            found.push(Hit { doc: d, score: 1.0e30 - i.to_f64() * 1.0e20 })
+        }
+    }
+    for h in base {
+        if !pinned.contains(h.doc) {
+            found.push(h)
+        }
+    }
+    found
+}
+
+/// One inner query of `query_string` or `simple_query_string` inside `within`.
+priv fn query_string_within<R: ?Discard + seeker_core.ShardReader>(r: R, inner: Vec<Query>, boost: f64, within: Set<u32>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let groups: Vec<Vec<Hit>> = [eval_within(r, inner[0], within, mut ctx)?]
+    combine(groups, 1, false, 0.0, boost)
+}
+
+/// `eval`, keeping only documents in `within` and reading no other `_source` where it can.
+priv fn eval_within_mode<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Set<u32>, unscored: bool, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    let found: Vec<Hit> = match q {
+        .Nested { .. } => if unscored { nested_hits_unscored(r, q, .Some(within.clone()), mut ctx)? } else { nested_hits(r, q, .Some(within.clone()), mut ctx)? },
+        .Script { .. } => script_hits(r, q, .Some(within.clone()), mut ctx)?,
+        .Bool { .. } => bool_hits(r, q, .Some(within.clone()), unscored, mut ctx)?,
+        .ConstantScore { filter, boost } => rescored(eval_within_mode(r, filter[0], within, unscored, mut ctx)?, boost),
+        .Named { name, inner } => {
+            let hits = eval_within_mode(r, inner[0], within, unscored, mut ctx)?
+            ctx.names.push((name.clone(), bitset_from_docs(docs_of(hits), r.max_doc_id())))
+            hits
+        },
+        .Wrapper { inner } => eval_within_mode(r, inner[0], within, unscored, mut ctx)?,
+        .FunctionScore { .. } => function_score_within(r, q, .Some(within.clone()), mut ctx)?,
+        .ScriptScore { query, source, params, min_score, boost } => script_score_within(r, query, source, params, min_score, boost, within, mut ctx)?,
+        .TermsSet { field, values, msm_field, msm_script, boost } => terms_set_within(r, field, values, msm_field, msm_script, boost, within, mut ctx)?,
+        .DisMax { queries, tie_breaker, boost } => dismax_within(r, queries, tie_breaker, boost, within, mut ctx)?,
+        .Boosting { positive, negative, negative_boost, boost } => boosting_within(r, positive, negative, negative_boost, boost, within, mut ctx)?,
+        .Pinned { ids, organic } => pinned_within(r, ids, organic, within, mut ctx)?,
+        .QueryString { inner, boost } => query_string_within(r, inner, boost, within, mut ctx)?,
+        .SimpleQueryString { inner, analyzer, boost } => {
+            check_analyzer(r, analyzer)?
+            query_string_within(r, inner, boost, within, mut ctx)?
+        },
+        _ => eval(r, q, mut ctx)?,
+    }
+    within_hits(r, found, within)
+}
+
+priv fn eval_within<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Set<u32>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    eval_within_mode(r, q, within, false, mut ctx)?
+}
+
+/// `eval_within` for a clause whose scores the caller discards.
+priv fn eval_within_unscored<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Set<u32>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
+    eval_within_mode(r, q, within, true, mut ctx)?
 }
 
 priv fn eval_clause<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
