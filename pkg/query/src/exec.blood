@@ -1312,28 +1312,45 @@ priv fn interval_spans<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, 
     spans
 }
 
+/// Evaluates the filter clauses of a `bool`, leaving deferred ones for the narrowed late pass.
+priv fn eval_bool_filters<R: ?Discard + seeker_core.ShardReader>(r: R, filter: Vec<Query>, within: Option<Set<u32>>, mut clauses: Vec<(Query, bool)>, mut ctx: Ctx) -> Option<Vec<u64>> fails { seeker_core.SeekerError } {
+    let mask: Option<Vec<u64>> = .None
+    let deferred_filters: Vec<Query> = []
+    for c in filter {
+        if !cacheable(c) {
+            clauses.push((c.clone(), false))
+        } else if is_deferred(c) {
+            deferred_filters.push(c.clone())
+        } else {
+            let bits = filter_bits(r, c, mut ctx)?
+            mask = bitset_intersect(move mask, move bits)
+        }
+    }
+    for c in deferred_filters {
+        let cached = filter_cache_lookup(r, c)
+        if cached is .Some(bits) {
+            mask = bitset_intersect(move mask, move bits)
+            continue
+        }
+        let narrowed_enough = (mask is .Some(m) && bitset_popcount(m) * 2 < r.doc_count()) || (within is .Some(w) && w.len() * 2 < r.doc_count())
+        if narrowed_enough {
+            clauses.push((c.clone(), false))
+        } else {
+            let bits = filter_bits(r, c, mut ctx)?
+            mask = bitset_intersect(move mask, move bits)
+        }
+    }
+    mask
+}
+
 priv fn bool_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let .Bool { must, filter, should, must_not, msm, boost } = q else { return [] }
     // Cached filters run first, then cheap clauses; `nested` and scripts see only what is left.
-    let mask: Option<Vec<u64>> = .None
     let clauses: Vec<(Query, bool)> = []
     for c in must {
         clauses.push((c.clone(), true))
     }
-    for c in filter {
-        if !cacheable(c) {
-            clauses.push((c.clone(), false))
-            continue
-        }
-        let bits = filter_bits(r, c, mut ctx)?
-        if mask is .Some(m) {
-            let both = m
-            bitset_and(mut both, bits)
-            mask = .Some(move both)
-        } else {
-            mask = .Some(move bits)
-        }
-    }
+    let mask = eval_bool_filters(r, filter, within, mut clauses, mut ctx)?
     // The doc set deferred clauses are narrowed to is only built when one exists (or when scoped by `within`).
     let scoped = within is .Some(_)
     let narrows = scoped

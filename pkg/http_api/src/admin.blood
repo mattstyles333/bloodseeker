@@ -494,6 +494,35 @@ fn BloodseekerEngine.refresh_pin(mut e: BloodseekerEngine, i: u64) needs { std.s
     }
 }
 
+/// Whether `_forcemerge` may republish the pin of open index `i` without exposing new writes.
+priv fn clean_pin_matches_live(e: BloodseekerEngine, i: u64) -> bool {
+    if !e.is_pinned_open(i) || e.indices[i].shards.is_empty() || index_dirty(e, i) || !e.indices[i].touched.is_empty() || e.indices[i].pin_transition is .Some(_) {
+        return false
+    }
+    let matches = false
+    if e.indices[i].pin is .Some(h) {
+        std.sync.Shared.with(h, { p =>
+            matches = p.clean
+                && !p.closed
+                && p.mapping_state != .Unproven
+                && p.uuid == e.indices[i].uuid
+                && p.schema == e.indices[i].schema
+                && p.settings_id == e.indices[i].settings_id
+                && p.declared_id == e.indices[i].declared_id
+                && stamps_match(e, i, p)
+        })
+    }
+    if !matches {
+        return false
+    }
+    for s in 0..e.indices[i].shards.len() {
+        if e.indices[i].shards[s].shard.has_unrefreshed() {
+            return false
+        }
+    }
+    true
+}
+
 /// `_refresh`, `_flush`, `_forcemerge` and `_cache/clear`.
 pub fn BloodseekerEngine.maintain(mut e: BloodseekerEngine, expr: str, op: str, q: Vec<(str, str)>) -> seeker_core.JsonVal needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let names = resolve_admin_targets_engine(e, expr, q, expand_open(), false)?
@@ -523,6 +552,7 @@ pub fn BloodseekerEngine.maintain(mut e: BloodseekerEngine, expr: str, op: str, 
                 continue
             }
         } else if op == "_forcemerge" {
+            let pin_matches_live = clean_pin_matches_live(e, i)
             e.indices[i].gen += 1
             for s in 0..e.indices[i].shards.len() {
                 let analyzer = e.indices[i].analyzer.clone()
@@ -532,6 +562,9 @@ pub fn BloodseekerEngine.maintain(mut e: BloodseekerEngine, expr: str, op: str, 
                 e.write_graph_files(i, s)?
             }
             e.save_meta(i)?
+            if pin_matches_live {
+                publishing.push(i)
+            }
             continue
         }
         if op != "_cache" {

@@ -115,6 +115,15 @@ priv fn cacheable(q: Query) -> bool {
     filter_cache_key(q) is .Some(_)
 }
 
+/// Cached bitset for `q` without computing or inserting on miss; `.None` for named clauses.
+priv fn filter_cache_lookup<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query) -> Option<Vec<u64>> {
+    if deep_named(q) {
+        return .None
+    }
+    let .Some(key) = filter_cache_key(q) else { return .None }
+    r.filter_cache_get(key)
+}
+
 /// The `_name`d clauses of one nested element test, in evaluation order.
 priv fn inner_names(q: Query, mut out: Vec<(str, Query)>) {
     match q {
@@ -246,22 +255,46 @@ priv fn named_nested_bits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query,
     bits
 }
 
+/// Intersects deferred `bool` clauses into `acc`, narrowing columnar ones when `acc` is small.
+priv fn apply_deferred_bits<R: ?Discard + seeker_core.ShardReader>(r: R, deferred: Vec<Query>, mut ctx: Ctx, move acc: Option<Vec<u64>>) -> Option<Vec<u64>> fails { seeker_core.SeekerError } {
+    let out: Option<Vec<u64>> = acc
+    for c in deferred {
+        if filter_cache_lookup(r, c) is .Some(cached) {
+            out = bitset_intersect(move out, move cached)
+            continue
+        }
+        let narrowed_enough = false
+        if out is .Some(a) && bitset_popcount(a) * 2 < r.doc_count() {
+            narrowed_enough = true
+        }
+        if narrowed_enough {
+            let .Some(a) = out else { continue }
+            let hits = eval_within(r, c, set_of(bitset_to_docs(a)), mut ctx)?
+            out = bitset_intersect(move out, live_bits(r, docs_of(hits)))
+        } else {
+            let bits = filter_bits(r, c, mut ctx)?
+            out = bitset_intersect(move out, move bits)
+        }
+    }
+    out
+}
+
 /// A `bool` as set algebra: no clause of a filter contributes a score.
 priv fn bool_bits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, mut ctx: Ctx) -> Vec<u64> fails { seeker_core.SeekerError } {
     let .Bool { must, filter, should, must_not, msm, .. } = q else { return [] }
     let acc: Option<Vec<u64>> = .None
+    let deferred: Vec<Query> = []
     for group in [must.clone(), filter.clone()] {
         for c in group {
-            let bits = filter_bits(r, c, mut ctx)?
-            if acc is .Some(a) {
-                let both = a
-                bitset_and(mut both, bits)
-                acc = .Some(move both)
-            } else {
-                acc = .Some(move bits)
+            if is_deferred(c) {
+                deferred.push(c.clone())
+                continue
             }
+            let bits = filter_bits(r, c, mut ctx)?
+            acc = bitset_intersect(move acc, move bits)
         }
     }
+    let acc = apply_deferred_bits(r, deferred, mut ctx, move acc)?
     let need: u64 = if !msm.is_empty() {
         min_match(msm, should.len())
     } else if must.is_empty() && filter.is_empty() && !should.is_empty() {

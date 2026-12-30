@@ -49,6 +49,11 @@ fn merge_segments_to_disk(dir: str, sources: Vec<std.sync.Shared<Segment>>, live
     mapped_segment(path)?
 }
 
+/// Scratch capacity for merging columns: none on small merges, bounded on large ones.
+priv fn merge_scratch_cap(order_len: u64) -> u64 {
+    if order_len > 256 { std.num.min(order_len * 128, 8 * 1024 * 1024) } else { 0 }
+}
+
 fn fill_merged(mut w: SegWriter, sources: Vec<std.sync.Shared<Segment>>, live: Vec<std.BitSet>, order: Vec<(u32, u64, u64)>, names: Vec<str>, paths: Vec<str>, seg_id: u64) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     let bloom = MemSegment.empty(seg_id, order.len())?
     let table = DocTable.new()
@@ -90,7 +95,7 @@ fn fill_merged(mut w: SegWriter, sources: Vec<std.sync.Shared<Segment>>, live: V
         let seg_doc_count = std.sync.Shared.with(sources[i], { g => g.doc_ids.len() })
         seg_untouched.push(seg_doc_count > 0 && live[i].len() == seg_doc_count)
     }
-    let scratch = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.with_capacity(merge_scratch_cap(order.len()))
     let fields: Vec<FieldRef> = []
     for name in names {
         let count: u64 = 0
