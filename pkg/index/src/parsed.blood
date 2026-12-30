@@ -2,8 +2,10 @@ namespace seeker_index
 
 /// One term of one field in one document.
 struct TermOcc {
-    pub term: str,
     pub tf: u32,
+    pub first_pos: u32,
+    pub first_start: u64,
+    pub first_end: u64,
     pub positions: Vec<u32>,
     pub offsets: Vec<(u64, u64)>,
 }
@@ -72,7 +74,25 @@ fn ParsedDoc.add_term(mut p: ParsedDoc, field: u64, term: str, position: u32, st
     let next = p.fields[field].terms.len()
     let at = p.fields[field].term_at.ensure_str(term, next)
     if at == next {
-        p.fields[field].terms.push(TermOcc { term: term.clone(), tf: 1, positions: [position], offsets: [(start, end)] })
+        p.fields[field].terms.push(TermOcc { tf: 1, first_pos: position, first_start: start, first_end: end, positions: [], offsets: [] })
+        return
+    }
+    if p.fields[field].terms[at].tf == 1 {
+        let fp = p.fields[field].terms[at].first_pos
+        let fs = p.fields[field].terms[at].first_start
+        let fe = p.fields[field].terms[at].first_end
+        p.fields[field].terms[at].tf = 2
+        if fp <= position {
+            p.fields[field].terms[at].positions.push(fp)
+            p.fields[field].terms[at].positions.push(position)
+            p.fields[field].terms[at].offsets.push((fs, fe))
+            p.fields[field].terms[at].offsets.push((start, end))
+        } else {
+            p.fields[field].terms[at].positions.push(position)
+            p.fields[field].terms[at].positions.push(fp)
+            p.fields[field].terms[at].offsets.push((start, end))
+            p.fields[field].terms[at].offsets.push((fs, fe))
+        }
         return
     }
     p.fields[field].terms[at].tf += 1
@@ -140,19 +160,28 @@ fn ParsedDoc.pack(mut p: ParsedDoc) {
     p.memo = Map.new()
     for i in 0..p.fields.len() {
         let terms = std.mem.take(mut p.fields[i].terms)
-        p.fields[i].term_at = Map.new()
+        let entries = std.mem.take(mut p.fields[i].term_at).into_entries()
         if terms.is_empty() {
             continue
         }
-        p.fields[i].keys = Vec.with_capacity(terms.len())
-        p.fields[i].key_start = Vec.with_capacity(terms.len())
-        for j in 0..terms.len() {
-            let term = std.mem.take(mut terms[j].term)
-            let tlen = term.len()
-            p.fields[i].keys.push(move term)
-            let start = p.fields[i].packed.len().to_u32()
-            p.fields[i].key_start.push(start)
-            encode_payload(mut p.fields[i].packed, tlen, terms[j].tf, terms[j].positions, terms[j].offsets)
+        let keys: Vec<str> = Vec.with_capacity(terms.len())
+        for _ in 0..terms.len() {
+            keys.push("")
         }
+        for (k, idx) in move entries {
+            keys[idx] = move k
+        }
+        let key_start: Vec<u32> = Vec.with_capacity(terms.len())
+        for j in 0..terms.len() {
+            let tlen = keys[j].len()
+            key_start.push(p.fields[i].packed.len().to_u32())
+            if terms[j].tf == 1 {
+                encode_single_payload(mut p.fields[i].packed, tlen, terms[j].first_pos, terms[j].first_start, terms[j].first_end)
+            } else {
+                encode_payload(mut p.fields[i].packed, tlen, terms[j].tf, terms[j].positions, terms[j].offsets)
+            }
+        }
+        p.fields[i].keys = move keys
+        p.fields[i].key_start = move key_start
     }
 }

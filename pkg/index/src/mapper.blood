@@ -340,6 +340,22 @@ fn scalar_text(v: seeker_core.JsonVal, path: str) -> str fails { seeker_core.See
     }
 }
 
+priv fn index_text_json<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, slot: u64, path: str, f: seeker_core.FieldMapping, value: seeker_core.JsonVal, echoed: bool) fails { seeker_core.SeekerError } {
+    if value is .Str { val } {
+        text_value(analyzer, mut doc, slot, f, val, echoed)
+        return
+    }
+    text_value(analyzer, mut doc, slot, f, scalar_text(value, path)?, echoed)
+}
+
+priv fn index_keyword_json<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, slot: u64, path: str, f: seeker_core.FieldMapping, value: seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    if value is .Str { val } {
+        keyword_value(analyzer, mut doc, slot, f, val)
+        return
+    }
+    keyword_value(analyzer, mut doc, slot, f, scalar_text(value, path)?)
+}
+
 fn number_value(v: seeker_core.JsonVal, path: str) -> f64 fails { seeker_core.SeekerError } {
     let parsed: Option<f64> = match v {
         .Int { val } => .Some(val.to_f64()),
@@ -377,7 +393,10 @@ fn integer_value(v: seeker_core.JsonVal, path: str, lo: i64, hi: i64) -> i64 fai
 }
 
 fn keyword_value<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, slot: u64, f: seeker_core.FieldMapping, raw: str) {
-    if f.ignore_above > 0 {
+    if f.ignore_above > 0 && raw.len() > f.ignore_above {
+        if std.text.is_ascii(raw) {
+            return
+        }
         let chars: u64 = 0
         for _ in raw.chars() {
             chars += 1
@@ -393,7 +412,7 @@ fn keyword_value<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, s
         doc.fields[slot].next_position = position + 1
         doc.fields[slot].length += 1
     }
-    doc.add_value(slot, f.doc_values, .Str { val: text.clone() })
+    doc.add_value(slot, f.doc_values, .Str { val: move text })
 }
 
 /// Whether a field's captured nested value is exactly the source text, so its text
@@ -412,19 +431,27 @@ fn text_value<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, slot
         return
     }
     // Taken out while the document is written to, and put back below.
-    let key: (str, str) = (f.analyzer.clone(), raw.clone())
     let tokens: Vec<seeker_core.Token> = []
-    let keep = true
-    let seen = doc.memo.remove(key)
-    match move seen {
-        .Some(kept) => tokens = move kept,
-        .None => {
-            tokens = if f.analyzer.is_empty() { analyzer.analyze_default(raw) } else { analyzer.analyze(f.analyzer, raw) }
-            keep = doc.memo_bytes + raw.len() <= MEMO_BYTES
-            if keep {
-                doc.memo_bytes += raw.len()
-            }
-        },
+    let keep = false
+    let key: (str, str) = ("", "")
+    if raw.len() <= MEMO_BYTES {
+        key = (f.analyzer.clone(), raw.clone())
+        let seen = doc.memo.remove(key)
+        match move seen {
+            .Some(kept) => {
+                tokens = move kept
+                keep = true
+            },
+            .None => {
+                tokens = if f.analyzer.is_empty() { analyzer.analyze_default(raw) } else { analyzer.analyze(f.analyzer, raw) }
+                keep = doc.memo_bytes + raw.len() <= MEMO_BYTES
+                if keep {
+                    doc.memo_bytes += raw.len()
+                }
+            },
+        }
+    } else {
+        tokens = if f.analyzer.is_empty() { analyzer.analyze_default(raw) } else { analyzer.analyze(f.analyzer, raw) }
     }
     let base = doc.fields[slot].next_position
     let shift = doc.fields[slot].next_offset
@@ -510,8 +537,8 @@ fn index_scalar<A: seeker_core.TextAnalyzer>(analyzer: A, mut doc: ParsedDoc, pa
     }
     let slot = doc.slot(path)
     match f.field_type {
-        .Text => text_value(analyzer, mut doc, slot, f, scalar_text(value, path)?, echoed),
-        .Keyword => keyword_value(analyzer, mut doc, slot, f, scalar_text(value, path)?),
+        .Text => index_text_json(analyzer, mut doc, slot, path, f, value, echoed)?,
+        .Keyword => index_keyword_json(analyzer, mut doc, slot, path, f, value)?,
         .Completion => index_completion(analyzer, mut doc, slot, path, f, value)?,
         .Long => add_int(mut doc, slot, f, integer_value(value, path, std.i64.MIN, std.i64.MAX)?),
         .Integer => add_int(mut doc, slot, f, integer_value(value, path, -2147483648, 2147483647)?),

@@ -35,13 +35,40 @@ fn cut(text: str, lo: u64, hi: u64) -> str {
     let n = text.len()
     let a = if lo > n { n } else { lo }
     let b = if hi > n { n } else if hi < a { a } else { hi }
-    while !text.is_char_boundary(a) {
+    while a < n && text.byte(a) >= 128 && !text.is_char_boundary(a) {
         a -= 1
     }
-    while !text.is_char_boundary(b) {
+    while b < n && text.byte(b) >= 128 && !text.is_char_boundary(b) {
         b += 1
     }
     text[a..b].clone()
+}
+
+/// Whether every byte of `text[lo..hi]` is ASCII.
+fn is_ascii_slice(text: str, lo: u64, hi: u64) -> bool {
+    let bytes: [u8] = text
+    for i in lo..hi {
+        if bytes[i] >= 128 {
+            return false
+        }
+    }
+    true
+}
+
+/// `text[lo..hi]` lowercased when it holds ASCII capitals, else copied unchanged.
+fn cut_ascii_lower(text: str, lo: u64, hi: u64) -> str {
+    let bytes: [u8] = text
+    let has_upper = for i in lo..hi {
+        if bytes[i] >= 'A' && bytes[i] <= 'Z' {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_upper {
+        return std.text.ascii_lower_str(text[lo..hi].clone())
+    }
+    text[lo..hi].clone()
 }
 
 fn char_str(c: u32) -> str {
@@ -66,12 +93,15 @@ fn upper_scalar(c: u32) -> u32 {
 }
 
 fn is_letter(c: u32) -> bool {
+    if c < 128 {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+    }
     std.text.is_alphabetic(scalar(c))
 }
 
 fn is_space(c: u32) -> bool {
-    if c >= 0x1C && c <= 0x1F {
-        return true
+    if c < 128 {
+        return c == ' ' || (c >= 0x09 && c <= 0x0D) || (c >= 0x1C && c <= 0x1F)
     }
     c != 0x85 && c != 0xA0 && c != 0x2007 && c != 0x202F && std.text.is_whitespace(scalar(c))
 }

@@ -31,7 +31,39 @@ fn Chain.run(c: Chain, text: str) -> Vec<seeker_core.Token> {
     c.run_traced(text, false, mut trace)
 }
 
+/// Runs the chain without char-filter maps; the fused lowercase path skips a pass.
+priv fn run_chain_fast(c: Chain, text: str) -> Vec<seeker_core.Token> {
+    let tokens: Vec<seeker_core.Token> = []
+    let start: u64 = 0
+    if c.tokenizer is .Standard { max_len } {
+        if !c.filters.is_empty() && c.filters[0] is .Lowercase {
+            tokens = standard_tokenize_lower(text, max_len)
+            start = 1
+        } else {
+            tokens = c.tokenizer.tokenize(text)
+        }
+    } else {
+        tokens = c.tokenizer.tokenize(text)
+    }
+    for i in start..c.filters.len() {
+        tokens = c.filters[i].apply(move tokens)
+    }
+    unmarked(move tokens)
+}
+
 fn Chain.run_traced(c: Chain, text: str, explain: bool, mut trace: Trace) -> Vec<seeker_core.Token> {
+    if !explain {
+        let identity = for f in c.chars {
+            if !f.is_identity(text) {
+                break false
+            }
+        } else {
+            true
+        }
+        if identity {
+            return run_chain_fast(c, text)
+        }
+    }
     let current = text.clone()
     let maps: Vec<Mapped> = []
     let lengths: Vec<u64> = []
