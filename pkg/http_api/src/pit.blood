@@ -537,10 +537,12 @@ priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, in_req: se
     let shards: u64 = 0
     let windows: Vec<u64> = []
     let selections: Vec<Vec<u64>> = []
+    let held_counts: Vec<u64> = []
     for n in 0..count {
         let name = e.pits.contexts[k].indices[n].name.clone()
         let held: u64 = 0
         std.sync.Shared.with(e.pits.contexts[k].indices[n].frozen, { p => held = p.shards.len() })
+        held_counts.push(held)
         let sel = pit_selected_shards(e.pits.contexts[k].aliases, e.pits.contexts[k].data_streams, e.pits.contexts[k].expr, name, e.pits.contexts[k].indices[n].hidden, e.pits.contexts[k].expand, held)?
         if expands {
             let i = e.need(name)?
@@ -554,6 +556,7 @@ priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, in_req: se
     let locals: Vec<seeker_core.SearchRequest> = []
     let current_mappings: Vec<seeker_core.IndexMapping> = []
     let outs: Vec<ShardOut> = []
+    let shard_base: u64 = 0
     for n in 0..count {
         let name = e.pits.contexts[k].indices[n].name.clone()
         let i = e.need(name)?
@@ -575,13 +578,13 @@ priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, in_req: se
         current_mappings.push(current_mapping.clone())
         let ran: Result<Vec<ShardOut>, seeker_core.SeekerError> = if req.profile {
             let frozen_shared: std.sync.Shared<PublishedIndex> = std.sync.Shared.share(e.pits.contexts[k].indices[n].frozen)
-            let res: Result<Vec<ShardOut>, seeker_core.SeekerError> = try frozen_shards_profiled(frozen_shared, selections[n].view_of(), req, local, specs, has_aggs, now, refused, current_window, current_mapping)
+            let res: Result<Vec<ShardOut>, seeker_core.SeekerError> = try frozen_shards_profiled(frozen_shared, selections[n].view_of(), req, local, specs, has_aggs, now, refused, current_window, current_mapping, shard_base)
             published_release(move frozen_shared)
             move res
         } else {
             let done: Option<Result<Vec<ShardOut>, seeker_core.SeekerError>> = .None
             std.sync.Shared.with(e.pits.contexts[k].indices[n].frozen, { p =>
-                let inner: Result<Vec<ShardOut>, seeker_core.SeekerError> = try frozen_shards(p, selections[n].view_of(), req, local, specs, has_aggs, now, refused, current_window, current_mapping)
+                let inner: Result<Vec<ShardOut>, seeker_core.SeekerError> = try frozen_shards(p, selections[n].view_of(), req, local, specs, has_aggs, now, refused, current_window, current_mapping, shard_base)
                 done = .Some(move inner)
             })
             let .Some(inner) = std.mem.replace(mut done, .None) else { fail seeker_core.SeekerError.internal("shard search did not run") }
@@ -592,6 +595,7 @@ priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, in_req: se
             .Err(err) => fail err.clone(),
         }
         locals.push(move local)
+        shard_base += held_counts[n]
     }
     let (merged, keys) = finish_search(req, count, specs, has_aggs, e.config.node_id, move outs)?
     if expands && !merged.hits.is_empty() {
@@ -633,7 +637,7 @@ priv fn frozen_expand(p: PublishedIndex, sel: [u64], local: seeker_core.SearchRe
     }
 }
 
-priv fn frozen_shards(p: PublishedIndex, sel: [u64], req: seeker_core.SearchRequest, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>, current_window: u64, current_mapping: seeker_core.IndexMapping) -> Vec<ShardOut> fails { seeker_core.SeekerError } {
+priv fn frozen_shards(p: PublishedIndex, sel: [u64], req: seeker_core.SearchRequest, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>, current_window: u64, current_mapping: seeker_core.IndexMapping, shard_base: u64) -> Vec<ShardOut> fails { seeker_core.SeekerError } {
     if !source_checked(req) && (req.from > current_window || req.size > current_window - req.from) {
         fail bad("Result window is too large, from + size must be less than or equal to: [$current_window]")
     }
@@ -662,14 +666,16 @@ priv fn frozen_shards(p: PublishedIndex, sel: [u64], req: seeker_core.SearchRequ
             outs.push(refused_shard(local, s.to_u32(), error))
             continue
         }
-        outs.push(published_shard_search(p.shards[s], s.to_u32(), local, specs, has_aggs, now, current_mapping, .None)?)
+        let shard_req = local.clone()
+        shard_req.shard_ordinal = (shard_base + s).to_u32()
+        outs.push(published_shard_search(p.shards[s], s.to_u32(), shard_req, specs, has_aggs, now, current_mapping, .None)?)
     }
     move outs
 }
 
 /// Profiled counterpart to `frozen_shards`: executes each shard outside `Shared.with`
 /// so `std.sys.Clock.now()` measures real per-shard query and aggregation timings.
-priv fn frozen_shards_profiled(frozen: std.sync.Shared<PublishedIndex>, sel: [u64], req: seeker_core.SearchRequest, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>, current_window: u64, current_mapping: seeker_core.IndexMapping) -> Vec<ShardOut> needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+priv fn frozen_shards_profiled(frozen: std.sync.Shared<PublishedIndex>, sel: [u64], req: seeker_core.SearchRequest, local: seeker_core.SearchRequest, specs: Vec<seeker_agg.AggSpec>, has_aggs: bool, now: i64, refused: Option<seeker_core.SeekerError>, current_window: u64, current_mapping: seeker_core.IndexMapping, shard_base: u64) -> Vec<ShardOut> needs { std.sys.Clock } fails { seeker_core.SeekerError } {
     if !source_checked(req) && (req.from > current_window || req.size > current_window - req.from) {
         fail bad("Result window is too large, from + size must be less than or equal to: [$current_window]")
     }
@@ -707,7 +713,9 @@ priv fn frozen_shards_profiled(frozen: std.sync.Shared<PublishedIndex>, sel: [u6
             unused_published_shard(std.mem.replace(mut shard_opt, .Some(std.sync.Shared.share(p.shards[s]))))
         })
         let .Some(shard) = move shard_opt else { fail seeker_core.SeekerError.internal("shard search did not run") }
-        let ran: Result<ShardOut, seeker_core.SeekerError> = try profiled_published_shard_search(shard, s.to_u32(), local, specs, has_aggs, now, current_mapping, .None)
+        let shard_req = local.clone()
+        shard_req.shard_ordinal = (shard_base + s).to_u32()
+        let ran: Result<ShardOut, seeker_core.SeekerError> = try profiled_published_shard_search(shard, s.to_u32(), shard_req, specs, has_aggs, now, current_mapping, .None)
         published_shard_release(move shard)
         match move ran {
             .Ok(found) => outs.push(move found),
