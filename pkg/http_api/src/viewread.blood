@@ -86,7 +86,7 @@ priv fn view_realtime_projected(v: View, i: u64, id: str, routing: str, stored: 
     }
 }
 
-priv fn view_realtime(v: View, i: u64, id: str, routing: str) -> Option<(str, Option<seeker_index.RealtimeDoc>)> fails { seeker_core.SeekerError } {
+fn view_realtime(v: View, i: u64, id: str, routing: str) -> Option<(str, Option<seeker_index.RealtimeDoc>)> fails { seeker_core.SeekerError } {
     let .Some(read) = view_realtime_projected(v, i, id, routing, .None, false)? else { return .None }
     let (name, found, _) = move read
     .Some((move name, move found))
@@ -521,9 +521,9 @@ priv fn view_shard_profiled(v: View, t: (u64, u64, u64), local: seeker_core.Sear
 /// `mapped` allows an ordinary HTTP read to preflight its per-index simple sorts and run
 /// accepted indices with the preflighted fields; if any index declines, the whole request
 /// runs strict.
-priv fn view_search(v: View, ctx: ReadContext, expr: str, in_req: seeker_core.SearchRequest, mapped: bool) -> Option<seeker_core.SearchResponse> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+priv fn view_search(v: View, ctx: ReadContext, expr: str, in_req: seeker_core.SearchRequest, mapped: bool, req_now: i64) -> Option<seeker_core.SearchResponse> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
-    let now = now_ms()
+    let now = req_now
     let expand = req_expand_wildcards(in_req)?
     let resolved = resolve_search_targets_view(v, expr, in_req)?
     let selection = request_shard_selection(in_req)
@@ -578,6 +578,7 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, in_req: seeker_core.Se
         r.aggs = resolve_aggs_scripts_top(in_req.aggs, [], false)?.0
         r
     }
+    let .Some(req) = view_resolve_search_request_terms_lookups(v, move req, req_now)? else { return .None }
     let specs = seeker_agg.parse_aggs(req.aggs)?
     let has_aggs = !fields_of(req.aggs).is_empty()
     let use_mapped = mapped && sort_mapped_read(req)
@@ -796,11 +797,11 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, in_req: seeker_core.Se
 
 /// `view_search` plus hybrid RRF; scroll and point-in-time need the engine, which holds them.
 /// Only the ordinary branch honours `mapped`; rank subrequests always run strict.
-priv fn view_run(v: View, ctx: ReadContext, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, mapped: bool) -> Option<seeker_core.SearchResponse> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+priv fn view_run(v: View, ctx: ReadContext, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, mapped: bool, req_now: i64) -> Option<seeker_core.SearchResponse> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     if req.pit_id is .Some(_) {
         return .None
     }
-    let .Some(rank) = req.rank else { return view_search(v, ctx, expr, req, mapped)? }
+    let .Some(rank) = req.rank else { return view_search(v, ctx, expr, req, mapped, req_now)? }
     let plan = rrf_plan(body, req, rank)
     if plan.requests.is_empty() {
         for name in resolve_search_targets_view(v, expr, req)? {
@@ -819,7 +820,7 @@ priv fn view_run(v: View, ctx: ReadContext, expr: str, body: seeker_core.JsonVal
     let lists: Vec<Vec<seeker_core.SearchHit>> = []
     let sub_profiles: Vec<Option<seeker_core.JsonVal>> = []
     for one in plan.requests {
-        let .Some(found) = view_search(v, ctx, expr, one, false)? else { return .None }
+        let .Some(found) = view_search(v, ctx, expr, one, false, req_now)? else { return .None }
         lists.push(found.hits.clone())
         sub_profiles.push(found.profile.clone())
     }
@@ -916,7 +917,7 @@ priv fn view_cache_key(v: View, endpoint: str, expr: str, body: [u8], q: Vec<(st
     .Some((move key, move names))
 }
 
-priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Vec<(str, str)>, req_now: i64) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
     let (eff_body, eff_q, _) = resolve_optional_source_payload(body, q, false)?
     let raw = parse_body(eff_body.view_of())?
@@ -932,9 +933,10 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
         check_search_flags(parsed, eff_q)?
         let req = single_search_request(parsed, eff_q)?
         check_search_dsl(req)?
-        req.aggs = resolve_aggs_scripts_top(req.aggs, [], false)?.0
-        let _ = seeker_agg.parse_aggs(req.aggs)?
         let .Some(err) = err else {
+            let .Some(req) = view_resolve_search_request_terms_lookups(v, move req, req_now)? else { return .None }
+            req.aggs = resolve_aggs_scripts_top(req.aggs, [], false)?.0
+            let _ = seeker_agg.parse_aggs(req.aggs)?
             let merged = literal_empty_search(req, v.node_id)?
             let out = json_reply(seeker_core.SearchResponse.to_es_json_bytes(merged, req.track_total_hits >= 0))
             let us = (std.sys.Clock.now() - started) / 1000
@@ -944,10 +946,13 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
             })
             return .Some(move out)
         }
+        req.aggs = resolve_aggs_scripts_top(req.aggs, [], false)?.0
+        req.aggs = validate_terms_lookups_aggs(req.aggs)?.0
+        let _ = seeker_agg.parse_aggs(req.aggs)?
         fail err
     }
     let target_expr = literal_expr(move targets, expr)
-    let cached_key: Option<(str, Vec<str>)> = if is_profile_true(raw) || body_has_stored_script(raw) { .None } else { view_cache_key(v, "search", target_expr, eff_body.view_of(), eff_q) }
+    let cached_key: Option<(str, Vec<str>)> = if is_profile_true(raw) || body_has_stored_script(raw) || body_has_terms_lookup(raw) { .None } else { view_cache_key(v, "search", target_expr, eff_body.view_of(), eff_q) }
     let (key, cached_names): (Option<str>, Vec<str>) = match move cached_key {
         .Some((k, ns)) => (.Some(move k), move ns),
         .None => (.None, []),
@@ -968,7 +973,7 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
     check_window(parsed, eff_q)?
     check_search_flags(parsed, eff_q)?
     let req = arm_nested_count_read(move single_search_request(parsed, eff_q)?, parsed, eff_q)
-    let .Some(resp) = view_run(v, ctx, target_expr, parsed, req, true)? else { return .None }
+    let .Some(resp) = view_run(v, ctx, target_expr, parsed, req, true, req_now)? else { return .None }
     let complete = resp.failures.is_empty()
     let out = json_reply(seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0))
     remember_read(ctx.aux, key, out.body, complete && !req.profile && req.size <= 1000)
@@ -977,7 +982,7 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
     .Some(move out)
 }
 
-priv fn view_count_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+priv fn view_count_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Vec<(str, str)>, req_now: i64) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let (eff_body, eff_q, _) = resolve_optional_source_payload(body, q, false)?
     let raw = parse_body(eff_body.view_of())?
     check_unconsumed_source_params(count_url_path(expr), eff_q)?
@@ -986,11 +991,17 @@ priv fn view_count_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Ve
         let err = match move bool_err { .Some(e) => Option.Some(e), .None => literal_error(move targets) }
         let req = count_request(raw, eff_q)?
         check_search_dsl(req)?
-        let .Some(err) = err else { return .Some(count_json(0, 0)) }
+        let .Some(err) = err else {
+            let resolved = view_resolve_search_request_terms_lookups(v, move req, req_now)?
+            if resolved is .None {
+                return .None
+            }
+            return .Some(count_json(0, 0))
+        }
         fail err
     }
     let target_expr = literal_expr(move targets, expr)
-    let cached_key: Option<(str, Vec<str>)> = if body_has_stored_script(raw) { .None } else { view_cache_key(v, "count", target_expr, eff_body.view_of(), eff_q) }
+    let cached_key: Option<(str, Vec<str>)> = if body_has_stored_script(raw) || body_has_terms_lookup(raw) { .None } else { view_cache_key(v, "count", target_expr, eff_body.view_of(), eff_q) }
     let (key, cached_names): (Option<str>, Vec<str>) = match move cached_key {
         .Some((k, ns)) => (.Some(move k), move ns),
         .None => (.None, []),
@@ -1002,25 +1013,26 @@ priv fn view_count_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Ve
         return .Some(json_reply(move found))
     }
     let req = count_request(raw, eff_q)?
-    let .Some(resp) = view_search(v, ctx, target_expr, req, false)? else { return .None }
+    let .Some(resp) = view_search(v, ctx, target_expr, req, false, req_now)? else { return .None }
     let out = count_json(resp.total_hits, resp.shards.total)
     remember_read(ctx.aux, key, out.body, true)
     .Some(move out)
 }
 
-priv fn view_one_search(v: View, ctx: ReadContext, target: MsearchTarget, text: str, q: Vec<(str, str)>, allow_nested: bool, item_options: LiteralTargetOptions, deferred_base: bool) -> Option<seeker_core.JsonVal> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
+priv fn view_one_search(v: View, ctx: ReadContext, target: MsearchTarget, text: str, q: Vec<(str, str)>, allow_nested: bool, item_options: LiteralTargetOptions, deferred_base: bool, req_now: i64) -> Option<seeker_core.JsonVal> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let body = drop_empty_inner_hits(seeker_core.JsonVal.parse(text)?)
     let has_pit = body.get("pit") is .Some(_)
     match literal_targets_view_msearch(v, target, item_options, MsearchDefer { deferred_base, has_pit }) {
         .Run(target_expr) => {
             let req = if allow_nested { arm_nested_count_read(move search_request(body, q)?, body, q) } else { search_request(body, q)? }
             let req = select_shards_from_query(move req, q)
-            let .Some(resp) = view_run(v, ctx, target_expr, body, req, true)? else { return .None }
+            let .Some(resp) = view_run(v, ctx, target_expr, body, req, true, req_now)? else { return .None }
             .Some(search_json(resp, req.track_total_hits))
         },
         .Empty => {
             let req = search_request(body, q)?
             check_search_dsl(req)?
+            let .Some(req) = view_resolve_search_request_terms_lookups(v, move req, req_now)? else { return .None }
             req.aggs = resolve_aggs_scripts_top(req.aggs, [], false)?.0
             let _ = seeker_agg.parse_aggs(req.aggs)?
             let merged = literal_empty_search(req, v.node_id)?
@@ -1031,6 +1043,7 @@ priv fn view_one_search(v: View, ctx: ReadContext, target: MsearchTarget, text: 
             let req = search_request(body, q)?
             check_search_dsl(req)?
             req.aggs = resolve_aggs_scripts_top(req.aggs, [], false)?.0
+            req.aggs = validate_terms_lookups_aggs(req.aggs)?.0
             let _ = seeker_agg.parse_aggs(req.aggs)?
             fail err
         },
@@ -1054,7 +1067,7 @@ priv fn view_msearch(v: View, ctx: ReadContext, default_index: str, body: [u8], 
         let (line_params, header_nested) = msearch_line_params(header, params)
         let result: Result<Option<seeker_core.JsonVal>, seeker_core.SeekerError> = try {
             let target = expand_msearch_target(msearch_target(header, default_index), req_now)?
-            view_one_search(v, ctx, target, text, line_params, allow_nested && header_nested, item_options, deferred_base)?
+            view_one_search(v, ctx, target, text, line_params, allow_nested && header_nested, item_options, deferred_base, req_now)?
         }
         match result {
             .Ok(found) => {
@@ -1227,8 +1240,8 @@ priv fn view_route(v: View, ctx: ReadContext, c: Call, body: [u8], req_now: i64)
     }
     let target = seeker_core.resolve_date_math_expr(target_raw, req_now)?
     match op {
-        "_search" => view_search_reply(v, ctx, target, body, c.q)?,
-        "_count" => view_count_reply(v, ctx, target, body, c.q)?,
+        "_search" => view_search_reply(v, ctx, target, body, c.q, req_now)?,
+        "_count" => view_count_reply(v, ctx, target, body, c.q, req_now)?,
         "_analyze" => {
             let .Some(found) = view_analyze(v, target, parse_body(body)?)? else { return .None }
             .Some(ok(found))
@@ -1241,7 +1254,7 @@ priv fn view_route(v: View, ctx: ReadContext, c: Call, body: [u8], req_now: i64)
             let request = knn_request(parse_body(body)?)
             let _ = literal_options(c.q)?
             let req = search_request(request, c.q)?
-            let .Some(resp) = view_run(v, ctx, target, request, req, false)? else { return .None }
+            let .Some(resp) = view_run(v, ctx, target, request, req, false, req_now)? else { return .None }
             .Some(json_reply(seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0)))
         },
         "_mapping" | "_mappings" => {

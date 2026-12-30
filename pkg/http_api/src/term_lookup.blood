@@ -1,0 +1,1646 @@
+namespace seeker_http
+
+// Terms lookup: resolve `{"terms": {"<field>": {"index", "id", "path", "routing", "store"}}}`
+// against another index before a search request is parsed or executed.
+
+const MAX_LOOKUP_WALK_DEPTH: u64 = 64
+const MAX_LOOKUP_TERMS: u64 = 65536
+const MAX_LOOKUP_PATH_DEPTH: u64 = 32
+const LOOKUP_COLLECT: u64 = 0
+const LOOKUP_PREFLIGHT: u64 = 1
+const LOOKUP_SUBSTITUTE: u64 = 2
+
+struct TermsLookupSpec {
+    pub index: str,
+    pub id: str,
+    pub path: str,
+    pub routing: str,
+    pub store: bool,
+}
+
+struct LookupWalker {
+    pub mode: u64,
+    pub specs: Vec<TermsLookupSpec>,
+    pub values: Vec<Vec<seeker_core.JsonVal>>,
+    pub cursor: u64,
+}
+
+priv fn lookup_xcontent(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "x_content_parse_exception", reason)
+}
+
+priv fn lookup_illegal(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "illegal_argument_exception", reason)
+}
+
+priv fn lookup_parse(reason: str) -> seeker_core.SeekerError {
+    seeker_core.SeekerError.new(400, "parsing_exception", reason)
+}
+
+priv fn lookup_unchanged(v: seeker_core.JsonVal, mode: u64) -> (seeker_core.JsonVal, bool) {
+    if mode == 0 {
+        (seeker_core.json_null(), false)
+    } else {
+        (v.clone(), false)
+    }
+}
+
+priv fn lookup_opt_str(v: seeker_core.JsonVal, key: str) -> str {
+    if v.get(key) is .Some(.Str { val }) {
+        return val.clone()
+    }
+    ""
+}
+
+/// Parses one `terms_lookup` object with the exact required-field and type precedence.
+fn parse_terms_lookup_obj(obj: seeker_core.JsonVal) -> TermsLookupSpec fails { seeker_core.SeekerError } {
+    let index: Option<str> = .None
+    let id: Option<str> = .None
+    let path: Option<str> = .None
+    let routing: Option<str> = .None
+    let store = false
+    for entry in fields_of(obj) {
+        let key = entry.0
+        let v = entry.1
+        if key == "index" || key == "id" || key == "path" || key == "routing" {
+            let .Str { val } = v else {
+                fail lookup_xcontent("[terms_lookup] $key doesn't support values of type: ${mget_token(v)}")
+            }
+            if key == "index" {
+                index = .Some(val.clone())
+            } else if key == "id" {
+                id = .Some(val.clone())
+            } else if key == "path" {
+                path = .Some(val.clone())
+            } else {
+                routing = .Some(val.clone())
+            }
+        } else if key == "store" {
+            let .Bool { val } = v else {
+                fail lookup_xcontent("[terms_lookup] failed to parse field [store]")
+            }
+            store = val
+        } else {
+            fail lookup_xcontent("[terms_lookup] unknown field [$key]")
+        }
+    }
+    if index is .None || path is .None {
+        if index is .None && path is .None {
+            fail lookup_illegal("Required [index, path]")
+        }
+        if index is .None {
+            fail lookup_illegal("Required [index]")
+        }
+        fail lookup_illegal("Required [path]")
+    }
+    let .Some(id_val) = id else {
+        fail lookup_xcontent("Failed to build [terms_lookup] after last required field arrived")
+    }
+    if id_val.is_empty() {
+        fail seeker_core.SeekerError.new(400, "action_request_validation_exception", "Validation Failed: 1: id is missing;")
+    }
+    let .Some(index_val) = index else { fail lookup_illegal("Required [index]") }
+    let .Some(path_val) = path else { fail lookup_illegal("Required [path]") }
+    let routing_val: str = if routing is .Some(r) { r.clone() } else { "" }
+    TermsLookupSpec { index: index_val, id: id_val, path: path_val, routing: routing_val, store }
+}
+
+/// The field name and validated lookup of a `terms` query object, or `.None` for an array form.
+fn terms_lookup_in_query(body: seeker_core.JsonVal) -> Option<(str, TermsLookupSpec)> fails { seeker_core.SeekerError } {
+    let fields = fields_of(body)
+    let found = false
+    let field_name = ""
+    let field_val = seeker_core.json_null()
+    for entry in fields {
+        if entry.0 == "boost" || entry.0 == "_name" {
+            continue
+        }
+        found = true
+        field_name = entry.0.clone()
+        field_val = entry.1.clone()
+        break
+    }
+    if !found || !(field_val is .Object { .. }) {
+        return .None
+    }
+    let spec = parse_terms_lookup_obj(field_val)?
+    for entry in fields {
+        if entry.0 == "boost" || entry.0 == "_name" || entry.0 == field_name {
+            continue
+        }
+        fail lookup_parse("[terms] query does not support [${entry.0}]")
+    }
+    .Some((move field_name, move spec))
+}
+
+priv fn lookup_append_leaf(v: seeker_core.JsonVal, mut out: Vec<seeker_core.JsonVal>, depth: u64) fails { seeker_core.SeekerError } {
+    if depth > MAX_LOOKUP_PATH_DEPTH {
+        return
+    }
+    match v {
+        .Array { items } => {
+            for item in items {
+                lookup_append_leaf(item, mut out, depth + 1)?
+            }
+        },
+        .Str { .. } | .Int { .. } | .Float { .. } | .Bool { .. } => {
+            if out.len() >= MAX_LOOKUP_TERMS {
+                fail lookup_illegal("terms lookup has more than [$MAX_LOOKUP_TERMS] values")
+            }
+            out.push(v.clone())
+        },
+        _ => {},
+    }
+}
+
+priv fn lookup_collect_path(v: seeker_core.JsonVal, rem: str, depth: u64, mut out: Vec<seeker_core.JsonVal>) fails { seeker_core.SeekerError } {
+    if depth > MAX_LOOKUP_PATH_DEPTH {
+        return
+    }
+    if rem.is_empty() {
+        lookup_append_leaf(v, mut out, depth)?
+        return
+    }
+    match v {
+        .Array { items } => {
+            for item in items {
+                lookup_collect_path(item, rem, depth + 1, mut out)?
+            }
+        },
+        .Object { .. } => {
+            if v.get(rem) is .Some(literal) {
+                lookup_collect_path(literal, "", depth + 1, mut out)?
+            } else {
+                match try rem.find(".") {
+                    .Ok(pos) => {
+                        let head = rem[0..pos].clone()
+                        let rest = rem[pos + 1..rem.len()].clone()
+                        if v.get(head) is .Some(child) {
+                            lookup_collect_path(child, rest, depth + 1, mut out)?
+                        }
+                    },
+                    .Err(_) => {
+                        if v.get(rem) is .Some(child) {
+                            lookup_collect_path(child, "", depth + 1, mut out)?
+                        }
+                    },
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Values at `path` in one `_source`: literal dotted keys win, arrays flatten, objects drop.
+fn extract_lookup_values(source: seeker_core.JsonVal, path: str) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    if path.is_empty() {
+        return []
+    }
+    let out: Vec<seeker_core.JsonVal> = []
+    lookup_collect_path(source, path, 0, mut out)?
+    out
+}
+
+priv fn walk_terms_body(body: seeker_core.JsonVal, mut w: LookupWalker) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    let found = terms_lookup_in_query(body)?
+    let .Some(pair) = found else {
+        return lookup_unchanged(body, w.mode)
+    }
+    let (field_name, spec) = pair
+    if w.mode == LOOKUP_COLLECT {
+        w.specs.push(move spec)
+        return (seeker_core.json_null(), false)
+    }
+    let out = body.clone()
+    if w.mode == LOOKUP_PREFLIGHT {
+        let empty: Vec<seeker_core.JsonVal> = []
+        out.set_field(field_name, ja(move empty))
+    } else {
+        let resolved = w.values[w.cursor].clone()
+        w.cursor += 1
+        out.set_field(field_name, ja(move resolved))
+    }
+    (move out, true)
+}
+
+priv fn walk_query_fields(body: seeker_core.JsonVal, slots: [str], mut w: LookupWalker, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    let sub = if w.mode == 0 { seeker_core.json_null() } else { body.clone() }
+    let sub_changed = false
+    for slot in slots {
+        if body.get(slot) is .Some(cv) {
+            let (r, c) = walk_query(cv, mut w, depth + 1)?
+            if c && w.mode != 0 {
+                sub.set_field(slot, move r)
+                sub_changed = true
+            }
+        }
+    }
+    if sub_changed {
+        return (move sub, true)
+    }
+    lookup_unchanged(body, w.mode)
+}
+
+priv fn walk_function_item(item: seeker_core.JsonVal, mut w: LookupWalker, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if !(item is .Object { .. }) {
+        return lookup_unchanged(item, w.mode)
+    }
+    if item.get("filter") is .Some(fv) {
+        let (r, c) = walk_query(fv, mut w, depth + 1)?
+        if c && w.mode != 0 {
+            let sub = item.clone()
+            sub.set_field("filter", move r)
+            return (move sub, true)
+        }
+    }
+    lookup_unchanged(item, w.mode)
+}
+
+priv fn walk_functions(v: seeker_core.JsonVal, mut w: LookupWalker, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if v is .Array { items } {
+        if w.mode == 0 {
+            for item in items {
+                let _ = walk_function_item(item, mut w, depth)?
+            }
+            return (seeker_core.json_null(), false)
+        }
+        let out: Vec<seeker_core.JsonVal> = []
+        let changed = false
+        for item in items {
+            let (r, c) = walk_function_item(item, mut w, depth)?
+            out.push(if c { move r } else { item.clone() })
+            changed = changed || c
+        }
+        if changed {
+            return (ja(move out), true)
+        }
+        return lookup_unchanged(v, w.mode)
+    }
+    walk_function_item(v, mut w, depth)?
+}
+
+priv fn walk_knn_clause(v: seeker_core.JsonVal, mut w: LookupWalker, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if !(v is .Object { .. }) {
+        return lookup_unchanged(v, w.mode)
+    }
+    let field = lookup_opt_str(v, "field")
+    if !field.is_empty() {
+        if v.get("filter") is .Some(fv) {
+            let (r, c) = walk_query(fv, mut w, depth + 1)?
+            if c && w.mode != 0 {
+                let sub = v.clone()
+                sub.set_field("filter", move r)
+                return (move sub, true)
+            }
+        }
+        return lookup_unchanged(v, w.mode)
+    }
+    let out = if w.mode == 0 { seeker_core.json_null() } else { v.clone() }
+    let changed = false
+    for entry in fields_of(v) {
+        if entry.1 is .Object { .. } && entry.1.get("filter") is .Some(fv) {
+            let (r, c) = walk_query(fv, mut w, depth + 1)?
+            if c && w.mode != 0 {
+                let sub = entry.1.clone()
+                sub.set_field("filter", move r)
+                out.set_field(entry.0, move sub)
+                changed = true
+            }
+        }
+    }
+    if changed {
+        return (move out, true)
+    }
+    lookup_unchanged(v, w.mode)
+}
+
+priv fn walk_knn(v: seeker_core.JsonVal, mut w: LookupWalker, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if v is .Array { items } {
+        if w.mode == 0 {
+            for item in items {
+                let _ = walk_knn_clause(item, mut w, depth)?
+            }
+            return (seeker_core.json_null(), false)
+        }
+        let out: Vec<seeker_core.JsonVal> = []
+        let changed = false
+        for item in items {
+            let (r, c) = walk_knn_clause(item, mut w, depth)?
+            out.push(if c { move r } else { item.clone() })
+            changed = changed || c
+        }
+        if changed {
+            return (ja(move out), true)
+        }
+        return lookup_unchanged(v, w.mode)
+    }
+    walk_knn_clause(v, mut w, depth)?
+}
+
+priv fn walk_inner_hits_entry(v: seeker_core.JsonVal, mut w: LookupWalker, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if !(v is .Object { .. }) {
+        return lookup_unchanged(v, w.mode)
+    }
+    let out = if w.mode == 0 { seeker_core.json_null() } else { v.clone() }
+    let changed = false
+    if v.get("sort") is .Some(sv) {
+        let (r, c) = walk_sort(sv, mut w, depth + 1)?
+        if c && w.mode != 0 {
+            out.set_field("sort", move r)
+            changed = true
+        }
+    }
+    if v.get("highlight") is .Some(hv) {
+        let (r, c) = walk_highlight(hv, mut w, depth + 1)?
+        if c && w.mode != 0 {
+            out.set_field("highlight", move r)
+            changed = true
+        }
+    }
+    if changed {
+        return (move out, true)
+    }
+    lookup_unchanged(v, w.mode)
+}
+
+priv fn walk_inner_hits(v: seeker_core.JsonVal, mut w: LookupWalker, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if v is .Array { items } {
+        if w.mode == 0 {
+            for item in items {
+                let _ = walk_inner_hits_entry(item, mut w, depth)?
+            }
+            return (seeker_core.json_null(), false)
+        }
+        let out: Vec<seeker_core.JsonVal> = []
+        let changed = false
+        for item in items {
+            let (r, c) = walk_inner_hits_entry(item, mut w, depth)?
+            out.push(if c { move r } else { item.clone() })
+            changed = changed || c
+        }
+        if changed {
+            return (ja(move out), true)
+        }
+        return lookup_unchanged(v, w.mode)
+    }
+    walk_inner_hits_entry(v, mut w, depth)?
+}
+
+priv fn walk_nested_sort(v: seeker_core.JsonVal, mut w: LookupWalker, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if depth > MAX_LOOKUP_WALK_DEPTH || !(v is .Object { .. }) {
+        return lookup_unchanged(v, w.mode)
+    }
+    let out = if w.mode == 0 { seeker_core.json_null() } else { v.clone() }
+    let changed = false
+    if v.get("filter") is .Some(fv) {
+        let (r, c) = walk_query(fv, mut w, depth + 1)?
+        if c && w.mode != 0 {
+            out.set_field("filter", move r)
+            changed = true
+        }
+    }
+    if v.get("nested") is .Some(nv) {
+        let (r, c) = walk_nested_sort(nv, mut w, depth + 1)?
+        if c && w.mode != 0 {
+            out.set_field("nested", move r)
+            changed = true
+        }
+    }
+    if changed {
+        return (move out, true)
+    }
+    lookup_unchanged(v, w.mode)
+}
+
+priv fn walk_sort_item(item: seeker_core.JsonVal, mut w: LookupWalker, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if depth > MAX_LOOKUP_WALK_DEPTH || !(item is .Object { .. }) {
+        return lookup_unchanged(item, w.mode)
+    }
+    if item.get("_script") is .Some(sv) && sv is .Object { .. } {
+        return lookup_unchanged(item, w.mode)
+    }
+    let out = if w.mode == 0 { seeker_core.json_null() } else { item.clone() }
+    let changed = false
+    for entry in fields_of(item) {
+        if entry.1 is .Object { .. } {
+            let sub = if w.mode == 0 { seeker_core.json_null() } else { entry.1.clone() }
+            let sub_changed = false
+            if entry.1.get("nested") is .Some(nv) {
+                let (r, c) = walk_nested_sort(nv, mut w, depth + 1)?
+                if c && w.mode != 0 {
+                    sub.set_field("nested", move r)
+                    sub_changed = true
+                }
+            }
+            if entry.1.get("nested_filter") is .Some(nf) {
+                let (r, c) = walk_query(nf, mut w, depth + 1)?
+                if c && w.mode != 0 {
+                    sub.set_field("nested_filter", move r)
+                    sub_changed = true
+                }
+            }
+            if sub_changed {
+                out.set_field(entry.0, move sub)
+                changed = true
+            }
+        }
+    }
+    if changed {
+        return (move out, true)
+    }
+    lookup_unchanged(item, w.mode)
+}
+
+priv fn walk_sort(v: seeker_core.JsonVal, mut w: LookupWalker, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if depth > MAX_LOOKUP_WALK_DEPTH {
+        return lookup_unchanged(v, w.mode)
+    }
+    if v is .Array { items } {
+        if w.mode == 0 {
+            for item in items {
+                let _ = walk_sort_item(item, mut w, depth)?
+            }
+            return (seeker_core.json_null(), false)
+        }
+        let out: Vec<seeker_core.JsonVal> = []
+        let changed = false
+        for item in items {
+            let (r, c) = walk_sort_item(item, mut w, depth)?
+            out.push(if c { move r } else { item.clone() })
+            changed = changed || c
+        }
+        if changed {
+            return (ja(move out), true)
+        }
+        return lookup_unchanged(v, w.mode)
+    }
+    walk_sort_item(v, mut w, depth)?
+}
+
+priv fn walk_aggs(aggs: seeker_core.JsonVal, mut w: LookupWalker, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if depth > MAX_LOOKUP_WALK_DEPTH || !(aggs is .Object { .. }) {
+        return lookup_unchanged(aggs, w.mode)
+    }
+    let out = if w.mode == 0 { seeker_core.json_null() } else { aggs.clone() }
+    let changed = false
+    for agg_entry in fields_of(aggs) {
+        if !(agg_entry.1 is .Object { .. }) {
+            continue
+        }
+        let agg_obj = if w.mode == 0 { seeker_core.json_null() } else { agg_entry.1.clone() }
+        let agg_changed = false
+        for kv in fields_of(agg_entry.1) {
+            let kind = kv.0
+            let v = kv.1
+            if kind == "aggs" || kind == "aggregations" {
+                let (r, c) = walk_aggs(v, mut w, depth + 1)?
+                if c && w.mode != 0 {
+                    agg_obj.set_field(kind, move r)
+                    agg_changed = true
+                }
+            } else if kind == "filter" {
+                let (r, c) = walk_query(v, mut w, depth + 1)?
+                if c && w.mode != 0 {
+                    agg_obj.set_field(kind, move r)
+                    agg_changed = true
+                }
+            } else if kind == "filters" && v is .Object { .. } {
+                if v.get("filters") is .Some(fv) {
+                    if fv is .Array { items } {
+                        if w.mode == 0 {
+                            for item in items {
+                                let _ = walk_query(item, mut w, depth + 1)?
+                            }
+                        } else {
+                            let arr: Vec<seeker_core.JsonVal> = []
+                            let arr_changed = false
+                            for item in items {
+                                let (r, c) = walk_query(item, mut w, depth + 1)?
+                                arr.push(if c { move r } else { item.clone() })
+                                arr_changed = arr_changed || c
+                            }
+                            if arr_changed {
+                                let sub = v.clone()
+                                sub.set_field("filters", ja(move arr))
+                                agg_obj.set_field(kind, move sub)
+                                agg_changed = true
+                            }
+                        }
+                    } else if fv is .Object { .. } {
+                        let fmap = if w.mode == 0 { seeker_core.json_null() } else { fv.clone() }
+                        let map_changed = false
+                        for fe in fields_of(fv) {
+                            let (r, c) = walk_query(fe.1, mut w, depth + 1)?
+                            if c && w.mode != 0 {
+                                fmap.set_field(fe.0, move r)
+                                map_changed = true
+                            }
+                        }
+                        if map_changed {
+                            let sub = v.clone()
+                            sub.set_field("filters", move fmap)
+                            agg_obj.set_field(kind, move sub)
+                            agg_changed = true
+                        }
+                    }
+                }
+            } else if kind == "adjacency_matrix" && v is .Object { .. } {
+                if v.get("filters") is .Some(fv) && fv is .Object { .. } {
+                    let fmap = if w.mode == 0 { seeker_core.json_null() } else { fv.clone() }
+                    let map_changed = false
+                    for fe in fields_of(fv) {
+                        let (r, c) = walk_query(fe.1, mut w, depth + 1)?
+                        if c && w.mode != 0 {
+                            fmap.set_field(fe.0, move r)
+                            map_changed = true
+                        }
+                    }
+                    if map_changed {
+                        let sub = v.clone()
+                        sub.set_field("filters", move fmap)
+                        agg_obj.set_field(kind, move sub)
+                        agg_changed = true
+                    }
+                }
+            }
+        }
+        if agg_changed {
+            out.set_field(agg_entry.0, move agg_obj)
+            changed = true
+        }
+    }
+    if changed {
+        return (move out, true)
+    }
+    lookup_unchanged(aggs, w.mode)
+}
+
+priv fn walk_rescore_entry(v: seeker_core.JsonVal, mut w: LookupWalker, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if depth > MAX_LOOKUP_WALK_DEPTH || !(v is .Object { .. }) {
+        return lookup_unchanged(v, w.mode)
+    }
+    if v.get("query") is .Some(qv) && qv is .Object { .. } {
+        if qv.get("rescore_query") is .Some(rq) {
+            let (r, c) = walk_query(rq, mut w, depth + 1)?
+            if c && w.mode != 0 {
+                let qsub = qv.clone()
+                qsub.set_field("rescore_query", move r)
+                let out = v.clone()
+                out.set_field("query", move qsub)
+                return (move out, true)
+            }
+        }
+    }
+    lookup_unchanged(v, w.mode)
+}
+
+priv fn walk_rescore(v: seeker_core.JsonVal, mut w: LookupWalker, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if v is .Array { items } {
+        let out: Vec<seeker_core.JsonVal> = []
+        let changed = false
+        if w.mode == 0 {
+            for item in items {
+                let _ = walk_rescore_entry(item, mut w, depth)?
+            }
+            return (seeker_core.json_null(), false)
+        }
+        for item in items {
+            let (r, c) = walk_rescore_entry(item, mut w, depth)?
+            out.push(if c { move r } else { item.clone() })
+            changed = changed || c
+        }
+        if changed {
+            return (ja(move out), true)
+        }
+        return lookup_unchanged(v, w.mode)
+    }
+    walk_rescore_entry(v, mut w, depth)?
+}
+
+priv fn walk_highlight_field_map(v: seeker_core.JsonVal, mut w: LookupWalker, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if !(v is .Object { .. }) {
+        return lookup_unchanged(v, w.mode)
+    }
+    let out = if w.mode == 0 { seeker_core.json_null() } else { v.clone() }
+    let changed = false
+    for entry in fields_of(v) {
+        if entry.1 is .Object { .. } && entry.1.get("highlight_query") is .Some(hq) {
+            let (r, c) = walk_query(hq, mut w, depth + 1)?
+            if c && w.mode != 0 {
+                let sub = entry.1.clone()
+                sub.set_field("highlight_query", move r)
+                out.set_field(entry.0, move sub)
+                changed = true
+            }
+        }
+    }
+    if changed {
+        return (move out, true)
+    }
+    lookup_unchanged(v, w.mode)
+}
+
+priv fn walk_highlight(v: seeker_core.JsonVal, mut w: LookupWalker, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if depth > MAX_LOOKUP_WALK_DEPTH || !(v is .Object { .. }) {
+        return lookup_unchanged(v, w.mode)
+    }
+    let out = if w.mode == 0 { seeker_core.json_null() } else { v.clone() }
+    let changed = false
+    if v.get("highlight_query") is .Some(hq) {
+        let (r, c) = walk_query(hq, mut w, depth + 1)?
+        if c && w.mode != 0 {
+            out.set_field("highlight_query", move r)
+            changed = true
+        }
+    }
+    if v.get("fields") is .Some(fv) {
+        if fv is .Array { items } {
+            if w.mode == 0 {
+                for item in items {
+                    let _ = walk_highlight_field_map(item, mut w, depth)?
+                }
+            } else {
+                let arr: Vec<seeker_core.JsonVal> = []
+                let arr_changed = false
+                for item in items {
+                    let (r, c) = walk_highlight_field_map(item, mut w, depth)?
+                    arr.push(if c { move r } else { item.clone() })
+                    arr_changed = arr_changed || c
+                }
+                if arr_changed {
+                    out.set_field("fields", ja(move arr))
+                    changed = true
+                }
+            }
+        } else {
+            let (r, c) = walk_highlight_field_map(fv, mut w, depth)?
+            if c && w.mode != 0 {
+                out.set_field("fields", move r)
+                changed = true
+            }
+        }
+    }
+    if changed {
+        return (move out, true)
+    }
+    lookup_unchanged(v, w.mode)
+}
+
+priv fn walk_collapse(v: seeker_core.JsonVal, mut w: LookupWalker, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if depth > MAX_LOOKUP_WALK_DEPTH || !(v is .Object { .. }) {
+        return lookup_unchanged(v, w.mode)
+    }
+    if v.get("inner_hits") is .Some(ih) {
+        let (r, c) = walk_inner_hits(ih, mut w, depth + 1)?
+        if c && w.mode != 0 {
+            let out = v.clone()
+            out.set_field("inner_hits", move r)
+            return (move out, true)
+        }
+    }
+    lookup_unchanged(v, w.mode)
+}
+
+priv fn walk_hybrid(v: seeker_core.JsonVal, mut w: LookupWalker, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if depth > MAX_LOOKUP_WALK_DEPTH || !(v is .Object { .. }) {
+        return lookup_unchanged(v, w.mode)
+    }
+    if v.get("queries") is .Some(qs) {
+        let (r, c) = walk_query(qs, mut w, depth + 1)?
+        if c && w.mode != 0 {
+            let out = v.clone()
+            out.set_field("queries", move r)
+            return (move out, true)
+        }
+    }
+    lookup_unchanged(v, w.mode)
+}
+
+priv fn walk_query(q: seeker_core.JsonVal, mut w: LookupWalker, depth: u64) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if depth > MAX_LOOKUP_WALK_DEPTH {
+        return lookup_unchanged(q, w.mode)
+    }
+    if q is .Array { items } {
+        if w.mode == 0 {
+            for item in items {
+                let _ = walk_query(item, mut w, depth)?
+            }
+            return (seeker_core.json_null(), false)
+        }
+        let out: Vec<seeker_core.JsonVal> = []
+        let changed = false
+        for item in items {
+            let (r, c) = walk_query(item, mut w, depth)?
+            out.push(if c { move r } else { item.clone() })
+            changed = changed || c
+        }
+        if changed {
+            return (ja(move out), true)
+        }
+        return lookup_unchanged(q, w.mode)
+    }
+    if !(q is .Object { .. }) {
+        return lookup_unchanged(q, w.mode)
+    }
+    let out = if w.mode == 0 { seeker_core.json_null() } else { q.clone() }
+    let changed = false
+    for entry in fields_of(q) {
+        let key = entry.0
+        let body = entry.1
+        if key == "terms" && body is .Object { .. } {
+            let (r, c) = walk_terms_body(body, mut w)?
+            if c && w.mode != 0 {
+                out.set_field(key, move r)
+                changed = true
+            }
+        } else if key == "script_score" && body is .Object { .. } {
+            let (r, c) = walk_query_fields(body, ["query"], mut w, depth)?
+            if c && w.mode != 0 {
+                out.set_field(key, move r)
+                changed = true
+            }
+        } else if key == "function_score" && body is .Object { .. } {
+            let sub = if w.mode == 0 { seeker_core.json_null() } else { body.clone() }
+            let sub_changed = false
+            if body.get("query") is .Some(cv) {
+                let (r, c) = walk_query(cv, mut w, depth + 1)?
+                if c && w.mode != 0 {
+                    sub.set_field("query", move r)
+                    sub_changed = true
+                }
+            }
+            if body.get("functions") is .Some(fns) {
+                let (r, c) = walk_functions(fns, mut w, depth)?
+                if c && w.mode != 0 {
+                    sub.set_field("functions", move r)
+                    sub_changed = true
+                }
+            }
+            if sub_changed {
+                out.set_field(key, move sub)
+                changed = true
+            }
+        } else if key == "bool" && body is .Object { .. } {
+            let (r, c) = walk_query_fields(body, ["must", "filter", "should", "must_not"], mut w, depth)?
+            if c && w.mode != 0 {
+                out.set_field(key, move r)
+                changed = true
+            }
+        } else if key == "dis_max" && body is .Object { .. } {
+            let (r, c) = walk_query_fields(body, ["queries"], mut w, depth)?
+            if c && w.mode != 0 {
+                out.set_field(key, move r)
+                changed = true
+            }
+        } else if key == "constant_score" && body is .Object { .. } {
+            let (r, c) = walk_query_fields(body, ["filter"], mut w, depth)?
+            if c && w.mode != 0 {
+                out.set_field(key, move r)
+                changed = true
+            }
+        } else if key == "boosting" && body is .Object { .. } {
+            let (r, c) = walk_query_fields(body, ["positive", "negative"], mut w, depth)?
+            if c && w.mode != 0 {
+                out.set_field(key, move r)
+                changed = true
+            }
+        } else if (key == "nested" || key == "has_child" || key == "has_parent") && body is .Object { .. } {
+            let sub = if w.mode == 0 { seeker_core.json_null() } else { body.clone() }
+            let sub_changed = false
+            if body.get("query") is .Some(cv) {
+                let (r, c) = walk_query(cv, mut w, depth + 1)?
+                if c && w.mode != 0 {
+                    sub.set_field("query", move r)
+                    sub_changed = true
+                }
+            }
+            if body.get("inner_hits") is .Some(ih) {
+                let (r, c) = walk_inner_hits(ih, mut w, depth + 1)?
+                if c && w.mode != 0 {
+                    sub.set_field("inner_hits", move r)
+                    sub_changed = true
+                }
+            }
+            if sub_changed {
+                out.set_field(key, move sub)
+                changed = true
+            }
+        } else if key == "hybrid" && body is .Object { .. } {
+            let (r, c) = walk_hybrid(body, mut w, depth)?
+            if c && w.mode != 0 {
+                out.set_field(key, move r)
+                changed = true
+            }
+        } else if key == "pinned" && body is .Object { .. } {
+            let (r, c) = walk_query_fields(body, ["organic"], mut w, depth)?
+            if c && w.mode != 0 {
+                out.set_field(key, move r)
+                changed = true
+            }
+        } else if key == "knn" {
+            let (r, c) = walk_knn(body, mut w, depth)?
+            if c && w.mode != 0 {
+                out.set_field(key, move r)
+                changed = true
+            }
+        } else if key == "wrapper" && body is .Object { .. } {
+            if body.get("query") is .Some(.Str { val: encoded }) {
+                let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(std.bytes.of_str(encoded).view_of(), .Standard)
+                if decoded is .Ok(raw_bytes) {
+                    let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse_bytes(raw_bytes.view_of())
+                    if parsed is .Ok(inner_q) && inner_q is .Object { .. } {
+                        let (r, c) = walk_query(inner_q, mut w, depth + 1)?
+                        if c && w.mode != 0 {
+                            let reencoded = std.enc.base64_str(std.bytes.of_str(r.to_json()).view_of(), .Standard)
+                            let sub = body.clone()
+                            sub.set_field("query", js(reencoded))
+                            out.set_field(key, move sub)
+                            changed = true
+                        }
+                    }
+                }
+            }
+        } else if key == "span_not" && body is .Object { .. } {
+            let (r, c) = walk_query_fields(body, ["include", "exclude"], mut w, depth)?
+            if c && w.mode != 0 {
+                out.set_field(key, move r)
+                changed = true
+            }
+        } else if (key == "span_near" || key == "span_or") && body is .Object { .. } {
+            let (r, c) = walk_query_fields(body, ["clauses"], mut w, depth)?
+            if c && w.mode != 0 {
+                out.set_field(key, move r)
+                changed = true
+            }
+        } else if (key == "span_within" || key == "span_containing") && body is .Object { .. } {
+            let (r, c) = walk_query_fields(body, ["little", "big"], mut w, depth)?
+            if c && w.mode != 0 {
+                out.set_field(key, move r)
+                changed = true
+            }
+        } else if key == "span_boost" && body is .Object { .. } {
+            let (r, c) = walk_query_fields(body, ["query"], mut w, depth)?
+            if c && w.mode != 0 {
+                out.set_field(key, move r)
+                changed = true
+            }
+        } else if (key == "span_first" || key == "span_multi") && body is .Object { .. } {
+            let (r, c) = walk_query_fields(body, ["match"], mut w, depth)?
+            if c && w.mode != 0 {
+                out.set_field(key, move r)
+                changed = true
+            }
+        } else if key == "field_masking_span" && body is .Object { .. } {
+            let (r, c) = walk_query_fields(body, ["query"], mut w, depth)?
+            if c && w.mode != 0 {
+                out.set_field(key, move r)
+                changed = true
+            }
+        }
+    }
+    if changed {
+        return (move out, true)
+    }
+    lookup_unchanged(q, w.mode)
+}
+
+priv fn walk_body(body: seeker_core.JsonVal, mut w: LookupWalker) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    if !(body is .Object { .. }) {
+        return lookup_unchanged(body, w.mode)
+    }
+    let out = if w.mode == 0 { seeker_core.json_null() } else { body.clone() }
+    let changed = false
+    if body.get("query") is .Some(qv) {
+        let (r, c) = walk_query(qv, mut w, 0)?
+        if c && w.mode != 0 {
+            out.set_field("query", move r)
+            changed = true
+        }
+    }
+    if body.get("post_filter") is .Some(pf) {
+        let (r, c) = walk_query(pf, mut w, 0)?
+        if c && w.mode != 0 {
+            out.set_field("post_filter", move r)
+            changed = true
+        }
+    }
+    if body.get("sort") is .Some(sv) {
+        let (r, c) = walk_sort(sv, mut w, 0)?
+        if c && w.mode != 0 {
+            out.set_field("sort", move r)
+            changed = true
+        }
+    }
+    if body.get("aggs") is .Some(av) {
+        let (r, c) = walk_aggs(av, mut w, 0)?
+        if c && w.mode != 0 {
+            out.set_field("aggs", move r)
+            changed = true
+        }
+    }
+    if body.get("aggregations") is .Some(av) {
+        let (r, c) = walk_aggs(av, mut w, 0)?
+        if c && w.mode != 0 {
+            out.set_field("aggregations", move r)
+            changed = true
+        }
+    }
+    if body.get("rescore") is .Some(rv) {
+        let (r, c) = walk_rescore(rv, mut w, 0)?
+        if c && w.mode != 0 {
+            out.set_field("rescore", move r)
+            changed = true
+        }
+    }
+    if body.get("highlight") is .Some(hv) {
+        let (r, c) = walk_highlight(hv, mut w, 0)?
+        if c && w.mode != 0 {
+            out.set_field("highlight", move r)
+            changed = true
+        }
+    }
+    if body.get("collapse") is .Some(cv) {
+        let (r, c) = walk_collapse(cv, mut w, 0)?
+        if c && w.mode != 0 {
+            out.set_field("collapse", move r)
+            changed = true
+        }
+    }
+    if body.get("knn") is .Some(kv) {
+        let (r, c) = walk_knn(kv, mut w, 0)?
+        if c && w.mode != 0 {
+            out.set_field("knn", move r)
+            changed = true
+        }
+    }
+    if body.get("hybrid") is .Some(hy) {
+        let (r, c) = walk_hybrid(hy, mut w, 0)?
+        if c && w.mode != 0 {
+            out.set_field("hybrid", move r)
+            changed = true
+        }
+    }
+    if changed {
+        return (move out, true)
+    }
+    lookup_unchanged(body, w.mode)
+}
+
+/// Validates every terms lookup in a raw search body and substitutes `[]` for preflight parsing.
+fn validate_terms_lookups_body(body: seeker_core.JsonVal) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    let w = LookupWalker { mode: LOOKUP_PREFLIGHT, specs: [], values: [], cursor: 0 }
+    walk_body(body, mut w)?
+}
+
+fn validate_terms_lookups_query(q: seeker_core.JsonVal) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    let w = LookupWalker { mode: LOOKUP_PREFLIGHT, specs: [], values: [], cursor: 0 }
+    walk_query(q, mut w, 0)?
+}
+
+fn validate_terms_lookups_sort(sv: seeker_core.JsonVal) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    let w = LookupWalker { mode: LOOKUP_PREFLIGHT, specs: [], values: [], cursor: 0 }
+    walk_sort(sv, mut w, 0)?
+}
+
+fn validate_terms_lookups_aggs(aggs: seeker_core.JsonVal) -> (seeker_core.JsonVal, bool) fails { seeker_core.SeekerError } {
+    let w = LookupWalker { mode: LOOKUP_PREFLIGHT, specs: [], values: [], cursor: 0 }
+    walk_aggs(aggs, mut w, 0)?
+}
+
+priv fn collect_request(req: seeker_core.SearchRequest, mut w: LookupWalker) fails { seeker_core.SeekerError } {
+    let _ = walk_query(req.query, mut w, 0)?
+    if req.post_filter is .Some(pf) {
+        let _ = walk_query(pf, mut w, 0)?
+    }
+    for item in req.sort {
+        let _ = walk_sort_item(item, mut w, 0)?
+    }
+    let _ = walk_aggs(req.aggs, mut w, 0)?
+    for item in req.rescore {
+        let _ = walk_rescore_entry(item, mut w, 0)?
+    }
+    if req.highlight is .Some(hv) {
+        let _ = walk_highlight(hv, mut w, 0)?
+    }
+    if req.collapse is .Some(cv) {
+        let _ = walk_collapse(cv, mut w, 0)?
+    }
+    if req.knn is .Some(kv) {
+        let _ = walk_knn(kv, mut w, 0)?
+    }
+    if req.hybrid is .Some(hy) {
+        let _ = walk_hybrid(hy, mut w, 0)?
+    }
+}
+
+priv fn substitute_request(req: seeker_core.SearchRequest, mut w: LookupWalker) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
+    let out = req.clone()
+    let (q, qc) = walk_query(req.query, mut w, 0)?
+    if qc {
+        out.query = move q
+    }
+    if req.post_filter is .Some(pf) {
+        let (r, c) = walk_query(pf, mut w, 0)?
+        if c {
+            out.post_filter = .Some(move r)
+        }
+    }
+    let sorts: Vec<seeker_core.JsonVal> = []
+    let s_changed = false
+    for item in req.sort {
+        let (r, c) = walk_sort_item(item, mut w, 0)?
+        sorts.push(if c { move r } else { item.clone() })
+        s_changed = s_changed || c
+    }
+    if s_changed {
+        out.sort = move sorts
+    }
+    let (aggs, ac) = walk_aggs(req.aggs, mut w, 0)?
+    if ac {
+        out.aggs = move aggs
+    }
+    let rescores: Vec<seeker_core.JsonVal> = []
+    let r_changed = false
+    for item in req.rescore {
+        let (r, c) = walk_rescore_entry(item, mut w, 0)?
+        rescores.push(if c { move r } else { item.clone() })
+        r_changed = r_changed || c
+    }
+    if r_changed {
+        out.rescore = move rescores
+    }
+    if req.highlight is .Some(hv) {
+        let (r, c) = walk_highlight(hv, mut w, 0)?
+        if c {
+            out.highlight = .Some(move r)
+        }
+    }
+    if req.collapse is .Some(cv) {
+        let (r, c) = walk_collapse(cv, mut w, 0)?
+        if c {
+            out.collapse = .Some(move r)
+        }
+    }
+    if req.knn is .Some(kv) {
+        let (r, c) = walk_knn(kv, mut w, 0)?
+        if c {
+            out.knn = .Some(move r)
+        }
+    }
+    if req.hybrid is .Some(hy) {
+        let (r, c) = walk_hybrid(hy, mut w, 0)?
+        if c {
+            out.hybrid = .Some(move r)
+        }
+    }
+    move out
+}
+
+priv fn fetch_lookup_engine_at(e: BloodseekerEngine, expanded: str, i: u64, spec: TermsLookupSpec) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let routing = seeker_ingest.resolve_alias_index_routing(e.cm.cluster, expanded, e.indices[i].name, spec.routing)?
+    let found = e.realtime_get(i, spec.id, routing)?
+    match found {
+        .Some(doc) => {
+            match visible_source(doc.source)? {
+                .Some(source) => extract_lookup_values(source, spec.path)?,
+                .None => [],
+            }
+        },
+        .None => [],
+    }
+}
+
+priv fn fetch_lookup_engine(e: BloodseekerEngine, spec: TermsLookupSpec, now: i64) -> Vec<seeker_core.JsonVal> fails { seeker_core.SeekerError } {
+    let (expanded, target) = mget_resolve_target(e.cm.cluster, spec.index, now)?
+    let i = e.need(target)?
+    fetch_lookup_engine_at(e, expanded, i, spec)?
+}
+
+priv fn fetch_lookups_engine(e: BloodseekerEngine, specs: [TermsLookupSpec], now: i64) -> Vec<Vec<seeker_core.JsonVal>> fails { seeker_core.SeekerError } {
+    let out: Vec<Vec<seeker_core.JsonVal>> = []
+    for spec in specs {
+        let vals = fetch_lookup_engine(e, spec, now)?
+        out.push(move vals)
+    }
+    out
+}
+
+priv fn fetch_lookup_view(v: View, spec: TermsLookupSpec, now: i64) -> Option<Vec<seeker_core.JsonVal>> fails { seeker_core.SeekerError } {
+    let (expanded, target) = mget_resolve_target(v.cluster, spec.index, now)?
+    let idx = v.need(target)?
+    let d_name = ""
+    let d_closed = false
+    let d_read_blocked = false
+    std.sync.Shared.with(v.indices[idx], { x =>
+        d_name = x.name.clone()
+        d_closed = x.closed
+        std.sync.Shared.with(x.settings, { s => d_read_blocked = s.read_blocked })
+    })
+    let routing = seeker_ingest.resolve_alias_index_routing(v.cluster, expanded, d_name, spec.routing)?
+    if d_closed {
+        fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$d_name]")
+    }
+    check_read_blocked(d_name, d_read_blocked)?
+    let read = view_realtime(v, idx, spec.id, routing)?
+    let .Some(pair) = read else { return .None }
+    let (_, found) = pair
+    match found {
+        .Some(doc) => {
+            match visible_source(doc.source)? {
+                .Some(source) => .Some(extract_lookup_values(source, spec.path)?),
+                .None => .Some([]),
+            }
+        },
+        .None => .Some([]),
+    }
+}
+
+priv fn fetch_lookups_view(v: View, specs: [TermsLookupSpec], now: i64) -> Option<Vec<Vec<seeker_core.JsonVal>>> fails { seeker_core.SeekerError } {
+    let out: Vec<Vec<seeker_core.JsonVal>> = []
+    for spec in specs {
+        let .Some(vals) = fetch_lookup_view(v, spec, now)? else { return .None }
+        out.push(move vals)
+    }
+    .Some(move out)
+}
+
+/// Resolves live terms lookups in a raw query using the engine.
+fn BloodseekerEngine.resolve_query_terms_lookups(e: BloodseekerEngine, move q: seeker_core.JsonVal, now: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
+    let w = LookupWalker { mode: LOOKUP_COLLECT, specs: [], values: [], cursor: 0 }
+    let _ = walk_query(q, mut w, 0)?
+    if w.specs.is_empty() {
+        return q
+    }
+    let values = fetch_lookups_engine(e, w.specs.view_of(), now)?
+    let w2 = LookupWalker { mode: LOOKUP_SUBSTITUTE, specs: [], values: move values, cursor: 0 }
+    let (out, _) = walk_query(q, mut w2, 0)?
+    out
+}
+
+/// Resolves live terms lookups in a search request using the engine.
+fn BloodseekerEngine.resolve_search_request_terms_lookups(e: BloodseekerEngine, move req: seeker_core.SearchRequest, now: i64) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
+    let w = LookupWalker { mode: LOOKUP_COLLECT, specs: [], values: [], cursor: 0 }
+    collect_request(req, mut w)?
+    if w.specs.is_empty() {
+        return req
+    }
+    let values = fetch_lookups_engine(e, w.specs.view_of(), now)?
+    let w2 = LookupWalker { mode: LOOKUP_SUBSTITUTE, specs: [], values: move values, cursor: 0 }
+    substitute_request(req, mut w2)?
+}
+
+/// Resolves live terms lookups in a search request from a view; `.None` when a lookup target is dirty.
+fn view_resolve_search_request_terms_lookups(v: View, move req: seeker_core.SearchRequest, now: i64) -> Option<seeker_core.SearchRequest> fails { seeker_core.SeekerError } {
+    let w = LookupWalker { mode: LOOKUP_COLLECT, specs: [], values: [], cursor: 0 }
+    collect_request(req, mut w)?
+    if w.specs.is_empty() {
+        return .Some(move req)
+    }
+    let .Some(values) = fetch_lookups_view(v, w.specs.view_of(), now)? else { return .None }
+    let w2 = LookupWalker { mode: LOOKUP_SUBSTITUTE, specs: [], values: move values, cursor: 0 }
+    let resolved = substitute_request(req, mut w2)?
+    .Some(move resolved)
+}
+
+/// Resolves live terms lookups for a PIT search; `.None` when a split-server live view declines.
+fn pit_resolve_search_request_terms_lookups(e: BloodseekerEngine, live_view: Option<std.sync.Shared<View>>, move req: seeker_core.SearchRequest, now: i64) -> Option<seeker_core.SearchRequest> fails { seeker_core.SeekerError } {
+    let w = LookupWalker { mode: LOOKUP_COLLECT, specs: [], values: [], cursor: 0 }
+    collect_request(req, mut w)?
+    if w.specs.is_empty() {
+        return .Some(move req)
+    }
+    let fetched: Vec<Vec<seeker_core.JsonVal>> = []
+    if live_view is .Some(vh) {
+        let captured: Option<Result<Option<Vec<Vec<seeker_core.JsonVal>>>, seeker_core.SeekerError>> = .None
+        std.sync.Shared.with(vh, { v =>
+            let done: Result<Option<Vec<Vec<seeker_core.JsonVal>>>, seeker_core.SeekerError> = try fetch_lookups_view(v, w.specs.view_of(), now)
+            captured = .Some(move done)
+        })
+        let .Some(done) = std.mem.replace(mut captured, .None) else {
+            fail seeker_core.SeekerError.internal("point in time lookup did not run")
+        }
+        match move done {
+            .Ok(found) => {
+                let .Some(vals) = found else { return .None }
+                fetched = move vals
+            },
+            .Err(err) => fail err.clone(),
+        }
+    } else {
+        for spec in w.specs {
+            let (expanded, target) = mget_resolve_target(e.cm.cluster, spec.index, now)?
+            let i = e.need(target)?
+            if !e.indices[i].closed && e.indices[i].shards.is_empty() {
+                return .None
+            }
+            let vals = fetch_lookup_engine_at(e, expanded, i, spec)?
+            fetched.push(move vals)
+        }
+    }
+    let w2 = LookupWalker { mode: LOOKUP_SUBSTITUTE, specs: [], values: move fetched, cursor: 0 }
+    let resolved = substitute_request(req, mut w2)?
+    .Some(move resolved)
+}
+
+// Infallible cache-bypass and alias-filter detection.
+
+priv fn terms_body_has_lookup(body: seeker_core.JsonVal) -> bool {
+    for entry in fields_of(body) {
+        if entry.0 == "boost" || entry.0 == "_name" {
+            continue
+        }
+        return entry.1 is .Object { .. }
+    }
+    false
+}
+
+priv fn query_or_array_has_terms_lookup(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if v is .Array { items } {
+        for item in items {
+            if query_has_terms_lookup_at(item, depth) {
+                return true
+            }
+        }
+        return false
+    }
+    query_has_terms_lookup_at(v, depth)
+}
+
+priv fn inner_hits_entry_has_terms_lookup(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if !(v is .Object { .. }) {
+        return false
+    }
+    if v.get("sort") is .Some(sv) && sort_has_terms_lookup_at(sv, depth + 1) {
+        return true
+    }
+    if v.get("highlight") is .Some(hv) && highlight_has_terms_lookup_at(hv, depth + 1) {
+        return true
+    }
+    false
+}
+
+priv fn inner_hits_has_terms_lookup(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if v is .Array { items } {
+        for item in items {
+            if inner_hits_entry_has_terms_lookup(item, depth) {
+                return true
+            }
+        }
+        return false
+    }
+    inner_hits_entry_has_terms_lookup(v, depth)
+}
+
+priv fn knn_clause_has_terms_lookup(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if !(v is .Object { .. }) {
+        return false
+    }
+    let field = lookup_opt_str(v, "field")
+    if !field.is_empty() {
+        if v.get("filter") is .Some(fv) && query_or_array_has_terms_lookup(fv, depth + 1) {
+            return true
+        }
+        return false
+    }
+    for entry in fields_of(v) {
+        if entry.1 is .Object { .. } && entry.1.get("filter") is .Some(fv) {
+            if query_or_array_has_terms_lookup(fv, depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn knn_has_terms_lookup(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if v is .Array { items } {
+        for item in items {
+            if knn_clause_has_terms_lookup(item, depth) {
+                return true
+            }
+        }
+        return false
+    }
+    knn_clause_has_terms_lookup(v, depth)
+}
+
+priv fn nested_sort_has_terms_lookup(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if depth > MAX_LOOKUP_WALK_DEPTH || !(v is .Object { .. }) {
+        return false
+    }
+    if v.get("filter") is .Some(fv) && query_or_array_has_terms_lookup(fv, depth + 1) {
+        return true
+    }
+    if v.get("nested") is .Some(nv) && nested_sort_has_terms_lookup(nv, depth + 1) {
+        return true
+    }
+    false
+}
+
+priv fn sort_item_has_terms_lookup(item: seeker_core.JsonVal, depth: u64) -> bool {
+    if depth > MAX_LOOKUP_WALK_DEPTH || !(item is .Object { .. }) {
+        return false
+    }
+    if item.get("_script") is .Some(sv) && sv is .Object { .. } {
+        return false
+    }
+    for entry in fields_of(item) {
+        if entry.1 is .Object { .. } {
+            if entry.1.get("nested") is .Some(nv) && nested_sort_has_terms_lookup(nv, depth + 1) {
+                return true
+            }
+            if entry.1.get("nested_filter") is .Some(nf) && query_or_array_has_terms_lookup(nf, depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn sort_has_terms_lookup_at(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if depth > MAX_LOOKUP_WALK_DEPTH {
+        return false
+    }
+    if v is .Array { items } {
+        for item in items {
+            if sort_item_has_terms_lookup(item, depth) {
+                return true
+            }
+        }
+        return false
+    }
+    sort_item_has_terms_lookup(v, depth)
+}
+
+priv fn aggs_has_terms_lookup_at(aggs: seeker_core.JsonVal, depth: u64) -> bool {
+    if depth > MAX_LOOKUP_WALK_DEPTH || !(aggs is .Object { .. }) {
+        return false
+    }
+    for agg_entry in fields_of(aggs) {
+        if !(agg_entry.1 is .Object { .. }) {
+            continue
+        }
+        for kv in fields_of(agg_entry.1) {
+            let kind = kv.0
+            let v = kv.1
+            if kind == "aggs" || kind == "aggregations" {
+                if aggs_has_terms_lookup_at(v, depth + 1) {
+                    return true
+                }
+            } else if kind == "filter" {
+                if query_or_array_has_terms_lookup(v, depth + 1) {
+                    return true
+                }
+            } else if kind == "filters" && v is .Object { .. } {
+                if v.get("filters") is .Some(fv) {
+                    if fv is .Array { items } {
+                        for item in items {
+                            if query_or_array_has_terms_lookup(item, depth + 1) {
+                                return true
+                            }
+                        }
+                    } else if fv is .Object { .. } {
+                        for fe in fields_of(fv) {
+                            if query_or_array_has_terms_lookup(fe.1, depth + 1) {
+                                return true
+                            }
+                        }
+                    }
+                }
+            } else if kind == "adjacency_matrix" && v is .Object { .. } {
+                if v.get("filters") is .Some(fv) && fv is .Object { .. } {
+                    for fe in fields_of(fv) {
+                        if query_or_array_has_terms_lookup(fe.1, depth + 1) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn rescore_entry_has_terms_lookup(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if depth > MAX_LOOKUP_WALK_DEPTH || !(v is .Object { .. }) {
+        return false
+    }
+    if v.get("query") is .Some(qv) && qv is .Object { .. } {
+        if qv.get("rescore_query") is .Some(rq) && query_or_array_has_terms_lookup(rq, depth + 1) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rescore_has_terms_lookup(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if v is .Array { items } {
+        for item in items {
+            if rescore_entry_has_terms_lookup(item, depth) {
+                return true
+            }
+        }
+        return false
+    }
+    rescore_entry_has_terms_lookup(v, depth)
+}
+
+priv fn highlight_field_map_has_terms_lookup(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if !(v is .Object { .. }) {
+        return false
+    }
+    for entry in fields_of(v) {
+        if entry.1 is .Object { .. } && entry.1.get("highlight_query") is .Some(hq) {
+            if query_or_array_has_terms_lookup(hq, depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn highlight_has_terms_lookup_at(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if depth > MAX_LOOKUP_WALK_DEPTH || !(v is .Object { .. }) {
+        return false
+    }
+    if v.get("highlight_query") is .Some(hq) && query_or_array_has_terms_lookup(hq, depth + 1) {
+        return true
+    }
+    if v.get("fields") is .Some(fv) {
+        if fv is .Array { items } {
+            for item in items {
+                if highlight_field_map_has_terms_lookup(item, depth) {
+                    return true
+                }
+            }
+        } else if highlight_field_map_has_terms_lookup(fv, depth) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn hybrid_body_has_terms_lookup(v: seeker_core.JsonVal, depth: u64) -> bool {
+    if depth > MAX_LOOKUP_WALK_DEPTH || !(v is .Object { .. }) {
+        return false
+    }
+    if v.get("queries") is .Some(qs) && query_or_array_has_terms_lookup(qs, depth + 1) {
+        return true
+    }
+    false
+}
+
+priv fn query_has_terms_lookup_at(q: seeker_core.JsonVal, depth: u64) -> bool {
+    if depth > MAX_LOOKUP_WALK_DEPTH || !(q is .Object { .. }) {
+        return false
+    }
+    for entry in fields_of(q) {
+        let key = entry.0
+        let body = entry.1
+        if key == "terms" && body is .Object { .. } {
+            if terms_body_has_lookup(body) {
+                return true
+            }
+        } else if key == "script_score" && body is .Object { .. } {
+            if body.get("query") is .Some(cv) && query_or_array_has_terms_lookup(cv, depth + 1) {
+                return true
+            }
+        } else if key == "function_score" && body is .Object { .. } {
+            if body.get("query") is .Some(cv) && query_or_array_has_terms_lookup(cv, depth + 1) {
+                return true
+            }
+            if body.get("functions") is .Some(fns) {
+                if fns is .Array { items } {
+                    for item in items {
+                        if item is .Object { .. } && item.get("filter") is .Some(fv) && query_or_array_has_terms_lookup(fv, depth + 1) {
+                            return true
+                        }
+                    }
+                } else if fns is .Object { .. } && fns.get("filter") is .Some(fv) && query_or_array_has_terms_lookup(fv, depth + 1) {
+                    return true
+                }
+            }
+        } else if key == "bool" && body is .Object { .. } {
+            for clause in ["must", "filter", "should", "must_not"] {
+                if body.get(clause) is .Some(cv) && query_or_array_has_terms_lookup(cv, depth + 1) {
+                    return true
+                }
+            }
+        } else if key == "dis_max" && body is .Object { .. } {
+            if body.get("queries") is .Some(qs) && query_or_array_has_terms_lookup(qs, depth + 1) {
+                return true
+            }
+        } else if key == "constant_score" && body is .Object { .. } {
+            if body.get("filter") is .Some(fv) && query_or_array_has_terms_lookup(fv, depth + 1) {
+                return true
+            }
+        } else if key == "boosting" && body is .Object { .. } {
+            for clause in ["positive", "negative"] {
+                if body.get(clause) is .Some(cv) && query_or_array_has_terms_lookup(cv, depth + 1) {
+                    return true
+                }
+            }
+        } else if (key == "nested" || key == "has_child" || key == "has_parent") && body is .Object { .. } {
+            if body.get("query") is .Some(cv) && query_or_array_has_terms_lookup(cv, depth + 1) {
+                return true
+            }
+            if body.get("inner_hits") is .Some(ih) && inner_hits_has_terms_lookup(ih, depth + 1) {
+                return true
+            }
+        } else if key == "hybrid" && body is .Object { .. } {
+            if hybrid_body_has_terms_lookup(body, depth) {
+                return true
+            }
+        } else if key == "pinned" && body is .Object { .. } {
+            if body.get("organic") is .Some(ov) && query_or_array_has_terms_lookup(ov, depth + 1) {
+                return true
+            }
+        } else if key == "knn" {
+            if knn_has_terms_lookup(body, depth) {
+                return true
+            }
+        } else if key == "wrapper" && body is .Object { .. } {
+            if body.get("query") is .Some(.Str { val: encoded }) {
+                let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(std.bytes.of_str(encoded).view_of(), .Standard)
+                if decoded is .Ok(raw_bytes) {
+                    let parsed: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try seeker_core.JsonVal.parse_bytes(raw_bytes.view_of())
+                    if parsed is .Ok(inner_q) && query_has_terms_lookup_at(inner_q, depth + 1) {
+                        return true
+                    }
+                }
+            }
+        } else if key == "span_not" && body is .Object { .. } {
+            for clause in ["include", "exclude"] {
+                if body.get(clause) is .Some(cv) && query_or_array_has_terms_lookup(cv, depth + 1) {
+                    return true
+                }
+            }
+        } else if (key == "span_near" || key == "span_or") && body is .Object { .. } {
+            if body.get("clauses") is .Some(cv) && query_or_array_has_terms_lookup(cv, depth + 1) {
+                return true
+            }
+        } else if (key == "span_within" || key == "span_containing") && body is .Object { .. } {
+            for clause in ["little", "big"] {
+                if body.get(clause) is .Some(cv) && query_or_array_has_terms_lookup(cv, depth + 1) {
+                    return true
+                }
+            }
+        } else if key == "span_boost" && body is .Object { .. } {
+            if body.get("query") is .Some(cv) && query_or_array_has_terms_lookup(cv, depth + 1) {
+                return true
+            }
+        } else if (key == "span_first" || key == "span_multi") && body is .Object { .. } {
+            if body.get("match") is .Some(cv) && query_or_array_has_terms_lookup(cv, depth + 1) {
+                return true
+            }
+        } else if key == "field_masking_span" && body is .Object { .. } {
+            if body.get("query") is .Some(cv) && query_or_array_has_terms_lookup(cv, depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn query_has_terms_lookup(q: seeker_core.JsonVal) -> bool {
+    query_has_terms_lookup_at(q, 0)
+}
+
+fn body_has_terms_lookup(body: seeker_core.JsonVal) -> bool {
+    if !(body is .Object { .. }) {
+        return false
+    }
+    if body.get("query") is .Some(qv) && query_or_array_has_terms_lookup(qv, 0) {
+        return true
+    }
+    if body.get("post_filter") is .Some(pf) && query_or_array_has_terms_lookup(pf, 0) {
+        return true
+    }
+    if body.get("sort") is .Some(sv) && sort_has_terms_lookup_at(sv, 0) {
+        return true
+    }
+    if body.get("aggs") is .Some(av) && aggs_has_terms_lookup_at(av, 0) {
+        return true
+    }
+    if body.get("aggregations") is .Some(av) && aggs_has_terms_lookup_at(av, 0) {
+        return true
+    }
+    if body.get("rescore") is .Some(rv) && rescore_has_terms_lookup(rv, 0) {
+        return true
+    }
+    if body.get("highlight") is .Some(hv) && highlight_has_terms_lookup_at(hv, 0) {
+        return true
+    }
+    if body.get("collapse") is .Some(cv) && cv is .Object { .. } {
+        if cv.get("inner_hits") is .Some(ih) && inner_hits_has_terms_lookup(ih, 0) {
+            return true
+        }
+    }
+    if body.get("knn") is .Some(kv) && knn_has_terms_lookup(kv, 0) {
+        return true
+    }
+    if body.get("hybrid") is .Some(hy) && hybrid_body_has_terms_lookup(hy, 0) {
+        return true
+    }
+    false
+}

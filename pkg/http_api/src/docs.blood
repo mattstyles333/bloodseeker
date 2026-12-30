@@ -1047,6 +1047,7 @@ fn check_msearch_dsl(lines: Vec<view str>) fails { seeker_core.SeekerError } {
                 if value is .Object { .. } {
                     let body = drop_empty_inner_hits(value)
                     let (body, _) = resolve_search_body_scripts(body, [], false)?
+                    let (body, _) = validate_terms_lookups_body(body)?
                     if body.get("query") is .Some(query) {
                         let _ = seeker_query.parse_query(query)?
                     }
@@ -1241,6 +1242,7 @@ fn BloodseekerEngine.one_search_msearch(mut e: BloodseekerEngine, target: Msearc
         .Empty => {
             let req = search_request(body, q)?
             check_search_dsl(req)?
+            let req = e.resolve_search_request_terms_lookups(move req, now_ms())?
             req.aggs = resolve_aggs_scripts_top(req.aggs, [], false)?.0
             let _ = seeker_agg.parse_aggs(req.aggs)?
             let merged = literal_empty_search(req, e.config.node_id)?
@@ -1251,6 +1253,7 @@ fn BloodseekerEngine.one_search_msearch(mut e: BloodseekerEngine, target: Msearc
             let req = search_request(body, q)?
             check_search_dsl(req)?
             req.aggs = resolve_aggs_scripts_top(req.aggs, [], false)?.0
+            req.aggs = validate_terms_lookups_aggs(req.aggs)?.0
             let _ = seeker_agg.parse_aggs(req.aggs)?
             fail err
         },
@@ -1399,9 +1402,10 @@ pub fn BloodseekerEngine.explain(mut e: BloodseekerEngine, target: str, id: str,
     if e.is_pinned_open(i) {
         let _ = e.engine_pin_validate(i)?
         let (resolved_q, _) = resolve_query_scripts_top(search_request(body, q)?.query, e.cm.cluster.stored_scripts.view_of(), true)?
+        let now = now_ms()
+        let resolved_q = e.resolve_query_terms_lookups(move resolved_q, now)?
         let query = seeker_query.parse_query(resolved_q)?
         let name = e.indices[i].name.clone()
-        let now = now_ms()
         let .Some(pin) = e.indices[i].pin else { fail e.pin_unavailable(i) }
         let out: Option<Result<Option<seeker_core.JsonVal>, seeker_core.SeekerError>> = .None
         std.sync.Shared.with(pin, { p =>
@@ -1443,12 +1447,14 @@ pub fn BloodseekerEngine.explain(mut e: BloodseekerEngine, target: str, id: str,
     }
     e.prepare(i)?
     let (resolved_q, _) = resolve_query_scripts_top(search_request(body, q)?.query, e.cm.cluster.stored_scripts.view_of(), true)?
+    let now = now_ms()
+    let resolved_q = e.resolve_query_terms_lookups(move resolved_q, now)?
     let query = seeker_query.parse_query(resolved_q)?
     let name = e.indices[i].name.clone()
     for s in 0..e.indices[i].shards.len() {
         let found = e.indices[i].shards[s].shard.r_doc_id_for_external_id(id)
         if found is .Some(doc) {
-            let why = seeker_query.explain_doc(e.indices[i].shards[s], query, doc, now_ms())?
+            let why = seeker_query.explain_doc(e.indices[i].shards[s], query, doc, now)?
             return jo([("_index", js(name)), ("_id", js(id)), ("matched", jb(why.value > 0.0)), ("explanation", seeker_core.Explanation.to_json(why))])
         }
     }

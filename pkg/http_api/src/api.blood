@@ -239,7 +239,7 @@ priv fn BloodseekerEngine.route_planned(mut e: BloodseekerEngine, c: Call, body:
             .Ready { body: parsed, from_source, raw } => e.mget_reply("", parsed, raw.view_of(), c.q, from_source, now_ms())?,
         },
         "_count" => e.count_reply("", body, c.q)?,
-        "_validate" => e.validate_query_reply("", c.path, body, c.q)?,
+        "_validate" => e.validate_query_reply("", c.path, body, c.q, now_ms())?,
         "_mtermvectors" => ok(e.mtermvectors("", parse_body(body)?, c.q)?),
         "_pit" => {
             if c.method != "DELETE" {
@@ -447,13 +447,14 @@ pub fn BloodseekerEngine.index_route(mut e: BloodseekerEngine, c: Call, body: [u
     e.index_route_planned(c, body, CheckedBulk.none(), false, false, false)?
 }
 
-priv fn BloodseekerEngine.validate_query_reply(e: BloodseekerEngine, target: str, path: str, body: [u8], q: Vec<(str, str)>) -> HttpResponseData fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.validate_query_reply(e: BloodseekerEngine, target: str, path: str, body: [u8], q: Vec<(str, str)>, now: i64) -> HttpResponseData fails { seeker_core.SeekerError } {
     let (eff_body, eff_q, _) = resolve_optional_source_payload(body, q, false)?
     let names = resolve_admin_targets_engine(e, target, eff_q, expand_open(), true)?
     let request = parse_body(eff_body.view_of())?
     check_unconsumed_source_params(path, eff_q)?
     let req_q = search_request(request, eff_q)?.query
     let (query, _) = resolve_query_scripts_top(req_q, e.cm.cluster.stored_scripts.view_of(), !names.is_empty())?
+    let query = e.resolve_query_terms_lookups(move query, now)?
     let (valid, reason) = seeker_query.validate_query(query)
     let out = jo([("valid", jb(valid)), ("_shards", jo([("total", ji(1)), ("successful", ji(1)), ("failed", ji(0))]))])
     if !valid {
@@ -785,7 +786,7 @@ priv fn BloodseekerEngine.index_route_planned(mut e: BloodseekerEngine, c: Call,
             ok(jo([("acknowledged", jb(true)), ("shards_acknowledged", jb(true))]))
         },
         "_field_caps" => ok(e.field_caps(target, c.q, parse_body(body)?)?),
-        "_validate" => e.validate_query_reply(target, c.path, body, c.q)?,
+        "_validate" => e.validate_query_reply(target, c.path, body, c.q, req_now)?,
         "_alias" | "_aliases" => {
             if writes(c.method) {
                 let parsed_spec: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try parse_body(body)

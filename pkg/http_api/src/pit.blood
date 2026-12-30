@@ -395,31 +395,40 @@ fn BloodseekerEngine.close_pit(mut e: BloodseekerEngine, body: [u8]) -> HttpResp
 
 /// A `_search` carrying `pit` from a split-server concurrent read, borrowing the live view
 /// for current mapping resolution when detached.
-fn BloodseekerEngine.pit_search_with_hub(e: BloodseekerEngine, hub: std.sync.Shared<std.sync.Mutex<Hub>>, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, q: Vec<(str, str)>) -> seeker_core.SearchResponse needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+fn BloodseekerEngine.pit_search_with_hub(e: BloodseekerEngine, hub: std.sync.Shared<std.sync.Mutex<Hub>>, expr: str, body: seeker_core.JsonVal, move req: seeker_core.SearchRequest, q: Vec<(str, str)>) -> Option<seeker_core.SearchResponse> needs { std.sys.Clock } fails { seeker_core.SeekerError } {
     let live_view: Option<std.sync.Shared<View>> = if e.split { hub_view(hub) } else { .None }
-    let ran: Result<seeker_core.SearchResponse, seeker_core.SeekerError> = try e.pit_search_with_view(expr, body, req, q, live_view)
+    if e.split && live_view is .None {
+        drop_view(move live_view)
+        return .None
+    }
+    let ran: Result<Option<seeker_core.SearchResponse>, seeker_core.SeekerError> = try e.pit_search_with_view(expr, body, move req, q, live_view)
     drop_view(move live_view)
     match move ran {
-        .Ok(resp) => move resp,
+        .Ok(resp) => resp,
         .Err(err) => fail err.clone(),
     }
 }
 
 /// A `_search` carrying `pit`. It reads only the frozen snapshots, never the live shards.
-fn BloodseekerEngine.pit_search(e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, q: Vec<(str, str)>) -> seeker_core.SearchResponse needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+fn BloodseekerEngine.pit_search(e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, move req: seeker_core.SearchRequest, q: Vec<(str, str)>) -> seeker_core.SearchResponse needs { std.sys.Clock } fails { seeker_core.SeekerError } {
     let none_view: Option<std.sync.Shared<View>> = .None
-    let ran: Result<seeker_core.SearchResponse, seeker_core.SeekerError> = try e.pit_search_with_view(expr, body, req, q, none_view)
+    let ran: Result<Option<seeker_core.SearchResponse>, seeker_core.SeekerError> = try e.pit_search_with_view(expr, body, move req, q, none_view)
     drop_view(move none_view)
-    match move ran {
-        .Ok(resp) => move resp,
+    let found = match move ran {
+        .Ok(resp) => resp,
         .Err(err) => fail err.clone(),
     }
+    let .Some(resp) = found else {
+        fail seeker_core.SeekerError.internal("point in time search unavailable")
+    }
+    move resp
 }
 
-priv fn BloodseekerEngine.pit_search_with_view(e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, q: Vec<(str, str)>, live_view: Option<std.sync.Shared<View>>) -> seeker_core.SearchResponse needs { std.sys.Clock } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.pit_search_with_view(e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, move req: seeker_core.SearchRequest, q: Vec<(str, str)>, live_view: Option<std.sync.Shared<View>>) -> Option<seeker_core.SearchResponse> needs { std.sys.Clock } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
     let now = now_ms()
-    let .Some(id) = req.pit_id else { fail seeker_core.SeekerError.internal("search has no point in time") }
+    let .Some(id_ref) = req.pit_id else { fail seeker_core.SeekerError.internal("search has no point in time") }
+    let id = id_ref.clone()
     if !expr.is_empty() {
         fail invalid_request("[indices] cannot be used with point in time")
     }
@@ -446,18 +455,24 @@ priv fn BloodseekerEngine.pit_search_with_view(e: BloodseekerEngine, expr: str, 
         fail pit_missing(id)
     }
     let keep = peek(e.pits.contexts[k].keep_alive_ms)
+    let parsed_keep: Option<u64> = .None
     if body.get_path("pit.keep_alive") is .Some(given) {
         let .Some(text) = given.as_str() else { fail bad("[pit.keep_alive] must be a time value") }
         let parsed: Result<i64, seeker_core.SeekerError> = try seeker_core.parse_interval_ms(text)
         if parsed is .Err(_) {
             fail seeker_core.SeekerError.new(400, "x_content_parse_exception", "[pit.keep_alive] must be a time value")
         }
-        keep = raise(e.pits.contexts[k].keep_alive_ms, pit_keep_alive(text)?.to_u64())
+        parsed_keep = .Some(pit_keep_alive(text)?.to_u64())
     }
-    put(e.pits.contexts[k].expires_ms, now.to_u64() + keep)
+    let .Some(resolved_req) = pit_resolve_search_request_terms_lookups(e, live_view, move req, now)? else { return .None }
+    let keep_ms = keep
+    if parsed_keep is .Some(requested) {
+        keep_ms = raise(e.pits.contexts[k].keep_alive_ms, requested)
+    }
+    put(e.pits.contexts[k].expires_ms, now.to_u64() + keep_ms)
     let resp = seeker_core.SearchResponse.new(0)
-    if req.rank is .Some(rank) {
-        let plan = rrf_plan(body, req, rank)
+    if resolved_req.rank is .Some(rank) {
+        let plan = rrf_plan(body, resolved_req, rank)
         let lists: Vec<Vec<seeker_core.SearchHit>> = []
         let sub_profiles: Vec<Option<seeker_core.JsonVal>> = []
         for one in plan.requests {
@@ -465,13 +480,13 @@ priv fn BloodseekerEngine.pit_search_with_view(e: BloodseekerEngine, expr: str, 
             lists.push(found.hits.clone())
             sub_profiles.push(found.profile.clone())
         }
-        resp = rrf_reply(req, plan, lists, sub_profiles)
+        resp = rrf_reply(resolved_req, plan, lists, sub_profiles)
     } else {
-        resp = e.frozen_search(k, req, now, live_view)?
+        resp = e.frozen_search(k, resolved_req, now, live_view)?
     }
     resp.pit_id = .Some(id.clone())
     resp.took_ms = (std.sys.Clock.now() - started) / 1_000_000
-    resp
+    .Some(resp)
 }
 
 /// Resolves the current index mapping for a PIT context entry. When detached in a split server,

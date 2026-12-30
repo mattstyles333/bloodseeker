@@ -238,9 +238,10 @@ pub fn BloodseekerEngine.search_reply(mut e: BloodseekerEngine, expr: str, body:
         let req = single_search_request(parsed, eff_q)?
         let req = if param(eff_q, "scroll") is .Some(_) { scroll_open_request(parsed, eff_q, req)? } else { req }
         check_search_dsl(req)?
-        req.aggs = resolve_aggs_scripts_top(req.aggs, [], false)?.0
-        let _ = seeker_agg.parse_aggs(req.aggs)?
         let .Some(err) = err else {
+            let req = e.resolve_search_request_terms_lookups(move req, now_ms())?
+            req.aggs = resolve_aggs_scripts_top(req.aggs, [], false)?.0
+            let _ = seeker_agg.parse_aggs(req.aggs)?
             if param(eff_q, "scroll") is .Some(_) && req.rank is .None {
                 if req.collapse is .Some(_) {
                     fail bad("collapse is not supported in a scroll context")
@@ -254,10 +255,13 @@ pub fn BloodseekerEngine.search_reply(mut e: BloodseekerEngine, expr: str, body:
             e.latency.record((std.sys.Clock.now() - started) / 1000)
             return json_reply(seeker_core.SearchResponse.to_es_json_bytes(merged, req.track_total_hits >= 0))
         }
+        req.aggs = resolve_aggs_scripts_top(req.aggs, [], false)?.0
+        req.aggs = validate_terms_lookups_aggs(req.aggs)?.0
+        let _ = seeker_agg.parse_aggs(req.aggs)?
         fail err
     }
     let target_expr = literal_expr(move targets, expr)
-    let key: Option<str> = if is_profile_true(raw) || body_has_stored_script(raw) { .None } else { e.cache_key("search", target_expr, eff_body.view_of(), eff_q) }
+    let key: Option<str> = if is_profile_true(raw) || body_has_stored_script(raw) || body_has_terms_lookup(raw) { .None } else { e.cache_key("search", target_expr, eff_body.view_of(), eff_q) }
     if e.cached(key) is .Some(found) {
         e.search_total += 1
         let ns = std.sys.Clock.now() - started
@@ -290,11 +294,14 @@ pub fn BloodseekerEngine.count_reply(mut e: BloodseekerEngine, expr: str, body: 
         let err = match move bool_err { .Some(berr) => Option.Some(berr), .None => literal_error(move targets) }
         let req = count_request(raw, eff_q)?
         check_search_dsl(req)?
-        let .Some(err) = err else { return count_json(0, 0) }
+        let .Some(err) = err else {
+            let _ = e.resolve_search_request_terms_lookups(move req, now_ms())?
+            return count_json(0, 0)
+        }
         fail err
     }
     let target_expr = literal_expr(move targets, expr)
-    let key: Option<str> = if body_has_stored_script(raw) { .None } else { e.cache_key("count", target_expr, eff_body.view_of(), eff_q) }
+    let key: Option<str> = if body_has_stored_script(raw) || body_has_terms_lookup(raw) { .None } else { e.cache_key("count", target_expr, eff_body.view_of(), eff_q) }
     if e.cached(key) is .Some(found) {
         return json_reply(move found)
     }
