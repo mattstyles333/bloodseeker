@@ -177,6 +177,7 @@ priv fn check_shard_doc_request(req: seeker_core.SearchRequest, has_scroll: bool
 
 priv fn finish_search_request(selected: seeker_core.JsonVal, q: Vec<(str, str)>) -> seeker_core.SearchRequest fails { seeker_core.SeekerError } {
     let _ = resolve_search_body_scripts(selected, [], false)?
+    let _ = validate_terms_lookups_body(selected)?
     let req = uri_request(source_fetch_body(selected), q)?
     check_shard_doc_request(req, param(q, "scroll") is .Some(_))?
     req.read_view = true
@@ -1016,10 +1017,12 @@ fn check_search_dsl(req: seeker_core.SearchRequest) fails { seeker_core.SeekerEr
         fail bad("cannot use [slice] without [scroll] or [pit]")
     }
     let (q_check, _) = resolve_query_scripts_top(req.query, [], false)?
-    let _ = seeker_query.parse_query(q_check)?
+    let (q_lookup, _) = validate_terms_lookups_query(q_check)?
+    let _ = seeker_query.parse_query(q_lookup)?
     if req.post_filter is .Some(filter) {
         let (f_check, _) = resolve_query_scripts_top(filter, [], false)?
-        let _ = seeker_query.parse_query(f_check)?
+        let (f_lookup, _) = validate_terms_lookups_query(f_check)?
+        let _ = seeker_query.parse_query(f_lookup)?
     }
     check_shard_doc_request(req, req.scroll_ttl_ms is .Some(_))?
 }
@@ -1410,6 +1413,7 @@ priv fn BloodseekerEngine.search_with_batch(mut e: BloodseekerEngine, expr: str,
         r.aggs = resolve_aggs_scripts_top(in_req.aggs, [], false)?.0
         r
     }
+    let req = e.resolve_search_request_terms_lookups(move req, now)?
     let has_aggs = !fields_of(req.aggs).is_empty()
     let specs = seeker_agg.parse_aggs(req.aggs)?
     for name in names {
@@ -1542,20 +1546,24 @@ priv fn BloodseekerEngine.search_api_doc(mut e: BloodseekerEngine, expr: str, bo
     let parsed = if allow_nested { arm_nested_count_read(move search_request(body, q)?, body, q) } else { search_request(body, q)? }
     let parsed = select_shards_from_query(move parsed, q)
     let req = if param(q, "scroll") is .Some(_) { scroll_open_request(body, q, parsed)? } else { parsed }
-    search_json(e.run_search(expr, body, req, q, mapped)?, req.track_total_hits)
+    let tracked = req.track_total_hits
+    search_json(e.run_search(expr, body, move req, q, mapped)?, tracked)
 }
 
-priv fn BloodseekerEngine.search_api_bytes_reply(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, q: Vec<(str, str)>, mapped: bool) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
-    let resp = e.run_search(expr, body, req, q, mapped)?
-    let keep = resp.failures.is_empty() && !req.profile && req.size <= 1000
-    (seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0), keep)
+priv fn BloodseekerEngine.search_api_bytes_reply(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, move req: seeker_core.SearchRequest, q: Vec<(str, str)>, mapped: bool) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+    let profile = req.profile
+    let size = req.size
+    let tracked = req.track_total_hits
+    let resp = e.run_search(expr, body, move req, q, mapped)?
+    let keep = resp.failures.is_empty() && !profile && size <= 1000
+    (seeker_core.SearchResponse.to_es_json_bytes(resp, tracked >= 0), keep)
 }
 
 /// The `_search` endpoint as wire bytes, strict for internal callers; stored `_source` is copied, not parsed.
 pub fn BloodseekerEngine.search_api_bytes(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let parsed = search_request(body, q)?
     let req = if param(q, "scroll") is .Some(_) { scroll_open_request(body, q, parsed)? } else { parsed }
-    e.search_api_bytes_reply(expr, body, req, q, false)?
+    e.search_api_bytes_reply(expr, body, move req, q, false)?
 }
 
 /// Single GET/POST `_search` as wire bytes, applying a valid URL `stored_fields` override
@@ -1563,18 +1571,18 @@ pub fn BloodseekerEngine.search_api_bytes(mut e: BloodseekerEngine, expr: str, b
 pub fn BloodseekerEngine.search_api_bytes_single(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, q: Vec<(str, str)>) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let parsed = arm_nested_count_read(move single_search_request(body, q)?, body, q)
     let req = if param(q, "scroll") is .Some(_) { scroll_open_request(body, q, parsed)? } else { parsed }
-    e.search_api_bytes_reply(expr, body, req, q, true)?
+    e.search_api_bytes_reply(expr, body, move req, q, true)?
 }
 
 /// One `_search`, including hybrid RRF, scroll and PIT. Only the ordinary branch honours
 /// `mapped`; PIT, scroll and rank subrequests always run strict.
-priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, req: seeker_core.SearchRequest, q: Vec<(str, str)>, mapped: bool) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
+priv fn BloodseekerEngine.run_search(mut e: BloodseekerEngine, expr: str, body: seeker_core.JsonVal, move req: seeker_core.SearchRequest, q: Vec<(str, str)>, mapped: bool) -> seeker_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     if req.pit_id is .Some(_) {
         if num_or_scroll(q) is .Some(_) {
             fail bad("using [point in time] is not allowed in a scroll context")
         }
         check_search_dsl(req)?
-        let frozen = e.pit_search(expr, body, req, q)?
+        let frozen = e.pit_search(expr, body, move req, q)?
         e.search_total += 1
         return move frozen
     }
@@ -1735,6 +1743,7 @@ pub fn BloodseekerEngine.by_query(mut e: BloodseekerEngine, expr: str, body: see
     }
     let scripts = e.cm.cluster.stored_scripts.view_of()
     let (resolved_query, _) = resolve_query_scripts_top(spec.query, scripts, true)?
+    let resolved_query = e.resolve_query_terms_lookups(move resolved_query, now_ms())?
     let resolved_sort: Vec<seeker_core.JsonVal> = []
     for item in spec.sort {
         let (r, _) = resolve_sort_item_scripts(item, scripts, true)?
@@ -1975,7 +1984,8 @@ priv fn BloodseekerEngine.validate_reindex_plan(e: BloodseekerEngine, body: seek
                 fail by_query_parse_err("[source.query] must be an object")
             }
             let (q_check, _) = resolve_query_scripts_top(qv, [], false)?
-            let _ = seeker_query.parse_query(q_check)?
+            let (q_lookup, _) = validate_terms_lookups_query(q_check)?
+            let _ = seeker_query.parse_query(q_lookup)?
             qv.clone()
         },
         _ => jo([("match_all", jobj0())]),
@@ -1983,6 +1993,7 @@ priv fn BloodseekerEngine.validate_reindex_plan(e: BloodseekerEngine, body: seek
     let source_sort: Vec<seeker_core.JsonVal> = []
     if source.get("sort") is .Some(sv) && !sv.is_null() {
         let _ = resolve_sort_scripts_top(sv, [], false)?
+        let _ = validate_terms_lookups_sort(sv)?
         source_sort = validate_sort_spec(sv)?
     }
     let source_routing: Option<str> = match source.get("routing") {
@@ -2034,6 +2045,7 @@ pub fn BloodseekerEngine.reindex(mut e: BloodseekerEngine, body: seeker_core.Jso
     }
     let scripts = e.cm.cluster.stored_scripts.view_of()
     let (resolved_query, _) = resolve_query_scripts_top(plan.source_query, scripts, true)?
+    let resolved_query = e.resolve_query_terms_lookups(move resolved_query, now_ms())?
     let resolved_sort: Vec<seeker_core.JsonVal> = []
     for item in plan.source_sort {
         let (r, _) = resolve_sort_item_scripts(item, scripts, true)?
