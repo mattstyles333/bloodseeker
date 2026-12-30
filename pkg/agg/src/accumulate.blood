@@ -42,8 +42,8 @@ priv fn accumulate_level<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache:
             .TopHits => .Some(accumulate_top_hits(r, mut cache, spec, docs)?),
             _ => .Some(accumulate_metric(r, mut cache, spec, docs)?),
         }
-        if state is .Some(s) {
-            out.push((spec.name.clone(), s.clone()))
+        if move state is .Some(s) {
+            out.push((spec.name.clone(), move s))
         }
     }
     seeker_core.json_obj(move out)
@@ -66,8 +66,11 @@ priv fn live_docs<R: ?Discard + seeker_core.ShardReader>(r: R) -> Vec<Doc> {
 }
 
 priv fn accumulate_single<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, spec: AggSpec, docs: [Doc], now_ms: i64) -> seeker_core.JsonVal fails { seeker_core.SeekerError } {
-    if spec.kind == "nested" && batch_nested(r, mut cache, spec, docs, now_ms)? is .Some(state) {
-        return state.clone()
+    if spec.kind == "nested" {
+        match move batch_nested(r, mut cache, spec, docs, now_ms)? {
+            .Some(state) => return move state,
+            .None => {},
+        }
     }
     let members: Vec<Doc> = match spec.kind {
         "filter" => cached_filter(r, mut cache, spec.params, docs, now_ms)?,
