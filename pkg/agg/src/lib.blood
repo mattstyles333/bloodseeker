@@ -196,6 +196,13 @@ priv fn scores(spec: AggSpec) -> bool {
     spec.params.get("field") is .None && script_source(spec.params) == "_score"
 }
 
+priv fn validate_filter_query(q: seeker_core.JsonVal, label: str) fails { seeker_core.SeekerError } {
+    if !(q is .Object { .. }) {
+        fail parse_fail("[$label] filter must be an object")
+    }
+    let _ = seeker_query.parse_query(q)?
+}
+
 priv fn validate(spec: AggSpec, family: Family) fails { seeker_core.SeekerError } {
     match family {
         .Stats => {
@@ -235,6 +242,9 @@ priv fn validate(spec: AggSpec, family: Family) fails { seeker_core.SeekerError 
             }
         },
         .Single => {
+            if spec.kind == "filter" {
+                validate_filter_query(spec.params, spec.name)?
+            }
             if spec.kind == "missing" {
                 need(spec, "field")?
             }
@@ -274,7 +284,41 @@ priv fn validate_multi(spec: AggSpec) fails { seeker_core.SeekerError } {
                 need_field_or_script_obj(source.params, "${spec.name}.${source.name}")?
             }
         },
-        "filters" | "adjacency_matrix" => need(spec, "filters")?,
+        "filters" => {
+            let .Some(fv) = spec.params.get("filters") else { fail bad("aggregation [${spec.name}] of type [${spec.kind}] requires [filters]") }
+            match fv {
+                .Object { fields } => {
+                    if fields.is_empty() {
+                        fail bad("[filters] cannot be empty.")
+                    }
+                    for f in fields {
+                        validate_filter_query(f.1, "${spec.name}.${f.0}")?
+                    }
+                },
+                .Array { items } => {
+                    if items.is_empty() {
+                        fail bad("[filters] cannot be empty.")
+                    }
+                    for i in 0..items.len() {
+                        validate_filter_query(items[i], "${spec.name}[$i]")?
+                    }
+                },
+                _ => fail parse_fail("[${spec.name}] filters must be an object or array"),
+            }
+        },
+        "adjacency_matrix" => {
+            let .Some(fv) = spec.params.get("filters") else { fail bad("aggregation [${spec.name}] of type [${spec.kind}] requires [filters]") }
+            let .Object { fields } = fv else { fail parse_fail("[${spec.name}] adjacency_matrix [filters] must be an object") }
+            if fields.is_empty() {
+                fail bad("[${spec.name}] adjacency_matrix [filters] cannot be empty")
+            }
+            if fields.len() > 100 {
+                fail bad("[adjacency_matrix] allows at most 100 filters")
+            }
+            for f in fields {
+                validate_filter_query(f.1, "${spec.name}.${f.0}")?
+            }
+        },
         "histogram" => {
             need_field_or_script(spec)?
             need(spec, "interval")?

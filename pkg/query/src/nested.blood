@@ -443,7 +443,7 @@ priv fn nested_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, withi
 
 priv fn script_hits<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, within: Option<Set<u32>>, mut ctx: Ctx) -> Vec<Hit> fails { seeker_core.SeekerError } {
     let .Script { source, params, boost } = q else { return [] }
-    let program = parse_script(source)?
+    let program = script_program(source, mut ctx)?
     let found: Vec<Hit> = []
     let live = r.live_doc_ids()
     for d in live {
@@ -486,6 +486,104 @@ priv fn eval_within<R: ?Discard + seeker_core.ShardReader>(r: R, q: Query, withi
         .Script { .. } => script_hits(r, q, .Some(within.clone()), mut ctx)?,
         .Bool { .. } => bool_hits(r, q, .Some(within.clone()), mut ctx)?,
         .ConstantScore { filter, boost } => rescored(eval_within(r, filter[0], within, mut ctx)?, boost),
+        .Named { name, inner } => {
+            let hits = eval_within(r, inner[0], within, mut ctx)?
+            ctx.names.push((name.clone(), bitset_from_docs(docs_of(hits), r.max_doc_id())))
+            hits
+        },
+        .Wrapper { inner } => eval_within(r, inner[0], within, mut ctx)?,
+        .FunctionScore { .. } => function_score_within(r, q, .Some(within.clone()), mut ctx)?,
+        .ScriptScore { query, source, params, min_score, boost } => {
+            let base = eval_within(r, query[0], within, mut ctx)?
+            if base.is_empty() {
+                []
+            } else {
+                let program = script_program(source, mut ctx)?
+                let scored: Vec<Hit> = []
+                for h in base {
+                    let (result, _) = run_script(program, source_of(r, h.doc), params, h.score)?
+                    let score = number(result)?
+                    if !(score >= 0.0) {
+                        fail script_error("script_score must produce a non-negative score")
+                    }
+                    if min_score is .Some(floor) && score < floor {
+                        continue
+                    }
+                    scored.push(Hit { doc: h.doc, score: score * boost })
+                }
+                scored
+            }
+        },
+        .TermsSet { field, values, msm_field, msm_script, boost } => {
+            let name = real_field(r, field, mut ctx)
+            let groups: Vec<Vec<Hit>> = []
+            for v in values {
+                let term: Query = .Term { field: name.clone(), value: v.clone(), boost: 1.0, ci: false }
+                groups.push(exact_term(r, term, name, v, 1.0, false, mut ctx))
+            }
+            let combined = combine(groups, 1, false, 0.0, 1.0)
+            let counts: Map<u32, u64> = Map.new()
+            for g in groups {
+                for h in g {
+                    if within.contains(h.doc) {
+                        counts.insert(h.doc, (counts.lookup(h.doc) ?? 0) + 1)
+                    }
+                }
+            }
+            let kept: Vec<Hit> = []
+            let script_prog: Option<Node> = if !msm_script.is_empty() { .Some(script_program(msm_script, mut ctx)?) } else { .None }
+            for h in combined {
+                if !within.contains(h.doc) {
+                    continue
+                }
+                let need: f64 = 1.0
+                if !msm_field.is_empty() {
+                    let wanted = field_values(r, msm_field, h.doc)
+                    if wanted.is_empty() {
+                        continue
+                    }
+                    need = num_of(wanted[0]) ?? 1.0
+                } else if script_prog is .Some(prog) {
+                    let params = seeker_core.json_obj([("num_terms", seeker_core.json_int(values.len().to_i64()))])
+                    let (result, _) = run_script(prog, source_of(r, h.doc), params, 0.0)?
+                    need = result.as_f64() ?? 1.0
+                }
+                if (counts.lookup(h.doc) ?? 0).to_f64() >= need {
+                    kept.push(Hit { doc: h.doc, score: h.score * boost })
+                }
+            }
+            kept
+        },
+        .DisMax { queries, tie_breaker, boost } => {
+            let groups: Vec<Vec<Hit>> = []
+            for c in queries {
+                groups.push(eval_within(r, c, within, mut ctx)?)
+            }
+            combine(groups, 1, true, tie_breaker, boost)
+        },
+        .Boosting { positive, negative, negative_boost, boost } => {
+            let pos = eval_within(r, positive[0], within, mut ctx)?
+            if pos.is_empty() {
+                []
+            } else {
+                let demoted = scores_of(eval_within(r, negative[0], set_of(docs_of(pos)), mut ctx)?)
+                let scored: Vec<Hit> = []
+                for h in pos {
+                    let factor = if demoted.contains(h.doc) { negative_boost } else { 1.0 }
+                    scored.push(Hit { doc: h.doc, score: h.score * factor * boost })
+                }
+                scored
+            }
+        },
+        .QueryString { inner, boost } => {
+            let groups: Vec<Vec<Hit>> = [eval_within(r, inner[0], within, mut ctx)?]
+            combine(groups, 1, false, 0.0, boost)
+        },
+        .SimpleQueryString { inner, analyzer, boost } => {
+            check_analyzer(r, analyzer)?
+            let groups: Vec<Vec<Hit>> = [eval_within(r, inner[0], within, mut ctx)?]
+            combine(groups, 1, false, 0.0, boost)
+        },
         _ => eval(r, q, mut ctx)?,
     }
     let out: Vec<Hit> = []

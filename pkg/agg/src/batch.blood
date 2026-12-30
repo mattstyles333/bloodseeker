@@ -398,7 +398,7 @@ priv fn single_field(body: seeker_core.JsonVal) -> Option<(str, seeker_core.Json
     .Some((found[0].0.clone(), found[0].1.clone()))
 }
 
-priv fn plan_filter(path: str, query: seeker_core.JsonVal, mut fields: Vec<str>, mut field_map: Map<str, u64>) -> bool {
+priv fn plan_filter<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, query: seeker_core.JsonVal, mut fields: Vec<str>, mut field_map: Map<str, u64>) -> bool {
     let entries = p_obj(query)
     if entries.len() != 1 {
         return false
@@ -407,16 +407,28 @@ priv fn plan_filter(path: str, query: seeker_core.JsonVal, mut fields: Vec<str>,
     let body = entries[0].1.clone()
     match kind {
         "match_all" | "match_none" => true,
-        "constant_score" => plan_filter(path, get_or_null(body, "filter"), mut fields, mut field_map),
-        "exists" => want_field(path, p_str(body, "field", ""), mut fields, mut field_map),
+        "constant_score" => plan_filter(r, path, get_or_null(body, "filter"), mut fields, mut field_map),
+        "exists" => {
+            let name = p_str(body, "field", "")
+            !field_needs_query_dsl(r, name) && want_field(path, name, mut fields, mut field_map)
+        },
         "term" | "terms" | "range" => {
             let .Some(one) = single_field(body) else { return false }
+            if field_needs_query_dsl(r, one.0) {
+                return false
+            }
+            if kind == "term" && has_case_insensitive(one.1) {
+                return false
+            }
+            if kind == "range" && range_needs_query_dsl(one.1) {
+                return false
+            }
             want_field(path, one.0, mut fields, mut field_map)
         },
         "bool" => {
             for key in ["must", "filter", "must_not", "should"] {
                 for c in clauses(body, key) {
-                    if !plan_filter(path, c, mut fields, mut field_map) {
+                    if !plan_filter(r, path, c, mut fields, mut field_map) {
                         return false
                     }
                 }
@@ -428,7 +440,7 @@ priv fn plan_filter(path: str, query: seeker_core.JsonVal, mut fields: Vec<str>,
 }
 
 /// Whether every aggregation below a `nested` can run on one batch, collecting its fields.
-priv fn plan_nested(path: str, specs: [AggSpec], mut fields: Vec<str>, mut field_map: Map<str, u64>) -> bool {
+priv fn plan_nested<R: ?Discard + seeker_core.ShardReader>(r: R, path: str, specs: [AggSpec], mut fields: Vec<str>, mut field_map: Map<str, u64>) -> bool {
     for spec in specs {
         let .Some(family) = family_of(spec.kind) else { continue }
         if family is .Pipeline {
@@ -436,8 +448,8 @@ priv fn plan_nested(path: str, specs: [AggSpec], mut fields: Vec<str>, mut field
         }
         let ok = match spec.kind {
             "reverse_nested" => p_str(spec.params, "path", "").is_empty(),
-            "filter" => plan_filter(path, spec.params, mut fields, mut field_map) && plan_nested(path, spec.subs, mut fields, mut field_map),
-            "terms" | "rare_terms" | "missing" | "histogram" => spec.params.get("script") is .None && want_field(path, p_str(spec.params, "field", ""), mut fields, mut field_map) && plan_nested(path, spec.subs, mut fields, mut field_map),
+            "filter" => plan_filter(r, path, spec.params, mut fields, mut field_map) && plan_nested(r, path, spec.subs, mut fields, mut field_map),
+            "terms" | "rare_terms" | "missing" | "histogram" => spec.params.get("script") is .None && want_field(path, p_str(spec.params, "field", ""), mut fields, mut field_map) && plan_nested(r, path, spec.subs, mut fields, mut field_map),
             "stats" | "extended_stats" | "min" | "max" | "sum" | "avg" | "value_count" => spec.params.get("script") is .None && !scores(spec) && want_field(path, p_str(spec.params, "field", ""), mut fields, mut field_map),
             _ => false,
         }
@@ -456,7 +468,7 @@ priv fn batch_nested<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cac
     }
     let fields: Vec<str> = []
     let field_map: Map<str, u64> = Map.new()
-    if !plan_nested(path, spec.subs, mut fields, mut field_map) {
+    if !plan_nested(r, path, spec.subs, mut fields, mut field_map) {
         return .None
     }
     let ids = root_ids(docs)
@@ -644,7 +656,7 @@ priv fn elem_bool<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache,
         out = kept
     }
     let should = clauses(body, "should")
-    let minimum = p_u64(body, "minimum_should_match", if required.is_empty() && !should.is_empty() { 1 } else { 0 })
+    let minimum = bool_msm(body, required.is_empty(), should.len())
     if minimum > 0 {
         let hits = elem_flags(nest)
         for c in should {

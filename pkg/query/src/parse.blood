@@ -141,6 +141,10 @@ priv fn function_of(v: seeker_core.JsonVal, depth: u64) -> Option<ScoreFunction>
     }
     for kind in ["field_value_factor", "random_score", "gauss", "linear", "exp", "script_score"] {
         if v.get(kind) is .Some(body) {
+            if kind == "script_score" {
+                let .Some(sc) = body.get("script") else { fail bad("[script_score] function requires [script]") }
+                let _ = check_query_script(sc, "script_score")?
+            }
             return .Some(ScoreFunction { filter: move filter, weight, kind: kind.clone(), body: body.clone() })
         }
     }
@@ -155,8 +159,75 @@ priv fn script_source(v: seeker_core.JsonVal) -> (str, seeker_core.JsonVal) {
         return (scalar_text(v), seeker_core.json_obj([]))
     }
     let source = opt_str(v, "source", opt_str(v, "inline", ""))
-    let params = v.get("params") ?? seeker_core.json_obj([])
+    let params = match v.get("params") {
+        .Some(p) if !p.is_null() => p.clone(),
+        _ => seeker_core.json_obj([]),
+    }
     (source, params)
+}
+
+priv fn check_query_script(v: seeker_core.JsonVal, kind: str) -> (str, seeker_core.JsonVal) fails { seeker_core.SeekerError } {
+    match v {
+        .Str { val } => {
+            if val.trim().is_empty() {
+                fail bad("[$kind] script source cannot be empty")
+            }
+            check_script(val)?
+            (val.clone(), seeker_core.json_obj([]))
+        },
+        .Object { fields } => {
+            let source: Option<str> = .None
+            let inline: Option<str> = .None
+            let params = seeker_core.json_obj([])
+            for f in fields {
+                match f.0 {
+                    "source" => {
+                        let .Str { val } = f.1 else { fail bad("[$kind] script [source] must be a string") }
+                        source = .Some(val.clone())
+                    },
+                    "inline" => {
+                        let .Str { val } = f.1 else { fail bad("[$kind] script [inline] must be a string") }
+                        inline = .Some(val.clone())
+                    },
+                    "lang" => {
+                        let .Str { val } = f.1 else { fail bad("[$kind] script [lang] must be a string") }
+                        if val != "painless" {
+                            fail bad("[$kind] unsupported script lang [$val]")
+                        }
+                    },
+                    "params" => {
+                        if !(f.1 is .Object { .. }) {
+                            fail bad("[$kind] script [params] must be an object")
+                        }
+                        params = f.1.clone()
+                    },
+                    "options" => {
+                        let .Object { fields: opts } = f.1 else { fail bad("[$kind] script [options] must be an object") }
+                        if !opts.is_empty() {
+                            fail bad("[$kind] script [options] is not supported")
+                        }
+                    },
+                    _ => fail bad("[$kind] unknown script parameter [${f.0}]"),
+                }
+            }
+            if source is .Some(_) && inline is .Some(_) {
+                fail bad("[$kind] script cannot specify both [source] and [inline]")
+            }
+            let src = match source {
+                .Some(s) => s,
+                .None => match inline {
+                    .Some(s) => s,
+                    .None => fail bad("[$kind] script requires [source] or [inline]"),
+                },
+            }
+            if src.trim().is_empty() {
+                fail bad("[$kind] script source cannot be empty")
+            }
+            check_script(src)?
+            (src, params)
+        },
+        _ => fail bad("[$kind] script must be a string or object"),
+    }
 }
 
 priv fn span_value(v: seeker_core.JsonVal) -> (str, str, f64) fails { seeker_core.SeekerError } {
@@ -166,6 +237,9 @@ priv fn span_value(v: seeker_core.JsonVal) -> (str, str, f64) fails { seeker_cor
 }
 
 priv fn parse_kind(kind: str, v: seeker_core.JsonVal, depth: u64) -> Query fails { seeker_core.SeekerError } {
+    if !(v is .Object { .. }) {
+        fail bad("[$kind] query body must be an object")
+    }
     let boost = boost_of(v)
     match kind {
         "match_all" => .MatchAll { boost },
@@ -183,8 +257,11 @@ priv fn parse_kind(kind: str, v: seeker_core.JsonVal, depth: u64) -> Query fails
         },
         "terms_set" => {
             let (field, body) = field_body(v, kind)?
-            let script = body.get("minimum_should_match_script") ?? seeker_core.json_str("")
-            let (source, _) = script_source(script)
+            let source: str = ""
+            if body.get("minimum_should_match_script") is .Some(sc) {
+                let (s, _) = check_query_script(sc, kind)?
+                source = s
+            }
             .TermsSet { field, values: list_of(body.get("terms")), msm_field: opt_str(body, "minimum_should_match_field", ""), msm_script: source, boost: boost_of(body) }
         },
         "ids" => .Ids { values: strings_in(v.get("values")), boost },
@@ -305,8 +382,7 @@ priv fn parse_kind(kind: str, v: seeker_core.JsonVal, depth: u64) -> Query fails
             .FunctionScore { query: move query, functions: move functions, score_mode: opt_str(v, "score_mode", "multiply"), boost_mode: opt_str(v, "boost_mode", "multiply"), max_boost: opt_num(v, "max_boost", std.f64.MAX), min_score, boost }
         },
         "script_score" => {
-            let (source, params) = script_source(need(v, "script", kind)?)
-            check_script(source)?
+            let (source, params) = check_query_script(need(v, "script", kind)?, kind)?
             let min_score: Option<f64> = .None
             if v.get("min_score") is .Some(m) {
                 min_score = num_of(m)
@@ -314,8 +390,7 @@ priv fn parse_kind(kind: str, v: seeker_core.JsonVal, depth: u64) -> Query fails
             .ScriptScore { query: child(v, "query", kind, depth)?, source, params: move params, min_score, boost }
         },
         "script" => {
-            let (source, params) = script_source(need(v, "script", kind)?)
-            check_script(source)?
+            let (source, params) = check_query_script(need(v, "script", kind)?, kind)?
             .Script { source, params: move params, boost }
         },
         "pinned" => {
