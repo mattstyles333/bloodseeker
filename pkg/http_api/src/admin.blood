@@ -351,11 +351,21 @@ priv fn BloodseekerEngine.settings_after(e: BloodseekerEngine, i: u64, patch: se
     (move next, move analyzer)
 }
 
+priv fn solo_settings_blocked(e: BloodseekerEngine, name: str, cur: seeker_core.IndexSettings, next: seeker_core.IndexSettings) -> bool {
+    if next.number_of_replicas != cur.number_of_replicas || next.metadata_blocked != cur.metadata_blocked || next.max_result_window != cur.max_result_window || next.inner_window() != cur.inner_window() {
+        return true
+    }
+    is_hidden_settings(next, e.cm.cluster, name) != is_hidden_settings(cur, e.cm.cluster, name)
+}
+
 priv fn BloodseekerEngine.apply_settings(mut e: BloodseekerEngine, names: Vec<str>, patch: seeker_core.JsonVal) needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     // Entering -1 pins what was searchable before the change, on every target before any changes.
     for name in names {
         let i = e.need(name)?
         let (next, _) = e.settings_after(i, patch)?
+        if e.solo && solo_settings_blocked(e, name, e.indices[i].settings, next) {
+            fail seeker_core.SeekerError.internal("settings update requires global engine")
+        }
         if e.indices[i].settings.refresh_interval_ms >= 0 && next.refresh_interval_ms < 0 {
             e.hold_pin(i)?
         }
@@ -400,10 +410,12 @@ priv fn BloodseekerEngine.apply_settings(mut e: BloodseekerEngine, names: Vec<st
             e.release_pin(i)
         }
         e.save_meta(i)?
-        let num_shards = e.indices[i].settings.number_of_shards
-        let num_replicas = e.indices[i].settings.number_of_replicas
-        if e.cm.update_index_replicas(name, num_shards, num_replicas) {
-            e.cm.save_state()?
+        if !e.solo {
+            let num_shards = e.indices[i].settings.number_of_shards
+            let num_replicas = e.indices[i].settings.number_of_replicas
+            if e.cm.update_index_replicas(name, num_shards, num_replicas) {
+                e.cm.save_state()?
+            }
         }
     }
 }

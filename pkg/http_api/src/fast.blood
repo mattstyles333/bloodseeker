@@ -54,6 +54,109 @@ priv fn mget_only(c: Call, body: [u8], index: str) -> bool {
     true
 }
 
+/// A document or `_mget` read the snapshot could not answer: the writer has the unrefreshed writes.
+priv fn cell_point_read_target(v: View, c: Call, body: [u8]) -> str {
+    let n = c.segs.len()
+    let mget = n == 2 && c.segs[1] == "_mget" && mget_only(c, body, c.segs[0])
+    if mget {
+        let resolved: Option<(str, str)> = try mget_resolve_target(v.cluster, c.segs[0], 0)
+        let .Some(pair) = resolved else { return "" }
+        let (_, name) = pair
+        return if v.find(name) is .Some(_) { name } else { "" }
+    }
+    let single = n == 3 && (c.segs[1] == "_doc" || c.segs[1] == "_source")
+    if !single {
+        return ""
+    }
+    let resolved: Option<Vec<str>> = try v.resolve(c.segs[0])
+    let .Some(names) = resolved else { return "" }
+    return if names.len() == 1 { names[0].clone() } else { "" }
+}
+
+/// The one concrete index `target` resolves to in the view; empty when a wildcard parameter is
+/// given or it resolves to more than one index.
+priv fn cell_resolved_target(v: View, target: str, q: Vec<(str, str)>) -> str {
+    if last_param(q, "expand_wildcards") is .Some(_) || last_param(q, "ignore_unavailable") is .Some(_) || last_param(q, "allow_no_indices") is .Some(_) {
+        return ""
+    }
+    let resolved: Option<Vec<str>> = try v.resolve(target)
+    let .Some(names) = resolved else { return "" }
+    return if names.len() == 1 { names[0].clone() } else { "" }
+}
+
+/// The concrete index a `_refresh`, `_flush` or `_forcemerge` applies to; empty when the
+/// global engine is needed.
+priv fn cell_maintain_target(v: View, c: Call) -> str {
+    let target = c.segs[0].clone()
+    if target.contains("*") || target.contains(",") || target.starts_with("-") {
+        return ""
+    }
+    cell_resolved_target(v, target, c.q)
+}
+
+/// Whether a settings patch changes a cluster- or detached-stub-observed setting that the
+/// global engine must apply.
+priv fn patch_needs_global(patch: seeker_core.JsonVal) -> bool {
+    if patch.get("index") is .Some(_) {
+        return true
+    }
+    for key in ["number_of_replicas", "number_of_shards", "analysis", "hidden", "max_result_window", "max_inner_result_window"] {
+        if patch.get(key) is .Some(_) {
+            return true
+        }
+    }
+    if patch.get_path("blocks.metadata") is .Some(_) {
+        return true
+    }
+    if patch.get("blocks") is .Some(bv) && !(bv is .Object { .. }) {
+        return true
+    }
+    false
+}
+
+/// The concrete index a `PUT /{index}/_settings` applies to in its cell; empty when the
+/// global engine is needed.
+priv fn cell_settings_target(v: View, c: Call, body: [u8]) -> str {
+    if c.method != "PUT" || v.has_peers {
+        return ""
+    }
+    let target = c.segs[0].clone()
+    if target.contains("*") || target.contains(",") || target.contains("<") || target.starts_with("-") || target.starts_with("_") {
+        return ""
+    }
+    let name = cell_resolved_target(v, target, c.q)
+    if name.is_empty() {
+        return ""
+    }
+    let .Some(i) = v.find(name) else { return "" }
+    let blocked = false
+    std.sync.Shared.with(v.indices[i], { x =>
+        blocked = x.closed || std.sync.Shared.with(x.settings, { s => s.extra.get("index") is .Some(_) })
+    })
+    if blocked {
+        return ""
+    }
+    let parsed_res: Result<seeker_core.JsonVal, seeker_core.SeekerError> = try parse_body(body)
+    let .Ok(parsed) = parsed_res else { return "" }
+    if !(parsed is .Object { .. }) {
+        return ""
+    }
+    let patch_src: seeker_core.JsonVal = match parsed.get("settings") {
+        .Some(sv) => {
+            if !(sv is .Object { .. }) {
+                return ""
+            }
+            sv
+        },
+        .None => parsed.clone(),
+    }
+    let patch = flat_settings(patch_src)
+    if patch_needs_global(patch) {
+        return ""
+    }
+    name
+}
+
 /// The concrete index a request can be applied to by its writer alone; empty when the global
 /// engine is needed.
 priv fn fast_name(v: View, c: Call, body: [u8], checked: CheckedBulk) -> str {
@@ -67,20 +170,7 @@ priv fn fast_name(v: View, c: Call, body: [u8], checked: CheckedBulk) -> str {
     let posted = c.method == "PUT" || c.method == "POST"
     // A document read the snapshot could not answer: the writer has the unrefreshed writes.
     if is_point_read(c) {
-        let mget = n == 2 && c.segs[1] == "_mget" && mget_only(c, body, c.segs[0])
-        if mget {
-            let resolved: Option<(str, str)> = try mget_resolve_target(v.cluster, c.segs[0], 0)
-            let .Some(pair) = resolved else { return "" }
-            let (_, name) = pair
-            return if v.find(name) is .Some(_) { name } else { "" }
-        }
-        let single = n == 3 && (c.segs[1] == "_doc" || c.segs[1] == "_source")
-        if !single {
-            return ""
-        }
-        let resolved: Option<Vec<str>> = try v.resolve(c.segs[0])
-        let .Some(names) = resolved else { return "" }
-        return if names.len() == 1 { names[0].clone() } else { "" }
+        return cell_point_read_target(v, c, body)
     }
     if posted && is_bulk_call(c) {
         return bulk_only_target(v, checked) ?? ""
@@ -90,16 +180,10 @@ priv fn fast_name(v: View, c: Call, body: [u8], checked: CheckedBulk) -> str {
     }
     let op = c.segs[1].clone()
     if n == 2 && (op == "_refresh" || op == "_flush" || op == "_forcemerge") {
-        let target = c.segs[0].clone()
-        if target.contains("*") || target.contains(",") || target.starts_with("-") {
-            return ""
-        }
-        if last_param(c.q, "expand_wildcards") is .Some(_) || last_param(c.q, "ignore_unavailable") is .Some(_) || last_param(c.q, "allow_no_indices") is .Some(_) {
-            return ""
-        }
-        let resolved: Option<Vec<str>> = try v.resolve(target)
-        let .Some(names) = resolved else { return "" }
-        return if names.len() == 1 { names[0].clone() } else { "" }
+        return cell_maintain_target(v, c)
+    }
+    if n == 2 && op == "_settings" {
+        return cell_settings_target(v, c, body)
     }
     let writes = ((op == "_doc" || op == "_create" || op == "_update") && posted) || (op == "_doc" && c.method == "DELETE" && n == 3)
     let pipeline = param(c.q, "pipeline") ?? ""
