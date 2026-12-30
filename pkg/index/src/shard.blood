@@ -476,9 +476,7 @@ pub fn parse_for_shard<A: seeker_core.TextAnalyzer>(mapping: seeker_core.IndexMa
 /// Checks a write and returns its version and whether it replaces a live document.
 fn Shard.next_write(s: Shard, id: str, op_type: str, if_seq_no: Option<u64>, if_primary_term: Option<u64>, ext_version: Option<u64>, version_type: str) -> (u64, bool) fails { seeker_core.SeekerError } {
     s.check_writable()?
-    if s.settings.read_only || s.settings.write_blocked {
-        fail seeker_core.SeekerError.cluster_block("index [${s.index_name}] is blocked for writes")
-    }
+    s.check_write_block()?
     if id.is_empty() {
         fail seeker_core.SeekerError.bad_request("_id must not be empty")
     }
@@ -500,6 +498,19 @@ fn Shard.next_write(s: Shard, id: str, op_type: str, if_seq_no: Option<u64>, if_
         fail seeker_core.SeekerError.internal("shard is out of document ids; reindex it")
     }
     (version, live)
+}
+
+/// Checks document write/delete index blocks in precedence order.
+fn Shard.check_write_block(s: Shard) fails { seeker_core.SeekerError } {
+    if s.settings.read_only {
+        fail seeker_core.SeekerError.cluster_block("index [${s.index_name}] blocked by: [FORBIDDEN/5/index read-only (api)];")
+    }
+    if s.settings.read_only_allow_delete {
+        fail seeker_core.SeekerError.cluster_block_429("index [${s.index_name}] blocked by: [TOO_MANY_REQUESTS/12/disk usage exceeded flood-stage watermark, index has read-only-allow-delete block];")
+    }
+    if s.settings.write_blocked {
+        fail seeker_core.SeekerError.cluster_block("index [${s.index_name}] blocked by: [FORBIDDEN/8/index write (api)];")
+    }
 }
 
 /// Refuses inconsistent preconditions; `true` for external versioning.
@@ -567,9 +578,7 @@ pub fn Shard.delete_doc(mut s: Shard, id: str, if_seq_no: Option<u64>, if_primar
 /// document so that older writes of it are refused.
 pub fn Shard.delete_versioned(mut s: Shard, id: str, if_seq_no: Option<u64>, if_primary_term: Option<u64>, ext_version: Option<u64>, version_type: str) -> WriteOutcome needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     s.check_writable()?
-    if s.settings.read_only || s.settings.write_blocked {
-        fail seeker_core.SeekerError.cluster_block("index [${s.index_name}] is blocked for writes")
-    }
+    s.check_write_block()?
     if id.is_empty() {
         fail seeker_core.SeekerError.bad_request("_id must not be empty")
     }
@@ -598,9 +607,7 @@ pub fn Shard.delete_versioned(mut s: Shard, id: str, if_seq_no: Option<u64>, if_
 /// no document id is allocated.
 pub fn Shard.delete_missing_tombstone(mut s: Shard, id: str) -> WriteOutcome needs { std.sys.Fs } fails { seeker_core.SeekerError } {
     s.check_writable()?
-    if s.settings.read_only || s.settings.write_blocked {
-        fail seeker_core.SeekerError.cluster_block("index [${s.index_name}] is blocked for writes")
-    }
+    s.check_write_block()?
     if id.is_empty() {
         fail seeker_core.SeekerError.bad_request("_id must not be empty")
     }

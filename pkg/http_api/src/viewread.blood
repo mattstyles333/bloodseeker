@@ -183,11 +183,35 @@ priv fn view_doc(v: View, c: Call) -> Option<HttpResponseData> fails { seeker_co
     let i = v.single(target)?
     if c.segs[1] == "_source" {
         let spec = endpoint_source(c.q)?
+        let d_name = ""
+        let d_closed = false
+        let d_read_blocked = false
+        std.sync.Shared.with(v.indices[i], { x =>
+            d_name = x.name.clone()
+            d_closed = x.closed
+            std.sync.Shared.with(x.settings, { s => d_read_blocked = s.read_blocked })
+        })
+        if d_closed {
+            fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$d_name]")
+        }
+        check_read_blocked(d_name, d_read_blocked)?
         let .Some(read) = view_realtime(v, i, id, param(c.q, "routing") ?? "")? else { return .None }
         let (_, found) = move read
         return .Some(source_get_reply(target, id, found, spec, c.method == "HEAD")?)
     }
     let options = doc_read_options(c.q)?
+    let d_name = ""
+    let d_closed = false
+    let d_read_blocked = false
+    std.sync.Shared.with(v.indices[i], { x =>
+        d_name = x.name.clone()
+        d_closed = x.closed
+        std.sync.Shared.with(x.settings, { s => d_read_blocked = s.read_blocked })
+    })
+    if d_closed {
+        fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$d_name]")
+    }
+    check_read_blocked(d_name, d_read_blocked)?
     let project = c.method == "GET" && options.needs_mapping
     let .Some(read) = view_realtime_projected(v, i, id, param(c.q, "routing") ?? "", options.stored, project)? else { return .None }
     let (name, found, fields) = move read
@@ -202,6 +226,18 @@ priv fn view_mget_item(v: View, index: str, w: seeker_core.JsonVal, base: UrlRea
     let i = v.need(target)?
     let id = sget(w, "_id")
     mget_check_id(id)?
+    let m_name = ""
+    let m_closed = false
+    let m_read_blocked = false
+    std.sync.Shared.with(v.indices[i], { x =>
+        m_name = x.name.clone()
+        m_closed = x.closed
+        std.sync.Shared.with(x.settings, { s => m_read_blocked = s.read_blocked })
+    })
+    if m_closed {
+        fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$m_name]")
+    }
+    check_read_blocked(m_name, m_read_blocked)?
     // A versioned read checks the live version before projecting stored fields, as the engine
     // does, so a conflict wins over a projection refusal on either path.
     let versioned = selector.version is .Some(_)
@@ -248,6 +284,11 @@ priv fn view_cat_indices(v: View, c: Call) -> HttpResponseData fails { seeker_co
     let filter: str = if c.segs.len() > 2 { c.segs[2].clone() } else { "" }
     for name in v.resolve(filter)? {
         let i = v.need(name)?
+        let meta_blocked = false
+        std.sync.Shared.with(v.indices[i], { x =>
+            std.sync.Shared.with(x.settings, { s => meta_blocked = s.metadata_blocked })
+        })
+        check_metadata_read_blocked(name, meta_blocked)?
         let pinned_open = view_index_is_pinned_open(v, i)
         std.sync.Shared.with(v.indices[i], { x =>
             let docs: u64 = 0
@@ -320,6 +361,11 @@ priv fn view_settings(v: View, expr: str, pattern: str, q: Vec<(str, str)>) -> s
     let out: Vec<(str, seeker_core.JsonVal)> = []
     for name in v.resolve(expr)? {
         let i = v.need(name)?
+        let meta_blocked = false
+        std.sync.Shared.with(v.indices[i], { x =>
+            std.sync.Shared.with(x.settings, { s => meta_blocked = s.metadata_blocked })
+        })
+        check_metadata_read_blocked(name, meta_blocked)?
         std.sync.Shared.with(v.indices[i], { x =>
             std.sync.Shared.with(x.published, { p =>
                 std.sync.Shared.with(x.settings, { s =>
@@ -491,14 +537,21 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, in_req: seeker_core.Se
     let names: Vec<str> = []
     for name in resolved {
         let i = v.need(name)?
+        let closed = false
+        let read_blocked = false
         let shards: u64 = 0
         let window: u64 = 0
         std.sync.Shared.with(v.indices[i], { x =>
+            closed = x.closed
             window = x.window
+            std.sync.Shared.with(x.settings, { s => read_blocked = s.read_blocked })
             if !x.closed {
                 shards = view_shard_count(x)
             }
         })
+        if !closed {
+            check_read_blocked(name, read_blocked)?
+        }
         let active = selected_shards(selection, shards)?
         if active.is_empty() {
             continue
@@ -740,6 +793,20 @@ priv fn view_run(v: View, ctx: ReadContext, expr: str, body: seeker_core.JsonVal
     }
     let .Some(rank) = req.rank else { return view_search(v, ctx, expr, req, mapped)? }
     let plan = rrf_plan(body, req, rank)
+    if plan.requests.is_empty() {
+        for name in v.resolve(expr)? {
+            let i = v.need(name)?
+            let closed = false
+            let read_blocked = false
+            std.sync.Shared.with(v.indices[i], { x =>
+                closed = x.closed
+                std.sync.Shared.with(x.settings, { s => read_blocked = s.read_blocked })
+            })
+            if !closed {
+                check_read_blocked(name, read_blocked)?
+            }
+        }
+    }
     let lists: Vec<Vec<seeker_core.SearchHit>> = []
     let sub_profiles: Vec<Option<seeker_core.JsonVal>> = []
     for one in plan.requests {
@@ -766,6 +833,9 @@ priv fn view_cache_key(v: View, endpoint: str, expr: str, body: [u8], q: Vec<(st
             let .Ok(.Some((epoch, _))) = validated else { return .None }
             std.sync.Shared.with(v.indices[i], { x =>
                 std.sync.Shared.with(x.settings, { s =>
+                    if !x.closed && s.read_blocked {
+                        cacheable = false
+                    }
                     if s.extra.get_path("requests.cache.enable") is .Some(on) {
                         if (on.as_str() ?? on.to_json()) == "false" {
                             cacheable = false
@@ -792,6 +862,9 @@ priv fn view_cache_key(v: View, endpoint: str, expr: str, body: [u8], q: Vec<(st
             std.sync.Shared.with(v.indices[i], { x =>
                 // Current limits: a dirty index's snapshot, and so its generation, can predate them.
                 std.sync.Shared.with(x.settings, { s =>
+                    if !x.closed && s.read_blocked {
+                        cacheable = false
+                    }
                     if s.extra.get_path("requests.cache.enable") is .Some(on) {
                         if (on.as_str() ?? on.to_json()) == "false" {
                             cacheable = false
@@ -1021,15 +1094,18 @@ priv fn view_vectors(v: View, ctx: ReadContext, target: str, body: seeker_core.J
     let i = v.single(target)?
     let name = ""
     let closed = false
+    let read_blocked = false
     let dirty = false
     std.sync.Shared.with(v.indices[i], { x =>
         name = x.name.clone()
         closed = x.closed
         dirty = x.dirty
+        std.sync.Shared.with(x.settings, { s => read_blocked = s.read_blocked })
     })
     if closed {
         fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed index [$name]")
     }
+    check_read_blocked(name, read_blocked)?
     if view_index_is_pinned_open(v, i) {
         if vector_realtime(body, q) {
             if dirty {
@@ -1085,6 +1161,17 @@ priv fn view_mtermvectors(v: View, ctx: ReadContext, default_index: str, body: s
         }
         let target = vector_target(v.cluster, spec, default_index, { n => v.find(n).is_some() })?
         let .Index(name) = target else { return .None }
+        if v.find(name) is .Some(i) {
+            let closed = false
+            let read_blocked = false
+            std.sync.Shared.with(v.indices[i], { x =>
+                closed = x.closed
+                std.sync.Shared.with(x.settings, { s => read_blocked = s.read_blocked })
+            })
+            if !closed && read_blocked {
+                return .None
+            }
+        }
         names.push(name.clone())
     }
     let docs: Vec<seeker_core.JsonVal> = []
@@ -1126,6 +1213,11 @@ priv fn view_route(v: View, ctx: ReadContext, c: Call, body: [u8]) -> Option<Htt
             }
             for name in names {
                 let i = v.need(name)?
+                let meta_blocked = false
+                std.sync.Shared.with(v.indices[i], { x =>
+                    std.sync.Shared.with(x.settings, { s => meta_blocked = s.metadata_blocked })
+                })
+                check_metadata_read_blocked(name, meta_blocked)?
                 std.sync.Shared.with(v.indices[i], { x =>
                     std.sync.Shared.with(x.published, { p =>
                         out.push((name.clone(), jo([("mappings", seeker_core.IndexMapping.to_json(write_mapping(x, p)))])))
