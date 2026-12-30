@@ -9,6 +9,7 @@ struct PitIndex {
     pub uuid: str,
     pub gen: u64,
     pub schema: u64,
+    pub hidden: bool,
     /// Immutable segments and live sets, shared by every context opened at this generation.
     pub frozen: std.sync.Shared<PublishedIndex>,
 }
@@ -17,6 +18,7 @@ struct PitContext {
     pub id: str,
     /// The expression it was opened with, which decides the alias filters.
     pub expr: str,
+    pub expand: DiscoveryWildcards,
     pub aliases: Vec<seeker_core.AliasDef>,
     pub data_streams: Vec<seeker_core.DataStreamDef>,
     pub created_ms: i64,
@@ -37,12 +39,12 @@ struct PitStore {
 fn PitStore.new() -> PitStore { PitStore { contexts: Vec.new_linear(), counter: 0, lost: [] } }
 
 priv fn PitIndex.close(move i: PitIndex) {
-    let PitIndex { name: _, uuid: _, gen: _, schema: _, frozen } = move i
+    let PitIndex { name: _, uuid: _, gen: _, schema: _, hidden: _, frozen } = move i
     published_release(move frozen)
 }
 
 priv fn PitContext.close(move c: PitContext) {
-    let PitContext { id: _, expr: _, aliases: _, data_streams: _, created_ms: _, keep_alive_ms, expires_ms, indices } = move c
+    let PitContext { id: _, expr: _, expand: _, aliases: _, data_streams: _, created_ms: _, keep_alive_ms, expires_ms, indices } = move c
     std.sync.Shared.release_atomic(move keep_alive_ms)
     std.sync.Shared.release_atomic(move expires_ms)
     std.Vec.drain_with(move indices, { move i => PitIndex.close(move i) })
@@ -224,32 +226,16 @@ fn BloodseekerEngine.release_pits(mut e: BloodseekerEngine, name: str, removed: 
 priv fn BloodseekerEngine.open_pit(mut e: BloodseekerEngine, expr: str, q: Vec<(str, str)>) -> (str, u64, i64) needs { std.sys.Fs, std.sys.Clock } fails { seeker_core.SeekerError } {
     let .Some(text) = param(q, "keep_alive") else { fail invalid_request("point in time requires [keep_alive]") }
     let keep = pit_keep_alive(text)?
+    let expand = parse_discovery_wildcards(q)?
     let opts = literal_options(q)?
     let now = now_ms()
     e.reap_pits(now)
     if e.pits.contexts.len() >= MAX_PITS {
         fail seeker_core.SeekerError.new(429, "too_many_pit_contexts_exception", "too many open point in time contexts")
     }
-    let names = e.resolve(expr)?
-    let explicit: Set<str> = Set.new()
-    for raw in expr.split(",") {
-        let part = raw.trim()
-        if !part.is_empty() && !part.starts_with("-") && part != "_all" && !part.contains("*") {
-            let _ = explicit.insert(part.clone())
-        }
-    }
-    let open_names: Vec<str> = []
-    for name in names {
-        let i = e.need(name)?
-        if e.indices[i].closed {
-            if !opts.ignore_unavailable && explicit.contains(name) {
-                fail seeker_core.SeekerError.new(400, "index_closed_exception", "closed").with_index(name)
-            }
-            continue
-        }
-        open_names.push(name.clone())
-    }
-    if !names.is_empty() && open_names.is_empty() {
+    let infos = engine_vis_infos(e)
+    let open_names = resolve_search_indices(e.cm.cluster, infos.view_of(), expr, expand, opts)?
+    if open_names.is_empty() && (expand.open || expand.closed) && has_closed_search_match(e.cm.cluster, infos.view_of(), expr, expand.hidden) {
         fail seeker_core.SeekerError.bad_request("no open indices for point in time")
     }
     for name in open_names {
@@ -271,7 +257,7 @@ priv fn BloodseekerEngine.open_pit(mut e: BloodseekerEngine, expr: str, q: Vec<(
     let shards: u64 = 0
     for name in open_names {
         let .Some(i) = e.find(name) else { continue }
-        let sel = pit_selected_shards(e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name, e.indices[i].shards.len())?
+        let sel = pit_selected_shards(e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name, is_hidden_index(e, i), expand, e.indices[i].shards.len())?
         shards += sel.len()
     }
     let frozen: Vec<PitIndex> = Vec.new_linear()
@@ -282,6 +268,7 @@ priv fn BloodseekerEngine.open_pit(mut e: BloodseekerEngine, expr: str, q: Vec<(
             uuid: e.indices[i].uuid.clone(),
             gen: e.indices[i].gen,
             schema: e.indices[i].schema,
+            hidden: is_hidden_index(e, i),
             frozen: e.freeze_index(i),
         })
     }
@@ -290,6 +277,7 @@ priv fn BloodseekerEngine.open_pit(mut e: BloodseekerEngine, expr: str, q: Vec<(
     e.pits.contexts.push_linear(PitContext {
         id: id.clone(),
         expr: expr.clone(),
+        expand,
         aliases: e.cm.cluster.aliases.clone(),
         data_streams: e.cm.cluster.data_streams.clone(),
         created_ms: now,
@@ -553,7 +541,7 @@ priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, in_req: se
         let name = e.pits.contexts[k].indices[n].name.clone()
         let held: u64 = 0
         std.sync.Shared.with(e.pits.contexts[k].indices[n].frozen, { p => held = p.shards.len() })
-        let sel = pit_selected_shards(e.pits.contexts[k].aliases, e.pits.contexts[k].data_streams, e.pits.contexts[k].expr, name, held)?
+        let sel = pit_selected_shards(e.pits.contexts[k].aliases, e.pits.contexts[k].data_streams, e.pits.contexts[k].expr, name, e.pits.contexts[k].indices[n].hidden, e.pits.contexts[k].expand, held)?
         if expands {
             let i = e.need(name)?
             for _ in 0..sel.len() {
@@ -569,7 +557,7 @@ priv fn BloodseekerEngine.frozen_search(e: BloodseekerEngine, k: u64, in_req: se
     for n in 0..count {
         let name = e.pits.contexts[k].indices[n].name.clone()
         let i = e.need(name)?
-        let local = local_request(e.pits.contexts[k].aliases, e.pits.contexts[k].data_streams, e.pits.contexts[k].expr, name, req, e.cm.cluster.stored_scripts.view_of())?
+        let local = local_request(e.pits.contexts[k].aliases, e.pits.contexts[k].data_streams, e.pits.contexts[k].expr, name, e.pits.contexts[k].indices[n].hidden, e.pits.contexts[k].expand, req, e.cm.cluster.stored_scripts.view_of())?
         // The current limits, not those of the open-time clone. `pit_lost_index` has made sure
         // the name is still the same index.
         let current_window = e.indices[i].settings.max_result_window

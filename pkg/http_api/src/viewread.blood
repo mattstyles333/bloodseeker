@@ -521,7 +521,8 @@ priv fn view_shard_profiled(v: View, t: (u64, u64, u64), local: seeker_core.Sear
 priv fn view_search(v: View, ctx: ReadContext, expr: str, in_req: seeker_core.SearchRequest, mapped: bool) -> Option<seeker_core.SearchResponse> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
     let started = std.sys.Clock.now()
     let now = now_ms()
-    let resolved = v.resolve(expr)?
+    let expand = req_expand_wildcards(in_req)?
+    let resolved = resolve_search_targets_view(v, expr, in_req)?
     let selection = request_shard_selection(in_req)
     let nested_ok = true
     if in_req.nested_count_read {
@@ -554,7 +555,7 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, in_req: seeker_core.Se
         if !closed {
             check_read_blocked(name, read_blocked)?
         }
-        let eff_sel = effective_shard_selection(selection, v.cluster.aliases, v.cluster.data_streams, expr, name)
+        let eff_sel = effective_shard_selection(selection, v.cluster.aliases, v.cluster.data_streams, expr, name, view_is_hidden_index(v, i), expand)
         let active = selected_shards(eff_sel, shards)?
         if active.is_empty() {
             continue
@@ -607,12 +608,13 @@ priv fn view_search(v: View, ctx: ReadContext, expr: str, in_req: seeker_core.Se
         if shards == 0 {
             continue
         }
-        let eff_sel = effective_shard_selection(selection, v.cluster.aliases, v.cluster.data_streams, expr, name)
+        let hidden = view_is_hidden_index(v, i)
+        let eff_sel = effective_shard_selection(selection, v.cluster.aliases, v.cluster.data_streams, expr, name, hidden, expand)
         let selected = selected_shards(eff_sel, shards)?
         if selected.is_empty() {
             continue
         }
-        let local = local_request(v.cluster.aliases, v.cluster.data_streams, expr, name, req, v.cluster.stored_scripts.view_of())?
+        let local = local_request(v.cluster.aliases, v.cluster.data_streams, expr, name, hidden, expand, req, v.cluster.stored_scripts.view_of())?
         for s in selected {
             targets.push((locals.len(), i, s))
             windows.push(max_window)
@@ -798,7 +800,7 @@ priv fn view_run(v: View, ctx: ReadContext, expr: str, body: seeker_core.JsonVal
     let .Some(rank) = req.rank else { return view_search(v, ctx, expr, req, mapped)? }
     let plan = rrf_plan(body, req, rank)
     if plan.requests.is_empty() {
-        for name in v.resolve(expr)? {
+        for name in resolve_search_targets_view(v, expr, req)? {
             let i = v.need(name)?
             let closed = false
             let read_blocked = false
@@ -821,16 +823,23 @@ priv fn view_run(v: View, ctx: ReadContext, expr: str, body: seeker_core.JsonVal
     .Some(rrf_reply(req, plan, lists, sub_profiles))
 }
 
-/// The same key `BloodseekerEngine.cache_key` builds, from the snapshots' generations.
-priv fn view_cache_key(v: View, endpoint: str, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<str> {
+/// The same key `BloodseekerEngine.cache_key` builds, from the snapshots' generations,
+/// paired with the resolved concrete index names for `readable`.
+priv fn view_cache_key(v: View, endpoint: str, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<(str, Vec<str>)> {
     let .Some(base) = cache_prefix(endpoint, expr, body, q) else { return .None }
-    let resolved: Option<Vec<str>> = try v.resolve(expr)
+    let parsed_expand: Option<DiscoveryWildcards> = try parse_discovery_wildcards(q)
+    let .Some(expand) = parsed_expand else { return .None }
+    let parsed_opts: Option<LiteralTargetOptions> = try literal_options(q)
+    let .Some(opts) = parsed_opts else { return .None }
+    let infos = view_vis_infos(v)
+    let resolved: Option<Vec<str>> = try resolve_search_indices(v.cluster, infos.view_of(), expr, expand, opts)
     let .Some(names) = resolved else { return .None }
     let key = base.0.clone()
     key.push("#${v.alias_gen}")
     for name in names {
         let .Some(i) = v.find(name) else { return .None }
         let cacheable = true
+        let hidden = view_is_hidden_index(v, i)
         let pinned_open = view_index_is_pinned_open(v, i)
         if pinned_open {
             let validated: Result<Option<(u64, seeker_core.IndexMapping)>, seeker_core.SeekerError> = try view_pin_validate(v, i)
@@ -848,7 +857,7 @@ priv fn view_cache_key(v: View, endpoint: str, expr: str, body: [u8], q: Vec<(st
                     key.push("^${s.max_result_window}/${s.inner_window()}")
                 })
                 cache_part(mut key, name)
-                key.push("@p${x.schema}/${x.closed}~$epoch:m")
+                key.push("@p${x.schema}/${x.closed}/${hidden}~$epoch:m")
                 if x.capture is .Some(c) {
                     std.sync.Shared.with(c, { cap =>
                         for s in 0..cap.witness.shards.len() {
@@ -882,23 +891,26 @@ priv fn view_cache_key(v: View, endpoint: str, expr: str, body: [u8], q: Vec<(st
                         cacheable = false
                     }
                     cache_part(mut key, name)
-                    key.push("@${p.gen}/${x.closed}")
+                    key.push("@${p.gen}/${x.closed}/${hidden}")
                 })
             })
         }
         if !cacheable {
             return .None
         }
-        if alias_filter(v.cluster.aliases, v.cluster.data_streams, expr, name) is .Some(f) {
+        if alias_filter(v.cluster.aliases, v.cluster.data_streams, expr, name, hidden, expand) is .Some(f) {
             let filter = f.to_json()
             if volatile_text(filter) || query_has_stored_script(f) {
                 return .None
             }
             cache_part(mut key, filter)
         }
+        if alias_search_routing(v.cluster.aliases, v.cluster.data_streams, expr, name, hidden, expand) is .Some(tokens) {
+            cache_part(mut key, std.text.join(tokens, ","))
+        }
     }
     cache_part(mut key, base.1)
-    .Some(move key)
+    .Some((move key, move names))
 }
 
 priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Vec<(str, str)>) -> Option<HttpResponseData> needs { std.sys.Clock, std.tasks.Tasks } fails { seeker_core.SeekerError } {
@@ -931,10 +943,14 @@ priv fn view_search_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: V
         fail err
     }
     let target_expr = literal_expr(move targets, expr)
-    let key: Option<str> = if is_profile_true(raw) || body_has_stored_script(raw) { .None } else { view_cache_key(v, "search", target_expr, body, q) }
+    let cached_key: Option<(str, Vec<str>)> = if is_profile_true(raw) || body_has_stored_script(raw) { .None } else { view_cache_key(v, "search", target_expr, body, q) }
+    let (key, cached_names): (Option<str>, Vec<str>) = match move cached_key {
+        .Some((k, ns)) => (.Some(move k), move ns),
+        .None => (.None, []),
+    }
     if cached_read(ctx.aux, key) is .Some(found) {
         // A cached reply still respects a pending refresh.
-        if !readable(v, v.resolve(target_expr)?, ctx)? {
+        if !readable(v, cached_names, ctx)? {
             return .None
         }
         let ns = std.sys.Clock.now() - started
@@ -968,9 +984,13 @@ priv fn view_count_reply(v: View, ctx: ReadContext, expr: str, body: [u8], q: Ve
         fail err
     }
     let target_expr = literal_expr(move targets, expr)
-    let key: Option<str> = if body_has_stored_script(raw) { .None } else { view_cache_key(v, "count", target_expr, body, q) }
+    let cached_key: Option<(str, Vec<str>)> = if body_has_stored_script(raw) { .None } else { view_cache_key(v, "count", target_expr, body, q) }
+    let (key, cached_names): (Option<str>, Vec<str>) = match move cached_key {
+        .Some((k, ns)) => (.Some(move k), move ns),
+        .None => (.None, []),
+    }
     if cached_read(ctx.aux, key) is .Some(found) {
-        if !readable(v, v.resolve(target_expr)?, ctx)? {
+        if !readable(v, cached_names, ctx)? {
             return .None
         }
         return .Some(json_reply(move found))
@@ -1205,6 +1225,7 @@ priv fn view_route(v: View, ctx: ReadContext, c: Call, body: [u8]) -> Option<Htt
         },
         "_knn_search" => {
             let request = knn_request(parse_body(body)?)
+            let _ = literal_options(c.q)?
             let req = search_request(request, c.q)?
             let .Some(resp) = view_run(v, ctx, target, request, req, false)? else { return .None }
             .Some(json_reply(seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0)))

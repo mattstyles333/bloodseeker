@@ -1028,6 +1028,7 @@ fn check_msearch_dsl(lines: Vec<view str>) fails { seeker_core.SeekerError } {
 /// options. URL boolean validation runs before unrecognized-parameter rejection.
 fn msearch_params(default_index: str, q: Vec<(str, str)>) -> (Vec<(str, str)>, LiteralTargetOptions) fails { seeker_core.SeekerError } {
     let url_options = literal_options(q)?
+    let _ = parse_discovery_wildcards(q)?
     let unknown: Vec<str> = []
     for name in ["_source", "_source_excludes", "_source_includes", "allow_partial_search_results", "fields", "include_unmapped", "preference", "request_cache", "stored_fields"] {
         if param(q, name) is .Some(_) {
@@ -1085,7 +1086,89 @@ fn msearch_line_params(header: seeker_core.JsonVal, params: Vec<(str, str)>) -> 
             line.push(("routing", text.clone()))
         }
     }
+    let base_expand = last_param(params, "expand_wildcards")
+    let base_ignore = last_param(params, "ignore_unavailable")
+    let base_allow = last_param(params, "allow_no_indices")
+    let saw_expand = false
+    let eff_expand = base_expand.clone()
+    let saw_ignore = false
+    let eff_ignore = base_ignore.clone()
+    let saw_allow = false
+    let eff_allow = base_allow.clone()
+    if header.as_object() is .Some(fields) {
+        for f in fields {
+            if f.0 == "expand_wildcards" || f.0 == "expandWildcards" {
+                saw_expand = true
+                eff_expand = msearch_expand_override(f.1, base_expand)
+            } else if f.0 == "ignore_unavailable" || f.0 == "ignoreUnavailable" {
+                saw_ignore = true
+                eff_ignore = msearch_bool_param_override(f.1, base_ignore)
+            } else if f.0 == "allow_no_indices" || f.0 == "allowNoIndices" {
+                saw_allow = true
+                eff_allow = msearch_bool_param_override(f.1, base_allow)
+            }
+        }
+    }
+    if saw_expand {
+        line = replace_param(line, "expand_wildcards", eff_expand)
+    }
+    if saw_ignore {
+        line = replace_param(line, "ignore_unavailable", eff_ignore)
+    }
+    if saw_allow {
+        line = replace_param(line, "allow_no_indices", eff_allow)
+    }
     (move line, nested_ok)
+}
+
+priv fn replace_param(params: Vec<(str, str)>, key: str, value: Option<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in params {
+        if p.0 != key {
+            out.push(p.clone())
+        }
+    }
+    if value is .Some(v) {
+        out.push((key.clone(), v.clone()))
+    }
+    out
+}
+
+priv fn msearch_expand_override(v: seeker_core.JsonVal, base: Option<str>) -> Option<str> {
+    match v {
+        .Null => base,
+        .Str { val } => .Some(val.clone()),
+        .Array { items } => {
+            if items.is_empty() {
+                return .Some("")
+            }
+            let parts: Vec<str> = []
+            for item in items {
+                if item.as_str() is .Some(s) {
+                    parts.push(s.clone())
+                }
+            }
+            .Some(std.text.join(parts, ","))
+        },
+        _ => base,
+    }
+}
+
+priv fn msearch_bool_param_override(v: seeker_core.JsonVal, base: Option<str>) -> Option<str> {
+    match v {
+        .Null => base,
+        .Bool { val } => .Some(if val { "true" } else { "false" }),
+        .Str { val } => {
+            if val.is_empty() {
+                base
+            } else if val == "true" || val == "false" {
+                .Some(val.clone())
+            } else {
+                base
+            }
+        },
+        _ => base,
+    }
 }
 
 /// One `_msearch` response item with its status.

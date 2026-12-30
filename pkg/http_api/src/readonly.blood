@@ -108,6 +108,7 @@ priv fn BloodseekerEngine.route_read(e: BloodseekerEngine, aux: std.sync.Shared<
         "_msearch" => return e.msearch_read(aux, hub, target, body, c.q)?,
         "_knn_search" => {
             let request = knn_request(parse_body(body)?)
+            let _ = literal_options(c.q)?
             let req = search_request(request, c.q)?
             let .Some(resp) = e.run_search_read(aux, hub, target, request, req, c.q, false)? else { return .None }
             json_reply(seeker_core.SearchResponse.to_es_json_bytes(resp, req.track_total_hits >= 0))
@@ -160,6 +161,7 @@ fn BloodseekerEngine.search_readonly(e: BloodseekerEngine, aux: std.sync.Shared<
     }
     let started = std.sys.Clock.now()
     let now = now_ms()
+    let expand = req_expand_wildcards(in_req)?
     let (names, selection, nested_ok) = e.search_names(expr, in_req)?
     for name in names {
         let i = e.need(name)?
@@ -167,7 +169,7 @@ fn BloodseekerEngine.search_readonly(e: BloodseekerEngine, aux: std.sync.Shared<
             continue
         }
         let shards = e.indices[i].shards.len()
-        let eff_sel = effective_shard_selection(selection, e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name)
+        let eff_sel = effective_shard_selection(selection, e.cm.cluster.aliases, e.cm.cluster.data_streams, expr, name, is_hidden_index(e, i), expand)
         let selected = selected_shards(eff_sel, shards)?
         for s in selected {
             if e.indices[i].shards[s].dirty {
@@ -175,7 +177,7 @@ fn BloodseekerEngine.search_readonly(e: BloodseekerEngine, aux: std.sync.Shared<
             }
         }
     }
-    let req = if has_open_selected_shards(e, expr, names.view_of(), selection)? {
+    let req = if has_open_selected_shards(e, expr, names.view_of(), selection, expand)? {
         resolve_search_request_scripts(in_req, e.cm.cluster.stored_scripts.view_of())?
     } else {
         let r = in_req.clone()
@@ -260,7 +262,7 @@ priv fn BloodseekerEngine.run_search_read(e: BloodseekerEngine, aux: std.sync.Sh
     let .Some(rank) = req.rank else { return e.search_readonly(aux, expr, req, mapped)? }
     let plan = rrf_plan(body, req, rank)
     if plan.requests.is_empty() {
-        for name in e.resolve(expr)? {
+        for name in resolve_search_targets_engine(e, expr, req)? {
             let i = e.need(name)?
             if !e.indices[i].closed {
                 check_read_block(name, e.indices[i].settings)?

@@ -207,14 +207,26 @@ priv fn literal_deferred(q: Vec<(str, str)>, deferred: bool) -> bool {
     deferred || param(q, "expand_wildcards") is .Some(_)
 }
 
+/// Surfaces malformed `ignore_unavailable` / `allow_no_indices` errors on non-PIT deferred
+/// requests so callers reject them after body DSL validation.
+priv fn deferred_bool_err(q: Vec<(str, str)>, deferred: bool) -> Option<seeker_core.SeekerError> {
+    if deferred {
+        return .None
+    }
+    match try literal_options(q) {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err),
+    }
+}
+
 /// Classifies `expr` against the engine without copying its index, alias or stream
 /// inventory: each part is looked up where it stands. Eligibility is decided before
-/// the URL options are parsed, so a deferred expression keeps its existing behaviour
-/// even for a malformed boolean; on an eligible expression a malformed boolean comes
+/// the URL options are parsed, so a deferred expression keeps its existing behaviour;
+/// on an eligible expression (and non-PIT deferred ones) a malformed boolean comes
 /// back as the second element, for the caller to refuse after its own validation.
 pub fn literal_targets_engine_direct(e: BloodseekerEngine, expr: str, q: Vec<(str, str)>, deferred: bool) -> (LiteralTargets, Option<seeker_core.SeekerError>) {
     if literal_deferred(q, deferred) {
-        return (.Defer, .None)
+        return (.Defer, deferred_bool_err(q, deferred))
     }
     let open: Vec<str> = []
     let first_missing: Option<str> = .None
@@ -222,16 +234,16 @@ pub fn literal_targets_engine_direct(e: BloodseekerEngine, expr: str, q: Vec<(st
     for raw in expr.split(",") {
         let part = raw.trim().clone()
         if !plain_literal(part, raw) {
-            return (.Defer, .None)
+            return (.Defer, deferred_bool_err(q, deferred))
         }
         for a in e.cm.cluster.aliases {
             if a.alias == part {
-                return (.Defer, .None)
+                return (.Defer, deferred_bool_err(q, deferred))
             }
         }
         for d in e.cm.cluster.data_streams {
             if d.name == part {
-                return (.Defer, .None)
+                return (.Defer, deferred_bool_err(q, deferred))
             }
         }
         match e.find(part) {
@@ -262,7 +274,7 @@ pub fn literal_targets_engine_direct(e: BloodseekerEngine, expr: str, q: Vec<(st
 /// the same eligibility-before-options rule as the engine classifier.
 pub fn literal_targets_view_direct(v: View, expr: str, q: Vec<(str, str)>, deferred: bool) -> (LiteralTargets, Option<seeker_core.SeekerError>) {
     if literal_deferred(q, deferred) {
-        return (.Defer, .None)
+        return (.Defer, deferred_bool_err(q, deferred))
     }
     let open: Vec<str> = []
     let first_missing: Option<str> = .None
@@ -270,16 +282,16 @@ pub fn literal_targets_view_direct(v: View, expr: str, q: Vec<(str, str)>, defer
     for raw in expr.split(",") {
         let part = raw.trim().clone()
         if !plain_literal(part, raw) {
-            return (.Defer, .None)
+            return (.Defer, deferred_bool_err(q, deferred))
         }
         for a in v.cluster.aliases {
             if a.alias == part {
-                return (.Defer, .None)
+                return (.Defer, deferred_bool_err(q, deferred))
             }
         }
         for d in v.cluster.data_streams {
             if d.name == part {
-                return (.Defer, .None)
+                return (.Defer, deferred_bool_err(q, deferred))
             }
         }
         match v.find(part) {
