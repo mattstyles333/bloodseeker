@@ -10,10 +10,6 @@ const BURST_SEGMENTS: u64 = 32
 /// Buffered documents beyond this count are sealed early, freeing their analyzed form.
 const BUFFER_DOCS: u64 = 1000
 
-/// Bulk writes coalesce more documents and bytes before sealing.
-const BULK_BUFFER_DOCS: u64 = 4096
-const BULK_BUFFER_BYTES: u64 = 48 * 1024 * 1024
-
 /// Bulk seals between `std.mem.trim_heap` calls; a refresh trims any remaining count.
 const TRIM_EVERY_SEALS: u64 = 4
 
@@ -851,26 +847,8 @@ fn Shard.seal_buffer(mut s: Shard) needs { std.sys.Fs, std.tasks.Tasks } fails {
 /// Bounds the write buffer. The write is already logged and applied, so a failure to seal
 /// stops early sealing until `refresh`, which reports it.
 fn Shard.seal_if_full(mut s: Shard) needs { std.sys.Fs, std.tasks.Tasks } {
-    if s.buffer_unparsed {
+    if s.buffer.len() < BUFFER_DOCS || s.buffer_unparsed {
         return
-    }
-    if !s.bulk_mode {
-        if s.buffer.len() < BUFFER_DOCS {
-            return
-        }
-    } else if s.buffer.len() < BULK_BUFFER_DOCS {
-        if s.buffer.len() == 0 || (s.buffer.len() % 256) != 0 {
-            return
-        }
-        let bytes: u64 = 0
-        for i in 0..s.buffer.len() {
-            if s.buffer[i].live {
-                bytes += s.buffer[i].doc.source.len()
-            }
-        }
-        if bytes < BULK_BUFFER_BYTES {
-            return
-        }
     }
     try {
         s.seal_buffer()?
