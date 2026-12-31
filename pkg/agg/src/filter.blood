@@ -822,109 +822,266 @@ priv fn filter_bool_clause<R: ?Discard + seeker_core.ShardReader>(r: R, mut cach
             if r.filter_cache_get(sk) is .Some(bits) {
                 return keep_bits(docs, bits.view_of())
             }
+            if !cache.in_global {
+                if cache.req_filters.get_view(sk) is .Some(bits) {
+                    return keep_bits(docs, bits.view_of())
+                }
+            }
         }
     }
     filter_docs(r, mut cache, c, docs, now_ms)?
+}
+
+/// ANDs `b` into `a` in place; words past `b` are cleared when `b` is shorter.
+priv fn bitset_and_in_place(mut a: Vec<u64>, b: [u64]) {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        a[i] = a[i] & b[i]
+    }
+    for i in n..a.len() {
+        a[i] = 0
+    }
+}
+
+/// Clears `id`'s bit in `bits`.
+priv fn bitset_clear(mut bits: Vec<u64>, id: u32) {
+    let w = id.to_u64() >> 6
+    if w < bits.len() {
+        bits[w] = bits[w] & (std.u64.MAX ^ (1 << (id.to_u64() & 63)))
+    }
+}
+
+priv fn bitset_any(bits: [u64]) -> bool {
+    for w in bits {
+        if w != 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Intersects `active` with a cached root-clause bitset when one is cached, without touching it
+/// on a miss. Request-local bitsets are only sound outside a `global` pass.
+priv fn intersect_clause_bits<R: ?Discard + seeker_core.ShardReader>(r: R, cache: Cache, c: seeker_core.JsonVal, mut active: Vec<u64>) -> bool {
+    let .Some(sk) = shared_query_filter_key(r, c) else { return false }
+    if r.filter_cache_get(sk) is .Some(bits) {
+        bitset_and_in_place(mut active, bits.view_of())
+        return true
+    }
+    if !cache.in_global {
+        if cache.req_filters.get_view(sk) is .Some(bits) {
+            bitset_and_in_place(mut active, bits.view_of())
+            return true
+        }
+    }
+    false
+}
+
+/// Applies required root clauses in order to `active`, narrowing cached clauses in place.
+priv fn apply_required_clauses<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, clauses: [seeker_core.JsonVal], docs: [Doc], now_ms: i64, stop_empty: bool, move active: Vec<u64>) -> Vec<u64> fails { seeker_core.SeekerError } {
+    let out = active
+    for c in clauses {
+        if stop_empty && !bitset_any(out.view_of()) {
+            break
+        }
+        if intersect_clause_bits(r, cache, c, mut out) {
+            continue
+        }
+        let current = keep_bits(docs, out.view_of())
+        let found = filter_docs(r, mut cache, c, current.view_of(), now_ms)?
+        out = make_doc_bits(r, found.view_of())
+    }
+    move out
+}
+
+/// Required `bool` clauses split into cacheable, mid and deferred groups, plus all required.
+priv fn classify_required(body: seeker_core.JsonVal) -> (Vec<seeker_core.JsonVal>, Vec<seeker_core.JsonVal>, Vec<seeker_core.JsonVal>, Vec<seeker_core.JsonVal>) {
+    let required = clauses(body, "must")
+    for c in clauses(body, "filter") {
+        required.push(c.clone())
+    }
+    let cheap: Vec<seeker_core.JsonVal> = []
+    let mid: Vec<seeker_core.JsonVal> = []
+    let late: Vec<seeker_core.JsonVal> = []
+    for c in required {
+        if cacheable(c) {
+            cheap.push(c.clone())
+        } else if !is_deferred_filter(c) {
+            mid.push(c.clone())
+        } else {
+            late.push(c.clone())
+        }
+    }
+    (move required, move cheap, move mid, move late)
+}
+
+priv fn filter_bool_roots<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, body: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
+    let (required, cheap, mid, late) = classify_required(body)
+    let should = clauses(body, "should")
+    let minimum = bool_msm(body, required.is_empty(), should.len())
+    let start = make_doc_bits(r, docs)
+    let after_cheap = apply_required_clauses(r, mut cache, cheap.view_of(), docs, now_ms, false, move start)?
+    let after_mid = apply_required_clauses(r, mut cache, mid.view_of(), docs, now_ms, false, move after_cheap)?
+    let active = apply_required_clauses(r, mut cache, late.view_of(), docs, now_ms, true, move after_mid)?
+    for c in clauses(body, "must_not") {
+        let current = keep_bits(docs, active.view_of())
+        let matched = filter_bool_clause(r, mut cache, c, current.view_of(), now_ms)?
+        let ids: Set<u32> = Set.new()
+        for d in matched {
+            let _ = ids.insert(d.id)
+        }
+        for id in ids.items_view() {
+            bitset_clear(mut active, id)
+        }
+    }
+    if minimum > 0 {
+        let current = keep_bits(docs, active.view_of())
+        let hits: Map<u32, u64> = Map.new()
+        for c in should {
+            let matched = filter_bool_clause(r, mut cache, c, current.view_of(), now_ms)?
+            let once: Set<u32> = Set.new()
+            for d in matched {
+                let _ = once.insert(d.id)
+            }
+            for id in once.items_view() {
+                hits.insert(id, (hits.lookup(id) ?? 0) + 1)
+            }
+        }
+        for d in current {
+            if (hits.lookup(d.id) ?? 0) < minimum {
+                bitset_clear(mut active, d.id)
+            }
+        }
+    }
+    keep_bits(docs, active.view_of())
+}
+
+priv fn filter_bool_elements<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, body: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
+    let (required, cheap, mid, late) = classify_required(body)
+    let should = clauses(body, "should")
+    let minimum = bool_msm(body, required.is_empty(), should.len())
+    let out = all_docs(docs)
+    for c in cheap {
+        out = filter_bool_clause(r, mut cache, c, out, now_ms)?
+    }
+    for c in mid {
+        out = filter_bool_clause(r, mut cache, c, out, now_ms)?
+    }
+    for c in late {
+        if out.is_empty() {
+            break
+        }
+        out = filter_bool_clause(r, mut cache, c, out, now_ms)?
+    }
+    for c in clauses(body, "must_not") {
+        let matched = filter_bool_clause(r, mut cache, c, out, now_ms)?
+        let ids = id_set(matched)
+        out = keep_docs(out, ids, false)
+    }
+    if minimum > 0 {
+        let hits: Map<str, u64> = Map.new()
+        for c in should {
+            let matched = filter_bool_clause(r, mut cache, c, out, now_ms)?
+            let once = id_set(matched)
+            for id in once.items_view() {
+                hits.insert(id.clone(), (hits.lookup(id) ?? 0) + 1)
+            }
+        }
+        let ids: Set<str> = Set.new()
+        for d in out {
+            let id = ident(d)
+            if (hits.lookup(id) ?? 0) >= minimum {
+                let _ = ids.insert(id)
+            }
+        }
+        out = keep_docs(out, ids, true)
+    }
+    out
 }
 
 priv fn filter_bool<R: ?Discard + seeker_core.ShardReader>(r: R, mut cache: Cache, body: seeker_core.JsonVal, docs: [Doc], now_ms: i64) -> Vec<Doc> fails { seeker_core.SeekerError } {
     let prev_root = cache.at_root
     cache.at_root = false
     let res: Result<Vec<Doc>, seeker_core.SeekerError> = try {
-        let out = all_docs(docs)
-        let required = clauses(body, "must")
-        for c in clauses(body, "filter") {
-            required.push(c.clone())
+        if are_roots(docs) {
+            filter_bool_roots(r, mut cache, body, docs, now_ms)?
+        } else {
+            filter_bool_elements(r, mut cache, body, docs, now_ms)?
         }
-        let cheap: Vec<seeker_core.JsonVal> = []
-        let mid: Vec<seeker_core.JsonVal> = []
-        let late: Vec<seeker_core.JsonVal> = []
-        for c in required {
-            if cacheable(c) {
-                cheap.push(c.clone())
-            } else if !is_deferred_filter(c) {
-                mid.push(c.clone())
-            } else {
-                late.push(c.clone())
-            }
-        }
-        for c in cheap {
-            out = filter_bool_clause(r, mut cache, c, out, now_ms)?
-        }
-        for c in mid {
-            out = filter_bool_clause(r, mut cache, c, out, now_ms)?
-        }
-        for c in late {
-            if out.is_empty() {
-                break
-            }
-            out = filter_bool_clause(r, mut cache, c, out, now_ms)?
-        }
-        for c in clauses(body, "must_not") {
-            let matched = filter_bool_clause(r, mut cache, c, out, now_ms)?
-            let ids = id_set(matched)
-            out = keep_docs(out, ids, false)
-        }
-        let should = clauses(body, "should")
-        let minimum = bool_msm(body, required.is_empty(), should.len())
-        if minimum > 0 {
-            let hits: Map<str, u64> = Map.new()
-            for c in should {
-                let matched = filter_bool_clause(r, mut cache, c, out, now_ms)?
-                let once = id_set(matched)
-                for id in once.items_view() {
-                    hits.insert(id.clone(), (hits.lookup(id) ?? 0) + 1)
-                }
-            }
-            let ids: Set<str> = Set.new()
-            for d in out {
-                let id = ident(d)
-                if (hits.lookup(id) ?? 0) >= minimum {
-                    let _ = ids.insert(id)
-                }
-            }
-            out = keep_docs(out, ids, true)
-        }
-        out
     }
     cache.at_root = prev_root
     res?
 }
 
-/// Doc-value equality, falling back to the inverted index for fields without doc values.
-priv fn filter_terms<R: ?Discard + seeker_core.ShardReader>(r: R, f: Field, wanted: [seeker_core.JsonVal], docs: [Doc]) -> Vec<Doc> fails { seeker_core.SeekerError } {
-    let targets: Set<str> = Set.new()
+/// Doc ids whose inverted-index postings match any of `wanted`.
+priv fn postings_docs_of<R: ?Discard + seeker_core.ShardReader>(r: R, field: str, wanted: [seeker_core.JsonVal]) -> Set<u32> {
     let posted: Set<u32> = Set.new()
     for w in wanted {
-        if convert(f.ftype, w)? is .Some(v) {
-            let _ = targets.insert(key_of(f, v).to_json())
-        }
         let term = w.as_str() ?? w.to_json()
-        for hit in r.postings(f.name, term) {
-            let _ = posted.insert(hit.doc_id)
+        for id in r.postings_docs(field, term) {
+            let _ = posted.insert(id)
         }
     }
+    posted
+}
+
+/// Root-doc term matches, using `postings_docs` only when some doc has no doc value.
+priv fn filter_terms_roots<R: ?Discard + seeker_core.ShardReader>(r: R, f: Field, wanted: [seeker_core.JsonVal], targets: Set<str>, docs: [Doc]) -> Vec<Doc> fails { seeker_core.SeekerError } {
+    let flags = root_flags(r, f, docs, { v => targets.contains(key_of(f, v).to_json()) })?
+    let any_missing_dv = false
+    for i in 0..docs.len() {
+        if flags[i] == 0 {
+            any_missing_dv = true
+        }
+    }
+    let posted: Set<u32> = if any_missing_dv { postings_docs_of(r, f.name, wanted) } else { Set.new() }
     let out: Vec<Doc> = []
-    if are_roots(docs) {
-        let flags = root_flags(r, f, docs, { v => targets.contains(key_of(f, v).to_json()) })?
-        for i in 0..docs.len() {
-            if flags[i] == 2 || (flags[i] == 0 && posted.contains(docs[i].id)) {
-                out.push(docs[i].clone())
-            }
+    for i in 0..docs.len() {
+        if flags[i] == 2 || (flags[i] == 0 && posted.contains(docs[i].id)) {
+            out.push(docs[i].clone())
         }
-        return out
     }
+    out
+}
+
+/// Element-doc term matches, filling `posted` lazily on the first missing doc value.
+priv fn filter_terms_elements<R: ?Discard + seeker_core.ShardReader>(r: R, f: Field, wanted: [seeker_core.JsonVal], targets: Set<str>, docs: [Doc]) -> Vec<Doc> fails { seeker_core.SeekerError } {
+    let out: Vec<Doc> = []
+    let posted: Set<u32> = Set.new()
+    let populated = false
     for d in docs {
         let ks = keys(r, d, f)?
         let found = false
         for k in ks {
             found = found || targets.contains(k.to_json())
         }
-        if found || (ks.is_empty() && d.path.is_empty() && posted.contains(d.id)) {
+        if found {
             out.push(d.clone())
+        } else if ks.is_empty() && d.path.is_empty() {
+            if !populated {
+                posted = postings_docs_of(r, f.name, wanted)
+                populated = true
+            }
+            if posted.contains(d.id) {
+                out.push(d.clone())
+            }
         }
     }
     out
+}
+
+/// Doc-value equality, falling back to the inverted index for fields without doc values.
+priv fn filter_terms<R: ?Discard + seeker_core.ShardReader>(r: R, f: Field, wanted: [seeker_core.JsonVal], docs: [Doc]) -> Vec<Doc> fails { seeker_core.SeekerError } {
+    let targets: Set<str> = Set.new()
+    for w in wanted {
+        if convert(f.ftype, w)? is .Some(v) {
+            let _ = targets.insert(key_of(f, v).to_json())
+        }
+    }
+    if are_roots(docs) {
+        return filter_terms_roots(r, f, wanted, targets, docs)?
+    }
+    filter_terms_elements(r, f, wanted, targets, docs)?
 }
 
 priv struct Bound {
