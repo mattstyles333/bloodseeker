@@ -114,6 +114,51 @@ fn FieldRef.dict(f: FieldRef, src: [u8], b: u64) -> Dict {
     Dict { body, terms }
 }
 
+/// Cache key of the term dictionary block `block_idx` of field `field_idx`, or `.None` when
+/// the indices do not fit one key.
+fn term_cache_key(field_idx: u64, block_idx: u64) -> Option<u64> {
+    if field_idx < 0x7FFFFFFF && block_idx <= 0xFFFFFFFF {
+        .Some((field_idx << 32) | block_idx)
+    } else {
+        .None
+    }
+}
+
+/// Cache key of posting chunk `chunk_idx` of field `field_idx`, or `.None` when the indices
+/// do not fit one key.
+fn post_cache_key(field_idx: u64, chunk_idx: u64) -> Option<u64> {
+    if field_idx < 0x7FFFFFFF && chunk_idx <= 0xFFFFFFFF {
+        .Some((1u64 << 63) | (field_idx << 32) | chunk_idx)
+    } else {
+        .None
+    }
+}
+
+/// `FieldRef.dict`, reusing the inflated block cached for `(field_idx, b)` when present. The
+/// segment cache mutex is held only around the lookup and the insert, never while inflating.
+fn FieldRef.dict_cached(f: FieldRef, src: [u8], b: u64, field_idx: u64, cache: std.sync.Shared<std.sync.Mutex<SegReadCache>>) -> Dict {
+    if !f.terms_blocked {
+        return Dict { body: [], terms: Terms { count: f.term_count, off: f.term_off, bytes: f.term_bytes, df: f.term_df, start: f.term_start, end: f.posts_raw_len } }
+    }
+    let key = term_cache_key(field_idx, b)
+    if key is .Some(k) {
+        let hit: Option<Vec<u8>> = std.sync.Shared.with_mutex(cache, { mut c => c.get(k) })
+        if hit is .Some(body) {
+            let terms = block_terms(body.view_of())
+            return Dict { body, terms }
+        }
+    }
+    let s = slice_at(src, f.block_off, f.blocks, b)
+    let body = inflate(src[s.off..s.off + s.len], s.len * 255 + 64)
+    if !body.is_empty() {
+        if key is .Some(k) {
+            std.sync.Shared.with_mutex(cache, { mut c => c.put(k, body.clone()) })
+        }
+    }
+    let terms = block_terms(body.view_of())
+    Dict { body, terms }
+}
+
 /// The block that holds `want` if any does: the last whose first term is not above it.
 fn FieldRef.seek_block(f: FieldRef, src: [u8], want: [u8]) -> u64 {
     if !f.terms_blocked {
@@ -133,13 +178,14 @@ fn FieldRef.seek_block(f: FieldRef, src: [u8], want: [u8]) -> u64 {
     if a == 0 { 0 } else { a - 1 }
 }
 
-/// Where the postings of `term` lie, and its length.
-fn FieldRef.find_term(f: FieldRef, src: [u8], term: str) -> Option<(u64, u64, u64)> {
+/// Where the postings of `term` lie, and its length, reading term blocks through the segment
+/// cache.
+fn FieldRef.find_term_cached(f: FieldRef, src: [u8], term: str, field_idx: u64, cache: std.sync.Shared<std.sync.Mutex<SegReadCache>>) -> Option<(u64, u64, u64)> {
     if f.term_count == 0 {
         return .None
     }
     let want = std.bytes.of_str(term)
-    let d = f.dict(src, f.seek_block(src, want.view_of()))
+    let d = f.dict_cached(src, f.seek_block(src, want.view_of()), field_idx, cache)
     let buf = if f.terms_blocked { d.body.view_of() } else { src }
     let i = d.terms.lower_bound(buf, want.view_of())
     if i >= d.terms.count || d.terms.compare(buf, i, want.view_of()) != 0 {
@@ -149,9 +195,16 @@ fn FieldRef.find_term(f: FieldRef, src: [u8], term: str) -> Option<(u64, u64, u6
     .Some((range.0, range.1, d.terms.term(buf, i).len))
 }
 
-/// Inflates the chunks covering logical posting bytes `from..to` into `cache`, reusing any
-/// chunk already present in `cache`.
-fn FieldRef.fill_posts(f: FieldRef, src: [u8], from: u64, to: u64, mut cache: PostCache) {
+/// The clamped logical posting bytes `start..end` of `f`.
+fn posts_range(f: FieldRef, from: u64, to: u64) -> (u64, u64) {
+    let end = std.num.min(to, f.posts_raw_len)
+    let start = std.num.min(from, end)
+    (start, end)
+}
+
+/// Inflates the chunks covering `from..to` into `cache`, loading each missing chunk with
+/// `load`; any damaged chunk leaves `cache` empty.
+fn FieldRef.fill_posts_with(f: FieldRef, from: u64, to: u64, mut cache: PostCache, load: |u64, u64, u64| -> Option<Vec<u8>>) {
     let first = from / POST_BLOCK
     let last = (std.num.max(to, from + 1) - 1) / POST_BLOCK
     let old_lo = cache.lo
@@ -165,41 +218,93 @@ fn FieldRef.fill_posts(f: FieldRef, src: [u8], from: u64, to: u64, mut cache: Po
         let c_hi = std.num.min((k + 1) * POST_BLOCK, f.posts_raw_len)
         if !cache.data.is_empty() && c_lo >= old_lo && c_hi <= old_hi {
             data.push_bytes(cache.data[c_lo - old_lo..c_hi - old_lo])
+            continue
+        }
+        let .Some(part) = load(k, c_lo, c_hi) else {
+            cache.lo = 0
+            cache.data = []
+            return
+        }
+        if k == first && first == last {
+            data = move part
         } else {
-            let s = slice_at(src, f.post_block_off, f.posts, k)
-            let part = inflate(src[s.off..s.off + s.len], POST_BLOCK)
-            if part.len() != c_hi - c_lo {
-                cache.lo = 0
-                cache.data = []
-                return
-            }
-            if k == first && first == last {
-                data = part
-            } else {
-                data.push_bytes(part.view_of())
-            }
+            data.push_bytes(part.view_of())
         }
     }
     cache.lo = first * POST_BLOCK
     cache.data = data
 }
 
+/// Inflates the chunks covering logical posting bytes `from..to` into `cache`, reusing any
+/// chunk already present in `cache`.
+fn FieldRef.fill_posts(f: FieldRef, src: [u8], from: u64, to: u64, mut cache: PostCache) {
+    f.fill_posts_with(from, to, mut cache, { k, c_lo, c_hi =>
+        let s = slice_at(src, f.post_block_off, f.posts, k)
+        let part = inflate(src[s.off..s.off + s.len], POST_BLOCK)
+        if part.len() == c_hi - c_lo { Option.Some(part) } else { Option.None }
+    })
+}
+
+/// Calls `g` on `start..end` of the inflated posting window in `cache`, or on no bytes when
+/// the window is missing.
+fn with_post_window<R>(cache: PostCache, start: u64, end: u64, g: |[u8]| -> R from { g }) -> R {
+    if cache.data.is_empty() || start < cache.lo || end > cache.lo + cache.data.len() {
+        let none: Vec<u8> = []
+        return g(none.view_of())
+    }
+    g(cache.data[start - cache.lo..end - cache.lo])
+}
+
 /// Calls `g` on logical posting bytes `from..to`: the mapping itself for a raw field, else
 /// the inflated chunks. Damaged chunks read as no postings.
 fn FieldRef.with_posts<R>(f: FieldRef, src: [u8], from: u64, to: u64, mut cache: PostCache, g: |[u8]| -> R from { g }) -> R {
-    let end = std.num.min(to, f.posts_raw_len)
-    let start = std.num.min(from, end)
+    let (start, end) = posts_range(f, from, to)
     if !f.posts_blocked {
         return g(src[f.posts.off + start..f.posts.off + end])
     }
     if cache.data.is_empty() || start < cache.lo || end > cache.lo + cache.data.len() {
         f.fill_posts(src, start, end, mut cache)
     }
-    if cache.data.is_empty() || start < cache.lo || end > cache.lo + cache.data.len() {
-        let none: Vec<u8> = []
-        return g(none.view_of())
+    with_post_window(cache, start, end, g)
+}
+
+/// `FieldRef.fill_posts`, reading posting chunks through the segment cache when `field_idx`
+/// fits a key. A chunk is cached only after its inflated length checks out.
+fn FieldRef.fill_posts_cached(f: FieldRef, src: [u8], from: u64, to: u64, mut cache: PostCache, field_idx: u64, seg_cache: std.sync.Shared<std.sync.Mutex<SegReadCache>>) {
+    f.fill_posts_with(from, to, mut cache, { k, c_lo, c_hi =>
+        let key = post_cache_key(field_idx, k)
+        let hit: Option<Vec<u8>> = if key is .Some(kk) {
+            std.sync.Shared.with_mutex(seg_cache, { mut c => c.get(kk) })
+        } else {
+            Option.None
+        }
+        if hit is .Some(body) {
+            Option.Some(body)
+        } else {
+            let s = slice_at(src, f.post_block_off, f.posts, k)
+            let body = inflate(src[s.off..s.off + s.len], POST_BLOCK)
+            if body.len() != c_hi - c_lo {
+                Option.None
+            } else {
+                if key is .Some(kk) {
+                    std.sync.Shared.with_mutex(seg_cache, { mut c => c.put(kk, body.clone()) })
+                }
+                Option.Some(body)
+            }
+        }
+    })
+}
+
+/// `FieldRef.with_posts`, reading posting chunks through the segment cache.
+fn FieldRef.with_posts_cached<R>(f: FieldRef, src: [u8], from: u64, to: u64, mut cache: PostCache, field_idx: u64, seg_cache: std.sync.Shared<std.sync.Mutex<SegReadCache>>, g: |[u8]| -> R from { g }) -> R {
+    let (start, end) = posts_range(f, from, to)
+    if !f.posts_blocked {
+        return g(src[f.posts.off + start..f.posts.off + end])
     }
-    g(cache.data[start - cache.lo..end - cache.lo])
+    if cache.data.is_empty() || start < cache.lo || end > cache.lo + cache.data.len() {
+        f.fill_posts_cached(src, start, end, mut cache, field_idx, seg_cache)
+    }
+    with_post_window(cache, start, end, g)
 }
 
 fn hits_of(posts: [u8], live: std.BitSet, term_len: u64) -> Vec<seeker_core.PostingHit> {
@@ -213,11 +318,12 @@ fn hits_of(posts: [u8], live: std.BitSet, term_len: u64) -> Vec<seeker_core.Post
     out
 }
 
-/// The hits of term `t` for the documents `live` holds.
-fn FieldRef.live_hits(f: FieldRef, src: [u8], live: std.BitSet, term: str) -> Vec<seeker_core.PostingHit> {
-    let .Some(t) = f.find_term(src, term) else { return [] }
+/// The hits of term `term` for the documents `live` holds, reading term and posting blocks
+/// through the segment cache.
+fn FieldRef.live_hits_cached(f: FieldRef, src: [u8], live: std.BitSet, term: str, field_idx: u64, seg_cache: std.sync.Shared<std.sync.Mutex<SegReadCache>>) -> Vec<seeker_core.PostingHit> {
+    let .Some(t) = f.find_term_cached(src, term, field_idx, seg_cache) else { return [] }
     let cache = PostCache.new()
-    f.with_posts(src, t.0, t.1, mut cache, { posts => hits_of(posts, live, t.2) })
+    f.with_posts_cached(src, t.0, t.1, mut cache, field_idx, seg_cache, { posts => hits_of(posts, live, t.2) })
 }
 
 fn docs_of(posts: [u8], live: std.BitSet) -> Vec<u32> {
@@ -234,10 +340,12 @@ fn docs_of(posts: [u8], live: std.BitSet) -> Vec<u32> {
     out
 }
 
-fn FieldRef.live_docs(f: FieldRef, src: [u8], live: std.BitSet, term: str) -> Vec<u32> {
-    let .Some(t) = f.find_term(src, term) else { return [] }
+/// Live documents of term `term`, ascending, reading term and posting blocks through the
+/// segment cache.
+fn FieldRef.live_docs_cached(f: FieldRef, src: [u8], live: std.BitSet, term: str, field_idx: u64, seg_cache: std.sync.Shared<std.sync.Mutex<SegReadCache>>) -> Vec<u32> {
+    let .Some(t) = f.find_term_cached(src, term, field_idx, seg_cache) else { return [] }
     let cache = PostCache.new()
-    f.with_posts(src, t.0, t.1, mut cache, { posts => docs_of(posts, live) })
+    f.with_posts_cached(src, t.0, t.1, mut cache, field_idx, seg_cache, { posts => docs_of(posts, live) })
 }
 
 fn stats_of(posts: [u8], live: std.BitSet) -> (u64, u64) {
@@ -256,11 +364,12 @@ fn stats_of(posts: [u8], live: std.BitSet) -> (u64, u64) {
     (df, ttf)
 }
 
-/// Document and total term frequency, without decoding positions.
-fn FieldRef.live_term_stats(f: FieldRef, src: [u8], live: std.BitSet, term: str) -> (u64, u64) {
-    let .Some(t) = f.find_term(src, term) else { return (0, 0) }
+/// Document and total term frequency without decoding positions, reading term and posting
+/// blocks through the segment cache.
+fn FieldRef.live_term_stats_cached(f: FieldRef, src: [u8], live: std.BitSet, term: str, field_idx: u64, seg_cache: std.sync.Shared<std.sync.Mutex<SegReadCache>>) -> (u64, u64) {
+    let .Some(t) = f.find_term_cached(src, term, field_idx, seg_cache) else { return (0, 0) }
     let cache = PostCache.new()
-    f.with_posts(src, t.0, t.1, mut cache, { posts => stats_of(posts, live) })
+    f.with_posts_cached(src, t.0, t.1, mut cache, field_idx, seg_cache, { posts => stats_of(posts, live) })
 }
 
 fn any_live(posts: [u8], live: std.BitSet) -> bool {

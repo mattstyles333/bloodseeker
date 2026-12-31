@@ -5,6 +5,7 @@ pub struct ShardSlot {
     pub graphs: Vec<(str, seeker_vector.HnswIndex)>,
     /// The index's analyzer, kept here so the slot is a `ShardReader` by itself.
     pub analyzer: seeker_analysis.AnalyzerRegistry,
+    pub filter_cache: std.sync.Shared<std.sync.Mutex<FilterBitsetCache>>,
     pub dirty: bool,
     /// Process-unique, renewed before anything that may change what a snapshot would hold.
     pub stamp: u64,
@@ -13,6 +14,13 @@ pub struct ShardSlot {
 /// Call before any mutating call on the slot, so that one failing halfway is covered too.
 fn ShardSlot.restamp(mut s: ShardSlot) {
     s.stamp = std.sync.next_unique_id()
+    std.sync.Shared.with_mutex(s.filter_cache, { mut c =>
+        if !c.order.is_empty() {
+            c.bits.clear()
+            c.order.clear()
+            c.next = 0
+        }
+    })
 }
 
 pub struct IndexState {
@@ -48,7 +56,8 @@ pub struct IndexState {
 }
 
 pub fn ShardSlot.close(move s: ShardSlot) {
-    let ShardSlot { shard, graphs: _, analyzer: _, dirty: _, stamp: _ } = move s
+    let ShardSlot { shard, graphs: _, analyzer: _, filter_cache, dirty: _, stamp: _ } = move s
+    std.sync.Shared.release_mutex(move filter_cache)
     seeker_index.Shard.close(move shard)
 }
 
@@ -513,7 +522,7 @@ priv fn open_shards(data_dir: str, name: str, count: u32, mapping: seeker_core.I
         let shard = seeker_index.Shard.open(dir, name, id, mapping, settings)?
         errdefer seeker_index.Shard.close(move shard)
         shard.replay_wal_with_analyzer(analyzer)?
-        out.push_linear(ShardSlot { shard: move shard, graphs: [], analyzer: analyzer.clone(), dirty: true, stamp: std.sync.next_unique_id() })
+        out.push_linear(ShardSlot { shard: move shard, graphs: [], analyzer: analyzer.clone(), filter_cache: std.sync.Shared.new_mutex(FilterBitsetCache.new()), dirty: true, stamp: std.sync.next_unique_id() })
     }
     out
 }
