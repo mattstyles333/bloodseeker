@@ -12,6 +12,58 @@ const RECORD: u64 = 52
 /// `toc_off u64, toc_len u64, crc32c u32`.
 const FOOTER: u64 = 20
 
+/// Most bytes of inflated term/posting blocks kept per segment.
+const SEG_CACHE_BYTES: u64 = 8 * 1024 * 1024
+
+/// Most blocks kept per segment.
+const SEG_CACHE_ENTRIES: u64 = 2048
+
+/// Inflated term blocks and posting chunks of one immutable segment, oldest evicted first.
+/// Keys are `(kind, field index, block index)`; see `blocks.blood`.
+struct SegReadCache {
+    entries: Map<u64, Vec<u8>>,
+    /// FIFO queue of `(key, byte_len)`; the live prefix starts at `head`.
+    order: Vec<(u64, u64)>,
+    head: u64,
+    bytes: u64,
+}
+
+fn SegReadCache.new() -> SegReadCache {
+    SegReadCache { entries: Map.new(), order: [], head: 0, bytes: 0 }
+}
+
+fn SegReadCache.get(c: SegReadCache, key: u64) -> Option<Vec<u8>> {
+    c.entries.lookup(key)
+}
+
+fn SegReadCache.put(mut c: SegReadCache, key: u64, move val: Vec<u8>) {
+    let sz = val.len()
+    if sz > SEG_CACHE_BYTES {
+        return
+    }
+    if c.entries.contains(key) {
+        return
+    }
+    while c.head < c.order.len() && (c.bytes + sz > SEG_CACHE_BYTES || c.entries.len() >= SEG_CACHE_ENTRIES) {
+        let (old_k, old_sz) = c.order[c.head]
+        c.head += 1
+        if c.entries.remove(old_k) is .Some(_) {
+            c.bytes = if c.bytes >= old_sz { c.bytes - old_sz } else { 0 }
+        }
+    }
+    if c.head >= 256 && c.head * 2 >= c.order.len() {
+        let fresh: Vec<(u64, u64)> = Vec.with_capacity(c.order.len() - c.head)
+        for i in c.head..c.order.len() {
+            fresh.push(c.order[i])
+        }
+        c.order = move fresh
+        c.head = 0
+    }
+    c.entries.insert(key, move val)
+    c.order.push((key, sz))
+    c.bytes += sz
+}
+
 /// An immutable set of documents in a `BSK6` file, read straight from read-only mappings.
 /// Which documents are still live is kept by the shard, not here.
 struct Segment {
@@ -30,6 +82,7 @@ struct Segment {
     pub maps: Vec<std.sync.Shared<std.sync.Mutex<std.ReadMap>>>,
     /// Bit `i` is set while a reader holds `maps[i]`.
     pub busy: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub read_cache: std.sync.Shared<std.sync.Mutex<SegReadCache>>,
 }
 
 fn close_map(move m: std.ReadMap) {
@@ -43,9 +96,10 @@ fn release_maps(move maps: Vec<std.sync.Shared<std.sync.Mutex<std.ReadMap>>>) {
 }
 
 fn Segment.close(move g: Segment) {
-    let Segment { seg_id: _, size_bytes: _, doc_ids: _, bloom: _, records_off: _, sorted_off: _, fields: _, field_at: _, tables: _, table_at: _, maps, busy } = move g
+    let Segment { seg_id: _, size_bytes: _, doc_ids: _, bloom: _, records_off: _, sorted_off: _, fields: _, field_at: _, tables: _, table_at: _, maps, busy, read_cache } = move g
     release_maps(move maps)
     std.sync.Shared.release_atomic(move busy)
+    std.sync.Shared.release_mutex(move read_cache)
 }
 
 fn release_segment(move h: std.sync.Shared<Segment>) {
@@ -404,6 +458,7 @@ fn mapped_segment(path: str) -> std.sync.Shared<Segment> needs { std.sys.Fs } fa
         table_at,
         maps,
         busy: std.sync.Shared.new_atomic(0u64),
+        read_cache: std.sync.Shared.new_mutex(SegReadCache.new()),
     })
 }
 

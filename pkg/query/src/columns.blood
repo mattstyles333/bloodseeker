@@ -680,6 +680,17 @@ priv fn num_pred(p: Probe) -> Option<seeker_core.NestedPred> {
         }
         return .Some(.NumEq { field: p.field.clone(), val: p.nums[0] })
     }
+    if p.op == OP_TERMS {
+        if p.nums.is_empty() {
+            return .Some(.NumIn { field: p.field.clone(), vals: [] })
+        }
+        for v in p.nums {
+            if !std.f64.is_finite(v) {
+                return .None
+            }
+        }
+        return .Some(.NumIn { field: p.field.clone(), vals: p.nums.clone() })
+    }
     if p.op != OP_RANGE || !p.numeric || p.bounds.is_empty() {
         return .None
     }
@@ -762,6 +773,13 @@ priv fn probe_to_pred(p: Probe) -> Option<seeker_core.NestedPred> {
     if p.family == AS_KEYWORD {
         if p.op == OP_TERM {
             return .Some(.StrEq { field: p.field.clone(), val: p.text.clone() })
+        }
+        if p.op == OP_TERMS {
+            let vals: Vec<str> = Vec.with_capacity(p.texts.len())
+            for t in p.texts.items_view() {
+                vals.push(t.clone())
+            }
+            return .Some(.StrIn { field: p.field.clone(), vals: move vals })
         }
         return .None
     }

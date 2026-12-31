@@ -100,7 +100,7 @@ fn sorted_unique(move ids: Vec<u32>) -> Vec<u32> {
 fn Shard.live_postings(s: Shard, field: str, term: str) -> Vec<seeker_core.PostingHit> {
     if s.segments.len_linear() == 1 {
         let only = std.sync.Shared.with(s.segments[0], { seg =>
-            if seg.field_at.lookup(field) is .Some(k) { Option.Some(seg.reading({ m => seg.fields[k].live_hits(m.view_of(), s.seg_live[0], term) })) } else { Option.None }
+            if seg.field_at.lookup(field) is .Some(k) { Option.Some(seg.reading({ m => seg.fields[k].live_hits_cached(m.view_of(), s.seg_live[0], term, k, seg.read_cache) })) } else { Option.None }
         })
         match move only {
             .Some(hits) => return move hits,
@@ -110,7 +110,7 @@ fn Shard.live_postings(s: Shard, field: str, term: str) -> Vec<seeker_core.Posti
     let out: Vec<seeker_core.PostingHit> = []
     for i in 0..s.segments.len_linear() {
         let .Some(part) = std.sync.Shared.with(s.segments[i], { seg =>
-            if seg.field_at.lookup(field) is .Some(k) { Option.Some(seg.reading({ m => seg.fields[k].live_hits(m.view_of(), s.seg_live[i], term) })) } else { Option.None }
+            if seg.field_at.lookup(field) is .Some(k) { Option.Some(seg.reading({ m => seg.fields[k].live_hits_cached(m.view_of(), s.seg_live[i], term, k, seg.read_cache) })) } else { Option.None }
         }) else { continue }
         for hit in part {
             out.push(hit.clone())
@@ -132,7 +132,7 @@ fn Shard.live_stats(s: Shard, field: str, term: str) -> seeker_core.TermStats {
     for i in 0..s.segments.len_linear() {
         let .Some(part) = std.sync.Shared.with(s.segments[i], { seg =>
             if seg.field_at.lookup(field) is .Some(k) {
-                let stats = seg.reading({ m => seg.fields[k].live_term_stats(m.view_of(), s.seg_live[i], term) })
+                let stats = seg.reading({ m => seg.fields[k].live_term_stats_cached(m.view_of(), s.seg_live[i], term, k, seg.read_cache) })
                 Option.Some((stats.0, stats.1, seg.fields[k].field_doc_count(s.seg_live[i])))
             } else { Option.None }
         }) else { continue }
@@ -408,7 +408,7 @@ pub fn Shard.r_postings(s: Shard, field: str, term: str) -> Vec<seeker_core.Post
 pub fn Shard.r_postings_docs(s: Shard, field: str, term: str) -> Vec<u32> {
     if s.segments.len_linear() == 1 {
         let only = std.sync.Shared.with(s.segments[0], { seg =>
-            if seg.field_at.lookup(field) is .Some(k) { Option.Some(seg.reading({ m => seg.fields[k].live_docs(m.view_of(), s.seg_live[0], term) })) } else { Option.None }
+            if seg.field_at.lookup(field) is .Some(k) { Option.Some(seg.reading({ m => seg.fields[k].live_docs_cached(m.view_of(), s.seg_live[0], term, k, seg.read_cache) })) } else { Option.None }
         })
         match move only {
             .Some(ids) => return move ids,
@@ -418,7 +418,7 @@ pub fn Shard.r_postings_docs(s: Shard, field: str, term: str) -> Vec<u32> {
     let out: Vec<u32> = []
     for i in 0..s.segments.len_linear() {
         let .Some(part) = std.sync.Shared.with(s.segments[i], { seg =>
-            if seg.field_at.lookup(field) is .Some(k) { Option.Some(seg.reading({ m => seg.fields[k].live_docs(m.view_of(), s.seg_live[i], term) })) } else { Option.None }
+            if seg.field_at.lookup(field) is .Some(k) { Option.Some(seg.reading({ m => seg.fields[k].live_docs_cached(m.view_of(), s.seg_live[i], term, k, seg.read_cache) })) } else { Option.None }
         }) else { continue }
         for id in part {
             out.push(id)
@@ -468,8 +468,9 @@ pub fn Shard.r_doc_values(s: Shard, field: str, doc_id: u32) -> Vec<seeker_core.
 pub fn Shard.r_doc_values_batch(s: Shard, field: str, doc_ids: [u32]) -> seeker_core.TypedCol {
     let count = s.segments.len_linear()
     if count == 1 {
+        let untouched = s.untouched(0)
         let out = std.sync.Shared.with(s.segments[0], { seg =>
-            if seg.field_at.lookup(field) is .Some(k) { Option.Some(seg.reading({ m => seg.fields[k].values_batch(m.view_of(), s.seg_live[0], doc_ids) })) } else { Option.None }
+            if seg.field_at.lookup(field) is .Some(k) { Option.Some(seg.reading({ m => seg.fields[k].values_batch(m.view_of(), s.seg_live[0], untouched, doc_ids) })) } else { Option.None }
         })
         return out ?? seeker_core.TypedCol.Empty
     }
@@ -553,7 +554,7 @@ fn echoed_parent(mapping: seeker_core.IndexMapping, field: str) -> Option<str> {
 }
 
 /// `r_nested_batch` of a merged shard. Only the requested columns are read.
-fn Shard.nested_batch_one(s: Shard, src: [u8], t: TableRef, fields: [str], doc_ids: [u32]) -> seeker_core.NestedBatch {
+fn Shard.nested_batch_one(s: Shard, src: [u8], t: TableRef, fields: [str], doc_ids: [u32], untouched: bool) -> seeker_core.NestedBatch {
     let doc_elem_off: Vec<u32> = Vec.with_capacity(doc_ids.len() + 1)
     doc_elem_off.push(0)
     // Each found document's `(first element, end element)`.
@@ -564,10 +565,11 @@ fn Shard.nested_batch_one(s: Shard, src: [u8], t: TableRef, fields: [str], doc_i
     let starts = src[t.elem_start.off..t.elem_start.off + t.elem_start.len]
     let counts = src[t.elem_count.off..t.elem_count.off + t.elem_count.len]
     let all = Span { off: 0, len: t.doc_ids.len }
+    let (dense, first_id, last_id) = contiguous_bounds(ids)
     for i in 0..doc_ids.len() {
         let doc_id = doc_ids[i]
-        if s.seg_live[0].get(doc_id.to_u64()) {
-            if seek_raw(ids, all, doc_id, mut cursor) is .Some(slot) {
+        if untouched || s.seg_live[0].get(doc_id.to_u64()) {
+            if dense_slot(ids, all, dense, first_id, last_id, doc_id, mut cursor) is .Some(slot) {
                 // `elem_start` and `elem_count` are as long as `doc_ids`, checked on open.
                 let count = le32(counts, slot * 4)
                 let first = le32(starts, slot * 4).to_u64()
@@ -599,6 +601,7 @@ pub fn Shard.r_nested_match_docs(s: Shard, path: str, preds: [seeker_core.Nested
     if s.segments.len_linear() != 1 {
         return .None
     }
+    let untouched = s.untouched(0)
     let result: Option<Vec<u32>> = .None
     std.sync.Shared.with(s.segments[0], { seg =>
         if seg.table_at.lookup(path) is .Some(k) {
@@ -615,7 +618,7 @@ pub fn Shard.r_nested_match_docs(s: Shard, path: str, preds: [seeker_core.Nested
             if missing {
                 result = .None
             } else {
-                result = seg.reading({ m => seg.tables[k].match_docs(m.view_of(), s.seg_live[0], preds, cols.view_of(), doc_ids) })
+                result = seg.reading({ m => seg.tables[k].match_docs(m.view_of(), s.seg_live[0], untouched, preds, cols.view_of(), doc_ids) })
             }
         } else {
             result = .Some([])
@@ -663,8 +666,9 @@ fn Shard.element_fragment(s: Shard, src: [u8], t: TableRef, field: str, spans: V
 pub fn Shard.r_nested_batch(s: Shard, path: str, fields: [str], doc_ids: [u32]) -> seeker_core.NestedBatch {
     let count = s.segments.len_linear()
     if count == 1 {
+        let untouched = s.untouched(0)
         let fast = std.sync.Shared.with(s.segments[0], { seg =>
-            if seg.table_at.lookup(path) is .Some(k) { Option.Some(seg.reading({ m => s.nested_batch_one(m.view_of(), seg.tables[k], fields, doc_ids) })) } else { Option.None }
+            if seg.table_at.lookup(path) is .Some(k) { Option.Some(seg.reading({ m => s.nested_batch_one(m.view_of(), seg.tables[k], fields, doc_ids, untouched) })) } else { Option.None }
         })
         match move fast {
             .Some(out) => return move out,
