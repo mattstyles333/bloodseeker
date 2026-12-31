@@ -1585,14 +1585,14 @@ priv fn merge_terms_part(fields: [FieldIndex], live: [std.BitSet], source_idx: [
     out
 }
 
-priv fn concat_term_parts(parts: [FieldIndex], mut out: FieldIndex) {
+priv fn concat_term_parts(mut parts: Vec<FieldIndex>, mut out: FieldIndex) {
     let sum_terms: u64 = 0
     let sum_term_bytes: u64 = 0
     let sum_posts: u64 = 0
-    for part in parts {
-        sum_terms += part.term_df.len()
-        sum_term_bytes += part.term_bytes.len()
-        sum_posts += part.posts.len()
+    for p in 0..parts.len() {
+        sum_terms += parts[p].term_df.len()
+        sum_term_bytes += parts[p].term_bytes.len()
+        sum_posts += parts[p].posts.len()
     }
     assert sum_term_bytes <= 0xFFFFFFFF && sum_posts <= 0xFFFFFFFF
     out.term_bytes = Vec.with_capacity(sum_term_bytes)
@@ -1601,7 +1601,8 @@ priv fn concat_term_parts(parts: [FieldIndex], mut out: FieldIndex) {
     out.term_df = Vec.with_capacity(sum_terms)
     out.term_start = Vec.with_capacity(sum_terms)
     out.posts = Vec.with_capacity(sum_posts)
-    for part in parts {
+    for p in 0..parts.len() {
+        let part = std.mem.replace(mut parts[p], FieldIndex.new(""))
         let base_tb = out.term_bytes.len().to_u32()
         let base_posts = out.posts.len().to_u32()
         out.term_bytes.push_bytes(part.term_bytes.view_of())
@@ -1638,5 +1639,5 @@ priv fn merge_terms(fields: [FieldIndex], live: [std.BitSet], source_idx: [u64],
     let parts = std.tasks.par_map(specs.view_of(), { spec =>
         merge_terms_part(fields, live, source_idx, untouched, disjoint_ascending, spec.0.view_of(), spec.1.view_of())
     })
-    concat_term_parts(parts.view_of(), mut out)
+    concat_term_parts(mut parts, mut out)
 }

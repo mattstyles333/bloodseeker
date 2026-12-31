@@ -180,13 +180,9 @@ fn FieldIndex.add_term(mut f: FieldIndex, term: [u8], df: u32, data: [u8]) {
 const SEAL_PAR_TERMS: u64 = 16384
 const SEAL_PAR_BUCKETS: u64 = 4
 
-priv fn prep_term_output(entries: [(str, u64)], b: FieldBuild, mut out: FieldIndex) {
-    let total_terms = entries.len()
-    let term_len: u64 = 0
+priv fn reserve_term_output(total_terms: u64, term_len: u64, b: FieldBuild, mut out: FieldIndex) {
     let post_len: u64 = 0
-    for o in 0..total_terms {
-        term_len += entries[o].0.len()
-        let t = entries[o].1
+    for t in 0..b.terms.len() {
         post_len += if b.terms[t].df == 1 {
             b.first_end(t) - b.terms[t].start
         } else {
@@ -199,6 +195,14 @@ priv fn prep_term_output(entries: [(str, u64)], b: FieldBuild, mut out: FieldInd
     out.term_df = Vec.with_capacity(total_terms)
     out.term_start = Vec.with_capacity(total_terms)
     out.posts = Vec.with_capacity(post_len)
+}
+
+priv fn prep_term_output(order: [(str, u64)], b: FieldBuild, mut out: FieldIndex) {
+    let term_len: u64 = 0
+    for o in 0..order.len() {
+        term_len += order[o].0.len()
+    }
+    reserve_term_output(order.len(), term_len, b, mut out)
 }
 
 priv fn emit_ordered_entries(entries: [(str, u64)], mut b: FieldBuild, mut out: FieldIndex) {
@@ -274,17 +278,21 @@ priv fn seal_bucket_of(key: str, pivots: [str]) -> u64 {
     b
 }
 
-priv fn partition_terms(mut order: Vec<(str, u64)>, pivots: [str]) -> Vec<Vec<(str, u64)>> {
+priv fn partition_terms(move order: Vec<(str, u64)>, pivots: [str]) -> (Vec<Vec<(str, u64)>>, u64, u64) {
+    let all = order
+    let total_terms = all.len()
     let buckets: Vec<Vec<(str, u64)>> = Vec.with_capacity(pivots.len() + 1)
     for _ in 0..pivots.len() + 1 {
         buckets.push([])
     }
-    for i in 0..order.len() {
-        let which = seal_bucket_of(order[i].0, pivots)
-        let entry = std.mem.replace(mut order[i], ("", 0))
+    let term_len: u64 = 0
+    for i in 0..all.len() {
+        let which = seal_bucket_of(all[i].0, pivots)
+        let entry = std.mem.replace(mut all[i], ("", 0))
+        term_len += entry.0.len()
         buckets[which].push(move entry)
     }
-    buckets
+    (move buckets, total_terms, term_len)
 }
 
 fn seal_one_field_par(move f: FieldIndex, move b: FieldBuild) -> FieldIndex needs { std.tasks.Tasks } {
@@ -293,9 +301,8 @@ fn seal_one_field_par(move f: FieldIndex, move b: FieldBuild) -> FieldIndex need
     if order.len() < SEAL_PAR_TERMS {
         return finish_serial_order(move order, move b, move out)
     }
-    prep_term_output(order.view_of(), b, mut out)
     let pivots = pick_seal_pivots(order.view_of())
-    let buckets = partition_terms(mut order, pivots.view_of())
+    let (buckets, total_terms, term_len) = partition_terms(move order, pivots.view_of())
     let slots: Vec<std.sync.Shared<std.sync.Mutex<Option<Vec<(str, u64)>>>>> = Vec.with_capacity(buckets.len())
     for i in 0..buckets.len() {
         let bucket = std.mem.replace(mut buckets[i], [])
@@ -309,6 +316,7 @@ fn seal_one_field_par(move f: FieldIndex, move b: FieldBuild) -> FieldIndex need
         })
     })
     std.Vec.drain_with(move slots, { move h => std.sync.Shared.release_mutex(move h) })
+    reserve_term_output(total_terms, term_len, b, mut out)
     for i in 0..ran.len() {
         let .Some(bucket) = std.mem.replace(mut ran[i], Option.None) else { continue }
         emit_ordered_entries(bucket.view_of(), mut b, mut out)
