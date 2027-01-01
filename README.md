@@ -10,7 +10,7 @@
 
 **Benchmark (`d654f64`, Blood `0.0.28`):** **35 ms** cold startup, **744 MiB** peak RSS (**4.6× lower** than OpenSearch 2.19.2), **4.0×–4.3×** faster indexing, **1.4×–8.3×** lower search/aggregation p50 latency across the published query patterns, and exact totals across 12/12 catalogue queries with **1.000** BM25 score parity on all 11 matching queries ([full benchmark method, breakdown and limits](docs/benchmarks.md)).
 
-> **Status: young.** `v1.0.0` is tagged and `main` has moved on since. It is not a full drop-in replacement for OpenSearch or Elasticsearch: some routes and options differ or are missing, and Blood itself is young. Keep your source cluster and data until you have checked your own workload. Read [the destructive gaps](docs/api-compatibility.md#destructive-gaps-read-before-writing) and [the limits](docs/api-compatibility.md#known-limits) first.
+> **Status: young.** `v1.1.0` is tagged. It is not a full drop-in replacement for OpenSearch or Elasticsearch: some routes and options differ or are missing, and Blood itself is young. Keep your source cluster and data until you have checked your own workload. Read [the destructive gaps](docs/api-compatibility.md#destructive-gaps-read-before-writing) and [the limits](docs/api-compatibility.md#known-limits) first.
 >
 > **Upgrading:** never run different binary generations on the same data after writes. [Copy the data and rebuild text indices](docs/api-compatibility.md#upgrading-bloodseeker).
 
