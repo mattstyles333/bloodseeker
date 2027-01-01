@@ -182,11 +182,10 @@ fn int_above(x: i64, hi: Option<i64>, inclusive: bool) -> bool {
     x > bound || (!inclusive && x == bound)
 }
 
-priv fn Shard.ints_in(s: Shard, field: str, lo: Option<i64>, lo_inc: bool, hi: Option<i64>, hi_inc: bool) -> Vec<u32> {
+priv fn Shard.ints_in(s: Shard, field: str, range: seeker_core.RangeI64) -> Vec<u32> {
     if s.segments.len_linear() == 0 || s.next_doc_id == 0 {
         return []
     }
-    let range = RangeI64 { lo, lo_inc, hi, hi_inc }
     if s.next_doc_id.to_u64() <= RANGE_BITSET_MAX_DOCS {
         let seen = RangeBits.new(s.next_doc_id.to_u64())
         for i in 0..s.segments.len_linear() {
@@ -212,11 +211,10 @@ priv fn Shard.ints_in(s: Shard, field: str, lo: Option<i64>, lo_inc: bool, hi: O
     sorted_unique(move out)
 }
 
-priv fn Shard.floats_in(s: Shard, field: str, lo: Option<f64>, lo_inc: bool, hi: Option<f64>, hi_inc: bool) -> Vec<u32> {
+priv fn Shard.floats_in(s: Shard, field: str, range: seeker_core.RangeF64) -> Vec<u32> {
     if s.segments.len_linear() == 0 || s.next_doc_id == 0 {
         return []
     }
-    let range = RangeF64 { lo, lo_inc, hi, hi_inc }
     if s.next_doc_id.to_u64() <= RANGE_BITSET_MAX_DOCS {
         let seen = RangeBits.new(s.next_doc_id.to_u64())
         for i in 0..s.segments.len_linear() {
@@ -262,24 +260,6 @@ fn similarity_score(kind: seeker_core.VectorSimilarity, q: [f32], v: Vec<f32>) -
         .DotProduct => (1.0 + dot) / 2.0,
         .MaxInnerProduct => if dot < 0.0 { 1.0 / (1.0 - dot) } else { dot + 1.0 },
     }
-}
-
-/// Bounds of `Shard.r_range_i64`; `.None` is unbounded.
-@derive(Copy)
-pub struct RangeI64 {
-    pub lo: Option<i64>,
-    pub lo_inc: bool,
-    pub hi: Option<i64>,
-    pub hi_inc: bool,
-}
-
-/// Bounds of `Shard.r_range_f64`; `.None` is unbounded.
-@derive(Copy)
-pub struct RangeF64 {
-    pub lo: Option<f64>,
-    pub lo_inc: bool,
-    pub hi: Option<f64>,
-    pub hi_inc: bool,
 }
 
 pub fn Shard.r_index_name(s: Shard) -> str { s.index_name.clone() }
@@ -717,12 +697,12 @@ pub fn Shard.r_nested_batch(s: Shard, path: str, fields: [str], doc_ids: [u32]) 
     seeker_core.NestedBatch { doc_elem_off, cols }
 }
 
-pub fn Shard.r_range_i64(s: Shard, field: str, range: RangeI64) -> Vec<u32> {
-    s.ints_in(field, range.lo, range.lo_inc, range.hi, range.hi_inc)
+pub fn Shard.r_range_i64(s: Shard, field: str, range: seeker_core.RangeI64) -> Vec<u32> {
+    s.ints_in(field, range)
 }
 
-pub fn Shard.r_range_f64(s: Shard, field: str, range: RangeF64) -> Vec<u32> {
-    s.floats_in(field, range.lo, range.lo_inc, range.hi, range.hi_inc)
+pub fn Shard.r_range_f64(s: Shard, field: str, range: seeker_core.RangeF64) -> Vec<u32> {
+    s.floats_in(field, range)
 }
 
 pub fn Shard.r_field_exists_docs(s: Shard, field: str) -> Vec<u32> {
@@ -833,8 +813,8 @@ impl<A: seeker_core.TextAnalyzer> seeker_core.ShardReader for ShardView<A> {
     fn nested_elem_values(r: ShardView<A>, path: str, doc_id: u32, elem_idx: u32, field: str) -> Vec<seeker_core.DocValue> { r.shard.r_nested_elem_values(path, doc_id, elem_idx, field) }
     fn nested_batch(r: ShardView<A>, path: str, fields: [str], doc_ids: [u32]) -> seeker_core.NestedBatch { r.shard.r_nested_batch(path, fields, doc_ids) }
     fn nested_match_docs(r: ShardView<A>, path: str, preds: [seeker_core.NestedPred], doc_ids: [u32]) -> Option<Vec<u32>> { r.shard.r_nested_match_docs(path, preds, doc_ids) }
-    fn range_i64(r: ShardView<A>, field: str, lo: Option<i64>, lo_inc: bool, hi: Option<i64>, hi_inc: bool) -> Vec<u32> { r.shard.r_range_i64(field, RangeI64 { lo, lo_inc, hi, hi_inc }) }
-    fn range_f64(r: ShardView<A>, field: str, lo: Option<f64>, lo_inc: bool, hi: Option<f64>, hi_inc: bool) -> Vec<u32> { r.shard.r_range_f64(field, RangeF64 { lo, lo_inc, hi, hi_inc }) }
+    fn range_i64(r: ShardView<A>, field: str, range: seeker_core.RangeI64) -> Vec<u32> { r.shard.r_range_i64(field, range) }
+    fn range_f64(r: ShardView<A>, field: str, range: seeker_core.RangeF64) -> Vec<u32> { r.shard.r_range_f64(field, range) }
     fn field_exists_docs(r: ShardView<A>, field: str) -> Vec<u32> { r.shard.r_field_exists_docs(field) }
     fn knn_search(r: ShardView<A>, field: str, query_vec: [f32], k: u64, ef: u64, allowed_docs: Option<Vec<u32>>) -> Vec<seeker_core.KnnHit> { r.shard.r_knn_search(field, query_vec, k, ef, allowed_docs) }
     fn analyze_field(r: ShardView<A>, field: str, text: str, for_search: bool) -> Vec<seeker_core.Token> { r.shard.r_analyze_field(r.analyzer, field, text, for_search) }
