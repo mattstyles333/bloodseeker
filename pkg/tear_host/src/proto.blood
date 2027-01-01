@@ -3,27 +3,62 @@ namespace seeker_tear
 
 const INVARIANTS: str = "[\"wal-crash-durability\",\"merge-search-equivalence\",\"delete-no-ghosts\",\"occ-version-monotonic\",\"agg-doc-count-exact\",\"knn-filter-sound\",\"raft-single-leader-per-term\"]"
 
-@derive(Copy)
-struct Conn {
-    pub input: i32
-    pub output: i32
+enum Conn {
+    Stdio
+    Socket(std.os.Fd)
+    Pipe { input: std.os.Fd, output: std.os.Fd }
 }
 
-fn Conn.send(c: Conn, text: str) -> bool needs { std.sys.Fs } {
-    let fd = std.os.from_raw(c.output)
-    defer { let _ = std.os.into_raw(move fd) }
+fn Conn.close(move c: Conn) needs { std.sys.Fs } {
+    match move c {
+        .Stdio => {},
+        .Socket(fd) => std.sys.Fs.close_quiet(move fd),
+        .Pipe { input, output } => {
+            std.sys.Fs.close_quiet(move input)
+            std.sys.Fs.close_quiet(move output)
+        },
+    }
+}
+
+fn send_fd(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Fs } {
     try {
-        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+        std.sys.Fs.write_all(fd, bytes)?
         true
     } catch {
         std.sys.IoError { .. } => false,
     }
 }
 
+fn Conn.send(c: Conn, text: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    match c {
+        .Stdio => {
+            try {
+                std.sys.Stdio.write_out(bytes.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+        .Socket(fd) => send_fd(fd, bytes.view_of()),
+        .Pipe { output, .. } => send_fd(output, bytes.view_of()),
+    }
+}
+
 /// Appends what is readable to `into`; 0 once Tear hangs up.
-fn Conn.read(c: Conn, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } {
-    let fd = std.os.from_raw(c.input)
-    defer { let _ = std.os.into_raw(move fd) }
+fn Conn.read(c: Conn, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    match c {
+        .Stdio => try {
+            std.sys.Stdio.read_in(mut into)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        },
+        .Socket(fd) => read_fd(fd, mut into),
+        .Pipe { input, .. } => read_fd(input, mut into),
+    }
+}
+
+fn read_fd(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } {
     try {
         std.sys.Fs.read_some(fd, mut into)?
     } catch {
@@ -61,8 +96,7 @@ fn loopback(value: str) -> Option<std.sys.SocketAddr> {
 
 fn dial(addr: std.sys.SocketAddr) -> Option<Conn> needs { std.sys.Net } {
     try {
-        let fd = std.os.into_raw(std.sys.Net.connect(addr, .None)?)
-        .Some(Conn { input: fd, output: fd })
+        .Some(.Socket(std.sys.Net.connect(addr, .None)?))
     } catch {
         std.sys.IoError { .. } => .None,
     }
@@ -70,8 +104,15 @@ fn dial(addr: std.sys.SocketAddr) -> Option<Conn> needs { std.sys.Net } {
 
 fn dial_path(path: str) -> Option<Conn> needs { std.sys.Unix } {
     try {
-        let fd = std.os.into_raw(std.sys.Unix.connect(path)?)
-        .Some(Conn { input: fd, output: fd })
+        .Some(.Socket(std.sys.Unix.connect(path)?))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+fn open_channel_fd(number: i32, how: std.sys.OpenHow) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.open("/dev/fd/$number", how)?)
     } catch {
         std.sys.IoError { .. } => .None,
     }
@@ -79,15 +120,20 @@ fn dial_path(path: str) -> Option<Conn> needs { std.sys.Unix } {
 
 /// `TEAR_CHANNEL_FDS`, then `TEAR_CHANNEL_ADDR`, then `TEAR_SOCKET`, then stdio. A set but
 /// unusable value is `.None`.
-fn connect() -> Option<Conn> needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Fs } {
+fn connect() -> Option<Conn> needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Stdio } {
     if std.sys.Env.var_non_empty("TEAR_CHANNEL_FDS") is .Some(fds) {
         let parts = fds.split(",")
         if parts.len() != 2 {
             return .None
         }
-        let .Some(input) = descriptor(parts[0]) else { return .None }
-        let .Some(output) = descriptor(parts[1]) else { return .None }
-        return .Some(Conn { input, output })
+        let .Some(input_number) = descriptor(parts[0]) else { return .None }
+        let .Some(output_number) = descriptor(parts[1]) else { return .None }
+        let .Some(input) = open_channel_fd(input_number, .Read) else { return .None }
+        let .Some(output) = open_channel_fd(output_number, .WriteOnly) else {
+            std.sys.Fs.close_quiet(move input)
+            return .None
+        }
+        return .Some(.Pipe { input, output })
     }
     if std.sys.Env.var_non_empty("TEAR_CHANNEL_ADDR") is .Some(value) {
         let .Some(addr) = loopback(value) else { return .None }
@@ -105,11 +151,12 @@ fn connect() -> Option<Conn> needs { std.sys.Env, std.sys.Net, std.sys.Unix, std
         }
         hello.push("}\n")
         if !c.send(hello) {
+            c.close()
             return .None
         }
         return .Some(c)
     }
-    .Some(Conn { input: 0, output: 1 })
+    .Some(.Stdio)
 }
 
 const TAIL: str = ",\"idle\":true,\"out\":[],\"nextTimerNs\":null,\"timers\":{},\"events\":[],\"done\":[],\"decisions\":{\"platform\":{\"decisions\":[],\"forced\":0},\"runtime\":{\"decisions\":[],\"forced\":0}},\"nodes\":[]}\n"

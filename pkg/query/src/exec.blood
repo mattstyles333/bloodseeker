@@ -556,15 +556,15 @@ priv fn indexed_term_docs<R: ?Discard + seeker_core.ShardReader>(r: R, field: st
         if whole.to_f64() != n {
             return .Some([])
         }
-        return .Some(r.range_i64(field, .Some(whole), true, .Some(whole), true))
+        return .Some(r.range_i64(field, seeker_core.RangeI64 { lo: .Some(whole), lo_inc: true, hi: .Some(whole), hi_inc: true }))
     }
     if kind == .Double || kind == .Float || kind == .RankFeature {
         let .Some(n) = finite_num(wanted) else { return .None }
-        return .Some(r.range_f64(field, .Some(n), true, .Some(n), true))
+        return .Some(r.range_f64(field, seeker_core.RangeF64 { lo: .Some(n), lo_inc: true, hi: .Some(n), hi_inc: true }))
     }
     if kind == .Date {
         let .Some(ms) = date_ms(wanted, now_ms, false) else { return .None }
-        return .Some(r.range_i64(field, .Some(ms), true, .Some(ms), true))
+        return .Some(r.range_i64(field, seeker_core.RangeI64 { lo: .Some(ms), lo_inc: true, hi: .Some(ms), hi_inc: true }))
     }
     .None
 }
@@ -595,7 +595,7 @@ priv fn finite_num(v: seeker_core.JsonVal) -> Option<f64> {
 }
 
 /// Real-number range bounds converted to exact stored-integer bounds.
-priv fn int_index_range(gt: Option<seeker_core.JsonVal>, gte: Option<seeker_core.JsonVal>, lt: Option<seeker_core.JsonVal>, lte: Option<seeker_core.JsonVal>) -> Option<(Option<i64>, bool, Option<i64>, bool)> {
+priv fn int_index_range(gt: Option<seeker_core.JsonVal>, gte: Option<seeker_core.JsonVal>, lt: Option<seeker_core.JsonVal>, lte: Option<seeker_core.JsonVal>) -> Option<seeker_core.RangeI64> {
     let low: Option<i64> = .None
     let lo_inc = true
     if gte is .Some(b) {
@@ -618,11 +618,11 @@ priv fn int_index_range(gt: Option<seeker_core.JsonVal>, gte: Option<seeker_core
         high = .Some(std.f64.ceil(n).to_i64())
         hi_inc = false
     }
-    .Some((low, lo_inc, high, hi_inc))
+    .Some(seeker_core.RangeI64 { lo: low, lo_inc, hi: high, hi_inc })
 }
 
 /// Floating-point range bounds; `.None` when a bound is not finite.
-priv fn float_index_range(gt: Option<seeker_core.JsonVal>, gte: Option<seeker_core.JsonVal>, lt: Option<seeker_core.JsonVal>, lte: Option<seeker_core.JsonVal>) -> Option<(Option<f64>, bool, Option<f64>, bool)> {
+priv fn float_index_range(gt: Option<seeker_core.JsonVal>, gte: Option<seeker_core.JsonVal>, lt: Option<seeker_core.JsonVal>, lte: Option<seeker_core.JsonVal>) -> Option<seeker_core.RangeF64> {
     let low: Option<f64> = .None
     let lo_inc = true
     if gte is .Some(b) {
@@ -645,11 +645,11 @@ priv fn float_index_range(gt: Option<seeker_core.JsonVal>, gte: Option<seeker_co
         high = .Some(n)
         hi_inc = false
     }
-    .Some((low, lo_inc, high, hi_inc))
+    .Some(seeker_core.RangeF64 { lo: low, lo_inc, hi: high, hi_inc })
 }
 
 /// Date-math range bounds converted to epoch-millisecond bounds.
-priv fn date_index_range(gt: Option<seeker_core.JsonVal>, gte: Option<seeker_core.JsonVal>, lt: Option<seeker_core.JsonVal>, lte: Option<seeker_core.JsonVal>, now_ms: i64) -> Option<(Option<i64>, bool, Option<i64>, bool)> {
+priv fn date_index_range(gt: Option<seeker_core.JsonVal>, gte: Option<seeker_core.JsonVal>, lt: Option<seeker_core.JsonVal>, lte: Option<seeker_core.JsonVal>, now_ms: i64) -> Option<seeker_core.RangeI64> {
     let low: Option<i64> = .None
     let lo_inc = true
     if gte is .Some(b) {
@@ -672,7 +672,7 @@ priv fn date_index_range(gt: Option<seeker_core.JsonVal>, gte: Option<seeker_cor
         high = .Some(ms)
         hi_inc = false
     }
-    .Some((low, lo_inc, high, hi_inc))
+    .Some(seeker_core.RangeI64 { lo: low, lo_inc, hi: high, hi_inc })
 }
 
 /// Live documents of `field` inside a `range`, `.None` to scan when the bounds do not decide.
@@ -688,16 +688,16 @@ priv fn indexed_range_docs<R: ?Discard + seeker_core.ShardReader>(r: R, field: s
     }
     let kind = f.field_type
     if kind == .Long || kind == .Integer || kind == .Short || kind == .Byte {
-        let .Some((low, lo_inc, high, hi_inc)) = int_index_range(gt, gte, lt, lte) else { return .None }
-        return .Some(r.range_i64(field, low, lo_inc, high, hi_inc))
+        let .Some(range) = int_index_range(gt, gte, lt, lte) else { return .None }
+        return .Some(r.range_i64(field, range))
     }
     if kind == .Double || kind == .Float || kind == .RankFeature {
-        let .Some((low, lo_inc, high, hi_inc)) = float_index_range(gt, gte, lt, lte) else { return .None }
-        return .Some(r.range_f64(field, low, lo_inc, high, hi_inc))
+        let .Some(range) = float_index_range(gt, gte, lt, lte) else { return .None }
+        return .Some(r.range_f64(field, range))
     }
     if kind == .Date {
-        let .Some((low, lo_inc, high, hi_inc)) = date_index_range(gt, gte, lt, lte, now_ms) else { return .None }
-        return .Some(r.range_i64(field, low, lo_inc, high, hi_inc))
+        let .Some(range) = date_index_range(gt, gte, lt, lte, now_ms) else { return .None }
+        return .Some(r.range_i64(field, range))
     }
     .None
 }
